@@ -95,10 +95,11 @@ impl DnsClient {
         })
     }
 
-    /// Evict pooled upstream connections without interrupting in-flight queries.
-    /// Used on graceful drain and mobile network changes.
-    pub fn close_idle_pools(&self) {
-        self.transport.close_idle_pools();
+    /// Transition upstream connection pools into a one-way draining state:
+    /// detaches cached idle connections and prevents future dials from being
+    /// pooled, while allowing already-admitted in-flight queries to finish.
+    pub fn begin_drain(&self) {
+        self.transport.begin_drain();
     }
 
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.

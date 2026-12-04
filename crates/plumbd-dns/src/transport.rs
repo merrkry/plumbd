@@ -22,14 +22,14 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_rustls::TlsConnector;
@@ -155,19 +155,22 @@ impl Transport {
                     platform,
                     socket_hints,
                     owner_ctx,
-                    slot: Mutex::new(DoqSlot::Empty),
+                    state: Mutex::new(DoqState {
+                        draining: false,
+                        slot: DoqSlot::Empty,
+                    }),
                     dial_lock: tokio::sync::Mutex::new(()),
                 })))
             }
         }
     }
 
-    pub(crate) fn close_idle_pools(&self) {
+    pub(crate) fn begin_drain(&self) {
         match self {
-            Self::Udp { tcp_fallback, .. } => tcp_fallback.close_idle(),
-            Self::Stream(pool) => pool.close_idle(),
-            Self::Doh(doh) => doh.close_idle(),
-            Self::Doq(doq) => doq.close_idle(),
+            Self::Udp { tcp_fallback, .. } => tcp_fallback.begin_drain(),
+            Self::Stream(pool) => pool.begin_drain(),
+            Self::Doh(doh) => doh.begin_drain(),
+            Self::Doq(doq) => doq.begin_drain(),
         }
     }
 
@@ -395,7 +398,7 @@ impl StreamPool {
         }
     }
 
-    fn close_idle(&self) {
+    fn begin_drain(&self) {
         let mut guard = self.state.lock();
         guard.draining = true;
         if matches!(guard.slot, PoolSlot::Ready(_)) {
@@ -527,15 +530,9 @@ fn spawn_mux_driver(
     let inflight: Arc<Mutex<HashMap<u16, oneshot::Sender<Result<Message>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU16::new(rand::random()));
-    let writer_closed = Arc::new(AtomicBool::new(false));
-    let drained_notify = Arc::new(Notify::new());
 
     let inflight_w = inflight.clone();
     let inflight_r = inflight.clone();
-    let writer_closed_w = writer_closed.clone();
-    let writer_closed_r = writer_closed;
-    let drained_w = drained_notify.clone();
-    let drained_r = drained_notify;
     let owner_c = owner_ctx.clone();
     owner_ctx
         .spawn(async move {
@@ -549,6 +546,9 @@ fn spawn_mux_driver(
                     }
                     let assigned = {
                         let mut map = inflight_w.lock();
+                        if map.len() > 64 {
+                            map.retain(|_, tx| !tx.is_closed());
+                        }
                         let mut picked = None;
                         for _ in 0..=u16::MAX {
                             let candidate = next_id.fetch_add(1, Ordering::Relaxed);
@@ -574,15 +574,9 @@ fn spawn_mux_driver(
                         return;
                     }
                 }
-                // Channel closed cleanly (pool evicted/draining): let in-flight
-                // replies finish before shutting down the driver.
-                writer_closed_w.store(true, Ordering::Release);
-                let notified = drained_w.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if !inflight_w.lock().is_empty() {
-                    notified.await;
-                }
+                // `rx.recv()` returns `None` only after both the pool slot and every
+                // active caller's `MuxConnection` clone have been dropped, so no caller
+                // can still be waiting on any remaining `inflight` entry.
             };
 
             let reader_task = async move {
@@ -600,19 +594,11 @@ fn spawn_mux_driver(
                         break;
                     }
                     let wire_id = u16::from_be_bytes([body[0], body[1]]);
-                    let (waiter, now_empty) = {
-                        let mut map = inflight_r.lock();
-                        let waiter = map.remove(&wire_id);
-                        (waiter, map.is_empty())
-                    };
+                    let waiter = inflight_r.lock().remove(&wire_id);
                     if let Some(reply) = waiter {
                         let parsed = Message::from_bytes(&body)
                             .map_err(|err| DnsError::Protocol(format!("decode DNS reply: {err}")));
                         let _ = reply.send(parsed);
-                    }
-                    if now_empty && writer_closed_r.load(Ordering::Acquire) {
-                        drained_r.notify_one();
-                        break;
                     }
                 }
             };
@@ -722,7 +708,7 @@ pub(crate) struct DohTransport {
 }
 
 impl DohTransport {
-    fn close_idle(&self) {
+    fn begin_drain(&self) {
         let mut guard = self.state.lock();
         guard.draining = true;
         if matches!(guard.slot, DohPoolSlot::Ready(_)) {
@@ -987,6 +973,11 @@ enum DoqSlot {
     },
 }
 
+struct DoqState {
+    draining: bool,
+    slot: DoqSlot,
+}
+
 pub(crate) struct DoqTransport {
     server: Endpoint,
     sni: String,
@@ -994,7 +985,7 @@ pub(crate) struct DoqTransport {
     platform: Arc<dyn PlatformHost>,
     socket_hints: SocketHints,
     owner_ctx: Context,
-    slot: Mutex<DoqSlot>,
+    state: Mutex<DoqState>,
     dial_lock: tokio::sync::Mutex<()>,
 }
 
@@ -1004,7 +995,7 @@ impl Drop for DoqTransport {
             endpoint,
             connection,
             ..
-        } = std::mem::replace(&mut *self.slot.lock(), DoqSlot::Empty)
+        } = std::mem::replace(&mut self.state.lock().slot, DoqSlot::Empty)
         {
             connection.close(0u32.into(), b"shutdown");
             endpoint.close(0u32.into(), b"shutdown");
@@ -1013,24 +1004,27 @@ impl Drop for DoqTransport {
 }
 
 impl DoqTransport {
-    fn close_idle(&self) {
-        // Detach the cached QUIC slot so new queries cannot reuse it while
-        // existing cloned `quinn::Connection` handles finish in-flight streams.
-        let _ = std::mem::replace(&mut *self.slot.lock(), DoqSlot::Empty);
+    fn begin_drain(&self) {
+        // One-way drain transition: detach any cached QUIC slot and prevent
+        // subsequent dials from caching new idle connections while existing
+        // cloned `quinn::Connection` handles finish in-flight streams.
+        let mut guard = self.state.lock();
+        guard.draining = true;
+        guard.slot = DoqSlot::Empty;
     }
 
     fn evict(&self, stable_id: usize) {
-        let mut guard = self.slot.lock();
+        let mut guard = self.state.lock();
         if matches!(
-            &*guard,
+            &guard.slot,
             DoqSlot::Ready { connection, .. } if connection.stable_id() == stable_id
         ) {
-            *guard = DoqSlot::Empty;
+            guard.slot = DoqSlot::Empty;
         }
     }
 
     async fn acquire(&self, ctx: &Context, deadline: Instant) -> Result<(quinn::Connection, bool)> {
-        if let DoqSlot::Ready { connection, .. } = &*self.slot.lock()
+        if let DoqSlot::Ready { connection, .. } = &self.state.lock().slot
             && connection.close_reason().is_none()
         {
             return Ok((connection.clone(), true));
@@ -1039,7 +1033,7 @@ impl DoqTransport {
         let _dial_guard =
             run_with_deadline(ctx, deadline, async { Ok(self.dial_lock.lock().await) }).await?;
 
-        if let DoqSlot::Ready { connection, .. } = &*self.slot.lock()
+        if let DoqSlot::Ready { connection, .. } = &self.state.lock().slot
             && connection.close_reason().is_none()
         {
             return Ok((connection.clone(), true));
@@ -1102,19 +1096,26 @@ impl DoqTransport {
             ep_for_cancel.close(0u32.into(), b"cancelled");
         });
 
-        let prev = std::mem::replace(
-            &mut *self.slot.lock(),
-            DoqSlot::Ready {
-                endpoint,
-                connection: connection.clone(),
-                _cancel_guard: cancel_guard,
-            },
-        );
-        if let DoqSlot::Ready {
+        let prev = {
+            let mut guard = self.state.lock();
+            if guard.draining {
+                None
+            } else {
+                Some(std::mem::replace(
+                    &mut guard.slot,
+                    DoqSlot::Ready {
+                        endpoint,
+                        connection: connection.clone(),
+                        _cancel_guard: cancel_guard,
+                    },
+                ))
+            }
+        };
+        if let Some(DoqSlot::Ready {
             endpoint: old_ep,
             connection: old_conn,
             ..
-        } = prev
+        }) = prev
         {
             old_conn.close(0u32.into(), b"replaced");
             old_ep.close(0u32.into(), b"replaced");

@@ -891,7 +891,7 @@ mod tests {
             "all concurrent and subsequent DoH/h2 queries must reuse a single TLS+h2 connection"
         );
 
-        doh_client.close_idle_pools();
+        doh_client.begin_drain();
         assert_eq!(
             graceful.drain(Some(Duration::from_secs(2))).await,
             plumbd_core::ShutdownOutcome::Drained
@@ -958,6 +958,9 @@ mod tests {
                 let fast_answered = self.fast_answered.clone();
                 Box::pin(async move {
                     let q = &query.queries[0];
+                    if q.name().to_utf8().starts_with("drop.") {
+                        return Ok(DnsHandlerResult::Drop);
+                    }
                     if q.name().to_utf8().starts_with("slow.") {
                         slow_entered.notify_one();
                         let _ = ctx.run(slow_release.notified()).await;
@@ -1002,17 +1005,20 @@ mod tests {
 
         let dial_started = Arc::new(Notify::new());
         let dial_release = Arc::new(Notify::new());
+        let client_graceful = Graceful::new(&root);
+        let mut cfg = DnsConfig::new(DnsUpstream::Tcp {
+            server: Endpoint::Ip(addr),
+        });
+        cfg.timeout = Duration::from_millis(300);
         let client = Arc::new(
             DnsClient::new(
-                DnsConfig::new(DnsUpstream::Tcp {
-                    server: Endpoint::Ip(addr),
-                }),
+                cfg,
                 Arc::new(GatedCarrier {
                     started: dial_started.clone(),
                     release: dial_release.clone(),
                 }),
                 Arc::new(DefaultPlatformHost),
-                root.clone(),
+                client_graceful.work().clone(),
             )
             .unwrap(),
         );
@@ -1049,7 +1055,18 @@ mod tests {
         let slow_ips = slow_task.await.unwrap().unwrap();
         assert_eq!(slow_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
 
-        client.close_idle_pools();
+        // An upstream-dropped query times out and leaves an orphaned entry in
+        // `inflight`, which must NOT stall `begin_drain()` / graceful drain.
+        assert!(matches!(
+            client.resolve_ips(&root, "drop.example").await,
+            Err(crate::DnsError::Timeout)
+        ));
+
+        client.begin_drain();
+        assert_eq!(
+            client_graceful.drain(Some(Duration::from_secs(2))).await,
+            plumbd_core::ShutdownOutcome::Drained
+        );
         root_cancel.cancel();
         srv_graceful.abort().await;
     }

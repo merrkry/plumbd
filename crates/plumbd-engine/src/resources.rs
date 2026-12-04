@@ -477,7 +477,7 @@ impl ResourceGraph {
             let client_for_drain = client.clone();
             let on_drain = graceful
                 .admission()
-                .after_cancel(move |_| client_for_drain.close_idle_pools());
+                .after_cancel(move |_| client_for_drain.begin_drain());
             let resolver_entry = Arc::new(ResolverEntry {
                 client,
                 graceful,
