@@ -1051,6 +1051,29 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
         )
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_checked_out(
+            false,
+            cx,
+            |io, cx| Pin::new(io).poll_write_vectored(cx, bufs),
+            |cause| {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
+                ))
+            },
+        )
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        let guard = self.slot.lock();
+        guard.io.as_ref().is_some_and(AsyncWrite::is_write_vectored)
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         self.poll_checked_out(
             false,
@@ -1067,6 +1090,55 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             |io, cx| Pin::new(io).poll_shutdown(cx),
             |_| Err(io::ErrorKind::BrokenPipe.into()),
         )
+    }
+}
+
+impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
+    fn poll_direct(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
+        self.poll_checked_out(
+            false,
+            cx,
+            |io, cx| Pin::new(io).poll_direct(cx),
+            |_| Ok(false),
+        )
+    }
+
+    fn poll_read_chunk(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut crate::ChunkBuffer,
+    ) -> Poll<io::Result<bytes::Bytes>> {
+        self.poll_checked_out(
+            true,
+            cx,
+            |io, cx| Pin::new(io).poll_read_chunk(cx, buffer),
+            |_| Ok(bytes::Bytes::new()),
+        )
+    }
+
+    fn poll_write_chunk(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &mut bytes::Bytes,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_checked_out(
+            false,
+            cx,
+            |io, cx| Pin::new(io).poll_write_chunk(cx, bytes),
+            |cause| {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
+                ))
+            },
+        )
+    }
+
+    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
+        let mut guard = self.slot.lock();
+        if let Some(io) = guard.io.as_mut() {
+            Pin::new(io).consume_chunk(bytes);
+        }
     }
 }
 

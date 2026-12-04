@@ -1,5 +1,8 @@
 use crate::Result;
 use socket2::Socket;
+use std::{net::IpAddr, time::Duration};
+#[cfg(unix)]
+use std::{os::fd::OwnedFd, sync::Arc};
 
 /// Cross-platform outbound socket configuration hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,11 +25,39 @@ impl Default for SocketHints {
     }
 }
 
+/// IP address and prefix length assigned to a TUN interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunAddress {
+    pub address: IpAddr,
+    pub prefix: u8,
+}
+
+/// Configuration for a TUN inbound interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunConfig {
+    pub name: String,
+    pub mtu: u16,
+    pub addresses: Vec<TunAddress>,
+    /// Idle lifetime for UDP flows. Defaults to 60 seconds when `None`.
+    pub udp_idle_timeout: Option<Duration>,
+}
+
 /// Platform-specific host capabilities injected into an engine instance.
 /// Keeps the datapath free of process-global state.
 pub trait PlatformHost: Send + Sync {
     /// Apply routing protection and interface binding to an outbound socket before `connect`/`bind`.
     fn configure_socket(&self, socket: &Socket, hints: &SocketHints) -> Result<()>;
+
+    /// Optional pre-opened TUN descriptor owned by an external host shell
+    /// (for example Android `VpnService.Builder.establish`).
+    ///
+    /// Returning `Ok(Some(fd))` binds the TUN inbound to `fd` without closing it
+    /// when the inbound or engine stops, so the host can reuse the same fd across
+    /// policy restarts. Returning `Ok(None)` creates a platform-managed TUN device.
+    #[cfg(unix)]
+    fn external_tun_fd(&self, _config: &TunConfig) -> Result<Option<Arc<OwnedFd>>> {
+        Ok(None)
+    }
 }
 
 /// Default desktop platform host implementation.
