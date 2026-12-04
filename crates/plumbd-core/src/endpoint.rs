@@ -22,6 +22,15 @@ pub enum Endpoint {
     Domain { host: String, port: u16 },
 }
 
+impl Endpoint {
+    pub fn port(&self) -> u16 {
+        match self {
+            Self::Ip(addr) => addr.port(),
+            Self::Domain { port, .. } => *port,
+        }
+    }
+}
+
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

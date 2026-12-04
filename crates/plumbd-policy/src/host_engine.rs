@@ -1,8 +1,8 @@
 use crate::{
     PolicyState,
     bindings::{
-        endpoint_from_wit, inbound_config_from_wit, map_engine_error, nonzero_id,
-        outbound_config_from_wit, outbound_target_from_wit, session_event_to_wit,
+        dns_resolver_config_from_wit, endpoint_from_wit, inbound_config_from_wit, map_engine_error,
+        nonzero_id, outbound_config_from_wit, outbound_target_from_wit, session_event_to_wit,
         session_snapshot_to_wit, types, wit_engine,
     },
     http_transport::{http_error_to_code, send_http_via_outbound},
@@ -12,7 +12,9 @@ use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
 use plumbd_core::{BoxStream, ShutdownOutcome};
-use plumbd_engine::{Engine, InboundAddress, OutboundId, ResourceId, SessionId, SlotId};
+use plumbd_engine::{
+    DnsResolverId, Engine, InboundAddress, OutboundId, ResourceId, SessionId, SlotId,
+};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -224,6 +226,16 @@ impl wit_engine::Host for PolicyState {
         Ok(id.get())
     }
 
+    fn create_dns_resolver(
+        &mut self,
+        config: types::DnsResolverConfig,
+    ) -> Result<u64, types::EngineError> {
+        let engine = upgrade_engine(self)?;
+        let spec = dns_resolver_config_from_wit(config)?;
+        let id = engine.create_dns_resolver(spec).map_err(map_engine_error)?;
+        Ok(id.get())
+    }
+
     fn create_slot(&mut self, initial: u64) -> Result<u64, types::EngineError> {
         let engine = upgrade_engine(self)?;
         let initial = OutboundId::from_raw(nonzero_id(initial, "outbound")?);
@@ -312,6 +324,39 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             id: id.get(),
             address,
         })
+    }
+
+    async fn resolve_host(
+        accessor: &Accessor<PolicyState, Self>,
+        resolver_id: u64,
+        host: String,
+    ) -> Result<Vec<String>, types::EngineError> {
+        let resolver = DnsResolverId::from_raw(nonzero_id(resolver_id, "dns resolver")?);
+        let (engine, driver_ctx) = accessor.with(|mut store| {
+            let state = store.get();
+            Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
+        })?;
+        let ips = engine
+            .resolve_ips(&driver_ctx, resolver, &host)
+            .await
+            .map_err(map_engine_error)?;
+        Ok(ips.into_iter().map(|ip| ip.to_string()).collect())
+    }
+
+    async fn exchange_dns(
+        accessor: &Accessor<PolicyState, Self>,
+        resolver_id: u64,
+        query: Vec<u8>,
+    ) -> Result<Vec<u8>, types::EngineError> {
+        let resolver = DnsResolverId::from_raw(nonzero_id(resolver_id, "dns resolver")?);
+        let (engine, driver_ctx) = accessor.with(|mut store| {
+            let state = store.get();
+            Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
+        })?;
+        engine
+            .exchange_dns(&driver_ctx, resolver, &query)
+            .await
+            .map_err(map_engine_error)
     }
 
     async fn drain_resource(

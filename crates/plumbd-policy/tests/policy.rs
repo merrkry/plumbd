@@ -901,3 +901,117 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
     bad_cfg_host.start(bad_cfg_launcher).await.unwrap();
     assert_eq!(bad_cfg_host.stop().await.unwrap(), ShutdownOutcome::Drained);
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
+    use hickory_proto::{
+        op::Message,
+        rr::{RData, Record, RecordType, rdata::A},
+        serialize::binary::{BinDecodable, BinEncodable},
+    };
+    use std::net::Ipv4Addr;
+
+    // Minimal authoritative UDP DNS responder returning 127.0.0.1 for A queries.
+    let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_sock.local_addr().unwrap();
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+            if let Ok(req) = Message::from_bytes(&buf[..n])
+                && let Some(q) = req.queries.first()
+            {
+                let mut reply = Message::response(req.metadata.id, req.metadata.op_code);
+                reply.metadata.recursion_desired = req.metadata.recursion_desired;
+                reply.metadata.recursion_available = true;
+                reply.add_query(q.clone());
+                if q.query_type() == RecordType::A {
+                    reply.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                    ));
+                }
+                if let Ok(bytes) = reply.to_bytes() {
+                    let _ = dns_sock.send_to(&bytes, peer).await;
+                }
+            }
+        }
+    });
+
+    let (target_addr, target_task) = spawn_tagged_echo(b"WASM-SNIFF:").await;
+    let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
+
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(
+        Arc::new(DefaultPlatformHost),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+                ("PLUMBD_TARGET".into(), target_addr.to_string()),
+                ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+                ("PLUMBD_UPSTREAM_DNS".into(), dns_addr.to_string()),
+                ("PLUMBD_INBOUND_KIND".into(), "http".into()),
+                ("PLUMBD_REQUIRE_SNIFF_HOST".into(), "sniffed.local".into()),
+            ],
+            ..Default::default()
+        },
+    );
+
+    let _engine = host.start(launcher).await.unwrap();
+    let (_, body) = report_rx.recv().await.unwrap();
+    let proxy_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
+
+    // Connect through HTTP CONNECT inbound and send an HTTP/1.1 request with matching Host.
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client
+        .write_all(b"CONNECT 203.0.113.10:80 HTTP/1.1\r\nHost: 203.0.113.10:80\r\n\r\n")
+        .await
+        .unwrap();
+    let mut connect_resp = [0u8; 128];
+    let n = client.read(&mut connect_resp).await.unwrap();
+    assert!(
+        std::str::from_utf8(&connect_resp[..n])
+            .unwrap()
+            .contains("200")
+    );
+
+    let inner_req = b"GET /ok HTTP/1.1\r\nHost: sniffed.local\r\n\r\n";
+    client.write_all(inner_req).await.unwrap();
+    let mut echoed = vec![0u8; b"WASM-SNIFF:".len() + inner_req.len()];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed[..b"WASM-SNIFF:".len()], b"WASM-SNIFF:");
+    assert_eq!(&echoed[b"WASM-SNIFF:".len()..], inner_req);
+    drop(client);
+
+    // Mismatched sniffed Host must be rejected by the Wasm policy.
+    let mut rejected = TcpStream::connect(proxy_addr).await.unwrap();
+    rejected
+        .write_all(b"CONNECT 203.0.113.10:80 HTTP/1.1\r\nHost: 203.0.113.10:80\r\n\r\n")
+        .await
+        .unwrap();
+    let n = rejected.read(&mut connect_resp).await.unwrap();
+    assert!(
+        std::str::from_utf8(&connect_resp[..n])
+            .unwrap()
+            .contains("200")
+    );
+    rejected
+        .write_all(b"GET /nope HTTP/1.1\r\nHost: other.local\r\n\r\n")
+        .await
+        .unwrap();
+    let mut eof_buf = [0u8; 16];
+    let n = rejected.read(&mut eof_buf).await.unwrap_or(0);
+    assert_eq!(n, 0, "expected policy rejection to close stream");
+
+    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    dns_task.abort();
+    target_task.abort();
+    report_task.abort();
+}

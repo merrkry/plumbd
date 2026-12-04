@@ -3,26 +3,35 @@
 //! tracking, and explicit `drain`/`abort` lifecycle.
 
 mod direct;
+#[cfg(feature = "server")]
+mod proto;
 mod resources;
 mod sessions;
 mod system;
 mod tun;
 
+pub use plumbd_dns::{DnsConfig, DnsUpstream};
+pub use plumbd_proto::{
+    Credentials,
+    sniff::{SniffConfig, SniffInfo, SniffProtocol},
+};
 pub use resources::{
-    InboundAddress, InboundId, InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId,
-    SlotId,
+    DnsResolverId, DnsResolverSpec, InboundAddress, InboundId, InboundSpec, OutboundId,
+    OutboundSpec, OutboundTarget, ResourceId, SlotId,
 };
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
 use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, CancelHandle, ChunkBuffer, Connector, Context, CoreError,
-    Endpoint, PlatformHost, ProxyStream, ScopedStream, ShutdownController, ShutdownOutcome,
-    TrafficCounters, TransportProtocol, UdpFlow, relay_tcp_boxed, relay_udp_flow,
+    Endpoint, Graceful, PlatformHost, ProxyStream, ScopedStream, ShutdownController,
+    ShutdownOutcome, TrafficCounters, TransportProtocol, UdpFlow, relay_tcp_boxed, relay_udp_flow,
 };
+use plumbd_dns::{DnsClient, DnsError};
+use plumbd_proto::{http::HttpConnector, sniff, socks5::Socks5Connector};
 use resources::{ResourceGraph, Tier, cancel_on_drop_guard, link_cancel};
 use sessions::SessionRegistry;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -64,6 +73,7 @@ pub struct SessionInfo {
     pub source: SocketAddr,
     pub protocol: TransportProtocol,
     pub destination: Endpoint,
+    pub sniffed: Option<SniffInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,8 +161,33 @@ impl Engine {
         self.inner.create_outbound(spec)
     }
 
+    pub fn create_dns_resolver(&self, spec: DnsResolverSpec) -> Result<DnsResolverId> {
+        self.inner.create_dns_resolver(spec)
+    }
+
     pub async fn create_inbound(&self, spec: InboundSpec) -> Result<(InboundId, InboundAddress)> {
         self.inner.create_inbound(spec).await
+    }
+
+    /// Resolve `host` to Happy-Eyeballs-ordered IP addresses through a registered
+    /// DNS resolver, bound to both `ctx` and the resolver's lifetime.
+    pub async fn resolve_ips(
+        &self,
+        ctx: &Context,
+        resolver: DnsResolverId,
+        host: &str,
+    ) -> Result<Vec<IpAddr>> {
+        self.inner.resolve_ips(ctx, resolver, host).await
+    }
+
+    /// Exchange a raw DNS wire query through a registered DNS resolver.
+    pub async fn exchange_dns(
+        &self,
+        ctx: &Context,
+        resolver: DnsResolverId,
+        wire: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.inner.exchange_dns_wire(ctx, resolver, wire).await
     }
 
     /// Create an atomically swappable outbound slot for make-before-break updates.
@@ -440,17 +475,183 @@ impl ProxyStream for OwnedBoundStream {
     }
 }
 
+struct UnsupportedCarrier;
+
+impl Connector for UnsupportedCarrier {
+    fn connect_tcp<'a>(
+        &'a self,
+        _ctx: &'a Context,
+        _target: &'a Endpoint,
+    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+        Box::pin(async { Err(CoreError::Unsupported("no carrier outbound configured")) })
+    }
+
+    fn connect_udp_flow<'a>(
+        &'a self,
+        _ctx: &'a Context,
+        _target: &'a Endpoint,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+        Box::pin(async { Err(CoreError::Unsupported("no carrier outbound configured")) })
+    }
+}
+
+fn map_dns_error(error: DnsError) -> EngineError {
+    match error {
+        DnsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        DnsError::Core(c) => EngineError::Core(c),
+        DnsError::Io(io) => EngineError::Core(CoreError::Io(io)),
+        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
+
 impl EngineInner {
+    fn bound_connector(self: &Arc<Self>, id: OutboundId) -> Result<Arc<dyn Connector>> {
+        let _ = self
+            .graph
+            .acquire_outbound(OutboundTarget::Direct(id), &self.root)?;
+        Ok(Arc::new(BoundConnector {
+            engine: Arc::downgrade(self),
+            id,
+        }))
+    }
+
+    fn create_dns_resolver(self: &Arc<Self>, spec: DnsResolverSpec) -> Result<DnsResolverId> {
+        let is_doq = matches!(spec.config.upstream, DnsUpstream::Doq { .. });
+        let (carrier_conn, uses): (Arc<dyn Connector>, Vec<ResourceId>) =
+            match (is_doq, spec.carrier) {
+                (true, None) => (Arc::new(UnsupportedCarrier), Vec::new()),
+                (true, Some(_)) => {
+                    return Err(EngineError::InvalidConfig(
+                    "DoQ DNS upstream connects directly and must not specify a carrier outbound"
+                        .into(),
+                ));
+                }
+                (false, None) => {
+                    return Err(EngineError::InvalidConfig(
+                        "UDP/TCP/DoT/DoH DNS upstream requires a carrier outbound".into(),
+                    ));
+                }
+                (false, Some(carrier_id)) => (
+                    self.bound_connector(carrier_id)?,
+                    vec![ResourceId::from(carrier_id)],
+                ),
+            };
+
+        let graceful = Graceful::new(&self.root);
+        let client = Arc::new(
+            DnsClient::new(
+                spec.config,
+                carrier_conn,
+                self.platform.clone(),
+                graceful.work().clone(),
+            )
+            .map_err(map_dns_error)?,
+        );
+        self.graph.register_resolver(graceful, client, uses)
+    }
+
+    pub(crate) async fn resolve_ips(
+        &self,
+        ctx: &Context,
+        resolver: DnsResolverId,
+        host: &str,
+    ) -> Result<Vec<IpAddr>> {
+        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
+        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
+        let _work = acquired.work;
+
+        acquired
+            .ctx
+            .run(acquired.client.resolve_ips(&acquired.ctx, host))
+            .await
+            .map_err(CoreError::Cancelled)?
+            .map_err(map_dns_error)
+    }
+
+    async fn exchange_dns_wire(
+        &self,
+        ctx: &Context,
+        resolver: DnsResolverId,
+        wire: &[u8],
+    ) -> Result<Vec<u8>> {
+        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
+        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
+        let _work = acquired.work;
+
+        acquired
+            .ctx
+            .run(acquired.client.exchange_wire(&acquired.ctx, wire))
+            .await
+            .map_err(CoreError::Cancelled)?
+            .map_err(map_dns_error)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) async fn exchange_dns_message(
+        &self,
+        ctx: &Context,
+        resolver: DnsResolverId,
+        query: plumbd_dns::Message,
+    ) -> Result<plumbd_dns::Message> {
+        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
+        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
+        let _work = acquired.work;
+
+        acquired
+            .ctx
+            .run(acquired.client.exchange_message(&acquired.ctx, query))
+            .await
+            .map_err(CoreError::Cancelled)?
+            .map_err(map_dns_error)
+    }
+
     fn create_outbound(self: &Arc<Self>, spec: OutboundSpec) -> Result<OutboundId> {
         match spec {
-            OutboundSpec::System { hints } => {
+            OutboundSpec::System { hints, dns } => {
+                let mut uses = Vec::new();
+                let resolver_ref = if let Some(resolver_id) = dns {
+                    let _ = self.graph.acquire_resolver(resolver_id, &self.root)?;
+                    uses.push(ResourceId::from(resolver_id));
+                    Some((Arc::downgrade(self), resolver_id))
+                } else {
+                    None
+                };
+                let connector: Arc<dyn Connector> = Arc::new(system::SystemOutbound::new(
+                    self.platform.clone(),
+                    hints,
+                    resolver_ref,
+                ));
+                self.graph.register_outbound(&self.root, connector, uses)
+            }
+            OutboundSpec::Http {
+                server,
+                credentials,
+                carrier,
+            } => {
+                let carrier_conn = self.bound_connector(carrier)?;
                 let connector: Arc<dyn Connector> =
-                    Arc::new(system::SystemOutbound::new(self.platform.clone(), hints));
+                    Arc::new(HttpConnector::new(server, credentials, carrier_conn));
                 self.graph
-                    .register_outbound(&self.root, connector, Vec::new())
+                    .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
+            }
+            OutboundSpec::Socks5 {
+                server,
+                credentials,
+                carrier,
+            } => {
+                let carrier_conn = self.bound_connector(carrier)?;
+                let connector: Arc<dyn Connector> =
+                    Arc::new(Socks5Connector::new(server, credentials, carrier_conn));
+                self.graph
+                    .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
             }
             OutboundSpec::Custom { connector, uses } => {
-                self.graph.register_outbound(&self.root, connector, uses)
+                let dep_rids = uses.into_iter().map(ResourceId::from).collect();
+                self.graph
+                    .register_outbound(&self.root, connector, dep_rids)
             }
         }
     }
@@ -465,11 +666,45 @@ impl EngineInner {
                 destination,
                 udp,
                 udp_idle_timeout,
+                sniff,
             } => {
-                direct::spawn_direct_inbound(self, listen, destination, udp, udp_idle_timeout).await
+                direct::spawn_direct_inbound(
+                    self,
+                    listen,
+                    destination,
+                    udp,
+                    udp_idle_timeout,
+                    sniff,
+                )
+                .await
             }
-            InboundSpec::Tun(config) => tun::spawn_tun_inbound(self, config).await,
-            InboundSpec::CustomTun(custom) => tun::spawn_custom_tun_inbound(self, custom).await,
+            InboundSpec::Tun { config, sniff } => tun::spawn_tun_inbound(self, config, sniff).await,
+            InboundSpec::CustomTun { tun, sniff } => {
+                tun::spawn_custom_tun_inbound(self, tun, sniff).await
+            }
+            #[cfg(feature = "server")]
+            InboundSpec::Http {
+                listen,
+                credentials,
+                sniff,
+            } => proto::spawn_http_inbound(self, listen, credentials, sniff).await,
+            #[cfg(feature = "server")]
+            InboundSpec::Socks5 {
+                listen,
+                credentials,
+                udp_idle_timeout,
+                sniff,
+            } => {
+                proto::spawn_socks5_inbound(self, listen, credentials, udp_idle_timeout, sniff)
+                    .await
+            }
+            #[cfg(feature = "server")]
+            InboundSpec::Dns {
+                listen,
+                udp,
+                tcp,
+                resolver,
+            } => proto::spawn_dns_inbound(self, listen, udp, tcp, resolver).await,
         }
     }
 
@@ -479,6 +714,7 @@ impl EngineInner {
         inbound_work: &Context,
         source: SocketAddr,
         destination: Endpoint,
+        sniff_config: Option<SniffConfig>,
         inbound_stream: BoxStream,
     ) {
         let session_id = self.sessions.next_id();
@@ -498,17 +734,36 @@ impl EngineInner {
                 .cancel_on_drop(CancelCause::Cancelled);
             let counters = TrafficCounters::new();
 
-            let info = SessionInfo {
+            let mut info = SessionInfo {
                 id: session_id,
                 inbound: inbound_id,
                 source,
                 protocol: TransportProtocol::Tcp,
                 destination: destination.clone(),
+                sniffed: None,
             };
 
             let session_reg =
                 self.sessions
                     .register(&info, counters.clone(), session_cancel.clone());
+
+            let inbound_stream = if let Some(cfg) = sniff_config {
+                match sniff::tcp(&session_ctx, &cfg, inbound_stream).await {
+                    Ok((sniffed, replayed)) => {
+                        if session_ctx.is_cancelled() {
+                            return;
+                        }
+                        info.sniffed = sniffed;
+                        replayed
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "tcp sniff failed");
+                        return;
+                    }
+                }
+            } else {
+                inbound_stream
+            };
 
             let decision = match self.call_route(&session_ctx, info).await {
                 Ok(decision) => decision,
@@ -579,6 +834,7 @@ impl EngineInner {
         inbound_work: &Context,
         source: SocketAddr,
         destination: Endpoint,
+        sniff_config: Option<SniffConfig>,
         inbound_flow: UdpFlow,
     ) {
         let session_id = self.sessions.next_id();
@@ -598,17 +854,27 @@ impl EngineInner {
                 .cancel_on_drop(CancelCause::Cancelled);
             let counters = TrafficCounters::new();
 
-            let info = SessionInfo {
+            let mut info = SessionInfo {
                 id: session_id,
                 inbound: inbound_id,
                 source,
                 protocol: TransportProtocol::Udp,
                 destination: destination.clone(),
+                sniffed: None,
             };
 
             let session_reg =
                 self.sessions
                     .register(&info, counters.clone(), session_cancel.clone());
+
+            let mut inbound_flow = inbound_flow;
+            if let Some(cfg) = sniff_config {
+                let sniffed = sniff::udp(&session_ctx, &cfg, &mut inbound_flow).await;
+                if session_ctx.is_cancelled() {
+                    return;
+                }
+                info.sniffed = sniffed;
+            }
 
             let decision = match self.call_route(&session_ctx, info).await {
                 Ok(decision) => decision,

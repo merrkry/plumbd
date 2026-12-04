@@ -5,10 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-default = ["cranelift", "process"]
+default = ["cranelift", "process", "server"]
 cranelift = ["wasmtime/cranelift"]
 pulley = ["wasmtime/pulley"]
 process = ["tokio/process"]
+server = ["plumbd-engine/server"]
 
 [dependencies]
 bytes.workspace = true
@@ -18,7 +19,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 parking_lot.workspace = true
 plumbd-core.workspace = true
-plumbd-engine.workspace = true
+plumbd-engine = { workspace = true, default-features = false }
 plumbd-host.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
@@ -31,6 +32,7 @@ wasmtime-wasi-http.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+hickory-proto.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [lints]

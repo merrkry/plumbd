@@ -22,11 +22,33 @@ interface types {
         protect: bool,
     }
 
+    enum sniff-protocol {
+        tls,
+        http,
+        quic,
+    }
+
+    record sniff-config {
+        protocols: list<sniff-protocol>,
+        timeout-ms: option<u64>,
+    }
+
+    record sniff-info {
+        protocol: sniff-protocol,
+        domain: option<string>,
+    }
+
+    record credentials {
+        username: string,
+        password: string,
+    }
+
     record direct-inbound-config {
         listen: string,
         destination: endpoint,
         udp: bool,
         udp-idle-timeout-ms: option<u64>,
+        sniff: option<sniff-config>,
     }
 
     record tun-address {
@@ -39,15 +61,87 @@ interface types {
         mtu: u16,
         addresses: list<tun-address>,
         udp-idle-timeout-ms: option<u64>,
+        sniff: option<sniff-config>,
+    }
+
+    record http-inbound-config {
+        listen: string,
+        credentials: option<credentials>,
+        sniff: option<sniff-config>,
+    }
+
+    record socks5-inbound-config {
+        listen: string,
+        credentials: option<credentials>,
+        udp-idle-timeout-ms: option<u64>,
+        sniff: option<sniff-config>,
+    }
+
+    record dns-inbound-config {
+        listen: string,
+        udp: bool,
+        tcp: bool,
+        resolver-id: u64,
     }
 
     variant inbound-config {
         direct(direct-inbound-config),
         tun(tun-inbound-config),
+        http(http-inbound-config),
+        socks5(socks5-inbound-config),
+        dns(dns-inbound-config),
+    }
+
+    record system-outbound-config {
+        hints: socket-hints,
+        dns-resolver-id: option<u64>,
+    }
+
+    record http-outbound-config {
+        server: endpoint,
+        credentials: option<credentials>,
+        carrier-id: u64,
+    }
+
+    record socks5-outbound-config {
+        server: endpoint,
+        credentials: option<credentials>,
+        carrier-id: u64,
     }
 
     variant outbound-config {
-        system(socket-hints),
+        system(system-outbound-config),
+        http(http-outbound-config),
+        socks5(socks5-outbound-config),
+    }
+
+    record dns-tls-upstream {
+        server: endpoint,
+        server-name: option<string>,
+        ca-pem: option<list<u8>>,
+    }
+
+    record dns-doh-upstream {
+        server: endpoint,
+        path: string,
+        server-name: option<string>,
+        ca-pem: option<list<u8>>,
+    }
+
+    variant dns-upstream {
+        udp(endpoint),
+        tcp(endpoint),
+        dot(dns-tls-upstream),
+        doh(dns-doh-upstream),
+        doq(dns-tls-upstream),
+    }
+
+    record dns-resolver-config {
+        upstream: dns-upstream,
+        carrier-id: option<u64>,
+        socket-hints: socket-hints,
+        timeout-ms: option<u64>,
+        cache-capacity: option<u64>,
     }
 
     variant inbound-address {
@@ -71,6 +165,7 @@ interface types {
         protocol: transport-protocol,
         source: string,
         destination: endpoint,
+        sniffed: option<sniff-info>,
     }
 
     record session-snapshot {
@@ -110,8 +205,8 @@ interface types {
 
 interface engine {
     use types.{
-        endpoint, engine-error, inbound-config, inbound-created, outbound-config, outbound-target,
-        session-event, session-snapshot,
+        dns-resolver-config, endpoint, engine-error, inbound-config, inbound-created,
+        outbound-config, outbound-target, session-event, session-snapshot,
     };
     use wasi:http/types@0.3.0.{
         error-code as http-error-code, request as http-request, response as http-response,
@@ -125,6 +220,9 @@ interface engine {
 
     create-inbound: async func(config: inbound-config) -> result<inbound-created, engine-error>;
     create-outbound: func(config: outbound-config) -> result<u64, engine-error>;
+    create-dns-resolver: func(config: dns-resolver-config) -> result<u64, engine-error>;
+    resolve-host: async func(resolver-id: u64, host: string) -> result<list<string>, engine-error>;
+    exchange-dns: async func(resolver-id: u64, query: list<u8>) -> result<list<u8>, engine-error>;
     create-slot: func(initial: u64) -> result<u64, engine-error>;
     replace-slot: func(slot-id: u64, next-outbound: u64) -> result<u64, engine-error>;
     delete-slot: func(slot-id: u64) -> result<u64, engine-error>;

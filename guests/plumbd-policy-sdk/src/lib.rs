@@ -26,6 +26,26 @@ pub fn default_socket_hints() -> types::SocketHints {
     }
 }
 
+/// Build a `types::SystemOutboundConfig` with default socket hints and OS DNS fallback.
+pub fn default_system_outbound() -> types::SystemOutboundConfig {
+    types::SystemOutboundConfig {
+        hints: default_socket_hints(),
+        dns_resolver_id: None,
+    }
+}
+
+/// Build a `types::SniffConfig` enabling TLS, HTTP, and QUIC sniffing with the default timeout.
+pub fn default_sniff_config() -> types::SniffConfig {
+    types::SniffConfig {
+        protocols: vec![
+            types::SniffProtocol::Tls,
+            types::SniffProtocol::Http,
+            types::SniffProtocol::Quic,
+        ],
+        timeout_ms: None,
+    }
+}
+
 /// Build an IP [`types::Endpoint`].
 pub fn ip_endpoint(ip: impl Into<String>, port: u16) -> types::Endpoint {
     types::Endpoint {

@@ -100,6 +100,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     let out_id = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     policy.set(RouteDecision::Forward {
@@ -113,6 +114,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
             destination: Endpoint::Ip(echo_addr),
             udp: false,
             udp_idle_timeout: None,
+            sniff: None,
         })
         .await
         .unwrap();
@@ -169,6 +171,7 @@ async fn udp_forward_supports_target_override_and_prompt_drain() {
     let out_id = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     policy.set(RouteDecision::Forward {
@@ -184,6 +187,7 @@ async fn udp_forward_supports_target_override_and_prompt_drain() {
             // Use default 60s idle timeout: connectionless UDP drain must close
             // active peer associations promptly instead of waiting out the timer.
             udp_idle_timeout: None,
+            sniff: None,
         })
         .await
         .unwrap()
@@ -251,6 +255,7 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
     let base_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     let base_conn = engine.outbound_connector(base_out).unwrap();
@@ -287,6 +292,7 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
             destination: Endpoint::Ip(echo_addr),
             udp: false,
             udp_idle_timeout: None,
+            sniff: None,
         })
         .await
         .unwrap()
@@ -389,6 +395,7 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
     let out_id = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     let _ = policy.outbound.set(OutboundTarget::Direct(out_id));
@@ -399,6 +406,7 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             udp: false,
             udp_idle_timeout: None,
+            sniff: None,
         })
         .await
         .unwrap()
@@ -527,6 +535,7 @@ async fn carrier_udp_composition_drop_order_no_leak_and_abort_with_held_rx() {
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     let carrier_id = engine
@@ -621,6 +630,7 @@ async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier(
     let carrier = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     let dep = engine
@@ -679,6 +689,7 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     let out_id = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     let _ = policy.outbound.set(OutboundTarget::Direct(out_id));
@@ -689,6 +700,7 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             udp: false,
             udp_idle_timeout: None,
+            sniff: None,
         })
         .await
         .unwrap()

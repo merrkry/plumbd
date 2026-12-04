@@ -259,6 +259,7 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let out_id = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     drop(engine);
@@ -274,6 +275,7 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let actual_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
+            dns: None,
         })
         .unwrap();
     assert_eq!(actual_out, out_id);
@@ -281,15 +283,16 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (_in_id, addr) = engine
-        .create_inbound(InboundSpec::CustomTun(
-            CustomTun::new(
+        .create_inbound(InboundSpec::CustomTun {
+            tun: CustomTun::new(
                 "memtun0",
                 1500,
                 Some(Duration::from_secs(30)),
                 vec![(MemRx(in_rx), MemTx(out_tx))],
             )
             .unwrap(),
-        ))
+            sniff: None,
+        })
         .await
         .unwrap();
     assert_eq!(addr, InboundAddress::Tun("memtun0".into()));
@@ -471,21 +474,25 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
             Box::pin(async move {
                 let outbound = engine.create_outbound(OutboundSpec::System {
                     hints: SocketHints::default(),
+                    dns: None,
                 })?;
                 self.policy.set(RouteDecision::Forward {
                     outbound: OutboundTarget::Direct(outbound),
                     destination: Some(Endpoint::Ip(self.target)),
                 });
                 let (_id, addr) = engine
-                    .create_inbound(InboundSpec::Tun(TunConfig {
-                        name: "android-tun0".into(),
-                        mtu: 1500,
-                        addresses: vec![TunAddress {
-                            address: "198.18.0.1".parse().unwrap(),
-                            prefix: 24,
-                        }],
-                        udp_idle_timeout: Some(Duration::from_secs(30)),
-                    }))
+                    .create_inbound(InboundSpec::Tun {
+                        config: TunConfig {
+                            name: "android-tun0".into(),
+                            mtu: 1500,
+                            addresses: vec![TunAddress {
+                                address: "198.18.0.1".parse().unwrap(),
+                                prefix: 24,
+                            }],
+                            udp_idle_timeout: Some(Duration::from_secs(30)),
+                        },
+                        sniff: None,
+                    })
                     .await?;
                 assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
                 Ok(None)
@@ -595,6 +602,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         let out_id = engine
             .create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
+                dns: None,
             })
             .unwrap();
         policy.set(RouteDecision::Forward {
@@ -605,15 +613,16 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         engine
-            .create_inbound(InboundSpec::CustomTun(
-                CustomTun::new(
+            .create_inbound(InboundSpec::CustomTun {
+                tun: CustomTun::new(
                     "abort-tun",
                     1500,
                     Some(Duration::from_secs(30)),
                     vec![(MemRx(in_rx), MemTx(out_tx))],
                 )
                 .unwrap(),
-            ))
+                sniff: None,
+            })
             .await
             .unwrap();
 
@@ -735,15 +744,18 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
 
     let engine = Engine::new(FixedPolicy::new(None), Arc::new(DeniedTunPlatform));
     let err = engine
-        .create_inbound(InboundSpec::Tun(TunConfig {
-            name: "denied-tun".into(),
-            mtu: 1500,
-            addresses: vec![TunAddress {
-                address: "198.18.0.1".parse().unwrap(),
-                prefix: 24,
-            }],
-            udp_idle_timeout: None,
-        }))
+        .create_inbound(InboundSpec::Tun {
+            config: TunConfig {
+                name: "denied-tun".into(),
+                mtu: 1500,
+                addresses: vec![TunAddress {
+                    address: "198.18.0.1".parse().unwrap(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout: None,
+            },
+            sniff: None,
+        })
         .await
         .unwrap_err();
     assert!(

@@ -2,12 +2,14 @@ use crate::{EngineError, EngineInner, InboundAddress, InboundId, Result};
 use plumbd_core::{
     BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, TunConfig, UdpFlow,
 };
+use plumbd_proto::sniff::SniffConfig;
 use plumbd_tun::{CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, TunContext, TunError, TunHandler};
 use std::{net::SocketAddr, sync::Arc};
 
 struct EngineTunHandler {
     engine: Arc<EngineInner>,
     inbound_id: InboundId,
+    sniff: Option<SniffConfig>,
 }
 
 impl TunHandler for EngineTunHandler {
@@ -20,10 +22,11 @@ impl TunHandler for EngineTunHandler {
     ) -> BoxFuture<'static, ()> {
         let engine = self.engine.clone();
         let inbound_id = self.inbound_id;
+        let sniff = self.sniff.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
             engine
-                .handle_tcp_session(inbound_id, &ctx, source, destination, stream)
+                .handle_tcp_session(inbound_id, &ctx, source, destination, sniff, stream)
                 .await;
         })
     }
@@ -37,10 +40,11 @@ impl TunHandler for EngineTunHandler {
     ) -> BoxFuture<'static, ()> {
         let engine = self.engine.clone();
         let inbound_id = self.inbound_id;
+        let sniff = self.sniff.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
             engine
-                .handle_udp_flow_session(inbound_id, &ctx, source, destination, flow)
+                .handle_udp_flow_session(inbound_id, &ctx, source, destination, sniff, flow)
                 .await;
         })
     }
@@ -59,12 +63,14 @@ fn map_tun_error(error: TunError) -> EngineError {
 fn prepare_tun_inbound(
     engine: &Arc<EngineInner>,
     udp_idle_timeout: std::time::Duration,
+    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, Graceful, TunContext)> {
     let inbound_id = engine.graph.alloc_inbound_id()?;
     let graceful = Graceful::new(&engine.root);
     let handler: Arc<dyn TunHandler> = Arc::new(EngineTunHandler {
         engine: engine.clone(),
         inbound_id,
+        sniff,
     });
     let tun_ctx = TunContext {
         admission: graceful.admission().clone(),
@@ -85,7 +91,7 @@ fn commit_and_spawn_tun(
     let address = InboundAddress::Tun(name);
     engine
         .graph
-        .commit_inbound(inbound_id, graceful.clone(), address.clone())?;
+        .commit_inbound(inbound_id, graceful.clone(), address.clone(), Vec::new())?;
     graceful
         .work()
         .spawn_unaborted(async move {
@@ -100,9 +106,10 @@ fn commit_and_spawn_tun(
 pub(crate) async fn spawn_tun_inbound(
     engine: &Arc<EngineInner>,
     config: TunConfig,
+    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
     let udp_idle_timeout = config.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-    let (inbound_id, graceful, tun_ctx) = prepare_tun_inbound(engine, udp_idle_timeout)?;
+    let (inbound_id, graceful, tun_ctx) = prepare_tun_inbound(engine, udp_idle_timeout, sniff)?;
     let bound = plumbd_tun::bind(config, &*engine.platform, tun_ctx).map_err(map_tun_error)?;
     commit_and_spawn_tun(engine, inbound_id, graceful, bound.name, bound.run)
 }
@@ -110,11 +117,12 @@ pub(crate) async fn spawn_tun_inbound(
 pub(crate) async fn spawn_custom_tun_inbound(
     engine: &Arc<EngineInner>,
     custom: CustomTun,
+    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
     let udp_idle_timeout = custom
         .udp_idle_timeout()
         .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-    let (inbound_id, graceful, tun_ctx) = prepare_tun_inbound(engine, udp_idle_timeout)?;
+    let (inbound_id, graceful, tun_ctx) = prepare_tun_inbound(engine, udp_idle_timeout, sniff)?;
     let name = custom.name().to_owned();
     let run = custom.into_future(tun_ctx);
     commit_and_spawn_tun(engine, inbound_id, graceful, name, run)
