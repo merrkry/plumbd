@@ -10,24 +10,36 @@ mod sessions;
 mod system;
 mod tun;
 
+#[cfg(feature = "server")]
+pub use plumbd_anytls::server::AnyTlsServerConfig;
+pub use plumbd_anytls::{AnyTlsClientConfig, PaddingScheme};
 pub use plumbd_dns::{DnsConfig, DnsUpstream};
+pub use plumbd_hysteria2::Hysteria2ClientConfig;
+#[cfg(feature = "server")]
+pub use plumbd_hysteria2::server::Hysteria2ServerConfig;
 pub use plumbd_proto::{
     Credentials,
     sniff::{SniffConfig, SniffInfo, SniffProtocol},
 };
+pub use plumbd_ss2022::CipherMethod as Ss2022Method;
+#[cfg(feature = "server")]
+pub use plumbd_ss2022::server::{ServerConfig as Ss2022ServerConfig, UserPsk as Ss2022User};
 pub use resources::{
     DnsResolverId, DnsResolverSpec, InboundAddress, InboundId, InboundSpec, OutboundId,
     OutboundSpec, OutboundTarget, ResourceId, SlotId,
 };
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
+use plumbd_anytls::{AnyTlsConnector, AnyTlsError};
 use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, CancelHandle, ChunkBuffer, Connector, Context, CoreError,
     Endpoint, Graceful, PlatformHost, ProxyStream, ScopedStream, ShutdownController,
     ShutdownOutcome, TrafficCounters, TransportProtocol, UdpFlow, relay_tcp_boxed, relay_udp_flow,
 };
 use plumbd_dns::{DnsClient, DnsError};
+use plumbd_hysteria2::{Hysteria2Connector, Hysteria2Error};
 use plumbd_proto::{http::HttpConnector, sniff, socks5::Socks5Connector};
+use plumbd_ss2022::{Ss2022Connector, Ss2022Error};
 use resources::{ResourceGraph, Tier, cancel_on_drop_guard, link_cancel};
 use sessions::SessionRegistry;
 use std::{
@@ -504,6 +516,33 @@ fn map_dns_error(error: DnsError) -> EngineError {
     }
 }
 
+pub(crate) fn map_ss2022_error(error: Ss2022Error) -> EngineError {
+    match error {
+        Ss2022Error::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        Ss2022Error::Core(c) => EngineError::Core(c),
+        Ss2022Error::Io(io) => EngineError::Core(CoreError::Io(io)),
+        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
+
+pub(crate) fn map_anytls_error(error: AnyTlsError) -> EngineError {
+    match error {
+        AnyTlsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        AnyTlsError::Core(c) => EngineError::Core(c),
+        AnyTlsError::Io(io) => EngineError::Core(CoreError::Io(io)),
+        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
+
+pub(crate) fn map_hysteria2_error(error: Hysteria2Error) -> EngineError {
+    match error {
+        Hysteria2Error::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        Hysteria2Error::Core(c) => EngineError::Core(c),
+        Hysteria2Error::Io(io) => EngineError::Core(CoreError::Io(io)),
+        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
+
 impl EngineInner {
     fn bound_connector(self: &Arc<Self>, id: OutboundId) -> Result<Arc<dyn Connector>> {
         let _ = self
@@ -648,6 +687,64 @@ impl EngineInner {
                 self.graph
                     .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
             }
+            OutboundSpec::Shadowsocks2022 {
+                server,
+                method,
+                password,
+                carrier,
+            } => {
+                let carrier_conn = self.bound_connector(carrier)?;
+                let connector: Arc<dyn Connector> = Arc::new(
+                    Ss2022Connector::new(server, method, &password, carrier_conn)
+                        .map_err(map_ss2022_error)?,
+                );
+                self.graph
+                    .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
+            }
+            OutboundSpec::AnyTls { config, carrier } => {
+                let carrier_conn = self.bound_connector(carrier)?;
+                let graceful = Graceful::new(&self.root);
+                let anytls = Arc::new(
+                    AnyTlsConnector::new(config, carrier_conn, graceful.work().clone())
+                        .map_err(map_anytls_error)?,
+                );
+                let drain_ref = anytls.clone();
+                let on_drain = graceful
+                    .admission()
+                    .after_cancel(move |_| drain_ref.begin_drain());
+                let res = self.graph.register_outbound_with_graceful(
+                    graceful,
+                    anytls.clone(),
+                    vec![ResourceId::from(carrier)],
+                    Some(on_drain),
+                );
+                if res.is_err() {
+                    anytls.begin_drain();
+                }
+                res
+            }
+            OutboundSpec::Hysteria2 { config, carrier } => {
+                let carrier_conn = self.bound_connector(carrier)?;
+                let graceful = Graceful::new(&self.root);
+                let hy2 = Arc::new(
+                    Hysteria2Connector::new(config, carrier_conn, graceful.work().clone())
+                        .map_err(map_hysteria2_error)?,
+                );
+                let drain_ref = hy2.clone();
+                let on_drain = graceful
+                    .admission()
+                    .after_cancel(move |_| drain_ref.begin_drain());
+                let res = self.graph.register_outbound_with_graceful(
+                    graceful,
+                    hy2.clone(),
+                    vec![ResourceId::from(carrier)],
+                    Some(on_drain),
+                );
+                if res.is_err() {
+                    hy2.begin_drain();
+                }
+                res
+            }
             OutboundSpec::Custom { connector, uses } => {
                 let dep_rids = uses.into_iter().map(ResourceId::from).collect();
                 self.graph
@@ -705,6 +802,24 @@ impl EngineInner {
                 tcp,
                 resolver,
             } => proto::spawn_dns_inbound(self, listen, udp, tcp, resolver).await,
+            #[cfg(feature = "server")]
+            InboundSpec::Shadowsocks2022 {
+                listen,
+                config,
+                sniff,
+            } => proto::spawn_ss2022_inbound(self, listen, config, sniff).await,
+            #[cfg(feature = "server")]
+            InboundSpec::AnyTls {
+                listen,
+                config,
+                sniff,
+            } => proto::spawn_anytls_inbound(self, listen, config, sniff).await,
+            #[cfg(feature = "server")]
+            InboundSpec::Hysteria2 {
+                listen,
+                config,
+                sniff,
+            } => proto::spawn_hysteria2_inbound(self, listen, config, sniff).await,
         }
     }
 

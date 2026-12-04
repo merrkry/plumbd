@@ -379,6 +379,14 @@ pub struct UdpFlowSender {
 }
 
 impl UdpFlowSender {
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn try_send(&self, payload: Bytes) -> std::result::Result<(), queue::Error> {
+        self.tx.try_send(payload)
+    }
+
     pub async fn send(&self, payload: Bytes) -> Result<()> {
         self.tx.send(payload).await.map_err(|_| CoreError::Closed)
     }
@@ -391,6 +399,10 @@ pub struct UdpFlowReceiver {
 }
 
 impl UdpFlowReceiver {
+    pub fn poll_recv(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<Bytes>> {
+        self.rx.poll_recv(cx)
+    }
+
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.rx.recv().await
     }

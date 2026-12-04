@@ -47,6 +47,10 @@ where
         prev
     }
 
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|(v, _, _)| v)
+    }
+
     pub fn get_and_touch(&mut self, key: &K, expires_at: Instant) -> Option<&mut V> {
         let (_, old_exp, old_seq) = self.entries.get_mut(key)?;
         self.order.remove(&(*old_exp, *old_seq, key.clone()));
@@ -85,6 +89,12 @@ where
             }
         }
         evicted
+    }
+
+    pub fn evict_oldest(&mut self) -> Option<(K, V)> {
+        let (_, _, key) = self.order.pop_first()?;
+        let (value, _, _) = self.entries.remove(&key)?;
+        Some((key, value))
     }
 
     pub fn next_expiry(&self) -> Option<Instant> {

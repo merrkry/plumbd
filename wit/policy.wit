@@ -84,12 +84,54 @@ interface types {
         resolver-id: u64,
     }
 
+    enum ss2022-method {
+        aes128-gcm,
+        aes256-gcm,
+        chacha20-poly1305,
+    }
+
+    record ss2022-user {
+        name: string,
+        password: string,
+    }
+
+    record ss2022-inbound-config {
+        listen: string,
+        method: ss2022-method,
+        password: string,
+        users: list<ss2022-user>,
+        udp-idle-timeout-ms: option<u64>,
+        sniff: option<sniff-config>,
+    }
+
+    record anytls-inbound-config {
+        listen: string,
+        password: string,
+        cert-pem: list<u8>,
+        key-pem: list<u8>,
+        padding-scheme: option<string>,
+        sniff: option<sniff-config>,
+    }
+
+    record hysteria2-inbound-config {
+        listen: string,
+        password: string,
+        cert-pem: list<u8>,
+        key-pem: list<u8>,
+        obfs-password: option<string>,
+        udp-idle-timeout-ms: option<u64>,
+        sniff: option<sniff-config>,
+    }
+
     variant inbound-config {
         direct(direct-inbound-config),
         tun(tun-inbound-config),
         http(http-inbound-config),
         socks5(socks5-inbound-config),
         dns(dns-inbound-config),
+        ss2022(ss2022-inbound-config),
+        anytls(anytls-inbound-config),
+        hysteria2(hysteria2-inbound-config),
     }
 
     record system-outbound-config {
@@ -109,10 +151,39 @@ interface types {
         carrier-id: u64,
     }
 
+    record ss2022-outbound-config {
+        server: endpoint,
+        method: ss2022-method,
+        password: string,
+        carrier-id: u64,
+    }
+
+    record anytls-outbound-config {
+        server: endpoint,
+        password: string,
+        server-name: option<string>,
+        ca-pem: option<list<u8>>,
+        idle-session-timeout-ms: option<u64>,
+        carrier-id: u64,
+    }
+
+    record hysteria2-outbound-config {
+        server: endpoint,
+        password: string,
+        server-name: option<string>,
+        ca-pem: option<list<u8>>,
+        obfs-password: option<string>,
+        idle-session-timeout-ms: option<u64>,
+        carrier-id: u64,
+    }
+
     variant outbound-config {
         system(system-outbound-config),
         http(http-outbound-config),
         socks5(socks5-outbound-config),
+        ss2022(ss2022-outbound-config),
+        anytls(anytls-outbound-config),
+        hysteria2(hysteria2-outbound-config),
     }
 
     record dns-tls-upstream {

@@ -10,15 +10,22 @@ pub mod socks5_addr;
 pub mod tls;
 
 #[cfg(feature = "server")]
+use ahash::AHashMap;
+#[cfg(feature = "server")]
 use plumbd_core::{BoxFuture, BoxStream, Endpoint, UdpFlow};
 use plumbd_core::{Context, CoreError};
-#[cfg(feature = "server")]
-use std::net::SocketAddr;
 use std::{io, time::Duration};
+#[cfg(feature = "server")]
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+};
 use subtle::ConstantTimeEq;
 
 /// Default upper bound for inbound and outbound protocol handshakes.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Safe upper bound for user/policy-configured idle timeouts to prevent `Instant` overflow.
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub type Result<T> = std::result::Result<T, ProtoError>;
 
@@ -81,6 +88,81 @@ pub trait InboundHandler: Send + Sync + 'static {
         destination: Endpoint,
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()>;
+}
+
+/// Bounded global + per-source-IP limiter for pre-auth handshakes and connections.
+#[cfg(feature = "server")]
+#[derive(Clone)]
+pub struct HandshakeLimiter {
+    inner: Arc<Mutex<HandshakeLimiterState>>,
+    max_total: usize,
+    max_per_ip: usize,
+}
+
+#[cfg(feature = "server")]
+struct HandshakeLimiterState {
+    total: usize,
+    per_ip: AHashMap<IpAddr, usize>,
+}
+
+#[cfg(feature = "server")]
+pub struct HandshakePermit {
+    inner: Arc<Mutex<HandshakeLimiterState>>,
+    ip: IpAddr,
+}
+
+#[cfg(feature = "server")]
+impl Drop for HandshakePermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(state.total > 0);
+        state.total = state.total.saturating_sub(1);
+        if let Some(count) = state.per_ip.get_mut(&self.ip) {
+            if *count <= 1 {
+                state.per_ip.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl HandshakeLimiter {
+    pub fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HandshakeLimiterState {
+                total: 0,
+                per_ip: AHashMap::new(),
+            })),
+            max_total,
+            max_per_ip,
+        }
+    }
+
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<HandshakePermit> {
+        let ip = ip.to_canonical();
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.total >= self.max_total {
+            return None;
+        }
+        let ip_count = state.per_ip.get(&ip).copied().unwrap_or(0);
+        if ip_count >= self.max_per_ip {
+            return None;
+        }
+        state.total += 1;
+        state.per_ip.insert(ip, ip_count + 1);
+        Some(HandshakePermit {
+            inner: self.inner.clone(),
+            ip,
+        })
+    }
 }
 
 /// Check whether a UDP socket error is transient and should not tear down a listener loop.

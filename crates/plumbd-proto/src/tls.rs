@@ -76,12 +76,25 @@ pub fn client_config(
     Ok(cfg)
 }
 
-/// Build a `rustls::ServerConfig` from PEM-encoded certificate chain and private key.
-pub fn server_config(
+/// Build a TLS 1.3-only `rustls::ClientConfig` with optional custom CA roots and ALPN protocols.
+pub fn client_config_tls13(
+    extra_ca_pem: Option<&[u8]>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<ClientConfig> {
+    let roots = root_store(extra_ca_pem)?;
+    let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| ProtoError::InvalidConfig(format!("TLS 1.3 client versions: {err}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(cfg)
+}
+
+fn parse_server_identity(
     cert_pem: &[u8],
     key_pem: &[u8],
-    alpn_protocols: Vec<Vec<u8>>,
-) -> Result<ServerConfig> {
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|err| ProtoError::InvalidConfig(format!("invalid server cert PEM: {err}")))?;
@@ -92,9 +105,36 @@ pub fn server_config(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|err| ProtoError::InvalidConfig(format!("invalid server key PEM: {err}")))?;
+    Ok((certs, key))
+}
+
+/// Build a `rustls::ServerConfig` from PEM-encoded certificate chain and private key.
+pub fn server_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<ServerConfig> {
+    let (certs, key) = parse_server_identity(cert_pem, key_pem)?;
     let mut cfg = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|err| ProtoError::InvalidConfig(format!("TLS server versions: {err}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|err| ProtoError::InvalidConfig(format!("invalid TLS server cert/key: {err}")))?;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(cfg)
+}
+
+/// Build a TLS 1.3-only `rustls::ServerConfig` from PEM-encoded certificate chain and private key.
+pub fn server_config_tls13(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<ServerConfig> {
+    let (certs, key) = parse_server_identity(cert_pem, key_pem)?;
+    let mut cfg = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| ProtoError::InvalidConfig(format!("TLS 1.3 server versions: {err}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|err| ProtoError::InvalidConfig(format!("invalid TLS server cert/key: {err}")))?;

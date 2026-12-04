@@ -142,6 +142,9 @@ fn check_all(root: &Path) -> Result<(), String> {
         "plumbd-tun",
         "plumbd-proto",
         "plumbd-dns",
+        "plumbd-ss2022",
+        "plumbd-anytls",
+        "plumbd-hysteria2",
         "plumbd-engine",
         "plumbd-host",
         "plumbd-policy",
@@ -152,7 +155,14 @@ fn check_all(root: &Path) -> Result<(), String> {
             &["check", "--locked", "-p", lib_crate, "--lib"],
         )?;
     }
-    for no_server_crate in ["plumbd-proto", "plumbd-dns", "plumbd-engine"] {
+    for no_server_crate in [
+        "plumbd-proto",
+        "plumbd-dns",
+        "plumbd-ss2022",
+        "plumbd-anytls",
+        "plumbd-hysteria2",
+        "plumbd-engine",
+    ] {
         exec(
             root,
             "cargo",
@@ -181,7 +191,13 @@ fn check_all(root: &Path) -> Result<(), String> {
         ],
     )?;
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
-    for server_crate in ["plumbd-proto", "plumbd-dns"] {
+    for server_crate in [
+        "plumbd-proto",
+        "plumbd-dns",
+        "plumbd-ss2022",
+        "plumbd-anytls",
+        "plumbd-hysteria2",
+    ] {
         exec(
             root,
             "cargo",
