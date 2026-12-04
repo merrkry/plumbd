@@ -6,6 +6,7 @@ mod direct;
 mod resources;
 mod sessions;
 mod system;
+mod tun;
 
 pub use resources::{
     InboundAddress, InboundId, InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId,
@@ -14,9 +15,9 @@ pub use resources::{
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
-    PlatformHost, ScopedStream, ShutdownController, ShutdownOutcome, TrafficCounters,
-    TransportProtocol, UdpFlow, relay_tcp, relay_udp_flow,
+    BoxFuture, BoxStream, CancelCause, CancelHandle, ChunkBuffer, Connector, Context, CoreError,
+    Endpoint, PlatformHost, ProxyStream, ScopedStream, ShutdownController, ShutdownOutcome,
+    TrafficCounters, TransportProtocol, UdpFlow, relay_tcp_boxed, relay_udp_flow,
 };
 use resources::{ResourceGraph, Tier, cancel_on_drop_guard, link_cancel};
 use sessions::SessionRegistry;
@@ -383,6 +384,18 @@ impl tokio::io::AsyncWrite for OwnedBoundStream {
         std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -395,6 +408,35 @@ impl tokio::io::AsyncWrite for OwnedBoundStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl ProxyStream for OwnedBoundStream {
+    fn poll_direct(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<bool>> {
+        std::pin::Pin::new(&mut self.stream).poll_direct(cx)
+    }
+
+    fn poll_read_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut ChunkBuffer,
+    ) -> std::task::Poll<std::io::Result<bytes::Bytes>> {
+        std::pin::Pin::new(&mut self.stream).poll_read_chunk(cx, buffer)
+    }
+
+    fn poll_write_chunk(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &mut bytes::Bytes,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_chunk(cx, bytes)
+    }
+
+    fn consume_chunk(mut self: std::pin::Pin<&mut Self>, bytes: usize) {
+        std::pin::Pin::new(&mut self.stream).consume_chunk(bytes);
     }
 }
 
@@ -426,6 +468,8 @@ impl EngineInner {
             } => {
                 direct::spawn_direct_inbound(self, listen, destination, udp, udp_idle_timeout).await
             }
+            InboundSpec::Tun(config) => tun::spawn_tun_inbound(self, config).await,
+            InboundSpec::CustomTun(custom) => tun::spawn_custom_tun_inbound(self, custom).await,
         }
     }
 
@@ -519,7 +563,7 @@ impl EngineInner {
             };
 
             if let Err(error) =
-                relay_tcp(&acquired.ctx, inbound_stream, outbound_stream, &counters).await
+                relay_tcp_boxed(&acquired.ctx, inbound_stream, outbound_stream, &counters).await
                 && !error.is_closed_or_cancelled()
             {
                 tracing::debug!(%error, "tcp relay ended with error");

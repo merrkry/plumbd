@@ -138,6 +138,8 @@ fn check_all(root: &Path) -> Result<(), String> {
     )?;
     for lib_crate in [
         "plumbd-core",
+        "plumbd-netstack",
+        "plumbd-tun",
         "plumbd-engine",
         "plumbd-host",
         "plumbd-policy",

@@ -1,7 +1,8 @@
 use crate::{EngineError, EngineInner, InboundAddress, InboundId, Result};
 use bytes::Bytes;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, ScopedStream, UdpFlow,
+    BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, ScopedStream,
+    UdpFlow, queue,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -11,13 +12,12 @@ use tokio::{
 };
 
 const MAX_UDP_SESSIONS: usize = 4096;
-const UDP_SESSION_CAPACITY: usize = 64;
 const UDP_RECV_BUF_SIZE: usize = 65_535;
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct UdpPeerEntry {
     generation: u64,
-    tx: mpsc::Sender<Bytes>,
+    tx: queue::Sender<Bytes>,
     cancel: CancelHandle,
 }
 
@@ -208,8 +208,9 @@ pub(crate) async fn spawn_direct_inbound(
                             generation = generation.wrapping_add(1);
                             let gen_id = generation;
                             let (peer_ctx, peer_cancel) = udp_work.child();
-                            let (in_tx, in_rx) = mpsc::channel(UDP_SESSION_CAPACITY);
-                            let (reply_tx, mut reply_rx) = mpsc::channel::<Bytes>(UDP_SESSION_CAPACITY);
+                            let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                            let (reply_tx, mut reply_rx) =
+                                queue::channel(queue::INITIAL_BYTES, Bytes::len);
                             let _ = in_tx.try_send(payload);
                             peers.insert(
                                 peer,

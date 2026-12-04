@@ -111,7 +111,10 @@ impl EngineLauncher for TestLauncher {
                     udp: false,
                     udp_idle_timeout: None,
                 })
-                .await?;
+                .await?
+            else {
+                panic!("expected socket inbound address");
+            };
             let _ = self.bound.set(addr);
 
             let shutdown_count = self.shutdown_count.clone();
@@ -337,7 +340,10 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                         udp: false,
                         udp_idle_timeout: None,
                     })
-                    .await?;
+                    .await?
+                else {
+                    panic!("expected socket inbound address");
+                };
                 if let Some(tx) = bound_tx {
                     let _ = tx.send(addr);
                 }

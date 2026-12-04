@@ -116,7 +116,9 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
         })
         .await
         .unwrap();
-    let InboundAddress::Socket(listen_addr) = addr;
+    let InboundAddress::Socket(listen_addr) = addr else {
+        panic!("expected socket inbound address, got {addr:?}");
+    };
 
     let mut events = engine.subscribe_events();
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
@@ -184,7 +186,10 @@ async fn udp_forward_supports_target_override_and_prompt_drain() {
             udp_idle_timeout: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected socket inbound address");
+    };
 
     // Forward multiple pipelined requests and verify replies arrive from the
     // rewritten destination.
@@ -284,7 +289,10 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
             udp_idle_timeout: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected socket inbound address");
+    };
 
     let mut s1 = TcpStream::connect(listen_addr).await.unwrap();
     s1.write_all(b"one").await.unwrap();
@@ -393,7 +401,10 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
             udp_idle_timeout: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected socket inbound address");
+    };
 
     let _client = TcpStream::connect(listen_addr).await.unwrap();
     entered_rx.await.unwrap();
@@ -680,7 +691,10 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
             udp_idle_timeout: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected socket inbound address");
+    };
 
     let _client = TcpStream::connect(listen_addr).await.unwrap();
     entered_rx.await.unwrap();

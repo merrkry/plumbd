@@ -306,6 +306,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             .map_err(map_engine_error)?;
         let listen_address = match addr {
             InboundAddress::Socket(sock) => sock.to_string(),
+            InboundAddress::Tun(name) => name,
         };
         Ok(types::InboundCreated {
             id: id.get(),

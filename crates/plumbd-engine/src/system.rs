@@ -1,13 +1,12 @@
 use bytes::Bytes;
 use plumbd_core::{
     BoxFuture, BoxStream, Connector, Context, CoreError, Endpoint, PlatformHost, Result,
-    ScopedStream, SocketHints, UdpFlow,
+    ScopedStream, SocketHints, UdpFlow, queue,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
-const UDP_FLOW_CAPACITY: usize = 64;
 const UDP_RECV_BUF_SIZE: usize = 65_535;
 
 /// Direct host network outbound with cross-platform socket protection hooks.
@@ -96,7 +95,7 @@ impl Connector for SystemOutbound {
                 }
             };
             let socket = Arc::new(self.open_udp_socket(addr).await?);
-            let (caller_flow, driver_flow) = UdpFlow::pair(UDP_FLOW_CAPACITY);
+            let (caller_flow, driver_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
             let (driver_tx, mut driver_rx) = driver_flow.split();
 
             let send_sock = socket.clone();
