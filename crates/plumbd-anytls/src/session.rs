@@ -14,7 +14,7 @@ use plumbd_core::BoxStream;
 use plumbd_core::{CancelCause, CancelHandle, Context, CoreError, Endpoint, ProxyStream};
 use plumbd_proto::socks5_addr;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     io,
     pin::Pin,
@@ -117,8 +117,17 @@ impl SessionShared {
     fn on_local_stream_drop(&self, sid: u32, send_fin: bool) {
         let removed = self.streams.lock().remove(&sid).is_some();
         if removed && send_fin && !self.is_closed() {
-            // Reliable unbounded FIN channel so drop-FIN is never lost under write backpressure.
-            let _ = self.fin_tx.send(sid);
+            // Prefer the main write channel so drop-FIN stays in FIFO order behind
+            // earlier opening batches and PUSH frames; fall back to the unbounded
+            // FIN channel only under write backpressure (the writer drains `fin_rx`
+            // strictly after `writes_rx` is empty).
+            if self
+                .writes_tx
+                .try_send(WriteItem::Frame(Frame::Fin { sid }))
+                .is_err()
+            {
+                let _ = self.fin_tx.send(sid);
+            }
         }
         if removed {
             self.state_notify.notify_waiters();
@@ -634,6 +643,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     let mut packet_no: u32 = 1;
     let mut shaping_active = client_scheme.is_some();
     let mut pending_flushes: Vec<oneshot::Sender<()>> = Vec::new();
+    let mut deferred_fins: VecDeque<u32> = VecDeque::new();
     let mut ctrl_buf = BytesMut::new();
     let mut data_buf = BytesMut::new();
 
@@ -642,32 +652,46 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         data_buf.clear();
         pending_flushes.clear();
 
-        let first = tokio::select! {
-            biased;
-            _ = ctx.cancelled() => return Ok(()),
-            Some(ctrl) = ctrl_rx.recv() => {
-                match ctrl {
-                    CtrlItem::Frame(f) => encode_frame(&f, &mut ctrl_buf),
-                    #[cfg(feature = "server")]
-                    CtrlItem::AlertAndFlush { message, flushed } => {
-                        encode_frame(&Frame::Alert(message), &mut ctrl_buf);
-                        pending_flushes.push(flushed);
+        let first = if deferred_fins.is_empty() {
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return Ok(()),
+                Some(ctrl) = ctrl_rx.recv() => {
+                    match ctrl {
+                        CtrlItem::Frame(f) => encode_frame(&f, &mut ctrl_buf),
+                        #[cfg(feature = "server")]
+                        CtrlItem::AlertAndFlush { message, flushed } => {
+                            encode_frame(&Frame::Alert(message), &mut ctrl_buf);
+                            pending_flushes.push(flushed);
+                        }
                     }
+                    None
                 }
-                None
+                item = writes_rx.recv() => match item {
+                    Some(it) => Some(it),
+                    None => return Ok(()),
+                },
+                Some(fin_sid) = fin_rx.recv() => {
+                    deferred_fins.push_back(fin_sid);
+                    None
+                }
             }
-            Some(fin_sid) = fin_rx.recv() => {
-                encode_frame(&Frame::Fin { sid: fin_sid }, &mut ctrl_buf);
-                None
+        } else {
+            if ctx.is_cancelled() {
+                return Ok(());
             }
-            item = writes_rx.recv() => match item {
-                Some(it) => Some(it),
-                None => return Ok(()),
-            },
+            match writes_rx.try_recv() {
+                Ok(it) => Some(it),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+            }
         };
 
-        // Drain up to WRITE_BATCH_MAX data items, pending FINs, and control items.
+        // Drain up to WRITE_BATCH_MAX data items first. Overflow drop-FINs from
+        // `fin_rx` are appended to `data_buf` only after `writes_rx` is completely
+        // empty, so a FIN never overtakes earlier Settings/SYN/PUSH frames.
         let mut batched_single_packet = false;
+        let mut writes_empty = false;
         if let Some(item) = first {
             match item {
                 WriteItem::Batch(frames) => {
@@ -698,15 +722,26 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                         encode_frame(&Frame::Fin { sid }, &mut data_buf);
                         pending_flushes.push(flushed);
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        writes_empty = true;
+                        break;
+                    }
                 }
             }
         }
 
-        for _ in 0..32 {
-            match fin_rx.try_recv() {
-                Ok(sid) => encode_frame(&Frame::Fin { sid }, &mut ctrl_buf),
-                Err(_) => break,
+        if writes_empty {
+            for _ in 0..32 {
+                match fin_rx.try_recv() {
+                    Ok(sid) => deferred_fins.push_back(sid),
+                    Err(_) => break,
+                }
+            }
+            for _ in 0..32 {
+                let Some(sid) = deferred_fins.pop_front() else {
+                    break;
+                };
+                encode_frame(&Frame::Fin { sid }, &mut data_buf);
             }
         }
 
@@ -1210,5 +1245,86 @@ mod tests {
         let mut got_s2 = Vec::new();
         s2.read_to_end(&mut got_s2).await.unwrap();
         assert_eq!(got_s2, b"legit-s2");
+    }
+
+    #[tokio::test]
+    async fn drop_triggered_fin_follows_settings_and_queued_push() {
+        let (ctx, _cancel) = Context::root();
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+        let sess = ClientSession::connect(
+            &ctx,
+            client_io,
+            &[0u8; 32],
+            scheme_tx,
+            scheme_rx,
+            || {},
+            || {},
+        )
+        .await
+        .unwrap();
+
+        // Open stream 1, write payload, flush, and immediately drop without yielding.
+        // Also fill writes_tx or race the writer so drop-FIN must never jump ahead of
+        // Settings, Syn, or Push.
+        let mut s1 = sess
+            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .await
+            .unwrap();
+        s1.write_all(b"payload-before-drop").await.unwrap();
+        s1.flush().await.unwrap();
+        drop(s1);
+
+        // Consume auth preamble (32-byte hash + 2-byte pad len + padding).
+        let mut header = [0u8; 34];
+        server_io.read_exact(&mut header).await.unwrap();
+        let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
+        let mut pad = vec![0u8; pad_len];
+        server_io.read_exact(&mut pad).await.unwrap();
+
+        let mut reader = FrameReader::new(server_io);
+        let mut seen = Vec::new();
+        while seen.len() < 4 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), reader.read_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match frame {
+                Frame::Waste => continue,
+                other => seen.push(other),
+            }
+        }
+
+        assert!(matches!(seen[0], Frame::Settings(_)), "got {seen:?}");
+        assert!(matches!(seen[1], Frame::Syn { sid: 1 }), "got {seen:?}");
+        let mut pushed = Vec::new();
+        for f in &seen[2..] {
+            match f {
+                Frame::Push { sid: 1, data } => pushed.extend_from_slice(data),
+                Frame::Fin { sid: 1 } => break,
+                other => panic!("unexpected frame before Fin: {other:?}"),
+            }
+        }
+        // If addr and payload arrived in separate Push frames, read until Fin.
+        if !matches!(seen.last(), Some(Frame::Fin { sid: 1 })) {
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(2), reader.read_next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                match frame {
+                    Frame::Waste => continue,
+                    Frame::Push { sid: 1, data } => pushed.extend_from_slice(&data),
+                    Frame::Fin { sid: 1 } => break,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        }
+        assert!(
+            pushed.ends_with(b"payload-before-drop"),
+            "payload truncated before Fin: {pushed:?}"
+        );
     }
 }

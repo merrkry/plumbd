@@ -1031,4 +1031,131 @@ mod tests {
             ShutdownOutcome::Drained
         );
     }
+
+    #[tokio::test]
+    async fn cancelled_dial_waiter_still_retires_idle_session() {
+        let (cert_pem, key_pem) = test_cert_pair();
+        let (root, _root_cancel) = Context::root();
+        let srv_graceful = Graceful::new(&root);
+        let srv_cfg = Hysteria2ServerConfig::new("hy2-retire", cert_pem.clone(), key_pem);
+        let addr = spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            srv_cfg,
+            srv_graceful.clone(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
+
+        struct TrackingUdpCarrier {
+            opened: Arc<Notify>,
+            closed: Arc<Notify>,
+        }
+
+        impl Connector for TrackingUdpCarrier {
+            fn connect_tcp<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+                Box::pin(async { Err(CoreError::Unsupported("tcp unused")) })
+            }
+
+            fn connect_udp_flow<'a>(
+                &'a self,
+                ctx: &'a Context,
+                target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+                let Endpoint::Ip(remote) = *target else {
+                    panic!("expected IP endpoint");
+                };
+                let opened = Arc::clone(&self.opened);
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                    sock.connect(remote).await?;
+                    let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
+                    opened.notify_one();
+                    let (tx, mut rx) = drv.split();
+                    struct NotifyOnDrop(Arc<Notify>);
+                    impl Drop for NotifyOnDrop {
+                        fn drop(&mut self) {
+                            self.0.notify_one();
+                        }
+                    }
+
+                    let sock_w = Arc::clone(&sock);
+                    ctx.spawn(async move {
+                        let _notify_closed = NotifyOnDrop(closed);
+                        let up = async {
+                            while let Some(pkt) = rx.recv().await {
+                                if sock_w.send(&pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let down = async {
+                            let mut buf = vec![0u8; 65_536];
+                            while let Ok(n) = sock.recv(&mut buf).await {
+                                if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            () = up => {}
+                            () = down => {}
+                        }
+                    })?;
+                    Ok(app)
+                })
+            }
+        }
+
+        let opened = Arc::new(Notify::new());
+        let closed = Arc::new(Notify::new());
+        let carrier = Arc::new(TrackingUdpCarrier {
+            opened: Arc::clone(&opened),
+            closed: Arc::clone(&closed),
+        });
+        let client_graceful = Graceful::new(&root);
+        let mut client_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(addr), "hy2-retire");
+        client_cfg.server_name = Some("hy2.test".into());
+        client_cfg.ca_pem = Some(cert_pem);
+        client_cfg.idle_session_timeout = Duration::from_millis(80);
+        let client = Arc::new(
+            Hysteria2Connector::new(client_cfg, carrier, client_graceful.work().clone()).unwrap(),
+        );
+
+        let (dial_ctx, dial_cancel) = root.child();
+        let c = Arc::clone(&client);
+        let waiter = tokio::spawn(async move {
+            c.connect_tcp(&dial_ctx, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+                .await
+        });
+
+        // Cancel the sole dial waiter as soon as the background dial opens the carrier.
+        tokio::time::timeout(Duration::from_secs(2), opened.notified())
+            .await
+            .unwrap();
+        dial_cancel.cancel_with(CancelCause::Cancelled);
+        let res = waiter.await.unwrap();
+        assert!(res.is_err());
+
+        // The background dial completes and installs a 0-lease session, which must
+        // automatically retire after `idle_session_timeout` and close the carrier flow.
+        tokio::time::timeout(Duration::from_secs(2), closed.notified())
+            .await
+            .expect("zero-lease session must retire via idle timer");
+
+        client.begin_drain();
+        assert_eq!(
+            client_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
+        assert_eq!(
+            srv_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
+    }
 }

@@ -172,6 +172,21 @@ struct ConnectorInner {
 }
 
 impl ConnectorInner {
+    fn spawn_idle_timer(self: &Arc<Self>, generation: u64) -> Option<CancelHandle> {
+        let (timer_ctx, timer_cancel) = self.owner_ctx.child();
+        let inner = Arc::clone(self);
+        let timeout = self.idle_timeout;
+        let t_ctx = timer_ctx.clone();
+        timer_ctx
+            .spawn(async move {
+                if t_ctx.run(tokio::time::sleep(timeout)).await.is_ok() {
+                    inner.retire_if_idle(generation);
+                }
+            })
+            .ok()
+            .map(|_| timer_cancel)
+    }
+
     fn on_session_idle(self: &Arc<Self>, session: &Arc<ActiveSession>) {
         let mut to_close = None;
         {
@@ -192,20 +207,11 @@ impl ConnectorInner {
                 if let Some(old) = idle_timer.take() {
                     old.cancel_with(CancelCause::Cancelled);
                 }
-                let (timer_ctx, timer_cancel) = self.owner_ctx.child();
-                let inner = Arc::clone(self);
-                let gen_id = session.generation;
-                let timeout = self.idle_timeout;
-                let t_ctx = timer_ctx.clone();
-                if timer_ctx
-                    .spawn(async move {
-                        if t_ctx.run(tokio::time::sleep(timeout)).await.is_ok() {
-                            inner.retire_if_idle(gen_id);
-                        }
-                    })
-                    .is_ok()
-                {
-                    *idle_timer = Some(timer_cancel);
+                if let Some(timer) = self.spawn_idle_timer(session.generation) {
+                    *idle_timer = Some(timer);
+                } else {
+                    guard.slot = SessionSlot::Empty;
+                    to_close = Some(session.clone());
                 }
             }
         }
@@ -307,7 +313,7 @@ impl ConnectorInner {
                         let dial_res = inner.dial_session(generation).await;
                         match dial_res {
                             Ok(session) => {
-                                let (should_close, arm_idle) = {
+                                let should_close = {
                                     let mut guard = inner.state.lock();
                                     let installed = matches!(
                                         &guard.slot,
@@ -317,23 +323,28 @@ impl ConnectorInner {
                                         if installed {
                                             guard.slot = SessionSlot::Empty;
                                         }
-                                        (true, false)
-                                    } else {
+                                        true
+                                    } else if let Some(idle_timer) =
+                                        inner.spawn_idle_timer(generation)
+                                    {
+                                        // Always arm the idle timer while leases == 0 so a
+                                        // waiter cancelling before lease acquisition cannot
+                                        // leave an orphaned session alive indefinitely.
                                         guard.slot = SessionSlot::Ready {
                                             session: session.clone(),
-                                            idle_timer: None,
+                                            idle_timer: Some(idle_timer),
                                         };
-                                        (false, tx.receiver_count() == 0)
+                                        false
+                                    } else {
+                                        guard.slot = SessionSlot::Empty;
+                                        true
                                     }
                                 };
                                 if should_close {
                                     session.close(b"draining");
                                     let _ = tx.send(DialState::Failed(DialError::Closed));
                                 } else {
-                                    let _ = tx.send(DialState::Ready(session.clone()));
-                                    if arm_idle {
-                                        inner.on_session_idle(&session);
-                                    }
+                                    let _ = tx.send(DialState::Ready(session));
                                 }
                             }
                             Err(err) => {
@@ -375,7 +386,24 @@ impl ConnectorInner {
                     }
                 })
                 .await?;
-                session.leases.fetch_add(1, Ordering::AcqRel);
+                {
+                    let mut guard = self.state.lock();
+                    if guard.draining {
+                        return Err(Hysteria2Error::Core(CoreError::Closed));
+                    }
+                    match &mut guard.slot {
+                        SessionSlot::Ready {
+                            session: s,
+                            idle_timer,
+                        } if s.generation == session.generation && s.is_alive() => {
+                            if let Some(t) = idle_timer.take() {
+                                t.cancel_with(CancelCause::Cancelled);
+                            }
+                            session.leases.fetch_add(1, Ordering::AcqRel);
+                        }
+                        _ => return Err(Hysteria2Error::Core(CoreError::Closed)),
+                    }
+                }
                 Ok((
                     SessionLease {
                         session,
