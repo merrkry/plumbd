@@ -1,0 +1,6 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "docker:enableMajor", ":maintainLockFilesWeekly", "group:all"],
+  "timezone": "Asia/Shanghai",
+  "commitMessagePrefix": "deps:"
+}

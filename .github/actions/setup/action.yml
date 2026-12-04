@@ -1,0 +1,37 @@
+name: Build tools and caches
+description: Install pinned tools and restore Cargo caches.
+inputs:
+  cache-scope:
+    description: Separate compiler artifacts for different CI workloads.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@v4
+      with:
+        version: 2026.11.12
+    - name: Locate Cargo home
+      id: stores
+      shell: bash
+      run: |
+        echo "cargo=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v5
+      with:
+        path: |
+          ${{ steps.stores.outputs.cargo }}/registry
+          ${{ steps.stores.outputs.cargo }}/git
+        key: deps-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          deps-cargo-${{ runner.os }}-${{ runner.arch }}-
+    - uses: actions/cache@v5
+      with:
+        path: target
+        key: build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+        restore-keys: |
+          build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}-
+          build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('mise.toml') }}-
+    - name: Configure compiler output
+      shell: bash
+      run: |
+        echo 'CARGO_TERM_COLOR=always' >> "$GITHUB_ENV"
+        echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
