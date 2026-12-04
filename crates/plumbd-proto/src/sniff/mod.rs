@@ -1,0 +1,410 @@
+//! Lossless protocol sniffer for TCP (TLS SNI, HTTP/1.x Host) and UDP (QUIC Initial SNI).
+
+mod quic;
+mod tls;
+
+use crate::authority;
+use bytes::{Bytes, BytesMut};
+use plumbd_core::{BoxStream, Context, UdpFlow, prefix_stream};
+use rustls::server::Acceptor;
+use std::{io, net::IpAddr, time::Duration};
+use tokio::io::AsyncReadExt;
+
+pub const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_PACKETS: usize = 32;
+pub const DEFAULT_SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SniffProtocol {
+    Tls,
+    Http,
+    Quic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniffInfo {
+    pub protocol: SniffProtocol,
+    pub domain: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniffConfig {
+    pub protocols: Vec<SniffProtocol>,
+    pub timeout: Duration,
+}
+
+impl SniffConfig {
+    pub fn has(&self, protocol: SniffProtocol) -> bool {
+        self.protocols.contains(&protocol)
+    }
+}
+
+impl Default for SniffConfig {
+    fn default() -> Self {
+        Self {
+            protocols: vec![SniffProtocol::Tls, SniffProtocol::Http, SniffProtocol::Quic],
+            timeout: DEFAULT_SNIFF_TIMEOUT,
+        }
+    }
+}
+
+pub(super) enum Outcome {
+    Found(SniffInfo),
+    NeedMore,
+    Unknown,
+}
+
+/// Losslessly inspect the opening bytes of a TCP stream for TLS SNI or HTTP/1.x Host.
+/// Every byte read from `stream` is always replayed ahead of subsequent I/O via [`prefix_stream`].
+pub async fn tcp(
+    ctx: &Context,
+    config: &SniffConfig,
+    mut stream: BoxStream,
+) -> io::Result<(Option<SniffInfo>, BoxStream)> {
+    let want_tls = config.has(SniffProtocol::Tls);
+    let want_http = config.has(SniffProtocol::Http);
+    if !want_tls && !want_http {
+        return Ok((None, stream));
+    }
+
+    let mut bytes = BytesMut::with_capacity(1024);
+    let mut scratch = [0u8; 4096];
+    let mut acceptor = Acceptor::default();
+    let mut fed = 0usize;
+    let deadline = tokio::time::Instant::now() + config.timeout;
+
+    let info = loop {
+        let remaining = MAX_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            break None;
+        }
+        let to_read = remaining.min(scratch.len());
+        let read_res = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => break None,
+            res = tokio::time::timeout_at(deadline, stream.read(&mut scratch[..to_read])) => {
+                match res {
+                    Ok(io_res) => io_res?,
+                    Err(_) => break None,
+                }
+            }
+        };
+        if read_res == 0 {
+            break None;
+        }
+        bytes.extend_from_slice(&scratch[..read_res]);
+
+        let outcome = if bytes[0] == 22 {
+            if want_tls {
+                tls::records(&mut acceptor, &bytes, &mut fed)
+            } else {
+                Outcome::Unknown
+            }
+        } else if want_http {
+            inspect_http(&bytes)
+        } else {
+            Outcome::Unknown
+        };
+
+        match outcome {
+            Outcome::Found(info) => break Some(info),
+            Outcome::Unknown => break None,
+            Outcome::NeedMore => {}
+        }
+    };
+
+    Ok((info, prefix_stream(bytes.freeze(), stream)))
+}
+
+/// Losslessly inspect the opening datagrams of a UDP flow for a QUIC Initial ClientHello SNI.
+/// Every inspected datagram is always replayed in arrival order via [`UdpFlow::prepend`].
+pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Option<SniffInfo> {
+    if !config.has(SniffProtocol::Quic) {
+        return None;
+    }
+
+    let mut packets: Vec<Bytes> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut inspector = quic::Inspector::new();
+    let deadline = tokio::time::Instant::now() + config.timeout;
+
+    let info = loop {
+        if packets.len() >= MAX_PACKETS || total_bytes >= MAX_BYTES {
+            break None;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => break None,
+            res = tokio::time::timeout_at(deadline, flow.recv()) => {
+                match res {
+                    Ok(Some(pkt)) => pkt,
+                    Ok(None) | Err(_) => break None,
+                }
+            }
+        };
+        total_bytes = total_bytes.saturating_add(next.len());
+        let outcome = inspector.feed(&next);
+        packets.push(next);
+        match outcome {
+            Outcome::Found(info) => break Some(info),
+            Outcome::Unknown => break None,
+            Outcome::NeedMore => {}
+        }
+    };
+
+    flow.prepend(packets);
+    info
+}
+
+fn inspect_http(bytes: &[u8]) -> Outcome {
+    fn parse_with<'a>(bytes: &'a [u8], headers: &mut [httparse::Header<'a>]) -> Outcome {
+        let mut req = httparse::Request::new(headers);
+        match req.parse(bytes) {
+            Ok(httparse::Status::Complete(_)) => {
+                let method = req.method.unwrap_or("");
+                let path = req.path.unwrap_or("");
+                let domain = if method.eq_ignore_ascii_case("CONNECT") {
+                    domain_from_authority(path)
+                } else if !path.starts_with('/') && path != "*" {
+                    path.parse::<http::Uri>()
+                        .ok()
+                        .and_then(|uri| uri.authority().map(|a| a.as_str().to_owned()))
+                        .and_then(|auth| domain_from_authority(&auth))
+                } else {
+                    req.headers
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case("host"))
+                        .and_then(|h| std::str::from_utf8(h.value).ok())
+                        .and_then(|val| domain_from_authority(val.trim()))
+                };
+                Outcome::Found(SniffInfo {
+                    protocol: SniffProtocol::Http,
+                    domain,
+                })
+            }
+            Ok(httparse::Status::Partial) => Outcome::NeedMore,
+            Err(httparse::Error::TooManyHeaders) => Outcome::NeedMore,
+            Err(_) => Outcome::Unknown,
+        }
+    }
+
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    match req.parse(bytes) {
+        Err(httparse::Error::TooManyHeaders) => {
+            let mut large = [httparse::EMPTY_HEADER; 256];
+            parse_with(bytes, &mut large)
+        }
+        _ => parse_with(bytes, &mut headers),
+    }
+}
+
+fn domain_from_authority(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip optional bracketed IPv6 or :port suffix.
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            // Unbracketed IPv6 literal.
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let normalized = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    authority::is_valid_hostname(&normalized).then_some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls as proto_tls;
+    use rustls_pki_types::ServerName;
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn tcp_sniffs_http_host_and_replays_every_byte() {
+        let (ctx, _cancel) = Context::root();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = b"GET /index.html HTTP/1.1\r\nHost: Example.COM:8080\r\n\r\nbody";
+        client.write_all(&req[..15]).await.unwrap();
+
+        let writer = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            client.write_all(&req[15..]).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+
+        let (info, mut stream) = tcp(&ctx, &SniffConfig::default(), Box::pin(server))
+            .await
+            .unwrap();
+        assert_eq!(
+            info,
+            Some(SniffInfo {
+                protocol: SniffProtocol::Http,
+                domain: Some("example.com".into()),
+            })
+        );
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, req);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_sniffs_tls_sni_and_replays_client_hello() {
+        let (ctx, _cancel) = Context::root();
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let cfg = Arc::new(proto_tls::client_config(None, vec![]).unwrap());
+        let connector = tokio_rustls::TlsConnector::from(cfg);
+        let sni = ServerName::try_from("tls.example.org".to_owned()).unwrap();
+
+        let client_task = tokio::spawn(async move {
+            let _ = connector.connect(sni, client_io).await;
+        });
+
+        let (info, mut stream) = tcp(&ctx, &SniffConfig::default(), Box::pin(server_io))
+            .await
+            .unwrap();
+        assert_eq!(
+            info,
+            Some(SniffInfo {
+                protocol: SniffProtocol::Tls,
+                domain: Some("tls.example.org".into()),
+            })
+        );
+        let mut first = [0u8; 1];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(first[0], 22);
+        drop(stream);
+        let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn udp_sniffs_quic_v1_and_v2_initial_sni_and_replays_packets_in_order() {
+        for version in [rustls::quic::Version::V1, rustls::quic::Version::V2] {
+            let (ctx, _cancel) = Context::root();
+            let (sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
+
+            // Capture a real TLS ClientHello handshake payload from rustls.
+            let cfg = Arc::new(proto_tls::client_config(None, vec![b"h3".to_vec()]).unwrap());
+            let mut conn = rustls::ClientConnection::new(
+                cfg,
+                ServerName::try_from("quic.example.net".to_owned()).unwrap(),
+            )
+            .unwrap();
+            let mut tls_records = Vec::new();
+            conn.write_tls(&mut tls_records).unwrap();
+            // Strip 5-byte TLS record header to obtain raw ClientHello handshake message.
+            let client_hello = &tls_records[5..];
+
+            let dcid = b"\x01\x02\x03\x04\x05\x06\x07\x08";
+            let split = client_hello.len() / 2;
+            let pkt_second = build_quic_initial(version, dcid, 1, split, &client_hello[split..]);
+            let pkt_first = build_quic_initial(version, dcid, 0, 0, &client_hello[..split]);
+
+            // Send out-of-order CRYPTO fragments to test reassembly and exact replay order.
+            sender.send(pkt_second.clone()).await.unwrap();
+            sender.send(pkt_first.clone()).await.unwrap();
+
+            let info = udp(&ctx, &SniffConfig::default(), &mut receiver).await;
+            assert_eq!(
+                info,
+                Some(SniffInfo {
+                    protocol: SniffProtocol::Quic,
+                    domain: Some("quic.example.net".into()),
+                })
+            );
+            assert_eq!(receiver.recv().await.unwrap(), pkt_second);
+            assert_eq!(receiver.recv().await.unwrap(), pkt_first);
+        }
+    }
+
+    fn build_quic_initial(
+        version: rustls::quic::Version,
+        dcid: &[u8],
+        pn: u64,
+        crypto_offset: usize,
+        crypto_data: &[u8],
+    ) -> Bytes {
+        let provider = proto_tls::crypto_provider();
+        let suite = provider
+            .cipher_suites
+            .iter()
+            .find_map(|s| match s {
+                rustls::SupportedCipherSuite::Tls13(s)
+                    if s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 =>
+                {
+                    s.quic_suite()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let keys = suite.keys(dcid, rustls::Side::Client, version);
+
+        let mut payload = Vec::new();
+        payload.push(0x06); // CRYPTO
+        encode_varint(crypto_offset as u64, &mut payload);
+        encode_varint(crypto_data.len() as u64, &mut payload);
+        payload.extend_from_slice(crypto_data);
+        while payload.len() < 32 {
+            payload.push(0x00); // PADDING
+        }
+
+        let (version_bytes, first_byte) = match version {
+            rustls::quic::Version::V1 => (0x0000_0001u32.to_be_bytes(), 0xc3u8),
+            rustls::quic::Version::V2 => (0x6b33_43cfu32.to_be_bytes(), 0xd3u8),
+            _ => unreachable!(),
+        };
+        let pn_bytes = (pn as u32).to_be_bytes();
+        let tag_len = keys.local.packet.tag_len();
+        let length = (pn_bytes.len() + payload.len() + tag_len) as u64;
+
+        let mut header = Vec::new();
+        header.push(first_byte);
+        header.extend_from_slice(&version_bytes);
+        header.push(dcid.len() as u8);
+        header.extend_from_slice(dcid);
+        header.push(0); // scid len
+        header.push(0); // token len
+        encode_varint(length, &mut header);
+        let pn_offset = header.len();
+        header.extend_from_slice(&pn_bytes);
+
+        let tag = keys
+            .local
+            .packet
+            .encrypt_in_place(pn, &header, &mut payload)
+            .unwrap();
+        let mut packet = header;
+        packet.extend_from_slice(&payload);
+        packet.extend_from_slice(tag.as_ref());
+
+        let sample = packet[pn_offset + 4..pn_offset + 20].to_vec();
+        let (first_slice, rest) = packet.split_at_mut(pn_offset);
+        keys.local
+            .header
+            .encrypt_in_place(&sample, &mut first_slice[0], &mut rest[..4])
+            .unwrap();
+        Bytes::from(packet)
+    }
+
+    fn encode_varint(v: u64, out: &mut Vec<u8>) {
+        if v < 64 {
+            out.push(v as u8);
+        } else if v < 16384 {
+            out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes());
+        } else {
+            out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
+        }
+    }
+}

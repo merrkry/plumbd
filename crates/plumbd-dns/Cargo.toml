@@ -1,0 +1,35 @@
+[package]
+name = "plumbd-dns"
+edition.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[features]
+default = []
+server = ["plumbd-proto/server"]
+
+[dependencies]
+bytes.workspace = true
+hickory-proto.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+plumbd-core.workspace = true
+plumbd-proto.workspace = true
+quinn.workspace = true
+rand.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+
+[lints]
+workspace = true

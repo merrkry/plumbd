@@ -1,0 +1,735 @@
+//! Inline DNS responder (RFC 6891 EDNS normalization and OPT-preserving
+//! truncation) plus standalone UDP/TCP DNS server (`server` feature).
+
+use hickory_proto::{
+    op::{Edns, Header, Message, MessageType, OpCode, ResponseCode},
+    rr::RecordType,
+    serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
+};
+use plumbd_core::{BoxFuture, Context};
+use std::sync::Arc;
+
+pub enum DnsHandlerResult {
+    Reply(Message),
+    Drop,
+}
+
+/// Callback invoked by [`Responder`] to resolve a validated DNS query.
+pub trait DnsHandler: Send + Sync + 'static {
+    fn handle<'a>(
+        &'a self,
+        ctx: &'a Context,
+        query: Message,
+    ) -> BoxFuture<'a, crate::Result<DnsHandlerResult>>;
+}
+
+/// Stateless RFC 6891 DNS responder usable inline (e.g. intercepting port 53)
+/// or backed by the standalone UDP/TCP DNS server.
+pub struct Responder {
+    handler: Arc<dyn DnsHandler>,
+}
+
+impl Responder {
+    pub fn new(handler: Arc<dyn DnsHandler>) -> Self {
+        Self { handler }
+    }
+
+    /// Process raw DNS wire query bytes and return encoded response bytes, or
+    /// `None` if the packet should be silently dropped (e.g. incoming QR=1 response).
+    pub async fn respond(&self, ctx: &Context, raw: &[u8], is_tcp: bool) -> Option<Vec<u8>> {
+        // Ignore packets shorter than the 12-byte DNS header or responses (QR=1) to avoid loops.
+        if raw.len() < 12 || (raw[2] & 0x80) != 0 {
+            return None;
+        }
+
+        let request = match Message::from_bytes(raw) {
+            Ok(msg) => msg,
+            Err(_) => {
+                let mut dec = BinDecoder::new(raw);
+                let header = Header::read(&mut dec).ok()?;
+                let mut reply = Message::error_msg(
+                    header.metadata.id,
+                    header.metadata.op_code,
+                    ResponseCode::FormErr,
+                );
+                reply.metadata.recursion_desired = header.metadata.recursion_desired;
+                return encode_message(&reply, if is_tcp { u16::MAX } else { 512 });
+            }
+        };
+
+        let client_edns = request.edns.as_ref();
+        let udp_limit = client_edns.map_or(512, |e| e.max_payload().max(512));
+        let max_size = if is_tcp { u16::MAX } else { udp_limit };
+
+        if let Some(edns) = client_edns
+            && edns.version() != 0
+        {
+            let reply = error_reply(&request, ResponseCode::BADVERS, true);
+            return encode_message(&reply, max_size);
+        }
+        if request.metadata.op_code != OpCode::Query || request.signature.is_some() {
+            let reply = error_reply(&request, ResponseCode::NotImp, client_edns.is_some());
+            return encode_message(&reply, max_size);
+        }
+        if request.queries.len() != 1 {
+            let reply = error_reply(&request, ResponseCode::FormErr, client_edns.is_some());
+            return encode_message(&reply, max_size);
+        }
+        if matches!(
+            request.queries[0].query_type(),
+            RecordType::AXFR | RecordType::IXFR
+        ) {
+            let reply = error_reply(&request, ResponseCode::NotImp, client_edns.is_some());
+            return encode_message(&reply, max_size);
+        }
+
+        let response = match self.handler.handle(ctx, request.clone()).await {
+            Ok(DnsHandlerResult::Drop) => return None,
+            Ok(DnsHandlerResult::Reply(mut msg)) => {
+                msg.metadata.id = request.metadata.id;
+                msg.metadata.message_type = MessageType::Response;
+                normalize_edns(&mut msg, client_edns);
+                msg
+            }
+            Err(_) => error_reply(&request, ResponseCode::ServFail, client_edns.is_some()),
+        };
+
+        encode_message(&response, max_size).or_else(|| {
+            let fail = error_reply(&request, ResponseCode::ServFail, client_edns.is_some());
+            encode_message(&fail, max_size)
+        })
+    }
+}
+
+fn error_reply(request: &Message, code: ResponseCode, include_edns: bool) -> Message {
+    let mut reply = Message::error_msg(request.metadata.id, request.metadata.op_code, code);
+    reply.metadata.recursion_desired = request.metadata.recursion_desired;
+    reply.queries = request.queries.clone();
+    if include_edns {
+        let mut edns = Edns::new();
+        edns.set_version(0);
+        edns.set_max_payload(
+            request
+                .edns
+                .as_ref()
+                .map_or(512, |e| e.max_payload().max(512)),
+        );
+        reply.edns = Some(edns);
+    }
+    reply
+}
+
+fn normalize_edns(response: &mut Message, client_edns: Option<&Edns>) {
+    let Some(client) = client_edns else {
+        response.edns = None;
+        return;
+    };
+    let client_max = client.max_payload().max(512);
+    let mut edns = response.edns.clone().unwrap_or_default();
+    edns.set_version(0);
+    edns.set_max_payload(edns.max_payload().max(512).min(client_max));
+    if !client.flags().dnssec_ok {
+        edns.flags_mut().dnssec_ok = false;
+    }
+    response.edns = Some(edns);
+}
+
+fn encode_message(message: &Message, max_size: u16) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(512);
+    {
+        let mut encoder = BinEncoder::new(&mut bytes);
+        encoder.set_max_size(max_size);
+        message.emit(&mut encoder).ok()?;
+    }
+    if message.edns.is_some() && bytes.len() >= 12 && (bytes[2] & 0x02) != 0 {
+        let arcount = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
+        let expected_ar = message.additionals.len() + 1 + usize::from(message.signature.is_some());
+        if arcount < expected_ar {
+            let mut minimal = Message::response(message.metadata.id, message.metadata.op_code);
+            minimal.metadata.recursion_desired = message.metadata.recursion_desired;
+            minimal.metadata.recursion_available = message.metadata.recursion_available;
+            minimal.metadata.response_code = message.metadata.response_code;
+            minimal.metadata.truncation = true;
+            minimal.queries = message.queries.clone();
+            minimal.edns = message.edns.clone();
+            let mut min_bytes = Vec::with_capacity(128);
+            let mut encoder = BinEncoder::new(&mut min_bytes);
+            encoder.set_max_size(max_size);
+            minimal.emit(&mut encoder).ok()?;
+            return Some(min_bytes);
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(feature = "server")]
+pub mod listener {
+    use super::*;
+    use crate::{DnsError, Result};
+    use plumbd_core::{CancelCause, CoreError, Graceful};
+    use plumbd_proto::is_transient_udp_recv_error;
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+        sync::Semaphore,
+    };
+
+    const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    const MAX_UDP_CONCURRENCY: usize = 1024;
+    const MAX_TCP_CONCURRENCY: usize = 512;
+
+    /// Bind and spawn a standalone UDP and/or TCP DNS listener.
+    pub async fn spawn(
+        listen: SocketAddr,
+        enable_udp: bool,
+        enable_tcp: bool,
+        graceful: Graceful,
+        responder: Arc<Responder>,
+    ) -> Result<SocketAddr> {
+        if !enable_udp && !enable_tcp {
+            return Err(DnsError::InvalidConfig(
+                "DNS listener requires at least one of UDP or TCP".into(),
+            ));
+        }
+
+        // Bind TCP first when both are requested so port 0 shares the exact bound port.
+        let mut bound_addr = listen;
+        let tcp_listener = if enable_tcp {
+            let listener = TcpListener::bind(bound_addr).await?;
+            bound_addr = listener.local_addr()?;
+            Some(listener)
+        } else {
+            None
+        };
+        let udp_socket = if enable_udp {
+            let sock = UdpSocket::bind(bound_addr).await?;
+            bound_addr = sock.local_addr()?;
+            Some(Arc::new(sock))
+        } else {
+            None
+        };
+
+        let admission = graceful.admission().clone();
+        let work = graceful.work().clone();
+
+        if let Some(sock) = udp_socket {
+            let admission = admission.clone();
+            let work_c = work.clone();
+            let responder = responder.clone();
+            let permits = Arc::new(Semaphore::new(MAX_UDP_CONCURRENCY));
+            work.spawn_unaborted(async move {
+                let mut buf = vec![0u8; usize::from(u16::MAX)];
+                loop {
+                    let recv = tokio::select! {
+                        biased;
+                        _ = admission.cancelled() => break,
+                        res = sock.recv_from(&mut buf) => res,
+                    };
+                    let (n, peer) = match recv {
+                        Ok(pair) => pair,
+                        Err(err) if is_transient_udp_recv_error(&err) => continue,
+                        Err(_) => break,
+                    };
+                    if peer.port() == 0 {
+                        continue;
+                    }
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let packet = buf[..n].to_vec();
+                    let sock = sock.clone();
+                    let responder = responder.clone();
+                    let (q_ctx, q_cancel) = work_c.child();
+                    let task_ctx = q_ctx.clone();
+                    let _ = q_ctx.spawn(async move {
+                        let _permit = permit;
+                        let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                        if let Some(reply) = responder.respond(&task_ctx, &packet, false).await {
+                            let _ = sock.send_to(&reply, peer).await;
+                        }
+                    });
+                }
+            })
+            .map_err(|_| DnsError::Core(CoreError::Closed))?;
+        }
+
+        if let Some(listener) = tcp_listener {
+            let permits = Arc::new(Semaphore::new(MAX_TCP_CONCURRENCY));
+            let work_c = work.clone();
+            work.spawn_unaborted(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = admission.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let (mut stream, _peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(_) => continue,
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let responder = responder.clone();
+                    let admission = admission.clone();
+                    let (conn_ctx, conn_cancel) = work_c.child();
+                    let task_ctx = conn_ctx.clone();
+                    let _ = conn_ctx.spawn(async move {
+                        let _permit = permit;
+                        let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+                        let mut len_buf = [0u8; 2];
+                        loop {
+                            let read_len = tokio::select! {
+                                biased;
+                                _ = admission.cancelled() => break,
+                                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut len_buf)) => res,
+                            };
+                            let Ok(Ok(_)) = read_len else {
+                                break;
+                            };
+                            let len = usize::from(u16::from_be_bytes(len_buf));
+                            if len == 0 {
+                                break;
+                            }
+                            let mut query = vec![0u8; len];
+                            let Ok(Ok(_)) =
+                                tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
+                                    .await
+                            else {
+                                break;
+                            };
+                            if let Some(reply) = responder.respond(&task_ctx, &query, true).await {
+                                let Ok(reply_len) = u16::try_from(reply.len()) else {
+                                    break;
+                                };
+                                if stream.write_all(&reply_len.to_be_bytes()).await.is_err()
+                                    || stream.write_all(&reply).await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            })
+            .map_err(|_| DnsError::Core(CoreError::Closed))?;
+        }
+
+        Ok(bound_addr)
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+#[expect(
+    clippy::unwrap_used,
+    reason = "unit tests assert expected results with unwrap"
+)]
+mod tests {
+    use super::*;
+    use crate::{DnsClient, DnsConfig, DnsUpstream};
+    use bytes::Bytes;
+    use hickory_proto::rr::{
+        Name, RData, Record,
+        rdata::{A, AAAA, TXT},
+    };
+    use http_body_util::{BodyExt, Full};
+    use plumbd_core::{
+        BoxStream, CancelCause, Connector, CoreError, DefaultPlatformHost, Endpoint, Graceful,
+        UdpFlow, queue,
+    };
+    use plumbd_proto::tls;
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream, UdpSocket},
+    };
+
+    struct DirectCarrier;
+    impl Connector for DirectCarrier {
+        fn connect_tcp<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            target: &'a Endpoint,
+        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+            let target = target.clone();
+            Box::pin(async move {
+                let Endpoint::Ip(addr) = target else {
+                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
+                };
+                Ok(Box::pin(TcpStream::connect(addr).await?) as BoxStream)
+            })
+        }
+
+        fn connect_udp_flow<'a>(
+            &'a self,
+            ctx: &'a Context,
+            target: &'a Endpoint,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+            let target = target.clone();
+            Box::pin(async move {
+                let Endpoint::Ip(addr) = target else {
+                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
+                };
+                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+                sock.connect(addr).await?;
+                let (flow_ctx, flow_cancel) = ctx.child();
+                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
+                let (to_app, mut from_app) = internal.split();
+                let cancel_task = flow_cancel.clone();
+                flow_ctx
+                    .spawn(async move {
+                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
+                        let mut buf = vec![0u8; 65536];
+                        let s1 = sock.clone();
+                        let up = async move {
+                            while let Some(pkt) = from_app.recv().await {
+                                if s1.send(&pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let down = async move {
+                            while let Ok(n) = sock.recv(&mut buf).await {
+                                if to_app
+                                    .send(Bytes::copy_from_slice(&buf[..n]))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! { () = up => {} () = down => {} }
+                    })
+                    .map_err(CoreError::Cancelled)?;
+                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                let caller_link = ctx.after_cancel(|_| {});
+                Ok(app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, caller_link))
+            })
+        }
+    }
+
+    struct StaticHandler {
+        truncate_udp_txt: bool,
+    }
+
+    impl DnsHandler for StaticHandler {
+        fn handle<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            query: Message,
+        ) -> BoxFuture<'a, crate::Result<DnsHandlerResult>> {
+            let truncate = self.truncate_udp_txt;
+            Box::pin(async move {
+                let q = &query.queries[0];
+                let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+                reply.metadata.recursion_desired = query.metadata.recursion_desired;
+                reply.metadata.recursion_available = true;
+                reply.add_query(q.clone());
+                match q.query_type() {
+                    RecordType::A => {
+                        reply.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 7))),
+                        ));
+                    }
+                    RecordType::AAAA => {
+                        reply.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::AAAA(AAAA("2001:db8::7".parse::<Ipv6Addr>().unwrap())),
+                        ));
+                    }
+                    RecordType::TXT if truncate => {
+                        for i in 0..30 {
+                            reply.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::TXT(
+                                    TXT::try_new(
+                                        [format!("record-{i:02}-{}", "x".repeat(40)).into_bytes()]
+                                            .into_iter(),
+                                    )
+                                    .unwrap(),
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(DnsHandlerResult::Reply(reply))
+            })
+        }
+    }
+
+    fn test_cert_pair() -> (Vec<u8>, Vec<u8>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
+        (
+            cert.cert.pem().into_bytes(),
+            cert.signing_key.serialize_pem().into_bytes(),
+        )
+    }
+
+    #[tokio::test]
+    async fn udp_with_tc_tcp_fallback_and_muxed_tcp_and_resolve_ips() {
+        let (root, _cancel) = Context::root();
+        let graceful = Graceful::new(&root);
+        let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
+            truncate_udp_txt: true,
+        })));
+        let addr = listener::spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            true,
+            graceful.clone(),
+            responder,
+        )
+        .await
+        .unwrap();
+
+        let client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Udp {
+                server: Endpoint::Ip(addr),
+            }),
+            Arc::new(DirectCarrier),
+            Arc::new(DefaultPlatformHost),
+            root.clone(),
+        )
+        .unwrap();
+
+        // 1. Concurrent AAAA + A resolution ordered IPv6-first.
+        let ips = client.resolve_ips(&root, "app.example").await.unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V6("2001:db8::7".parse().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            ]
+        );
+
+        // 2. Large TXT response truncates over UDP (TC=1) and automatically falls back to TCP.
+        let mut txt_query = Message::new(42, MessageType::Query, OpCode::Query);
+        txt_query.metadata.recursion_desired = true;
+        txt_query.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("big.example.").unwrap(),
+            RecordType::TXT,
+        ));
+        let txt_resp = client.exchange_message(&root, txt_query).await.unwrap();
+        assert!(!txt_resp.metadata.truncation);
+        assert_eq!(txt_resp.answers.len(), 30);
+
+        // 3. Concurrent queries over multiplexed TCP share one connection cleanly.
+        let tcp_client = Arc::new(
+            DnsClient::new(
+                DnsConfig::new(DnsUpstream::Tcp {
+                    server: Endpoint::Ip(addr),
+                }),
+                Arc::new(DirectCarrier),
+                Arc::new(DefaultPlatformHost),
+                root.clone(),
+            )
+            .unwrap(),
+        );
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let c = tcp_client.clone();
+            let ctx = root.clone();
+            tasks.push(tokio::spawn(async move {
+                c.resolve_ips(&ctx, &format!("h{i}.example")).await.unwrap()
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().len(), 2);
+        }
+
+        graceful.drain(Some(Duration::from_secs(2))).await;
+    }
+
+    #[tokio::test]
+    async fn dot_doh_and_doq_transports_resolve_end_to_end() {
+        let (root, _cancel) = Context::root();
+        let (cert_pem, key_pem) = test_cert_pair();
+        let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
+            truncate_udp_txt: false,
+        })));
+
+        // --- 1. DoT server ---
+        let dot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dot_addr = dot_listener.local_addr().unwrap();
+        let dot_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            tls::server_config(&cert_pem, &key_pem, vec![b"dot".to_vec()]).unwrap(),
+        ));
+        let dot_resp = responder.clone();
+        let dot_ctx = root.clone();
+        let dot_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = dot_listener.accept().await {
+                let acceptor = dot_acceptor.clone();
+                let resp = dot_resp.clone();
+                let ctx = dot_ctx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls_s) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut len_buf = [0u8; 2];
+                    while tls_s.read_exact(&mut len_buf).await.is_ok() {
+                        let len = usize::from(u16::from_be_bytes(len_buf));
+                        let mut q = vec![0u8; len];
+                        if tls_s.read_exact(&mut q).await.is_err() {
+                            break;
+                        }
+                        if let Some(ans) = resp.respond(&ctx, &q, true).await {
+                            let l = (ans.len() as u16).to_be_bytes();
+                            let _ = tls_s.write_all(&l).await;
+                            let _ = tls_s.write_all(&ans).await;
+                            let _ = tls_s.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dot_client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Dot {
+                server: Endpoint::Ip(dot_addr),
+                server_name: Some("dns.test".into()),
+                ca_pem: Some(cert_pem.clone()),
+            }),
+            Arc::new(DirectCarrier),
+            Arc::new(DefaultPlatformHost),
+            root.clone(),
+        )
+        .unwrap();
+        let dot_ips = dot_client.resolve_ips(&root, "dot.example").await.unwrap();
+        assert_eq!(dot_ips.len(), 2);
+        dot_task.abort();
+
+        // --- 2. DoH server (HTTP/1.1 over TLS) ---
+        let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let doh_addr = doh_listener.local_addr().unwrap();
+        let doh_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            tls::server_config(&cert_pem, &key_pem, vec![b"http/1.1".to_vec()]).unwrap(),
+        ));
+        let doh_resp = responder.clone();
+        let doh_ctx = root.clone();
+        let doh_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = doh_listener.accept().await {
+                let acceptor = doh_acceptor.clone();
+                let resp = doh_resp.clone();
+                let ctx = doh_ctx.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_s) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let io = crate::transport::HyperIo(tls_s);
+                    let service = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let resp = resp.clone();
+                            let ctx = ctx.clone();
+                            async move {
+                                assert_eq!(req.uri().path(), "/dns-query");
+                                let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                                let ans = resp.respond(&ctx, &bytes, true).await.unwrap();
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header(
+                                            http::header::CONTENT_TYPE,
+                                            "application/dns-message",
+                                        )
+                                        .body(Full::new(Bytes::from(ans)))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        let doh_client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Doh {
+                server: Endpoint::Ip(doh_addr),
+                server_name: Some("dns.test".into()),
+                path: "/dns-query".into(),
+                ca_pem: Some(cert_pem.clone()),
+            }),
+            Arc::new(DirectCarrier),
+            Arc::new(DefaultPlatformHost),
+            root.clone(),
+        )
+        .unwrap();
+        let doh_ips = doh_client.resolve_ips(&root, "doh.example").await.unwrap();
+        assert_eq!(doh_ips.len(), 2);
+        doh_task.abort();
+
+        // --- 3. DoQ server (QUIC ALPN "doq") ---
+        let server_tls = tls::server_config(&cert_pem, &key_pem, vec![b"doq".to_vec()]).unwrap();
+        let server_quic = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_tls)).unwrap(),
+        ));
+        let doq_endpoint =
+            quinn::Endpoint::server(server_quic, "127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .unwrap();
+        let doq_addr = doq_endpoint.local_addr().unwrap();
+        let doq_resp = responder.clone();
+        let doq_ctx = root.clone();
+        let doq_task = tokio::spawn(async move {
+            while let Some(incoming) = doq_endpoint.accept().await {
+                let resp = doq_resp.clone();
+                let ctx = doq_ctx.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let resp = resp.clone();
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            let mut len_buf = [0u8; 2];
+                            if recv.read_exact(&mut len_buf).await.is_err() {
+                                return;
+                            }
+                            let len = usize::from(u16::from_be_bytes(len_buf));
+                            let mut q = vec![0u8; len];
+                            if recv.read_exact(&mut q).await.is_err() {
+                                return;
+                            }
+                            assert_eq!(&q[0..2], &[0, 0], "RFC 9250 requires DoQ query ID == 0");
+                            if let Some(ans) = resp.respond(&ctx, &q, true).await {
+                                let l = (ans.len() as u16).to_be_bytes();
+                                let _ = send.write_all(&l).await;
+                                let _ = send.write_all(&ans).await;
+                                let _ = send.finish();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let doq_client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Doq {
+                server: Endpoint::Ip(doq_addr),
+                server_name: Some("dns.test".into()),
+                ca_pem: Some(cert_pem),
+            }),
+            Arc::new(DirectCarrier),
+            Arc::new(DefaultPlatformHost),
+            root.clone(),
+        )
+        .unwrap();
+        let doq_ips = doq_client.resolve_ips(&root, "doq.example").await.unwrap();
+        assert_eq!(doq_ips.len(), 2);
+        doq_task.abort();
+    }
+}

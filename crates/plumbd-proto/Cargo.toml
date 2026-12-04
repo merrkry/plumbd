@@ -1,0 +1,32 @@
+[package]
+name = "plumbd-proto"
+edition.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[features]
+default = []
+server = ["dep:ahash"]
+
+[dependencies]
+ahash = { workspace = true, optional = true }
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+httparse.workspace = true
+plumbd-core.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tracing.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

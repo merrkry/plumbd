@@ -1,0 +1,110 @@
+//! Protocol codecs, TLS builders, Happy Eyeballs multi-IP dialing, lossless
+//! protocol sniffing, and HTTP/1.1 CONNECT + SOCKS5 client/server adapters.
+
+pub mod authority;
+pub mod happy_eyeballs;
+pub mod http;
+pub mod sniff;
+pub mod socks5;
+pub mod socks5_addr;
+pub mod tls;
+
+#[cfg(feature = "server")]
+use plumbd_core::{BoxFuture, BoxStream, Endpoint, UdpFlow};
+use plumbd_core::{Context, CoreError};
+#[cfg(feature = "server")]
+use std::net::SocketAddr;
+use std::{io, time::Duration};
+use subtle::ConstantTimeEq;
+
+/// Default upper bound for inbound and outbound protocol handshakes.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub type Result<T> = std::result::Result<T, ProtoError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtoError {
+    #[error("invalid protocol configuration: {0}")]
+    InvalidConfig(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("authentication failed")]
+    AuthFailed,
+    #[error("handshake timed out")]
+    Timeout,
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl From<ProtoError> for CoreError {
+    fn from(error: ProtoError) -> Self {
+        match error {
+            ProtoError::Core(core) => core,
+            ProtoError::Io(io) => CoreError::Io(io),
+            other => CoreError::Io(io::Error::other(other.to_string())),
+        }
+    }
+}
+
+/// Optional username/password credentials used by HTTP Basic Auth and SOCKS5 RFC 1929.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl Credentials {
+    pub fn matches(&self, username: &str, password: &str) -> bool {
+        let user_ok = self.username.as_bytes().ct_eq(username.as_bytes());
+        let pass_ok = self.password.as_bytes().ct_eq(password.as_bytes());
+        bool::from(user_ok & pass_ok)
+    }
+}
+
+/// Callback invoked by protocol inbound servers once a TCP or UDP session is admitted.
+#[cfg(feature = "server")]
+pub trait InboundHandler: Send + Sync + 'static {
+    fn handle_tcp(
+        &self,
+        ctx: &Context,
+        source: SocketAddr,
+        destination: Endpoint,
+        stream: BoxStream,
+    ) -> BoxFuture<'static, ()>;
+
+    fn handle_udp(
+        &self,
+        ctx: &Context,
+        source: SocketAddr,
+        destination: Endpoint,
+        flow: UdpFlow,
+    ) -> BoxFuture<'static, ()>;
+}
+
+/// Check whether a UDP socket error is transient and should not tear down a listener loop.
+#[cfg(feature = "server")]
+pub fn is_transient_udp_recv_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::Interrupted
+    )
+}
+
+/// Run a protocol handshake bounded by `ctx` cancellation and `timeout`.
+pub async fn with_handshake_timeout<T>(
+    ctx: &Context,
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match ctx.run(tokio::time::timeout(timeout, fut)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(ProtoError::Timeout),
+        Err(cause) => Err(ProtoError::Core(CoreError::Cancelled(cause))),
+    }
+}
