@@ -12,6 +12,7 @@ use std::sync::{
 
 struct PolicyConfig {
     slot_id: u64,
+    ss2022_loopback: Option<(u64, u64)>,
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
@@ -317,6 +318,7 @@ impl PolicyHandler for TestPolicy {
         }
 
         let mut default_destination = None;
+        let mut ss2022_loopback = None;
         let require_sniff_host = env_var("PLUMBD_REQUIRE_SNIFF_HOST");
         let created = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
             let raw_addr = env_var("PLUMBD_TUN_ADDR").unwrap_or_else(|| "198.18.0.1/24".to_owned());
@@ -368,6 +370,44 @@ impl PolicyHandler for TestPolicy {
                 sniff: require_sniff_host.as_ref().map(|_| default_sniff_config()),
             }))
             .await?
+        } else if let Some(ss_psk) = env_var("PLUMBD_SS2022_LOOPBACK_PSK") {
+            let ss_in =
+                engine::create_inbound(types::InboundConfig::Ss2022(types::Ss2022InboundConfig {
+                    listen: "127.0.0.1:0".to_owned(),
+                    method: types::Ss2022Method::Aes128Gcm,
+                    password: ss_psk.clone(),
+                    users: Vec::new(),
+                    udp_idle_timeout_ms: None,
+                    sniff: None,
+                }))
+                .await?;
+            let ss_addr = match ss_in.address {
+                types::InboundAddress::Socket(addr) => parse_ip_port(&addr)?,
+                types::InboundAddress::Tun(_) => {
+                    return Err(types::EngineError::Other(
+                        "expected socket address for ss2022 inbound".to_owned(),
+                    ));
+                }
+            };
+            let ss_out = engine::create_outbound(&types::OutboundConfig::Ss2022(
+                types::Ss2022OutboundConfig {
+                    server: ss_addr,
+                    method: types::Ss2022Method::Aes128Gcm,
+                    password: ss_psk,
+                    carrier_id: outbound_id,
+                },
+            ))?;
+            let direct =
+                engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
+                    listen,
+                    destination: target,
+                    udp: false,
+                    udp_idle_timeout_ms: None,
+                    sniff: None,
+                }))
+                .await?;
+            ss2022_loopback = Some((direct.id, ss_out));
+            direct
         } else {
             engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
                 listen,
@@ -385,6 +425,7 @@ impl PolicyHandler for TestPolicy {
 
         let _ = STATE.set(PolicyConfig {
             slot_id,
+            ss2022_loopback,
             default_destination,
             target_2,
             concurrent_http_authority,
@@ -494,6 +535,15 @@ impl PolicyHandler for TestPolicy {
                 }
             }
             destination = cfg.target_2.clone();
+        }
+
+        if let Some((direct_in_id, ss_out_id)) = cfg.ss2022_loopback
+            && info.inbound_id == direct_in_id
+        {
+            return Ok(types::RouteDecision::Forward(types::ForwardTarget {
+                outbound: types::OutboundTarget::Direct(ss_out_id),
+                destination: None,
+            }));
         }
 
         Ok(types::RouteDecision::Forward(types::ForwardTarget {

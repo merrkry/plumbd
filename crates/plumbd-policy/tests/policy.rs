@@ -1015,3 +1015,45 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
     target_task.abort();
     report_task.abort();
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn wasi_policy_shadowsocks2022_inbound_and_outbound_round_trip() {
+    let (target_addr, target_task) = spawn_tagged_echo(b"SS2022:").await;
+    let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(
+        Arc::new(DefaultPlatformHost),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    // 16-byte AES-128-GCM key (base64 of 16x 0x33).
+    let psk = "MzMzMzMzMzMzMzMzMzMzMw==";
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+                ("PLUMBD_TARGET".into(), target_addr.to_string()),
+                ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+                ("PLUMBD_SS2022_LOOPBACK_PSK".into(), psk.into()),
+            ],
+            ..Default::default()
+        },
+    );
+    let _engine = host.start(launcher).await.unwrap();
+    let (_, body) = report_rx.recv().await.unwrap();
+    let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
+
+    let mut client = TcpStream::connect(listen_addr).await.unwrap();
+    client.write_all(b"wasm-ss2022-ok").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    client.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"SS2022:wasm-ss2022-ok");
+
+    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    target_task.abort();
+    report_task.abort();
+}

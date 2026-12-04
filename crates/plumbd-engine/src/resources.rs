@@ -135,6 +135,27 @@ pub enum InboundSpec {
         tcp: bool,
         resolver: DnsResolverId,
     },
+    /// Shadowsocks 2022 (SIP022/SIP023) TCP + optional UDP inbound.
+    #[cfg(feature = "server")]
+    Shadowsocks2022 {
+        listen: SocketAddr,
+        config: plumbd_ss2022::server::ServerConfig,
+        sniff: Option<SniffConfig>,
+    },
+    /// AnyTLS v2 TLS + UoT v2 proxy inbound.
+    #[cfg(feature = "server")]
+    AnyTls {
+        listen: SocketAddr,
+        config: plumbd_anytls::server::AnyTlsServerConfig,
+        sniff: Option<SniffConfig>,
+    },
+    /// Hysteria 2 QUIC/HTTP3 proxy inbound.
+    #[cfg(feature = "server")]
+    Hysteria2 {
+        listen: SocketAddr,
+        config: plumbd_hysteria2::server::Hysteria2ServerConfig,
+        sniff: Option<SniffConfig>,
+    },
 }
 
 pub enum OutboundSpec {
@@ -152,6 +173,20 @@ pub enum OutboundSpec {
     Socks5 {
         server: plumbd_core::Endpoint,
         credentials: Option<Credentials>,
+        carrier: OutboundId,
+    },
+    Shadowsocks2022 {
+        server: plumbd_core::Endpoint,
+        method: plumbd_ss2022::CipherMethod,
+        password: String,
+        carrier: OutboundId,
+    },
+    AnyTls {
+        config: plumbd_anytls::AnyTlsClientConfig,
+        carrier: OutboundId,
+    },
+    Hysteria2 {
+        config: plumbd_hysteria2::Hysteria2ClientConfig,
         carrier: OutboundId,
     },
     Custom {
@@ -203,6 +238,7 @@ pub(crate) struct OutboundEntry {
     pub(crate) id: OutboundId,
     pub(crate) connector: Arc<dyn Connector>,
     pub(crate) graceful: Graceful,
+    _on_drain: Option<CancelGuard>,
 }
 
 pub(crate) struct AcquiredOutbound {
@@ -369,6 +405,16 @@ impl ResourceGraph {
         connector: Arc<dyn Connector>,
         uses: Vec<ResourceId>,
     ) -> Result<OutboundId> {
+        self.register_outbound_with_graceful(Graceful::new(root), connector, uses, None)
+    }
+
+    pub(crate) fn register_outbound_with_graceful(
+        &self,
+        graceful: Graceful,
+        connector: Arc<dyn Connector>,
+        uses: Vec<ResourceId>,
+        on_drain: Option<CancelGuard>,
+    ) -> Result<OutboundId> {
         let raw = self.alloc_id()?;
         let id = OutboundId::from_raw(raw);
         let rid = ResourceId::from(id);
@@ -394,8 +440,6 @@ impl ResourceGraph {
                 }
             }
 
-            let graceful = Graceful::new(root);
-
             for dep in &dep_rids {
                 if let Some(entry) = state.entries.get_mut(dep) {
                     entry.users += 1;
@@ -418,6 +462,7 @@ impl ResourceGraph {
                 id,
                 connector,
                 graceful,
+                _on_drain: on_drain,
             });
             let mut next_map = (**self.outbounds.load()).clone();
             next_map.insert(id, outbound_entry);

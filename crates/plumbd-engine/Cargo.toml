@@ -6,16 +6,25 @@ publish.workspace = true
 
 [features]
 default = ["server"]
-server = ["plumbd-proto/server", "plumbd-dns/server"]
+server = [
+  "plumbd-proto/server",
+  "plumbd-dns/server",
+  "plumbd-ss2022/server",
+  "plumbd-anytls/server",
+  "plumbd-hysteria2/server",
+]
 
 [dependencies]
 ahash.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
+plumbd-anytls = { workspace = true, default-features = false }
 plumbd-core.workspace = true
 plumbd-dns = { workspace = true, default-features = false }
+plumbd-hysteria2 = { workspace = true, default-features = false }
 plumbd-proto = { workspace = true, default-features = false }
+plumbd-ss2022 = { workspace = true, default-features = false }
 plumbd-tun.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
@@ -23,6 +32,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 hickory-proto.workspace = true
 plumbd-host.workspace = true
 plumbd-netstack.workspace = true

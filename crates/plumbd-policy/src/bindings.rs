@@ -1,8 +1,13 @@
 use plumbd_core::{Endpoint, SocketHints, TransportProtocol};
 use plumbd_engine::{
-    Credentials, DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream, EngineError, EngineEvent,
-    InboundSpec, OutboundId, OutboundSpec, OutboundTarget, RouteDecision, SessionInfo,
-    SessionSnapshot, SlotId, SniffConfig, SniffInfo, SniffProtocol,
+    AnyTlsClientConfig, Credentials, DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream,
+    EngineError, EngineEvent, Hysteria2ClientConfig, InboundSpec, OutboundId, OutboundSpec,
+    OutboundTarget, RouteDecision, SessionInfo, SessionSnapshot, SlotId, SniffConfig, SniffInfo,
+    SniffProtocol, Ss2022Method,
+};
+#[cfg(feature = "server")]
+use plumbd_engine::{
+    AnyTlsServerConfig, Hysteria2ServerConfig, PaddingScheme, Ss2022ServerConfig, Ss2022User,
 };
 use std::{net::IpAddr, num::NonZeroU64, time::Duration};
 
@@ -156,6 +161,14 @@ fn sniff_info_to_wit(info: &SniffInfo) -> types::SniffInfo {
     }
 }
 
+fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
+    match method {
+        types::Ss2022Method::Aes128Gcm => Ss2022Method::Aes128Gcm,
+        types::Ss2022Method::Aes256Gcm => Ss2022Method::Aes256Gcm,
+        types::Ss2022Method::Chacha20Poly1305 => Ss2022Method::ChaCha20Poly1305,
+    }
+}
+
 pub(crate) fn inbound_config_from_wit(
     config: types::InboundConfig,
 ) -> Result<InboundSpec, types::EngineError> {
@@ -245,10 +258,82 @@ pub(crate) fn inbound_config_from_wit(
                 resolver,
             })
         }
+        #[cfg(feature = "server")]
+        types::InboundConfig::Ss2022(ss) => {
+            let listen = ss.listen.parse().map_err(|err| {
+                types::EngineError::InvalidConfig(format!(
+                    "invalid Shadowsocks 2022 listen address '{}': {err}",
+                    ss.listen
+                ))
+            })?;
+            let mut cfg =
+                Ss2022ServerConfig::single_user(ss2022_method_from_wit(ss.method), ss.password);
+            cfg.users = ss
+                .users
+                .into_iter()
+                .map(|u| Ss2022User {
+                    name: u.name,
+                    password: u.password,
+                })
+                .collect();
+            if let Some(ms) = ss.udp_idle_timeout_ms {
+                cfg.udp_idle_timeout = Duration::from_millis(ms);
+            }
+            Ok(InboundSpec::Shadowsocks2022 {
+                listen,
+                config: cfg,
+                sniff: ss.sniff.map(sniff_config_from_wit),
+            })
+        }
+        #[cfg(feature = "server")]
+        types::InboundConfig::Anytls(any) => {
+            let listen = any.listen.parse().map_err(|err| {
+                types::EngineError::InvalidConfig(format!(
+                    "invalid AnyTLS listen address '{}': {err}",
+                    any.listen
+                ))
+            })?;
+            let mut cfg = AnyTlsServerConfig::new(any.password, any.cert_pem, any.key_pem);
+            if let Some(scheme_str) = any.padding_scheme {
+                cfg.padding_scheme =
+                    PaddingScheme::parse(scheme_str.as_bytes()).map_err(|err| {
+                        types::EngineError::InvalidConfig(format!(
+                            "invalid AnyTLS padding scheme: {err}"
+                        ))
+                    })?;
+            }
+            Ok(InboundSpec::AnyTls {
+                listen,
+                config: cfg,
+                sniff: any.sniff.map(sniff_config_from_wit),
+            })
+        }
+        #[cfg(feature = "server")]
+        types::InboundConfig::Hysteria2(hy2) => {
+            let listen = hy2.listen.parse().map_err(|err| {
+                types::EngineError::InvalidConfig(format!(
+                    "invalid Hysteria 2 listen address '{}': {err}",
+                    hy2.listen
+                ))
+            })?;
+            let mut cfg = Hysteria2ServerConfig::new(hy2.password, hy2.cert_pem, hy2.key_pem);
+            cfg.obfs_password = hy2.obfs_password;
+            if let Some(ms) = hy2.udp_idle_timeout_ms {
+                cfg.udp_idle_timeout = Duration::from_millis(ms);
+            }
+            Ok(InboundSpec::Hysteria2 {
+                listen,
+                config: cfg,
+                sniff: hy2.sniff.map(sniff_config_from_wit),
+            })
+        }
         #[cfg(not(feature = "server"))]
         types::InboundConfig::Http(_)
         | types::InboundConfig::Socks5(_)
-        | types::InboundConfig::Dns(_) => Err(types::EngineError::Other(
+        | types::InboundConfig::Dns(_)
+        | types::InboundConfig::Ss2022(_)
+        | types::InboundConfig::Anytls(_)
+        | types::InboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
             "server inbounds require the `server` feature".into(),
         )),
     }
@@ -278,6 +363,37 @@ pub(crate) fn outbound_config_from_wit(
             credentials: socks.credentials.map(credentials_from_wit),
             carrier: OutboundId::from_raw(nonzero_id(socks.carrier_id, "carrier outbound")?),
         }),
+        types::OutboundConfig::Ss2022(ss) => Ok(OutboundSpec::Shadowsocks2022 {
+            server: endpoint_from_wit(ss.server)?,
+            method: ss2022_method_from_wit(ss.method),
+            password: ss.password,
+            carrier: OutboundId::from_raw(nonzero_id(ss.carrier_id, "carrier outbound")?),
+        }),
+        types::OutboundConfig::Anytls(any) => {
+            let mut cfg = AnyTlsClientConfig::new(endpoint_from_wit(any.server)?, any.password);
+            cfg.server_name = any.server_name;
+            cfg.ca_pem = any.ca_pem;
+            if let Some(ms) = any.idle_session_timeout_ms {
+                cfg.idle_session_timeout = Duration::from_millis(ms);
+            }
+            Ok(OutboundSpec::AnyTls {
+                config: cfg,
+                carrier: OutboundId::from_raw(nonzero_id(any.carrier_id, "carrier outbound")?),
+            })
+        }
+        types::OutboundConfig::Hysteria2(hy2) => {
+            let mut cfg = Hysteria2ClientConfig::new(endpoint_from_wit(hy2.server)?, hy2.password);
+            cfg.server_name = hy2.server_name;
+            cfg.ca_pem = hy2.ca_pem;
+            cfg.obfs_password = hy2.obfs_password;
+            if let Some(ms) = hy2.idle_session_timeout_ms {
+                cfg.idle_session_timeout = Duration::from_millis(ms);
+            }
+            Ok(OutboundSpec::Hysteria2 {
+                config: cfg,
+                carrier: OutboundId::from_raw(nonzero_id(hy2.carrier_id, "carrier outbound")?),
+            })
+        }
     }
 }
 
