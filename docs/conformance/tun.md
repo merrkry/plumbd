@@ -8,4 +8,6 @@
 - **IPv4 source routing dropped**: IPv4 packets carrying Loose Source Route (`LSRR`, option 131) or Strict Source Route (`SSRR`, option 137) options are silently dropped.
 - **IPv6 overlapping fragments rejected**: Reassembly rejects overlapping IPv6 fragments per RFC 5722 and records a bounded rejection table so subsequent fragments for the same identification are also discarded.
 - **Non-unicast and non-TCP/UDP traffic dropped**: Multicast, broadcast, unspecified, and protocols other than TCP and UDP are ignored without signaling errors back to the host stack.
-- **Fast 4-tuple reuse**: A fresh TCP `SYN` matching an existing `TIME_WAIT` or `CLOSED` 4-tuple reuses the slot with an advancing initial sequence number so short-lived local client reconnects do not stall.
+- **4-tuple reuse**:
+  - For a `CLOSED` entry, a fresh TCP `SYN` removes the entry and starts a new connection with a random initial sequence number.
+  - For a `TIME_WAIT` entry, reuse occurs only while not draining, when the incoming `SYN`'s sequence number is at or past the previous receive point (RFC 6191), the old socket has no unread payload, and the old application's I/O has finished or was handed off to the direct relay; the new connection then selects an advancing initial sequence number past the old `FIN`. Otherwise the `SYN` is delivered to the existing `TIME_WAIT` socket.

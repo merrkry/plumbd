@@ -730,3 +730,99 @@ fn linux_virtio_offload_normalizes_tcp_and_udp_gso_and_rejects_malformed() {
     };
     let _ = CancelCause::Cancelled;
 }
+
+#[tokio::test]
+async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retransmit() {
+    let (root, _root_cancel) = Context::root();
+    let graceful = Graceful::new(&root);
+    let handler = EchoHandler::new();
+    let (in_txs, mut out_rx, queues) = memory_queues(2);
+
+    let runner = tokio::spawn(run(
+        queues,
+        1500,
+        TunContext {
+            admission: graceful.admission().clone(),
+            work: graceful.work().clone(),
+            handler: handler.clone(),
+            udp_idle_timeout: Duration::from_secs(30),
+        },
+    ));
+
+    let flow = test_flow(false, 45678, 80);
+    let client_isn = 2000i32;
+
+    // 1. Handshake SYN on queue 0.
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn,
+            None,
+            TcpControl::Syn,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let (_, synack) = recv_tcp(&mut out_rx).await;
+    assert_eq!(synack.control, TcpControl::Syn);
+    let mut server_seq = synack.seq_number.0 + 1;
+
+    // 2. Deliver the FIN (seq = isn + 1 + 10) BEFORE the 10-byte data segment
+    // (simulating FIN arriving directly on the owner queue while PSH took a forwarding hop).
+    in_txs[1]
+        .send(build_tcp_segment(
+            flow,
+            client_isn + 1 + 10,
+            Some(server_seq),
+            TcpControl::Fin,
+            &[],
+        ))
+        .await
+        .unwrap();
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn + 1,
+            Some(server_seq),
+            TcpControl::None,
+            b"0123456789",
+        ))
+        .await
+        .unwrap();
+
+    // Expect echoed data AND server FIN without ever retransmitting the client's FIN.
+    let mut echoed = Vec::new();
+    let mut saw_fin_ack = false;
+    let mut saw_server_fin = false;
+    while echoed.len() < 10 || !saw_fin_ack || !saw_server_fin {
+        let (_, seg) = recv_tcp(&mut out_rx).await;
+        if seg.ack_number == Some(TcpSeqNumber(client_isn + 1 + 10 + 1)) {
+            saw_fin_ack = true;
+        }
+        if !seg.payload.is_empty() {
+            echoed.extend_from_slice(seg.payload);
+            server_seq = seg.seq_number.0 + seg.payload.len() as i32;
+        }
+        if seg.control == TcpControl::Fin {
+            server_seq = seg.seq_number.0 + seg.payload.len() as i32 + 1;
+            saw_server_fin = true;
+        }
+    }
+    assert_eq!(&echoed, b"0123456789");
+
+    // ACK server FIN and verify clean drain.
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn + 1 + 10 + 1,
+            Some(server_seq),
+            TcpControl::None,
+            &[],
+        ))
+        .await
+        .unwrap();
+    graceful
+        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
+        .await;
+    runner.await.unwrap().unwrap();
+}

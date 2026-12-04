@@ -28,25 +28,21 @@ pub(crate) struct OffloadMetadata {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Capabilities {
-    pub vnet_hdr: bool,
     pub tcp_gso: bool,
     pub udp_gso: bool,
 }
 
 impl Capabilities {
-    fn from_device(device: &SyncDevice, vnet_hdr: bool) -> Self {
+    fn from_device(device: &SyncDevice) -> Self {
         Self {
-            vnet_hdr,
-            tcp_gso: vnet_hdr && device.tcp_gso(),
-            udp_gso: vnet_hdr && device.udp_gso(),
+            tcp_gso: device.tcp_gso(),
+            udp_gso: device.udp_gso(),
         }
     }
 }
 
 pub(crate) struct Receiver {
     device: Arc<AsyncDevice>,
-    mtu: usize,
-    vnet_hdr: bool,
 }
 
 pub(crate) struct Sender {
@@ -79,13 +75,11 @@ pub(crate) fn tcp_offload_header(offload: TcpOffload) -> io::Result<[u8; VIRTIO_
     Ok(bytes)
 }
 
-fn split(device: AsyncDevice, mtu: usize, caps: Capabilities) -> (Receiver, Sender) {
+fn split(device: AsyncDevice, caps: Capabilities) -> (Receiver, Sender) {
     let device = Arc::new(device);
     (
         Receiver {
             device: device.clone(),
-            mtu,
-            vnet_hdr: caps.vnet_hdr,
         },
         Sender { device, caps },
     )
@@ -93,8 +87,6 @@ fn split(device: AsyncDevice, mtu: usize, caps: Capabilities) -> (Receiver, Send
 
 pub(crate) fn queues(
     device: SyncDevice,
-    mtu: usize,
-    vnet_hdr: bool,
 ) -> io::Result<Vec<impl FnOnce() -> io::Result<(Receiver, Sender)> + Send>> {
     let count = match std::thread::available_parallelism() {
         Ok(count) => count.get(),
@@ -112,8 +104,8 @@ pub(crate) fn queues(
         .into_iter()
         .map(move |device| {
             move || {
-                let caps = Capabilities::from_device(&device, vnet_hdr);
-                Ok(split(AsyncDevice::new(device)?, mtu, caps))
+                let caps = Capabilities::from_device(&device);
+                Ok(split(AsyncDevice::new(device)?, caps))
             }
         })
         .collect())
@@ -125,38 +117,20 @@ impl PacketReceive for Receiver {
         cx: &mut Context<'_>,
         buffer: &mut ReceiveBuffer,
     ) -> Poll<io::Result<Received>> {
-        let vnet_hdr = self.vnet_hdr;
-        let length = if vnet_hdr {
-            MAX_IP_PACKET + VIRTIO_NET_HDR_LEN
-        } else {
-            self.mtu
-        };
+        let length = MAX_IP_PACKET + VIRTIO_NET_HDR_LEN;
         loop {
             let lease = buffer
                 .lease
                 .get_or_insert_with(|| buffer.pool.acquire(length));
             let len = ready!(self.device.poll_recv(cx, lease.as_mut()))?;
-            let metadata = if vnet_hdr {
-                match normalize(&mut lease.as_mut()[..len]) {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        tracing::debug!(%error, "dropped unsupported offloaded TUN frame");
-                        continue;
-                    }
-                }
-            } else {
-                OffloadMetadata {
-                    checksum_verified: false,
-                    udp_segment_size: None,
-                    ip: None,
+            let metadata = match normalize(&mut lease.as_mut()[..len]) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    tracing::debug!(%error, "dropped unsupported offloaded TUN frame");
+                    continue;
                 }
             };
-            let range = if vnet_hdr {
-                VIRTIO_NET_HDR_LEN..len
-            } else {
-                0..len
-            };
-            let (bytes, allocation_size) = buffer.publish_range(range);
+            let (bytes, allocation_size) = buffer.publish_range(VIRTIO_NET_HDR_LEN..len);
             return Poll::Ready(Ok(Received {
                 allocation_size,
                 bytes,
@@ -170,7 +144,7 @@ impl PacketReceive for Receiver {
 
 impl PacketSend for Sender {
     fn tcp_checksum(&self) -> bool {
-        self.caps.vnet_hdr
+        true
     }
 
     fn tcp_gso(&self) -> bool {
@@ -178,7 +152,7 @@ impl PacketSend for Sender {
     }
 
     fn udp_checksum(&self) -> bool {
-        self.caps.vnet_hdr
+        true
     }
 
     fn udp_gso(&self) -> bool {
@@ -191,7 +165,7 @@ impl PacketSend for Sender {
         payload: &[Bytes],
         size: u16,
     ) -> io::Result<()> {
-        debug_assert!(self.caps.vnet_hdr && (payload.len() <= 1 || self.caps.udp_gso));
+        debug_assert!(payload.len() <= 1 || self.caps.udp_gso);
         let ip_len = match header.first().map(|b| b >> 4) {
             Some(4) => 20,
             Some(6) => 40,
@@ -211,7 +185,7 @@ impl PacketSend for Sender {
             csum_offset: 6,
         }
         .encode(&mut virtio)?;
-        send_vectors(&self.device, Some(&virtio), header, payload).await
+        send_vectors(&self.device, &virtio, header, payload).await
     }
 
     async fn send_tcp_segments(
@@ -220,9 +194,9 @@ impl PacketSend for Sender {
         payload: &[Bytes],
         offload: TcpOffload,
     ) -> io::Result<()> {
-        debug_assert!(self.caps.vnet_hdr && (offload.segment_size.is_none() || self.caps.tcp_gso));
+        debug_assert!(offload.segment_size.is_none() || self.caps.tcp_gso);
         let virtio = tcp_offload_header(offload)?;
-        send_vectors(&self.device, Some(&virtio), header, payload).await
+        send_vectors(&self.device, &virtio, header, payload).await
     }
 
     async fn send_packet_vectors<T: AsRef<[u8]> + Sync>(
@@ -230,18 +204,11 @@ impl PacketSend for Sender {
         header: &[u8],
         payload: &[T],
     ) -> io::Result<()> {
-        if self.caps.vnet_hdr {
-            let virtio = [0; VIRTIO_NET_HDR_LEN];
-            send_vectors(&self.device, Some(&virtio), header, payload).await
-        } else {
-            send_vectors(&self.device, None, header, payload).await
-        }
+        let virtio = [0; VIRTIO_NET_HDR_LEN];
+        send_vectors(&self.device, &virtio, header, payload).await
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        if !self.caps.vnet_hdr {
-            return self.device.poll_send(cx, bytes);
-        }
         let header = [0; VIRTIO_NET_HDR_LEN];
         loop {
             ready!(self.device.poll_writable(cx))?;
@@ -279,19 +246,15 @@ async fn write_vectors(device: &AsyncDevice, vectors: &[IoSlice<'_>]) -> io::Res
 
 async fn send_vectors<T: AsRef<[u8]>>(
     device: &AsyncDevice,
-    virtio: Option<&[u8]>,
+    virtio: &[u8],
     header: &[u8],
     payload: &[T],
 ) -> io::Result<()> {
     if payload.len() <= 6 {
         let mut stack = [IoSlice::new(&[]); 8];
-        let mut count = 0;
-        if let Some(virtio) = virtio {
-            stack[count] = IoSlice::new(virtio);
-            count += 1;
-        }
-        stack[count] = IoSlice::new(header);
-        count += 1;
+        stack[0] = IoSlice::new(virtio);
+        stack[1] = IoSlice::new(header);
+        let mut count = 2;
         for part in payload {
             let slice = part.as_ref();
             if !slice.is_empty() {
@@ -307,20 +270,16 @@ async fn send_vectors<T: AsRef<[u8]>>(
 #[inline(never)]
 async fn send_vectors_many<T: AsRef<[u8]>>(
     device: &AsyncDevice,
-    virtio: Option<&[u8]>,
+    virtio: &[u8],
     header: &[u8],
     payload: &[T],
 ) -> io::Result<()> {
     let mut stack = [IoSlice::new(&[]); 66];
     let mut heap = Vec::new();
     let vectors: &[IoSlice<'_>] = if payload.len() <= 64 {
-        let mut count = 0;
-        if let Some(virtio) = virtio {
-            stack[count] = IoSlice::new(virtio);
-            count += 1;
-        }
-        stack[count] = IoSlice::new(header);
-        count += 1;
+        stack[0] = IoSlice::new(virtio);
+        stack[1] = IoSlice::new(header);
+        let mut count = 2;
         for part in payload {
             let slice = part.as_ref();
             if !slice.is_empty() {
@@ -331,9 +290,7 @@ async fn send_vectors_many<T: AsRef<[u8]>>(
         &stack[..count]
     } else {
         heap.reserve(payload.len() + 2);
-        if let Some(virtio) = virtio {
-            heap.push(IoSlice::new(virtio));
-        }
+        heap.push(IoSlice::new(virtio));
         heap.push(IoSlice::new(header));
         for part in payload {
             let slice = part.as_ref();

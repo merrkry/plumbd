@@ -40,11 +40,10 @@ pub(super) fn bind(options: TunConfig, context: TunContext) -> Result<BoundTun> 
         Err(error) => return Err(TunError::Io(io::Error::from(error))),
     }
 
-    let vnet_hdr = true;
     let mut builder = tun_rs::DeviceBuilder::new()
         .name(&options.name)
         .mtu(options.mtu)
-        .offload(vnet_hdr)
+        .offload(true)
         .multi_queue(true)
         .packet_information(false);
 
@@ -64,7 +63,7 @@ pub(super) fn bind(options: TunConfig, context: TunContext) -> Result<BoundTun> 
     Ok(BoundTun {
         name,
         run: Box::pin(crate::endpoint::run_workers(
-            offload::queues(device, usize::from(options.mtu), vnet_hdr)?,
+            offload::queues(device)?,
             usize::from(options.mtu),
             context,
             true,

@@ -488,6 +488,9 @@ pub struct Socket<B = SocketBuffer> {
     assembler: Assembler,
     rx_buffer: B,
     rx_fin_received: bool,
+    /// Sequence number of an in-window out-of-order FIN waiting for preceding
+    /// payload bytes to arrive before closing the receive half.
+    remote_fin_seq: Option<TcpSeqNumber>,
     tx_buffer: B,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -616,6 +619,7 @@ impl<B: Buffer> Socket<B> {
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
+            remote_fin_seq: None,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -1010,6 +1014,7 @@ impl<B: Buffer> Socket<B> {
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.remote_fin_seq = None;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -1976,15 +1981,27 @@ impl<B: Buffer> Socket<B> {
         let mut control = repr.control;
         control = control.quash_psh();
 
-        // If a FIN is received at the end of the current segment, but
-        // we have a hole in the assembler before the current segment, disregard this FIN.
-        if control == TcpControl::Fin && window_start < segment_start {
-            tcp_trace!(
-                "ignoring FIN because we don't have full data yet. window_start={} segment_start={}",
-                window_start,
-                segment_start
-            );
-            control = TcpControl::None;
+        // If a FIN arrives ahead of missing data (or past the receive window),
+        // defer it until the gap fills instead of dropping it and forcing an RTO.
+        let mut deferred_fin = None;
+        if control == TcpControl::Fin {
+            if segment_end > window_end {
+                control = TcpControl::None;
+            } else if window_start < segment_start {
+                if matches!(
+                    self.state,
+                    State::SynReceived | State::Established | State::FinWait1 | State::FinWait2
+                ) {
+                    deferred_fin = Some(segment_end);
+                }
+                tcp_trace!(
+                    "deferring out-of-order FIN until gap fills. window_start={} segment_start={} fin_seq={}",
+                    window_start,
+                    segment_start,
+                    segment_end
+                );
+                control = TcpControl::None;
+            }
         }
 
         // Validate and update the state.
@@ -1999,6 +2016,7 @@ impl<B: Buffer> Socket<B> {
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
                 self.tuple = None;
+                self.remote_fin_seq = None;
                 self.set_state(State::Listen);
                 return None;
             }
@@ -2006,6 +2024,7 @@ impl<B: Buffer> Socket<B> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
+                self.remote_fin_seq = None;
                 self.set_state(State::Closed);
                 self.tuple = None;
                 return None;
@@ -2056,6 +2075,7 @@ impl<B: Buffer> Socket<B> {
             (State::SynReceived, TcpControl::Fin) => {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
+                self.remote_fin_seq = None;
                 self.set_state(State::CloseWait);
             }
 
@@ -2104,6 +2124,7 @@ impl<B: Buffer> Socket<B> {
             (State::Established, TcpControl::Fin) => {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
+                self.remote_fin_seq = None;
                 self.set_state(State::CloseWait);
             }
 
@@ -2120,6 +2141,7 @@ impl<B: Buffer> Socket<B> {
             (State::FinWait1, TcpControl::Fin) => {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
+                self.remote_fin_seq = None;
                 if ack_of_fin {
                     self.set_state(State::TimeWait);
                     self.timer.set_for_close(cx.now());
@@ -2134,6 +2156,7 @@ impl<B: Buffer> Socket<B> {
             (State::FinWait2, TcpControl::Fin) => {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
+                self.remote_fin_seq = None;
                 self.set_state(State::TimeWait);
                 self.timer.set_for_close(cx.now());
             }
@@ -2320,6 +2343,12 @@ impl<B: Buffer> Socket<B> {
 
         let payload_len = payload.len();
         if payload_len == 0 {
+            if let Some(fin_seq) = deferred_fin {
+                match self.remote_fin_seq {
+                    Some(prev) if prev <= fin_seq => {}
+                    _ => self.remote_fin_seq = Some(fin_seq),
+                }
+            }
             return None;
         }
 
@@ -2338,6 +2367,13 @@ impl<B: Buffer> Socket<B> {
             return None;
         };
 
+        if let Some(fin_seq) = deferred_fin {
+            match self.remote_fin_seq {
+                Some(prev) if prev <= fin_seq => {}
+                _ => self.remote_fin_seq = Some(fin_seq),
+            }
+        }
+
         // Place payload octets into the buffer.
         tcp_trace!(
             "rx buffer: receiving {} octets at offset {}",
@@ -2347,6 +2383,7 @@ impl<B: Buffer> Socket<B> {
         let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
         debug_assert!(len_written == payload_len);
 
+        let mut fin_consumed = false;
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
             tcp_trace!(
@@ -2355,6 +2392,24 @@ impl<B: Buffer> Socket<B> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
+
+            if let Some(fin_seq) = self.remote_fin_seq
+                && self.remote_seq_no + self.rx_buffer.len() == fin_seq
+            {
+                self.remote_fin_seq = None;
+                self.remote_seq_no += 1;
+                self.rx_fin_received = true;
+                fin_consumed = true;
+                match self.state {
+                    State::Established => self.set_state(State::CloseWait),
+                    State::FinWait1 => self.set_state(State::Closing),
+                    State::FinWait2 => {
+                        self.set_state(State::TimeWait);
+                        self.timer.set_for_close(cx.now());
+                    }
+                    _ => {}
+                }
+            }
 
             // There's new data in rx_buffer, notify waiting task if any.
             self.rx_waker.wake();
@@ -2392,7 +2447,7 @@ impl<B: Buffer> Socket<B> {
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
-        if !self.assembler.is_empty() || !assembler_was_empty {
+        if !self.assembler.is_empty() || !assembler_was_empty || fin_consumed {
             // Note that we change the transmitter state here.
             // This is fine because smoltcp assumes that it can always transmit zero or one
             // packets for every packet it receives.
@@ -5563,12 +5618,12 @@ mod test {
             },
             Some(TcpRepr {
                 seq_number: LOCAL_SEQ + 1,
-                ack_number: Some(REMOTE_SEQ + 1 + 6 + 6),
+                ack_number: Some(REMOTE_SEQ + 1 + 6 + 6 + 1),
                 window_len: 52,
                 ..RECV_TEMPL
             })
         );
-        assert_eq!(s.state, State::Established);
+        assert_eq!(s.state, State::CloseWait);
     }
 
     #[test]
@@ -9679,6 +9734,87 @@ mod test {
         // Error must be `Illegal` even if we've received a FIN,
         // because we are missing data.
         assert_eq!(s.recv(|_| (0, ())), Err(RecvError::InvalidState));
+    }
+
+    #[test]
+    fn test_rx_close_out_of_order_fin_applied_when_hole_fills() {
+        // Case 1: Empty FIN arrives ahead of preceding data segment.
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 6,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state(), State::Established);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 7),
+                window_len: 58,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state(), State::CloseWait);
+        s.recv(|data| {
+            assert_eq!(data, b"abcdef");
+            (6, ())
+        })
+        .unwrap();
+        assert!(!s.may_recv());
+
+        // Case 2: FIN carrying tail payload arrives ahead of missing leading bytes.
+        let mut s2 = socket_established();
+        send!(
+            s2,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 3,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"def"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 64,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s2.state(), State::Established);
+        send!(
+            s2,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 7),
+                window_len: 58,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s2.state(), State::CloseWait);
+        s2.recv(|data| {
+            assert_eq!(data, b"abcdef");
+            (6, ())
+        })
+        .unwrap();
+        assert!(!s2.may_recv());
     }
 
     #[test]
