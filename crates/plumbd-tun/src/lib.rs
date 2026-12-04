@@ -17,9 +17,8 @@ pub use endpoint::{
     CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, PacketReceive, PacketSend, ReceiveBuffer, Received,
     TcpOffload, TunContext, TunHandler, run,
 };
-#[cfg(unix)]
-pub use platform::bind_external_fd;
-pub use platform::{BoundTun, bind, validate_config, validate_runtime_params};
+pub(crate) use platform::validate_runtime_params;
+pub use platform::{BoundTun, bind};
 
 #[cfg(test)]
 mod tests;

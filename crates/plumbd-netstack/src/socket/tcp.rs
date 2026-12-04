@@ -664,26 +664,7 @@ impl<B: Buffer> Socket<B> {
         self.tsval_generator.is_some()
     }
 
-    /// Set an algorithm for congestion control.
-    ///
-    /// `CongestionControl::None` indicates that no congestion control is applied.
-    /// Options `CongestionControl::Cubic` and `CongestionControl::Reno` are also available.
-    /// To use Reno and Cubic, please enable the `socket-tcp-reno` and `socket-tcp-cubic` features
-    /// in the `smoltcp` crate, respectively.
-    ///
-    /// `CongestionControl::Reno` is a classic congestion control algorithm valued for its simplicity.
-    /// Despite having a lower algorithmic complexity than `Cubic`,
-    /// it is less efficient in terms of bandwidth usage.
-    ///
-    /// `CongestionControl::Cubic` represents a modern congestion control algorithm designed to
-    /// be more efficient and fair compared to `CongestionControl::Reno`.
-    /// It is the default choice for Linux, Windows, and macOS.
-    /// `CongestionControl::Cubic` relies on double precision (`f64`) floating point operations, which may cause issues in some contexts:
-    /// * Small embedded processors (such as Cortex-M0, Cortex-M1, and Cortex-M3) do not have an FPU, and floating point operations consume significant amounts of CPU time and Flash space.
-    /// * Interrupt handlers should almost always avoid floating-point operations.
-    /// * Kernel-mode code on desktop processors usually avoids FPU operations to reduce the penalty of saving and restoring FPU registers.
-    ///
-    /// In all these cases, `CongestionControl::Reno` is a better choice of congestion control algorithm.
+    /// Set an algorithm for congestion control (`None`, `Reno`, or `Cubic`).
     pub fn set_congestion_control(&mut self, congestion_control: CongestionControl) {
         use congestion::*;
 

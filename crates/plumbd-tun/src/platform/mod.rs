@@ -11,15 +11,12 @@ pub(crate) use linux::offload;
 #[cfg(unix)]
 mod unix_fd;
 
-#[cfg(unix)]
-pub use unix_fd::bind_external_fd;
-
 pub struct BoundTun {
     pub name: String,
     pub run: BoxFuture<'static, Result<()>>,
 }
 
-pub fn validate_runtime_params(
+pub(crate) fn validate_runtime_params(
     mtu: usize,
     udp_idle_timeout: Duration,
     queue_count: usize,
@@ -42,7 +39,7 @@ pub fn validate_runtime_params(
     Ok(())
 }
 
-pub fn validate_config(options: &TunConfig, context: &TunContext) -> Result<()> {
+pub(crate) fn validate_config(options: &TunConfig, context: &TunContext) -> Result<()> {
     validate_runtime_params(usize::from(options.mtu), context.udp_idle_timeout, 1)?;
     let mut addresses = HashSet::new();
     let mut ipv4 = false;

@@ -17,7 +17,8 @@ mod macros;
 
 mod config;
 pub mod phy;
-pub mod rand;
+#[cfg(test)]
+mod rand;
 pub mod socket;
 pub mod storage;
 pub mod time;

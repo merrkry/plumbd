@@ -219,9 +219,8 @@ pub trait PacketSend: Send {
 
 /// Monomorphized custom TUN queue runner for embedded harnesses and rootless tests.
 pub struct CustomTun {
-    pub name: String,
-    pub mtu: u16,
-    pub udp_idle_timeout: Option<Duration>,
+    name: String,
+    udp_idle_timeout: Option<Duration>,
     runner: Box<dyn FnOnce(TunContext) -> BoxFuture<'static, Result<()>> + Send>,
 }
 
@@ -244,10 +243,17 @@ impl CustomTun {
         )?;
         Ok(Self {
             name: name.into(),
-            mtu,
             udp_idle_timeout,
             runner: Box::new(move |context| Box::pin(run(queues, mtu_usize, context))),
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn udp_idle_timeout(&self) -> Option<Duration> {
+        self.udp_idle_timeout
     }
 
     pub fn into_future(self, context: TunContext) -> BoxFuture<'static, Result<()>> {
