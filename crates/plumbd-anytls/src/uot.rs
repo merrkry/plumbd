@@ -190,7 +190,10 @@ pub(crate) async fn handle_server_uot(
             flows.remove(&dest);
         }
         if flows.len() >= 1024 {
-            continue;
+            flows.retain(|_, tx| !tx.is_closed());
+            if flows.len() >= 1024 {
+                continue;
+            }
         }
 
         let (flow, drv) = UdpFlow::pair(queue::INITIAL_BYTES);

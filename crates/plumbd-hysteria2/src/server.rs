@@ -3,7 +3,7 @@
 use crate::{
     DEFAULT_UDP_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT, Hysteria2Error, Result,
     http3::{DemuxConnection, DemuxStream},
-    quinn_transport_config,
+    quinn_server_transport_config,
     salamander::{NativeUdpSocket, SalamanderSocket},
     tls13_server_config, validate_obfs_password, validate_password,
     wire::{
@@ -11,18 +11,17 @@ use crate::{
         random_padding, read_tcp_request_body,
     },
 };
-use ahash::AHashMap;
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
     UdpFlow, queue,
 };
-use plumbd_proto::{InboundHandler, with_handshake_timeout};
+use plumbd_proto::{HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, with_handshake_timeout};
 use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -34,8 +33,11 @@ use tokio::{
 };
 
 const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS_PER_IP: usize = 64;
+const MAX_CONCURRENT_H3_REQUESTS: usize = 16;
 const TCP_ADMISSION_BUFFER: usize = 256;
 const MAX_SERVER_UDP_ASSOCIATIONS: usize = 4096;
+const MAX_FLOWS_PER_ASSOCIATION: usize = 256;
 const MIN_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
@@ -60,7 +62,8 @@ impl Hysteria2ServerConfig {
 }
 
 struct ServerUdpAssoc {
-    flows: AHashMap<Endpoint, ServerUdpFlow>,
+    next_reply_packet_id: u16,
+    flows: ExpiringTable<Endpoint, ServerUdpFlow>,
 }
 
 struct ServerUdpFlow {
@@ -101,7 +104,7 @@ pub async fn spawn(
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
         .map_err(|err| Hysteria2Error::InvalidConfig(format!("Hysteria 2 server TLS: {err}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-    server_cfg.transport_config(quinn_transport_config());
+    server_cfg.transport_config(quinn_server_transport_config());
 
     let endpoint = if let Some(obfs_pwd) = &config.obfs_password {
         // Salamander requires non-GRO single-packet recv/send.
@@ -129,8 +132,10 @@ pub async fn spawn(
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
     let password: Arc<str> = Arc::from(config.password);
-    let udp_idle_timeout = config.udp_idle_timeout.max(MIN_UDP_IDLE_TIMEOUT);
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let udp_idle_timeout = config
+        .udp_idle_timeout
+        .clamp(MIN_UDP_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT);
+    let limiter = HandshakeLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
 
     work.clone()
         .spawn_unaborted(async move {
@@ -147,7 +152,7 @@ pub async fn spawn(
                     }
                 };
 
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                let Some(permit) = limiter.try_acquire(incoming.remote_address().ip()) else {
                     incoming.refuse();
                     continue;
                 };
@@ -249,11 +254,27 @@ async fn serve_connection(
         HANDSHAKE_TIMEOUT,
     );
 
-    let Ok(mut h3_server) = h3::server::builder()
-        .max_field_section_size(16_384)
-        .build(demux)
-        .await
-    else {
+    let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut h3_builder = h3::server::builder();
+    h3_builder.max_field_section_size(16_384);
+    let build_res = tokio::select! {
+        biased;
+        _ = conn_ctx.cancelled() => {
+            connection.close(0u32.into(), b"aborted");
+            return;
+        }
+        _ = admission.cancelled() => {
+            connection.close(0u32.into(), b"draining");
+            return;
+        }
+        () = tokio::time::sleep_until(auth_deadline) => {
+            connection.close(0u32.into(), b"auth timeout");
+            return;
+        }
+        res = h3_builder.build(demux) => res,
+    };
+    let Ok(mut h3_server) = build_res else {
+        connection.close(0u32.into(), b"h3 error");
         return;
     };
 
@@ -327,7 +348,7 @@ async fn serve_connection(
     });
 
     // HTTP/3 request loop (also drives `DemuxConnection::poll_accept_bidi`!).
-    let auth_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let h3_req_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_H3_REQUESTS));
     loop {
         let auth_timeout = async {
             if !authenticated.load(Ordering::Acquire) {
@@ -365,43 +386,77 @@ async fn serve_connection(
         let Ok(Some(resolver)) = next else {
             break;
         };
-        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+        let Ok(req_permit) = h3_req_permits.clone().try_acquire_owned() else {
             continue;
         };
-
-        let is_auth_req = req.method() == http::Method::POST
-            && req.uri().host() == Some("hysteria")
-            && req.uri().path() == "/auth";
-        let supplied = req
-            .headers()
-            .get("Hysteria-Auth")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let auth_ok = is_auth_req && bool::from(supplied.as_bytes().ct_eq(password.as_bytes()));
-
-        if auth_ok {
-            authenticated.store(true, Ordering::Release);
-            if let Ok(resp) = http::Response::builder()
-                .status(233)
-                .header("Hysteria-UDP", "true")
-                .header("Hysteria-CC-RX", "auto")
-                .header("Hysteria-Padding", random_padding())
-                .body(())
-            {
-                let _ = stream.send_response(resp).await;
-                let _ = stream.finish().await;
-            }
+        // Handle each HTTP/3 request concurrently with a strict timeout so a stalled
+        // HEADERS frame never blocks auth expiration, drain, or `0x401` classification.
+        let req_ctx = conn_ctx.clone();
+        let req_conn = connection.clone();
+        let req_auth = authenticated.clone();
+        let req_password = password.clone();
+        let req_deadline = if req_auth.load(Ordering::Acquire) {
+            Instant::now() + HANDSHAKE_TIMEOUT
         } else {
-            // Masquerade as an ordinary web server on wrong password or path.
-            if let Ok(resp) = http::Response::builder()
-                .status(404)
-                .header("content-length", "0")
-                .body(())
-            {
-                let _ = stream.send_response(resp).await;
-                let _ = stream.finish().await;
+            auth_deadline
+        };
+        let _ = conn_ctx.spawn(async move {
+            let _permit = req_permit;
+            let resolved = tokio::select! {
+                biased;
+                _ = req_ctx.cancelled() => return,
+                () = tokio::time::sleep_until(req_deadline) => return,
+                res = resolver.resolve_request() => res,
+            };
+            let Ok((req, mut stream)) = resolved else {
+                return;
+            };
+
+            let is_auth_req = req.method() == http::Method::POST
+                && req.uri().host() == Some("hysteria")
+                && req.uri().path() == "/auth";
+            let supplied = req
+                .headers()
+                .get("Hysteria-Auth")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let auth_ok =
+                is_auth_req && bool::from(supplied.as_bytes().ct_eq(req_password.as_bytes()));
+
+            if auth_ok {
+                if !req_auth.swap(true, Ordering::AcqRel) {
+                    // Raise QUIC receive windows and bidi stream credit after authentication.
+                    req_conn.set_receive_window((32u32 * 1024 * 1024).into());
+                    req_conn.set_max_concurrent_bi_streams(256u32.into());
+                }
+                if let Ok(resp) = http::Response::builder()
+                    .status(233)
+                    .header("Hysteria-UDP", "true")
+                    .header("Hysteria-CC-RX", "auto")
+                    .header("Hysteria-Padding", random_padding())
+                    .body(())
+                {
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.finish().await;
+                    })
+                    .await;
+                }
+            } else {
+                // Masquerade as an ordinary web server on wrong password or path.
+                if let Ok(resp) = http::Response::builder()
+                    .status(404)
+                    .header("content-length", "0")
+                    .body(())
+                {
+                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                        let _ = stream.send_response(resp).await;
+                        let _ = stream.finish().await;
+                    })
+                    .await;
+                }
             }
-        }
+        });
     }
 }
 
@@ -417,11 +472,36 @@ async fn serve_udp_datagrams(
     let mut reasm = UdpReassembler::new();
     let mut associations = ExpiringTable::<u32, ServerUdpAssoc>::new();
     let (event_tx, mut event_rx) = mpsc::channel::<UdpServerEvent>(256);
-    let reply_packet_id = AtomicU16::new(0);
     let mut next_gen: u64 = 0;
 
+    let cancel_assoc = |mut assoc: ServerUdpAssoc, cause: CancelCause| {
+        for (_, f) in assoc.flows.drain_all() {
+            f.cancel.cancel_with(cause.clone());
+        }
+    };
+
     loop {
-        let next_expiry = associations.next_expiry();
+        if conn_ctx.is_cancelled() || admission.is_cancelled() {
+            let cause = if conn_ctx.is_cancelled() {
+                CancelCause::Aborted
+            } else {
+                CancelCause::Draining
+            };
+            for (_, assoc) in associations.drain_all() {
+                cancel_assoc(assoc, cause.clone());
+            }
+            break;
+        }
+
+        let mut next_expiry = associations.next_expiry();
+        for assoc in associations.values_mut() {
+            if let Some(flow_exp) = assoc.flows.next_expiry() {
+                next_expiry = Some(match next_expiry {
+                    Some(cur) => cur.min(flow_exp),
+                    None => flow_exp,
+                });
+            }
+        }
         let sleep_expiry = async {
             match next_expiry {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -430,26 +510,25 @@ async fn serve_udp_datagrams(
         };
 
         tokio::select! {
-            biased;
             _ = conn_ctx.cancelled() => {
                 for (_, assoc) in associations.drain_all() {
-                    for (_, f) in assoc.flows {
-                        f.cancel.cancel_with(CancelCause::Aborted);
-                    }
+                    cancel_assoc(assoc, CancelCause::Aborted);
                 }
                 break;
             }
             _ = admission.cancelled() => {
                 for (_, assoc) in associations.drain_all() {
-                    for (_, f) in assoc.flows {
-                        f.cancel.cancel_with(CancelCause::Draining);
-                    }
+                    cancel_assoc(assoc, CancelCause::Draining);
                 }
                 break;
             }
             () = sleep_expiry => {
-                for (_, assoc) in associations.evict_expired(Instant::now()) {
-                    for (_, f) in assoc.flows {
+                let now = Instant::now();
+                for (_, assoc) in associations.evict_expired(now) {
+                    cancel_assoc(assoc, CancelCause::DeadlineExceeded);
+                }
+                for assoc in associations.values_mut() {
+                    for (_, f) in assoc.flows.evict_expired(now) {
                         f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                     }
                 }
@@ -458,15 +537,17 @@ async fn serve_udp_datagrams(
                 match ev {
                     UdpServerEvent::Reply { session_id, source, payload } => {
                         let now = Instant::now();
-                        if associations.get_and_touch(&session_id, now + idle_timeout).is_some()
-                            && let Some(max_dgram) = connection.max_datagram_size()
-                        {
-                            let pid = reply_packet_id.fetch_add(1, Ordering::Relaxed);
-                            if let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram) {
-                                for frag in frags {
-                                    match connection.send_datagram(frag) {
-                                        Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
-                                        Err(_) => break,
+                        if let Some(assoc) = associations.get_and_touch(&session_id, now + idle_timeout) {
+                            let _ = assoc.flows.get_and_touch(&source, now + idle_timeout);
+                            if let Some(max_dgram) = connection.max_datagram_size() {
+                                let pid = assoc.next_reply_packet_id;
+                                assoc.next_reply_packet_id = pid.wrapping_add(1);
+                                if let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram) {
+                                    for frag in frags {
+                                        match connection.send_datagram(frag) {
+                                            Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
+                                            Err(_) => break,
+                                        }
                                     }
                                 }
                             }
@@ -474,7 +555,7 @@ async fn serve_udp_datagrams(
                     }
                     UdpServerEvent::Finished { session_id, destination, generation } => {
                         if let Some(assoc) = associations.get_mut(&session_id)
-                            && let Some(flow) = assoc.flows.get(&destination)
+                            && let Some(flow) = assoc.flows.get_mut(&destination)
                             && flow.generation == generation
                         {
                             assoc.flows.remove(&destination);
@@ -500,9 +581,7 @@ async fn serve_udp_datagrams(
                 if associations.get_and_touch(&sid, now + idle_timeout).is_none() {
                     if associations.len() >= MAX_SERVER_UDP_ASSOCIATIONS {
                         for (_, expired) in associations.evict_expired(now) {
-                            for (_, f) in expired.flows {
-                                f.cancel.cancel_with(CancelCause::DeadlineExceeded);
-                            }
+                            cancel_assoc(expired, CancelCause::DeadlineExceeded);
                         }
                         if associations.len() >= MAX_SERVER_UDP_ASSOCIATIONS {
                             continue;
@@ -511,7 +590,8 @@ async fn serve_udp_datagrams(
                     associations.insert(
                         sid,
                         ServerUdpAssoc {
-                            flows: AHashMap::new(),
+                            next_reply_packet_id: 0,
+                            flows: ExpiringTable::new(),
                         },
                         now + idle_timeout,
                     );
@@ -520,11 +600,24 @@ async fn serve_udp_datagrams(
                 let Some(assoc) = associations.get_mut(&sid) else {
                     continue;
                 };
-                if let Some(existing) = assoc.flows.get(&dest) {
+                if let Some(existing) = assoc.flows.get_and_touch(&dest, now + idle_timeout) {
                     if existing.tx.try_send(payload.clone()).is_ok() || !existing.tx.is_closed() {
                         continue;
                     }
                     assoc.flows.remove(&dest);
+                }
+
+                if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
+                    for (_, expired) in assoc.flows.evict_expired(now) {
+                        expired.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                    }
+                    while assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
+                        if let Some((_, oldest)) = assoc.flows.evict_oldest() {
+                            oldest.cancel.cancel_with(CancelCause::Cancelled);
+                        } else {
+                            break;
+                        }
+                    }
                 }
 
                 next_gen = next_gen.wrapping_add(1);
@@ -540,6 +633,7 @@ async fn serve_udp_datagrams(
                         tx: in_tx,
                         cancel: flow_cancel.clone(),
                     },
+                    now + idle_timeout,
                 );
 
                 let reply_events = event_tx.clone();
@@ -798,5 +892,157 @@ mod tests {
                 ShutdownOutcome::Drained
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hysteria2_ipv6_carrier_recovery_and_pre_auth_stall_drain() {
+        let (cert_pem, key_pem) = test_cert_pair();
+        let (root, _cancel) = Context::root();
+        let srv_graceful = Graceful::new(&root);
+
+        let srv_cfg = Hysteria2ServerConfig::new("hy2-v6", cert_pem.clone(), key_pem);
+        let addr = spawn(
+            "[::1]:0".parse().unwrap(),
+            srv_cfg,
+            srv_graceful.clone(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        .unwrap();
+
+        // Controllable UDP carrier that can forcibly close its current flow to simulate
+        // a server restart or network switch.
+        struct KillableUdpCarrier {
+            kills: parking_lot::Mutex<Vec<CancelHandle>>,
+        }
+        impl KillableUdpCarrier {
+            fn kill_all(&self) {
+                for handle in self.kills.lock().drain(..) {
+                    handle.cancel_with(CancelCause::Cancelled);
+                }
+            }
+        }
+        impl Connector for KillableUdpCarrier {
+            fn connect_tcp<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+                Box::pin(async { Err(CoreError::Unsupported("tcp unused")) })
+            }
+            fn connect_udp_flow<'a>(
+                &'a self,
+                ctx: &'a Context,
+                target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+                let Endpoint::Ip(remote) = *target else {
+                    panic!("expected IP endpoint");
+                };
+                Box::pin(async move {
+                    let bind = if remote.is_ipv6() {
+                        "[::1]:0"
+                    } else {
+                        "127.0.0.1:0"
+                    };
+                    let sock = Arc::new(tokio::net::UdpSocket::bind(bind).await?);
+                    sock.connect(remote).await?;
+                    let (flow_ctx, flow_cancel) = ctx.child();
+                    self.kills.lock().push(flow_cancel);
+                    let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
+                    let (tx, mut rx) = drv.split();
+                    let s1 = sock.clone();
+                    flow_ctx.spawn(async move {
+                        let up = async {
+                            while let Some(pkt) = rx.recv().await {
+                                if s1.send(&pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let down = async {
+                            let mut buf = vec![0u8; 65_536];
+                            while let Ok(n) = sock.recv(&mut buf).await {
+                                if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! { () = up => {} () = down => {} }
+                    })?;
+                    Ok(app)
+                })
+            }
+        }
+
+        let carrier = Arc::new(KillableUdpCarrier {
+            kills: parking_lot::Mutex::new(Vec::new()),
+        });
+        let client_graceful = Graceful::new(&root);
+        let mut client_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(addr), "hy2-v6");
+        client_cfg.server_name = Some("hy2.test".into());
+        client_cfg.ca_pem = Some(cert_pem.clone());
+        let client =
+            Hysteria2Connector::new(client_cfg, carrier.clone(), client_graceful.work().clone())
+                .unwrap();
+
+        // 1. IPv6 connection succeeds.
+        let mut tcp1 = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tcp1.write_all(b"v6-ok").await.unwrap();
+        tcp1.shutdown().await.unwrap();
+        let mut r1 = Vec::new();
+        tcp1.read_to_end(&mut r1).await.unwrap();
+        assert_eq!(r1, b"tcp:127.0.0.1:80:v6-ok");
+        drop(tcp1);
+
+        // 2. Forcibly kill carrier UDP flow -> pooled session must close cleanly and
+        // subsequent connect_tcp must reconnect transparently instead of hanging.
+        carrier.kill_all();
+        let mut tcp2 = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tcp2.write_all(b"recovered").await.unwrap();
+        tcp2.shutdown().await.unwrap();
+        let mut r2 = Vec::new();
+        tcp2.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"tcp:127.0.0.1:80:recovered");
+        drop(tcp2);
+
+        // 3. Pre-auth stalled HTTP/3 HEADERS stream (send single byte 0x01 then stall)
+        // must NOT block server graceful drain.
+        let raw_tls = crate::tls13_client_config(Some(&cert_pem)).unwrap();
+        let raw_quic =
+            quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(raw_tls)).unwrap();
+        let mut raw_cfg = quinn::ClientConfig::new(Arc::new(raw_quic));
+        raw_cfg.transport_config(crate::quinn_transport_config());
+        let mut raw_ep = quinn::Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+        raw_ep.set_default_client_config(raw_cfg);
+        let raw_conn = raw_ep.connect(addr, "hy2.test").unwrap().await.unwrap();
+        let (mut stall_send, _stall_recv) = raw_conn.open_bi().await.unwrap();
+        stall_send.write_all(&[0x01]).await.unwrap();
+
+        // Server must still drain cleanly despite the stalled pre-auth client!
+        assert_eq!(
+            srv_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
+        drop(stall_send);
+        raw_conn.close(0u32.into(), b"done");
+        raw_ep.close(0u32.into(), b"done");
+
+        client.begin_drain();
+        assert_eq!(
+            client_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
     }
 }

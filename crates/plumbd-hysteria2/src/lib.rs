@@ -62,7 +62,7 @@ impl From<Hysteria2Error> for CoreError {
     }
 }
 
-/// Shared Quinn transport config per `docs/conformance/hysteria2.md`:
+/// Shared Quinn client transport config per `docs/conformance/hysteria2.md`:
 /// BBR congestion control, baseline MTU (PMTUD off for carrier chaining),
 /// 10s keepalive, 30s idle timeout, and 1 MiB datagram buffers.
 pub(crate) fn quinn_transport_config() -> Arc<quinn::TransportConfig> {
@@ -72,6 +72,27 @@ pub(crate) fn quinn_transport_config() -> Arc<quinn::TransportConfig> {
     cfg.max_concurrent_uni_streams(16u32.into());
     cfg.stream_receive_window((8u32 * 1024 * 1024).into());
     cfg.receive_window((32u32 * 1024 * 1024).into());
+    cfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    cfg.datagram_send_buffer_size(1024 * 1024);
+    cfg.keep_alive_interval(Some(Duration::from_secs(10)));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(30)) {
+        cfg.max_idle_timeout(Some(idle));
+    }
+    cfg.mtu_discovery_config(None);
+    Arc::new(cfg)
+}
+
+/// Server Quinn transport config starting with conservative pre-auth limits
+/// raised via `Connection::set_receive_window` / `set_max_concurrent_bi_streams`
+/// after Hysteria 2 authentication succeeds.
+#[cfg(feature = "server")]
+pub(crate) fn quinn_server_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut cfg = quinn::TransportConfig::default();
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    cfg.max_concurrent_bidi_streams(8u32.into());
+    cfg.max_concurrent_uni_streams(16u32.into());
+    cfg.stream_receive_window((256u32 * 1024).into());
+    cfg.receive_window((512u32 * 1024).into());
     cfg.datagram_receive_buffer_size(Some(1024 * 1024));
     cfg.datagram_send_buffer_size(1024 * 1024);
     cfg.keep_alive_interval(Some(Duration::from_secs(10)));

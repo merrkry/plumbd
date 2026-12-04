@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::Instant,
 };
 
@@ -47,6 +47,15 @@ pub(crate) enum StreamEvent {
     Data(Bytes, OwnedSemaphorePermit),
     Error(String),
     Eof,
+}
+
+pub(crate) enum CtrlItem {
+    Frame(Frame),
+    #[cfg(feature = "server")]
+    AlertAndFlush {
+        message: String,
+        flushed: oneshot::Sender<()>,
+    },
 }
 
 pub(crate) enum WriteItem {
@@ -72,7 +81,10 @@ struct SessionShared {
     streams: Mutex<HashMap<u32, StreamEntry>>,
     unacked: Mutex<HashMap<u32, Instant>>,
     writes_tx: mpsc::Sender<WriteItem>,
+    fin_tx: mpsc::UnboundedSender<u32>,
+    state_notify: Arc<Notify>,
     on_became_idle: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_closed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     session_cancel: CancelHandle,
 }
 
@@ -94,15 +106,22 @@ impl SessionShared {
             };
             let _ = entry.tx.send(ev);
         }
+        let on_closed = self.on_closed.lock().take();
+        self.state_notify.notify_waiters();
         self.session_cancel.cancel_with(CancelCause::Cancelled);
+        if let Some(cb) = on_closed {
+            cb();
+        }
     }
 
     fn on_local_stream_drop(&self, sid: u32, send_fin: bool) {
         let removed = self.streams.lock().remove(&sid).is_some();
         if removed && send_fin && !self.is_closed() {
-            let _ = self
-                .writes_tx
-                .try_send(WriteItem::Frame(Frame::Fin { sid }));
+            // Reliable unbounded FIN channel so drop-FIN is never lost under write backpressure.
+            let _ = self.fin_tx.send(sid);
+        }
+        if removed {
+            self.state_notify.notify_waiters();
         }
         self.maybe_notify_idle();
     }
@@ -111,7 +130,11 @@ impl SessionShared {
         if self.is_closed() {
             return;
         }
-        let is_idle = self.streams.lock().is_empty() && self.unacked.lock().is_empty();
+        let is_idle = {
+            let streams = self.streams.lock();
+            let unacked = self.unacked.lock();
+            streams.is_empty() && unacked.is_empty()
+        };
         if is_idle && let Some(cb) = self.on_became_idle.lock().as_ref() {
             cb();
         }
@@ -122,9 +145,6 @@ impl SessionShared {
 pub(crate) struct LogicalStream {
     sid: u32,
     shared: Arc<SessionShared>,
-    // Keeps `ClientSession` alive while any client stream is open so `on_became_idle`
-    // can upgrade its `Weak<ClientSession>` and return the session to the pool.
-    _client_session: Option<Arc<ClientSession>>,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     read_buf: Option<(Bytes, usize, OwnedSemaphorePermit)>,
     read_eof: bool,
@@ -332,6 +352,7 @@ impl ProxyStream for LogicalStream {}
 
 /// Active client-side AnyTLS v2 session handle.
 pub(crate) struct ClientSession {
+    open_lock: tokio::sync::Mutex<()>,
     next_sid: AtomicU32,
     first_open: AtomicBool,
     scheme_rx: watch::Receiver<Arc<PaddingScheme>>,
@@ -353,6 +374,7 @@ impl ClientSession {
         scheme_tx: watch::Sender<Arc<PaddingScheme>>,
         scheme_rx: watch::Receiver<Arc<PaddingScheme>>,
         on_idle: impl Fn() + Send + Sync + 'static,
+        on_closed: impl FnOnce() + Send + 'static,
     ) -> Result<Arc<Self>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -362,7 +384,8 @@ impl ClientSession {
 
         let (reader, writer) = tokio::io::split(tls_stream);
         let (writes_tx, writes_rx) = mpsc::channel::<WriteItem>(WRITE_QUEUE_CAP);
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Frame>(CONTROL_QUEUE_CAP);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlItem>(CONTROL_QUEUE_CAP);
+        let (fin_tx, fin_rx) = mpsc::unbounded_channel::<u32>();
         let (sess_ctx, sess_cancel) = owner_ctx.child();
 
         let shared = Arc::new(SessionShared {
@@ -370,7 +393,10 @@ impl ClientSession {
             streams: Mutex::new(HashMap::new()),
             unacked: Mutex::new(HashMap::new()),
             writes_tx,
+            fin_tx,
+            state_notify: Arc::new(Notify::new()),
             on_became_idle: Mutex::new(Some(Box::new(on_idle))),
+            on_closed: Mutex::new(Some(Box::new(on_closed))),
             session_cancel: sess_cancel.clone(),
         });
 
@@ -382,8 +408,10 @@ impl ClientSession {
         let w_scheme = scheme_rx.clone();
         sess_ctx
             .spawn(async move {
-                run_writer(&w_ctx, writer, writes_rx, ctrl_rx, Some(w_scheme)).await;
-                w_shared.close_all(None);
+                let err = run_writer(&w_ctx, writer, writes_rx, ctrl_rx, fin_rx, Some(w_scheme))
+                    .await
+                    .err();
+                w_shared.close_all(err.as_deref());
             })
             .map_err(CoreError::Cancelled)?;
 
@@ -392,7 +420,7 @@ impl ClientSession {
         let r_ctx = sess_ctx.clone();
         sess_ctx
             .spawn(async move {
-                run_client_reader(
+                let err = run_client_reader(
                     &r_ctx,
                     reader,
                     r_shared.clone(),
@@ -401,11 +429,12 @@ impl ClientSession {
                     scheme_tx,
                 )
                 .await;
-                r_shared.close_all(None);
+                r_shared.close_all(err.as_deref());
             })
             .map_err(CoreError::Cancelled)?;
 
         Ok(Arc::new(Self {
+            open_lock: tokio::sync::Mutex::new(()),
             next_sid: AtomicU32::new(1),
             first_open: AtomicBool::new(true),
             scheme_rx,
@@ -418,11 +447,12 @@ impl ClientSession {
     }
 
     pub(crate) fn close(&self) {
-        self.shared.close_all(None);
+        self.shared.close_all(Some("AnyTLS session closed"));
     }
 
     /// Optimistically open a logical stream to `target` per `docs/conformance/anytls.md`.
     pub(crate) async fn open(self: &Arc<Self>, target: &Endpoint) -> Result<LogicalStream> {
+        let _open_guard = self.open_lock.lock().await;
         if self.is_closed() {
             return Err(AnyTlsError::Core(CoreError::Closed));
         }
@@ -453,6 +483,8 @@ impl ClientSession {
                 .lock()
                 .insert(sid, Instant::now() + HANDSHAKE_TIMEOUT);
         }
+        // Wake the client reader immediately so the 15s SYNACK watchdog arms.
+        self.shared.state_notify.notify_waiters();
 
         let mut frames = Vec::with_capacity(3);
         if self.first_open.swap(false, Ordering::AcqRel) {
@@ -476,13 +508,13 @@ impl ClientSession {
         {
             self.shared.streams.lock().remove(&sid);
             self.shared.unacked.lock().remove(&sid);
+            self.shared.state_notify.notify_waiters();
             return Err(AnyTlsError::Core(CoreError::Closed));
         }
 
         Ok(LogicalStream {
             sid,
             shared: self.shared.clone(),
-            _client_session: Some(Arc::clone(self)),
             rx,
             read_buf: None,
             read_eof: false,
@@ -499,10 +531,14 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
     mut reader: R,
     shared: Arc<SessionShared>,
     recv_budget: Arc<Semaphore>,
-    ctrl_tx: mpsc::Sender<Frame>,
+    ctrl_tx: mpsc::Sender<CtrlItem>,
     scheme_tx: watch::Sender<Arc<PaddingScheme>>,
-) {
+) -> Option<String> {
     loop {
+        let state_notified = shared.state_notify.notified();
+        tokio::pin!(state_notified);
+        state_notified.as_mut().enable();
+
         let next_ack_deadline = shared.unacked.lock().values().copied().min();
         let sleep_ack = async {
             match next_ack_deadline {
@@ -513,24 +549,29 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
 
         let frame = tokio::select! {
             biased;
-            _ = ctx.cancelled() => break,
+            _ = ctx.cancelled() => return Some("AnyTLS session cancelled".into()),
             () = sleep_ack => {
                 // Per docs/conformance/anytls.md: retire session if any stream stays
                 // unacknowledged for the handshake timeout (15s).
-                shared.close_all(Some("AnyTLS SYNACK timed out"));
-                break;
+                return Some("AnyTLS SYNACK timed out".into());
             }
+            () = &mut state_notified => continue,
             res = read_frame(&mut reader) => match res {
                 Ok(Some(f)) => f,
-                Ok(None) | Err(_) => break,
+                Ok(None) => return Some("AnyTLS peer closed session unexpectedly".into()),
+                Err(err) => return Some(format!("AnyTLS read error: {err}")),
             },
         };
 
         match frame {
             Frame::Waste | Frame::HeartResponse | Frame::ServerSettings(_) | Frame::Unknown => {}
             Frame::HeartRequest => {
-                if ctrl_tx.send(Frame::HeartResponse).await.is_err() {
-                    break;
+                if ctrl_tx
+                    .send(CtrlItem::Frame(Frame::HeartResponse))
+                    .await
+                    .is_err()
+                {
+                    return Some("AnyTLS control channel closed".into());
                 }
             }
             Frame::UpdatePaddingScheme(raw) => match PaddingScheme::parse(&raw) {
@@ -542,14 +583,15 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 }
             },
             Frame::Alert(msg) => {
-                shared.close_all(Some(&msg));
-                break;
+                return Some(msg);
             }
             Frame::SynAck { sid, error } => {
                 shared.unacked.lock().remove(&sid);
                 if let Some(err_msg) = error
-                    && let Some(entry) = shared.streams.lock().remove(&sid)
+                    && let Some(entry) = shared.streams.lock().get(&sid)
                 {
+                    // Keep stream entry until `LogicalStream::drop` removes it so the
+                    // session cannot return to the pool while the stream handle lives.
                     let _ = entry.tx.send(StreamEvent::Error(err_msg));
                 }
                 shared.maybe_notify_idle();
@@ -558,7 +600,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 let cost = (data.len() + FRAME_OVERHEAD_PERMIT).min(RECEIVE_BUDGET_BYTES) as u32;
                 let Ok(Ok(permit)) = ctx.run(recv_budget.clone().acquire_many_owned(cost)).await
                 else {
-                    break;
+                    return Some("AnyTLS session cancelled".into());
                 };
                 let streams = shared.streams.lock();
                 if let Some(entry) = streams.get(&sid)
@@ -574,7 +616,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 }
             }
             Frame::Syn { .. } | Frame::Settings(_) => {
-                break;
+                return Some("unexpected frame from AnyTLS server".into());
             }
         }
     }
@@ -584,9 +626,10 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     ctx: &Context,
     mut writer: W,
     mut writes_rx: mpsc::Receiver<WriteItem>,
-    mut ctrl_rx: mpsc::Receiver<Frame>,
+    mut ctrl_rx: mpsc::Receiver<CtrlItem>,
+    mut fin_rx: mpsc::UnboundedReceiver<u32>,
     client_scheme: Option<watch::Receiver<Arc<PaddingScheme>>>,
-) {
+) -> std::result::Result<(), String> {
     let mut packet_no: u32 = 1;
     let mut shaping_active = client_scheme.is_some();
     let mut pending_flushes: Vec<oneshot::Sender<()>> = Vec::new();
@@ -600,18 +643,29 @@ async fn run_writer<W: AsyncWrite + Unpin>(
 
         let first = tokio::select! {
             biased;
-            _ = ctx.cancelled() => break,
+            _ = ctx.cancelled() => return Ok(()),
             Some(ctrl) = ctrl_rx.recv() => {
-                encode_frame(&ctrl, &mut ctrl_buf);
+                match ctrl {
+                    CtrlItem::Frame(f) => encode_frame(&f, &mut ctrl_buf),
+                    #[cfg(feature = "server")]
+                    CtrlItem::AlertAndFlush { message, flushed } => {
+                        encode_frame(&Frame::Alert(message), &mut ctrl_buf);
+                        pending_flushes.push(flushed);
+                    }
+                }
+                None
+            }
+            Some(fin_sid) = fin_rx.recv() => {
+                encode_frame(&Frame::Fin { sid: fin_sid }, &mut ctrl_buf);
                 None
             }
             item = writes_rx.recv() => match item {
                 Some(it) => Some(it),
-                None => break,
+                None => return Ok(()),
             },
         };
 
-        // Drain up to WRITE_BATCH_MAX data items, and up to 8 control items placed ahead of data.
+        // Drain up to WRITE_BATCH_MAX data items, pending FINs, and control items.
         let mut batched_single_packet = false;
         if let Some(item) = first {
             match item {
@@ -648,9 +702,21 @@ async fn run_writer<W: AsyncWrite + Unpin>(
             }
         }
 
+        for _ in 0..32 {
+            match fin_rx.try_recv() {
+                Ok(sid) => encode_frame(&Frame::Fin { sid }, &mut ctrl_buf),
+                Err(_) => break,
+            }
+        }
+
         for _ in 0..8 {
             match ctrl_rx.try_recv() {
-                Ok(f) => encode_frame(&f, &mut ctrl_buf),
+                Ok(CtrlItem::Frame(f)) => encode_frame(&f, &mut ctrl_buf),
+                #[cfg(feature = "server")]
+                Ok(CtrlItem::AlertAndFlush { message, flushed }) => {
+                    encode_frame(&Frame::Alert(message), &mut ctrl_buf);
+                    pending_flushes.push(flushed);
+                }
                 Err(_) => break,
             }
         }
@@ -683,17 +749,35 @@ async fn run_writer<W: AsyncWrite + Unpin>(
 
         let res = tokio::select! {
             biased;
-            _ = ctx.cancelled() => break,
+            _ = ctx.cancelled() => return Ok(()),
             res = tokio::time::timeout(WRITE_TIMEOUT, write_fut) => res,
         };
-        if !matches!(res, Ok(Ok(()))) {
-            break;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(format!("AnyTLS write error: {err}")),
+            Err(_) => return Err("AnyTLS write timed out".into()),
         }
         for tx in pending_flushes.drain(..) {
             let _ = tx.send(());
         }
     }
-    let _ = writer.shutdown().await;
+}
+
+#[cfg(feature = "server")]
+async fn send_alert_and_flush(ctx: &Context, ctrl_tx: &mpsc::Sender<CtrlItem>, message: &str) {
+    let (flushed_tx, flushed_rx) = oneshot::channel();
+    if ctrl_tx
+        .send(CtrlItem::AlertAndFlush {
+            message: message.to_owned(),
+            flushed: flushed_tx,
+        })
+        .await
+        .is_ok()
+    {
+        let _ = ctx
+            .run(tokio::time::timeout(WRITE_TIMEOUT, flushed_rx))
+            .await;
+    }
 }
 
 /// Drive one authenticated server-side AnyTLS v2 session.
@@ -710,7 +794,8 @@ pub(crate) async fn run_server_session<S>(
 {
     let (mut reader, writer) = tokio::io::split(tls_stream);
     let (writes_tx, writes_rx) = mpsc::channel::<WriteItem>(WRITE_QUEUE_CAP);
-    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Frame>(CONTROL_QUEUE_CAP);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlItem>(CONTROL_QUEUE_CAP);
+    let (fin_tx, fin_rx) = mpsc::unbounded_channel::<u32>();
     let (inner_ctx, inner_cancel) = session_ctx.child();
 
     let shared = Arc::new(SessionShared {
@@ -718,7 +803,10 @@ pub(crate) async fn run_server_session<S>(
         streams: Mutex::new(HashMap::new()),
         unacked: Mutex::new(HashMap::new()),
         writes_tx,
+        fin_tx,
+        state_notify: Arc::new(Notify::new()),
         on_became_idle: Mutex::new(None),
+        on_closed: Mutex::new(None),
         session_cancel: inner_cancel.clone(),
     });
 
@@ -727,8 +815,10 @@ pub(crate) async fn run_server_session<S>(
     let w_ctx = inner_ctx.clone();
     if inner_ctx
         .spawn(async move {
-            run_writer(&w_ctx, writer, writes_rx, ctrl_rx, None).await;
-            w_shared.close_all(None);
+            let err = run_writer(&w_ctx, writer, writes_rx, ctrl_rx, fin_rx, None)
+                .await
+                .err();
+            w_shared.close_all(err.as_deref());
         })
         .is_err()
     {
@@ -739,13 +829,17 @@ pub(crate) async fn run_server_session<S>(
     let first_frame = tokio::select! {
         biased;
         _ = inner_ctx.cancelled() => {
-            shared.close_all(None);
+            shared.close_all(Some("AnyTLS session cancelled"));
+            return;
+        }
+        _ = admission.cancelled() => {
+            shared.close_all(Some("AnyTLS server draining"));
             return;
         }
         res = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)) => match res {
             Ok(Ok(Some(f))) => f,
             _ => {
-                shared.close_all(None);
+                shared.close_all(Some("AnyTLS initial Settings timeout or EOF"));
                 return;
             }
         }
@@ -754,60 +848,79 @@ pub(crate) async fn run_server_session<S>(
     let settings_bytes = match first_frame {
         Frame::Settings(bytes) => bytes,
         _ => {
-            let _ = ctrl_tx
-                .send(Frame::Alert(
-                    "expected Settings frame before streams".into(),
-                ))
-                .await;
-            tokio::task::yield_now().await;
-            shared.close_all(None);
+            send_alert_and_flush(
+                &inner_ctx,
+                &ctrl_tx,
+                "expected Settings frame before streams",
+            )
+            .await;
+            shared.close_all(Some("expected Settings frame before streams"));
             return;
         }
     };
 
     let Ok(settings) = decode_settings(&settings_bytes) else {
-        let _ = ctrl_tx
-            .send(Frame::Alert("malformed Settings frame".into()))
-            .await;
-        shared.close_all(None);
+        send_alert_and_flush(&inner_ctx, &ctrl_tx, "malformed Settings frame").await;
+        shared.close_all(Some("malformed Settings frame"));
         return;
     };
 
     let version: u32 = settings.get("v").and_then(|v| v.parse().ok()).unwrap_or(0);
     if version < 2 {
         // Per docs/conformance/anytls.md: reject clients older than protocol version 2.
-        let _ = ctrl_tx
-            .send(Frame::Alert("client protocol version 2 is required".into()))
-            .await;
-        // Brief flush yield by closing write channel after queuing alert.
-        drop(ctrl_tx);
-        let _ = inner_ctx
-            .run(tokio::time::sleep(Duration::from_millis(20)))
-            .await;
-        shared.close_all(None);
+        send_alert_and_flush(
+            &inner_ctx,
+            &ctrl_tx,
+            "client protocol version 2 is required",
+        )
+        .await;
+        shared.close_all(Some("client protocol version 2 is required"));
         return;
     }
 
     if settings.get("padding-md5").map(String::as_str) != Some(server_scheme.md5_hex()) {
         let _ = ctrl_tx
-            .send(Frame::UpdatePaddingScheme(Bytes::copy_from_slice(
-                server_scheme.raw(),
+            .send(CtrlItem::Frame(Frame::UpdatePaddingScheme(
+                Bytes::copy_from_slice(server_scheme.raw()),
             )))
             .await;
     }
     let _ = ctrl_tx
-        .send(Frame::ServerSettings(encode_settings(&[("v", "2")])))
+        .send(CtrlItem::Frame(Frame::ServerSettings(encode_settings(&[
+            ("v", "2"),
+        ]))))
         .await;
 
     let recv_budget = Arc::new(Semaphore::new(RECEIVE_BUDGET_BYTES));
     let mut last_sid: u32 = 0;
-    let mut idle_deadline = Instant::now() + SERVER_IDLE_TIMEOUT;
+    let mut idle_deadline: Option<Instant> = Some(Instant::now() + SERVER_IDLE_TIMEOUT);
 
-    loop {
+    let close_reason: Option<String> = loop {
+        let state_notified = shared.state_notify.notified();
+        tokio::pin!(state_notified);
+        state_notified.as_mut().enable();
+
         let is_idle = shared.streams.lock().is_empty();
+        if is_idle {
+            if admission.is_cancelled() {
+                break Some("AnyTLS server draining".into());
+            }
+            if idle_deadline.is_none() {
+                idle_deadline = Some(Instant::now() + SERVER_IDLE_TIMEOUT);
+            }
+        } else {
+            idle_deadline = None;
+        }
+
         let idle_sleep = async {
+            match idle_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let drain_when_idle = async {
             if is_idle {
-                tokio::time::sleep_until(idle_deadline).await;
+                admission.cancelled().await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -815,58 +928,63 @@ pub(crate) async fn run_server_session<S>(
 
         let frame = tokio::select! {
             biased;
-            _ = inner_ctx.cancelled() => break,
-            () = idle_sleep => break,
+            _ = inner_ctx.cancelled() => break Some("AnyTLS session cancelled".into()),
+            () = drain_when_idle => break Some("AnyTLS server draining".into()),
+            () = idle_sleep => break Some("AnyTLS server idle timeout".into()),
+            () = &mut state_notified => continue,
             res = read_frame(&mut reader) => match res {
                 Ok(Some(f)) => f,
-                Ok(None) | Err(_) => break,
+                Ok(None) => break Some("AnyTLS client closed connection".into()),
+                Err(err) => break Some(format!("AnyTLS read error: {err}")),
             },
         };
 
         match frame {
             Frame::Waste | Frame::HeartResponse | Frame::Unknown => {}
             Frame::HeartRequest => {
-                idle_deadline = Instant::now() + SERVER_IDLE_TIMEOUT;
-                if ctrl_tx.send(Frame::HeartResponse).await.is_err() {
-                    break;
+                if idle_deadline.is_some() {
+                    idle_deadline = Some(Instant::now() + SERVER_IDLE_TIMEOUT);
+                }
+                if ctrl_tx
+                    .send(CtrlItem::Frame(Frame::HeartResponse))
+                    .await
+                    .is_err()
+                {
+                    break Some("AnyTLS control channel closed".into());
                 }
             }
             Frame::Settings(_) => {
-                let _ = ctrl_tx
-                    .send(Frame::Alert("duplicate Settings frame".into()))
-                    .await;
-                break;
+                send_alert_and_flush(&inner_ctx, &ctrl_tx, "duplicate Settings frame").await;
+                break Some("duplicate Settings frame".into());
             }
-            Frame::Alert(_) => break,
+            Frame::Alert(msg) => break Some(msg),
             Frame::Syn { sid } => {
                 if sid <= last_sid {
-                    let _ = ctrl_tx
-                        .send(Frame::Alert("non-monotonic stream ID".into()))
-                        .await;
-                    break;
+                    send_alert_and_flush(&inner_ctx, &ctrl_tx, "non-monotonic stream ID").await;
+                    break Some("non-monotonic stream ID".into());
                 }
                 last_sid = sid;
 
                 if admission.is_cancelled() {
                     let _ = ctrl_tx
-                        .send(Frame::SynAck {
+                        .send(CtrlItem::Frame(Frame::SynAck {
                             sid,
                             error: Some("server stopping".into()),
-                        })
+                        }))
                         .await;
-                    let _ = ctrl_tx.send(Frame::Fin { sid }).await;
+                    let _ = ctrl_tx.send(CtrlItem::Frame(Frame::Fin { sid })).await;
                     continue;
                 }
 
                 let over_limit = shared.streams.lock().len() >= SERVER_MAX_STREAMS;
                 if over_limit {
                     let _ = ctrl_tx
-                        .send(Frame::SynAck {
+                        .send(CtrlItem::Frame(Frame::SynAck {
                             sid,
                             error: Some("stream limit reached".into()),
-                        })
+                        }))
                         .await;
-                    let _ = ctrl_tx.send(Frame::Fin { sid }).await;
+                    let _ = ctrl_tx.send(CtrlItem::Frame(Frame::Fin { sid })).await;
                     continue;
                 }
 
@@ -880,18 +998,17 @@ pub(crate) async fn run_server_session<S>(
                 );
                 // Per docs/conformance/anytls.md: ACK SYN on stream admission before reading target.
                 if ctrl_tx
-                    .send(Frame::SynAck { sid, error: None })
+                    .send(CtrlItem::Frame(Frame::SynAck { sid, error: None }))
                     .await
                     .is_err()
                 {
                     shared.streams.lock().remove(&sid);
-                    break;
+                    break Some("AnyTLS control channel closed".into());
                 }
 
                 let mut stream = LogicalStream {
                     sid,
                     shared: shared.clone(),
-                    _client_session: None,
                     rx,
                     read_buf: None,
                     read_eof: false,
@@ -933,7 +1050,7 @@ pub(crate) async fn run_server_session<S>(
                     .run(recv_budget.clone().acquire_many_owned(cost))
                     .await
                 else {
-                    break;
+                    break Some("AnyTLS session cancelled".into());
                 };
                 let streams = shared.streams.lock();
                 if let Some(entry) = streams.get(&sid)
@@ -947,13 +1064,54 @@ pub(crate) async fn run_server_session<S>(
                     entry.fin_received = true;
                     let _ = entry.tx.send(StreamEvent::Eof);
                 }
-                idle_deadline = Instant::now() + SERVER_IDLE_TIMEOUT;
             }
             Frame::SynAck { .. } | Frame::UpdatePaddingScheme(_) | Frame::ServerSettings(_) => {
-                break;
+                break Some("unexpected frame from AnyTLS client".into());
             }
         }
-    }
+    };
 
-    shared.close_all(None);
+    shared.close_all(close_reason.as_deref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn synack_watchdog_fires_on_silent_server() {
+        let (ctx, _cancel) = Context::root();
+        let (client_io, _silent_server) = tokio::io::duplex(64 * 1024);
+        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+        let sess = ClientSession::connect(
+            &ctx,
+            client_io,
+            &[0u8; 32],
+            scheme_tx,
+            scheme_rx,
+            || {},
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let mut stream = sess
+            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .await
+            .unwrap();
+
+        let read_fut = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            stream.read(&mut buf).await
+        });
+
+        tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_millis(10)).await;
+        let err = read_fut.await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("SYNACK timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(sess.is_closed());
+    }
 }

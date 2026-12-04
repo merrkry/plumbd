@@ -6,10 +6,9 @@ version.workspace = true
 
 [features]
 default = []
-server = ["dep:ahash", "plumbd-proto/server"]
+server = ["plumbd-proto/server"]
 
 [dependencies]
-ahash = { workspace = true, optional = true }
 blake2.workspace = true
 bytes.workspace = true
 futures-util.workspace = true

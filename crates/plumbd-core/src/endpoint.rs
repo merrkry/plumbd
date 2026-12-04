@@ -16,7 +16,7 @@ impl fmt::Display for TransportProtocol {
 }
 
 /// Destination address preserving domain targets when supported by an outbound.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Endpoint {
     Ip(SocketAddr),
     Domain { host: String, port: u16 },

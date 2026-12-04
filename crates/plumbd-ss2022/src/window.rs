@@ -79,7 +79,9 @@ pub(crate) mod salt {
     /// Rotation interval (`>= 60s`, matching the ±30s SIP022 timestamp window).
     const ROTATE_INTERVAL: Duration = Duration::from_secs(65);
     /// Upper bound per generation to prevent unbounded memory under salt-flood DoS.
-    const MAX_ENTRIES_PER_GEN: usize = 65_536;
+    /// When reached before `ROTATE_INTERVAL`, new salts fail closed rather than
+    /// rotating early and weakening replay protection within the ±30s window.
+    const MAX_ENTRIES_PER_GEN: usize = 131_072;
 
     #[derive(Clone, PartialEq, Eq, Hash)]
     struct SaltBytes {
@@ -134,8 +136,7 @@ pub(crate) mod salt {
                 return false;
             }
             if state.current.len() >= MAX_ENTRIES_PER_GEN {
-                state.previous = std::mem::take(&mut state.current);
-                state.rotated_at = now;
+                return false;
             }
             state.current.insert(key);
             true

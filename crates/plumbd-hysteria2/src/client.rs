@@ -5,7 +5,7 @@
 use crate::{
     DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, Hysteria2Error, Result,
     quinn_transport_config,
-    salamander::{CarrierUdpSocket, SalamanderSocket},
+    salamander::{CarrierUdpSocket, ClosedSignal, SalamanderSocket},
     tls13_client_config, validate_obfs_password, validate_password,
     wire::{
         UdpReassembler, decode_udp_fragment, encode_tcp_request, fragment_udp_datagram,
@@ -18,7 +18,7 @@ use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
     ProxyStream, UdpFlow, UdpFlowSender, queue,
 };
-use plumbd_proto::{tls, with_handshake_timeout};
+use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
 use std::{
     collections::HashMap,
     io,
@@ -72,6 +72,12 @@ struct ActiveSession {
     leases: AtomicUsize,
 }
 
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.close(b"dropped");
+    }
+}
+
 impl ActiveSession {
     fn close(&self, reason: &[u8]) {
         self.connection.close(0u32.into(), reason);
@@ -101,10 +107,38 @@ impl Drop for SessionLease {
     }
 }
 
+#[derive(Clone)]
+enum DialError {
+    AuthFailed,
+    Timeout,
+    Closed,
+    Protocol(String),
+}
+
+impl DialError {
+    fn from_hy2(err: &Hysteria2Error) -> Self {
+        match err {
+            Hysteria2Error::AuthFailed => Self::AuthFailed,
+            Hysteria2Error::Timeout => Self::Timeout,
+            Hysteria2Error::Core(c) if c.is_closed_or_cancelled() => Self::Closed,
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+
+    fn to_proto(&self) -> plumbd_proto::ProtoError {
+        match self {
+            Self::AuthFailed => plumbd_proto::ProtoError::AuthFailed,
+            Self::Timeout => plumbd_proto::ProtoError::Timeout,
+            Self::Closed => plumbd_proto::ProtoError::Core(CoreError::Closed),
+            Self::Protocol(msg) => plumbd_proto::ProtoError::Protocol(msg.clone()),
+        }
+    }
+}
+
 enum DialState {
     Pending,
     Ready(Arc<ActiveSession>),
-    Failed(String),
+    Failed(DialError),
 }
 
 enum SessionSlot {
@@ -273,31 +307,47 @@ impl ConnectorInner {
                         let dial_res = inner.dial_session(generation).await;
                         match dial_res {
                             Ok(session) => {
-                                let mut guard = inner.state.lock();
-                                if matches!(
-                                    &guard.slot,
-                                    SessionSlot::Connecting { generation: g, .. } if *g == generation
-                                ) {
-                                    guard.slot = if guard.draining {
-                                        SessionSlot::Empty
+                                let (should_close, arm_idle) = {
+                                    let mut guard = inner.state.lock();
+                                    let installed = matches!(
+                                        &guard.slot,
+                                        SessionSlot::Connecting { generation: g, .. } if *g == generation
+                                    );
+                                    if !installed || guard.draining {
+                                        if installed {
+                                            guard.slot = SessionSlot::Empty;
+                                        }
+                                        (true, false)
                                     } else {
-                                        SessionSlot::Ready {
+                                        guard.slot = SessionSlot::Ready {
                                             session: session.clone(),
                                             idle_timer: None,
-                                        }
-                                    };
+                                        };
+                                        (false, tx.receiver_count() == 0)
+                                    }
+                                };
+                                if should_close {
+                                    session.close(b"draining");
+                                    let _ = tx.send(DialState::Failed(DialError::Closed));
+                                } else {
+                                    let _ = tx.send(DialState::Ready(session.clone()));
+                                    if arm_idle {
+                                        inner.on_session_idle(&session);
+                                    }
                                 }
-                                let _ = tx.send(DialState::Ready(session));
                             }
                             Err(err) => {
-                                let mut guard = inner.state.lock();
-                                if matches!(
-                                    &guard.slot,
-                                    SessionSlot::Connecting { generation: g, .. } if *g == generation
-                                ) {
-                                    guard.slot = SessionSlot::Empty;
+                                let dial_err = DialError::from_hy2(&err);
+                                {
+                                    let mut guard = inner.state.lock();
+                                    if matches!(
+                                        &guard.slot,
+                                        SessionSlot::Connecting { generation: g, .. } if *g == generation
+                                    ) {
+                                        guard.slot = SessionSlot::Empty;
+                                    }
                                 }
-                                let _ = tx.send(DialState::Failed(err.to_string()));
+                                let _ = tx.send(DialState::Failed(dial_err));
                             }
                         }
                     }) {
@@ -317,9 +367,7 @@ impl ConnectorInner {
                         match &*rx.borrow() {
                             DialState::Pending => {}
                             DialState::Ready(sess) => return Ok(sess.clone()),
-                            DialState::Failed(msg) => {
-                                return Err(plumbd_proto::ProtoError::Protocol(msg.clone()));
-                            }
+                            DialState::Failed(err) => return Err(err.to_proto()),
                         }
                         if rx.changed().await.is_err() {
                             return Err(plumbd_proto::ProtoError::Core(CoreError::Closed));
@@ -339,77 +387,99 @@ impl ConnectorInner {
         }
     }
 
-    async fn dial_session(&self, generation: u64) -> Result<Arc<ActiveSession>> {
+    async fn dial_session(self: &Arc<Self>, generation: u64) -> Result<Arc<ActiveSession>> {
         let (sess_ctx, sess_cancel) = self.owner_ctx.child();
-        let udp_flow = with_handshake_timeout(&sess_ctx, HANDSHAKE_TIMEOUT, async {
-            self.carrier
+        // Cancel `sess_ctx` on every error path so carrier flows and h3 drivers never leak.
+        let cancel_on_err = sess_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+
+        // Bound the ENTIRE dial (carrier + QUIC + HTTP/3 setup + auth) by one HANDSHAKE_TIMEOUT.
+        let dial_result = with_handshake_timeout(&sess_ctx, HANDSHAKE_TIMEOUT, async {
+            let udp_flow = self
+                .carrier
                 .connect_udp_flow(&sess_ctx, &self.server)
                 .await
-                .map_err(plumbd_proto::ProtoError::Core)
-        })
-        .await?;
+                .map_err(plumbd_proto::ProtoError::Core)?;
 
-        // For domain server targets, provide Quinn an RFC 5737 stand-in IP while
-        // `CarrierUdpSocket` preserves the real carrier `UdpFlow`.
-        let quinn_remote = match self.server {
-            Endpoint::Ip(addr) => addr,
-            Endpoint::Domain { port, .. } => {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port)
-            }
-        };
+            // For domain server targets, provide Quinn an RFC 5737 stand-in IP while
+            // `CarrierUdpSocket` preserves the real carrier `UdpFlow`.
+            let quinn_remote = match self.server {
+                Endpoint::Ip(addr) => addr,
+                Endpoint::Domain { port, .. } => {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port)
+                }
+            };
 
-        let carrier_sock = CarrierUdpSocket::new(udp_flow, quinn_remote);
-        let abstract_sock: Arc<dyn quinn::AsyncUdpSocket> = match &self.obfs_password {
-            Some(pwd) => Arc::new(SalamanderSocket::wrap(carrier_sock, pwd)),
-            None => Arc::new(carrier_sock),
-        };
+            let carrier_closed = Arc::new(ClosedSignal::default());
+            let carrier_sock =
+                CarrierUdpSocket::new(udp_flow, quinn_remote, carrier_closed.clone());
+            let abstract_sock: Arc<dyn quinn::AsyncUdpSocket> = match &self.obfs_password {
+                Some(pwd) => Arc::new(SalamanderSocket::wrap(carrier_sock, pwd)),
+                None => Arc::new(carrier_sock),
+            };
 
-        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            abstract_sock,
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        endpoint.set_default_client_config(self.quinn_cfg.clone());
+            let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                abstract_sock,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(plumbd_proto::ProtoError::Io)?;
+            endpoint.set_default_client_config(self.quinn_cfg.clone());
 
-        let connecting = endpoint
-            .connect(quinn_remote, &self.sni)
-            .map_err(|err| Hysteria2Error::InvalidConfig(format!("Hysteria 2 connect: {err}")))?;
-        let connection = with_handshake_timeout(&sess_ctx, HANDSHAKE_TIMEOUT, async {
-            connecting
+            let connecting = endpoint.connect(quinn_remote, &self.sni).map_err(|err| {
+                plumbd_proto::ProtoError::InvalidConfig(format!("Hysteria 2 connect: {err}"))
+            })?;
+            let connection = connecting
                 .await
-                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))
-        })
-        .await?;
+                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
 
-        let (mut h3_driver, mut h3_sender) =
-            h3::client::new(h3_quinn::Connection::new(connection.clone()))
-                .await
-                .map_err(|err| Hysteria2Error::Io(io::Error::other(err)))?;
+            // Watch carrier closure so Quinn's `Connection` is explicitly closed and
+            // `is_alive()` immediately flips false instead of leaving a zombie session.
+            let watcher_conn = connection.clone();
+            let watcher_ep = endpoint.clone();
+            let watcher_inner = Arc::downgrade(self);
+            let watcher_ctx = sess_ctx.clone();
+            sess_ctx
+                .spawn(async move {
+                    if watcher_ctx.run(carrier_closed.wait()).await.is_ok() {
+                        watcher_conn.close(0u32.into(), b"carrier closed");
+                        watcher_ep.close(0u32.into(), b"carrier closed");
+                        if let Some(inner) = watcher_inner.upgrade() {
+                            inner.evict(generation);
+                        }
+                    }
+                })
+                .map_err(|c| plumbd_proto::ProtoError::Core(CoreError::Cancelled(c)))?;
 
-        // Keep `h3_sender` clone alive in the driver task until session cancellation so
-        // `h3` does not send HTTP/3 `GOAWAY`.
-        let keepalive_sender = h3_sender.clone();
-        let driver_ctx = sess_ctx.clone();
-        sess_ctx
-            .spawn(async move {
-                let _keepalive = keepalive_sender;
-                let _ = driver_ctx
-                    .run(std::future::poll_fn(|cx| h3_driver.poll_close(cx)))
-                    .await;
-            })
-            .map_err(CoreError::Cancelled)?;
+            let (mut h3_driver, mut h3_sender) =
+                h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                    .await
+                    .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
 
-        let req = http::Request::builder()
-            .method(http::Method::POST)
-            .uri("https://hysteria/auth")
-            .header("Hysteria-Auth", &self.password)
-            .header("Hysteria-CC-RX", "0")
-            .header("Hysteria-Padding", random_padding())
-            .body(())
-            .map_err(|err| Hysteria2Error::Protocol(format!("build auth request: {err}")))?;
+            // Keep `h3_sender` clone alive in the driver task until session cancellation so
+            // `h3` does not send HTTP/3 `GOAWAY`.
+            let keepalive_sender = h3_sender.clone();
+            let driver_ctx = sess_ctx.clone();
+            sess_ctx
+                .spawn(async move {
+                    let _keepalive = keepalive_sender;
+                    let _ = driver_ctx
+                        .run(std::future::poll_fn(|cx| h3_driver.poll_close(cx)))
+                        .await;
+                })
+                .map_err(|c| plumbd_proto::ProtoError::Core(CoreError::Cancelled(c)))?;
 
-        let auth_resp = with_handshake_timeout(&sess_ctx, HANDSHAKE_TIMEOUT, async {
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://hysteria/auth")
+                .header("Hysteria-Auth", &self.password)
+                .header("Hysteria-CC-RX", "0")
+                .header("Hysteria-Padding", random_padding())
+                .body(())
+                .map_err(|err| {
+                    plumbd_proto::ProtoError::Protocol(format!("build auth request: {err}"))
+                })?;
+
             let mut req_stream = h3_sender
                 .send_request(req)
                 .await
@@ -426,27 +496,29 @@ impl ConnectorInner {
                     return Err(plumbd_proto::ProtoError::Io(io::Error::other(err)));
                 }
             }
-            req_stream
+            let auth_resp = req_stream
                 .recv_response()
                 .await
-                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))
+                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
+
+            if auth_resp.status().as_u16() != 233 {
+                connection.close(0u32.into(), b"auth failed");
+                endpoint.close(0u32.into(), b"auth failed");
+                return Err(plumbd_proto::ProtoError::AuthFailed);
+            }
+
+            let udp_header_ok = auth_resp
+                .headers()
+                .get("Hysteria-UDP")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            let udp_enabled = udp_header_ok && connection.max_datagram_size().is_some();
+
+            Ok((endpoint, connection, h3_sender, udp_enabled))
         })
-        .await?;
+        .await;
 
-        if auth_resp.status().as_u16() != 233 {
-            connection.close(0u32.into(), b"auth failed");
-            endpoint.close(0u32.into(), b"auth failed");
-            sess_cancel.cancel_with(CancelCause::Cancelled);
-            return Err(Hysteria2Error::AuthFailed);
-        }
-
-        let udp_header_ok = auth_resp
-            .headers()
-            .get("Hysteria-UDP")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let udp_enabled = udp_header_ok && connection.max_datagram_size().is_some();
-
+        let (endpoint, connection, h3_sender, udp_enabled) = dial_result?;
         let udp_sessions: Arc<Mutex<HashMap<u32, UdpFlowSender>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -476,6 +548,7 @@ impl ConnectorInner {
                 .map_err(CoreError::Cancelled)?;
         }
 
+        cancel_on_err.disarm();
         Ok(Arc::new(ActiveSession {
             generation,
             endpoint,
@@ -570,7 +643,7 @@ impl Hysteria2Connector {
                 password: config.password,
                 obfs_password: config.obfs_password,
                 quinn_cfg,
-                idle_timeout: config.idle_session_timeout,
+                idle_timeout: config.idle_session_timeout.min(MAX_IDLE_TIMEOUT),
                 carrier,
                 owner_ctx,
                 state: Mutex::new(StateInner {
@@ -710,14 +783,28 @@ impl Connector for Hysteria2Connector {
             let (app_tx, mut app_rx) = drv_flow.split();
             lease.session.udp_sessions.lock().insert(sid, app_tx);
 
+            struct RemoveUdpOnDrop {
+                sessions: Arc<Mutex<HashMap<u32, UdpFlowSender>>>,
+                sid: u32,
+            }
+            impl Drop for RemoveUdpOnDrop {
+                fn drop(&mut self) {
+                    self.sessions.lock().remove(&self.sid);
+                }
+            }
+
             let conn = lease.session.connection.clone();
-            let udp_sessions = lease.session.udp_sessions.clone();
+            let remove_guard = RemoveUdpOnDrop {
+                sessions: lease.session.udp_sessions.clone(),
+                sid,
+            };
             let dest = target.clone();
             let packet_id = AtomicU16::new(0);
 
             flow_ctx
                 .spawn(async move {
                     let _lease = lease;
+                    let _remove = remove_guard;
                     while let Some(payload) = app_rx.recv().await {
                         let Some(max_dgram) = conn.max_datagram_size() else {
                             break;
@@ -731,14 +818,10 @@ impl Connector for Hysteria2Connector {
                         for frag in frags {
                             match conn.send_datagram(frag) {
                                 Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
-                                Err(_) => {
-                                    udp_sessions.lock().remove(&sid);
-                                    return;
-                                }
+                                Err(_) => return,
                             }
                         }
                     }
-                    udp_sessions.lock().remove(&sid);
                 })
                 .map_err(CoreError::Cancelled)?;
 

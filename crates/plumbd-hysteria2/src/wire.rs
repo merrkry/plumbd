@@ -7,7 +7,7 @@ use plumbd_core::Endpoint;
 use plumbd_proto::authority;
 use rand::RngExt;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -20,7 +20,7 @@ pub(crate) const MAX_UDP_PAYLOAD: usize = 65_507;
 const MAX_VARINT: u64 = (1u64 << 62) - 1;
 const REASM_MAX_PENDING: usize = 64;
 const REASM_MAX_BUFFERED_BYTES: usize = 256 * 1024;
-const REASM_TTL: Duration = Duration::from_secs(10);
+const REASM_TTL: Duration = Duration::from_secs(2);
 
 const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -300,18 +300,22 @@ pub(crate) fn fragment_udp_datagram(
 }
 
 struct PendingPacket {
+    packet_id: u16,
     destination: Endpoint,
     frag_count: u8,
     received: usize,
-    total_bytes: usize,
+    payload_bytes: usize,
+    accounted_bytes: usize,
     created: Instant,
     frags: Vec<Option<Bytes>>,
 }
 
 /// Bounded per-connection Hysteria 2 UDP fragment reassembler.
+/// Tracks at most one in-flight fragmented packet per `session_id` (matching the
+/// official Hysteria 2 defragger), preventing `packet_id` wraparound corruption
+/// and keeping memory and metadata strictly bounded.
 pub(crate) struct UdpReassembler {
-    pending: HashMap<(u32, u16), PendingPacket>,
-    order: VecDeque<(u32, u16)>,
+    pending: HashMap<u32, PendingPacket>,
     buffered_bytes: usize,
 }
 
@@ -319,7 +323,6 @@ impl UdpReassembler {
     pub(crate) fn new() -> Self {
         Self {
             pending: HashMap::new(),
-            order: VecDeque::new(),
             buffered_bytes: 0,
         }
     }
@@ -332,102 +335,109 @@ impl UdpReassembler {
         let now = Instant::now();
         self.evict_expired(now);
 
-        let key = (frag.session_id, frag.packet_id);
+        let sid = frag.session_id;
         let frag_idx = usize::from(frag.frag_id);
         let frag_count = usize::from(frag.frag_count);
 
-        if let Some(entry) = self.pending.get_mut(&key) {
-            // Check duplicate BEFORE eviction or mutation so duplicates cannot evict others.
-            if entry.frag_count != frag.frag_count || entry.destination != frag.destination {
-                self.remove_key(&key);
-                return None;
-            }
-            if entry.frags[frag_idx].is_some() {
-                return None;
-            }
-            let new_total = entry.total_bytes.saturating_add(frag.payload.len());
-            if new_total > MAX_UDP_PAYLOAD {
-                self.remove_key(&key);
-                return None;
-            }
-            let added = frag.payload.len();
-            entry.frags[frag_idx] = Some(frag.payload);
-            entry.received += 1;
-            entry.total_bytes = new_total;
-            self.buffered_bytes += added;
-
-            if entry.received == frag_count {
-                let completed = self.remove_key(&key)?;
-                let mut assembled = BytesMut::with_capacity(completed.total_bytes);
-                for chunk in completed.frags.into_iter().flatten() {
-                    assembled.put_slice(&chunk);
+        if let Some(existing) = self.pending.get(&sid) {
+            if existing.packet_id == frag.packet_id {
+                if existing.frag_count != frag.frag_count
+                    || existing.destination != frag.destination
+                {
+                    self.remove_session(sid);
+                    return None;
                 }
-                return Some((frag.session_id, completed.destination, assembled.freeze()));
+                if existing.frags[frag_idx].is_some() {
+                    return None;
+                }
+                let new_payload = existing.payload_bytes.saturating_add(frag.payload.len());
+                if new_payload > MAX_UDP_PAYLOAD {
+                    self.remove_session(sid);
+                    return None;
+                }
+                let added = frag.payload.len();
+                let entry = self.pending.get_mut(&sid)?;
+                entry.frags[frag_idx] = Some(frag.payload);
+                entry.received += 1;
+                entry.payload_bytes = new_payload;
+                entry.accounted_bytes += added;
+                self.buffered_bytes += added;
+
+                if entry.received == frag_count {
+                    let completed = self.remove_session(sid)?;
+                    let mut assembled = BytesMut::with_capacity(completed.payload_bytes);
+                    for chunk in completed.frags.into_iter().flatten() {
+                        assembled.put_slice(&chunk);
+                    }
+                    return Some((sid, completed.destination, assembled.freeze()));
+                }
+                self.enforce_limits(Some(sid));
+                return None;
             }
-            self.enforce_limits(Some(key));
-            return None;
+            // Newer packet_id for the same session supersedes any incomplete older packet,
+            // preventing wraparound collisions and bounding per-session buffering to 1 packet.
+            self.remove_session(sid);
         }
 
-        // New fragmented packet.
-        let added = frag.payload.len();
-        if added > REASM_MAX_BUFFERED_BYTES {
+        let overhead = frag_count.saturating_mul(std::mem::size_of::<Option<Bytes>>());
+        let accounted = frag.payload.len().saturating_add(overhead);
+        if accounted > REASM_MAX_BUFFERED_BYTES || frag.payload.len() > MAX_UDP_PAYLOAD {
             return None;
         }
+        let payload_len = frag.payload.len();
         let mut frags = vec![None; frag_count];
         frags[frag_idx] = Some(frag.payload);
         self.pending.insert(
-            key,
+            sid,
             PendingPacket {
+                packet_id: frag.packet_id,
                 destination: frag.destination,
                 frag_count: frag.frag_count,
                 received: 1,
-                total_bytes: added,
+                payload_bytes: payload_len,
+                accounted_bytes: accounted,
                 created: now,
                 frags,
             },
         );
-        self.order.push_back(key);
-        self.buffered_bytes += added;
-        self.enforce_limits(Some(key));
+        self.buffered_bytes += accounted;
+        self.enforce_limits(Some(sid));
         None
     }
 
-    fn remove_key(&mut self, key: &(u32, u16)) -> Option<PendingPacket> {
-        let removed = self.pending.remove(key)?;
-        self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.total_bytes);
+    fn remove_session(&mut self, sid: u32) -> Option<PendingPacket> {
+        let removed = self.pending.remove(&sid)?;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.accounted_bytes);
         Some(removed)
     }
 
     fn evict_expired(&mut self, now: Instant) {
-        while let Some(&front) = self.order.front() {
-            match self.pending.get(&front) {
-                Some(entry) if now.duration_since(entry.created) >= REASM_TTL => {
-                    self.order.pop_front();
-                    self.remove_key(&front);
-                }
-                None => {
-                    self.order.pop_front();
-                }
-                Some(_) => break,
-            }
+        let expired: Vec<u32> = self
+            .pending
+            .iter()
+            .filter_map(|(&sid, entry)| {
+                (now.duration_since(entry.created) >= REASM_TTL).then_some(sid)
+            })
+            .collect();
+        for sid in expired {
+            self.remove_session(sid);
         }
     }
 
-    fn enforce_limits(&mut self, keep: Option<(u32, u16)>) {
-        let mut scanned = 0usize;
-        while (self.pending.len() > REASM_MAX_PENDING
-            || self.buffered_bytes > REASM_MAX_BUFFERED_BYTES)
-            && scanned < self.order.len()
+    fn enforce_limits(&mut self, keep: Option<u32>) {
+        while self.pending.len() > REASM_MAX_PENDING
+            || self.buffered_bytes > REASM_MAX_BUFFERED_BYTES
         {
-            let Some(front) = self.order.pop_front() else {
+            let oldest = self
+                .pending
+                .iter()
+                .filter(|&(&sid, _)| Some(sid) != keep)
+                .min_by_key(|(_, entry)| entry.created)
+                .map(|(&sid, _)| sid);
+            let Some(victim) = oldest else {
                 break;
             };
-            if Some(front) == keep {
-                self.order.push_back(front);
-                scanned += 1;
-                continue;
-            }
-            self.remove_key(&front);
+            self.remove_session(victim);
         }
     }
 }
@@ -483,5 +493,36 @@ mod tests {
         assert_eq!(sid, 7);
         assert_eq!(out_dest, dest);
         assert_eq!(&out_payload[..], &payload[..]);
+
+        // Packet ID wraparound: an incomplete packet `pid = 1` must be superseded
+        // once a newer packet `pid = 2` arrives, so a wrapped `pid = 1` never merges
+        // stale fragments.
+        let old_p1 = fragment_udp_datagram(9, 1, &dest, &vec![0xAAu8; 2500], 1400).unwrap();
+        assert_eq!(old_p1.len(), 2);
+        assert!(
+            reasm
+                .insert(decode_udp_fragment(&old_p1[0]).unwrap())
+                .is_none()
+        );
+
+        let p2 = fragment_udp_datagram(9, 2, &dest, &vec![0xBBu8; 2500], 1400).unwrap();
+        assert!(reasm.insert(decode_udp_fragment(&p2[0]).unwrap()).is_none());
+        let (_, _, p2_out) = reasm
+            .insert(decode_udp_fragment(&p2[1]).unwrap())
+            .expect("p2 must reassemble");
+        assert_eq!(&p2_out[..], &vec![0xBBu8; 2500][..]);
+
+        // Wrapped new `pid = 1`: sending frag 1 alone must NOT complete against stale old_p1[0],
+        // and sending both new frags must yield the new payload cleanly.
+        let new_p1 = fragment_udp_datagram(9, 1, &dest, &vec![0xCCu8; 2500], 1400).unwrap();
+        assert!(
+            reasm
+                .insert(decode_udp_fragment(&new_p1[1]).unwrap())
+                .is_none()
+        );
+        let (_, _, new_p1_out) = reasm
+            .insert(decode_udp_fragment(&new_p1[0]).unwrap())
+            .expect("wrapped p1 must reassemble cleanly");
+        assert_eq!(&new_p1_out[..], &vec![0xCCu8; 2500][..]);
     }
 }

@@ -13,11 +13,43 @@ use rand::RngExt;
 use std::{
     fmt,
     io::{self, IoSliceMut},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context as TaskContext, Poll},
 };
+use tokio::sync::Notify;
+
+/// Sticky one-shot signal used by [`CarrierUdpSocket`] to notify the session
+/// watcher without lost wakeups.
+#[derive(Default)]
+pub(crate) struct ClosedSignal {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl ClosedSignal {
+    pub(crate) fn signal(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 const SALT_LEN: usize = 8;
 
@@ -218,9 +250,16 @@ impl AsyncUdpSocket for NativeUdpSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.socket
-            .try_send_to(transmit.contents, transmit.destination)?;
-        Ok(())
+        match self
+            .socket
+            .try_send_to(transmit.contents, transmit.destination)
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(err),
+            // Swallow transient per-packet send errors (EPERM, ENETUNREACH, EMSGSIZE, etc.)
+            // matching quinn-udp so a single unreachable peer never kills the server driver.
+            Err(_) => Ok(()),
+        }
     }
 
     fn poll_recv(
@@ -232,20 +271,28 @@ impl AsyncUdpSocket for NativeUdpSocket {
         let Some(first_buf) = bufs.first_mut() else {
             return Poll::Ready(Ok(0));
         };
-        let mut rbuf = tokio::io::ReadBuf::new(first_buf);
-        match self.socket.poll_recv_from(cx, &mut rbuf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Ready(Ok(addr)) => {
-                let len = rbuf.filled().len();
-                meta[0] = RecvMeta {
-                    addr,
-                    len,
-                    stride: len,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                Poll::Ready(Ok(1))
+        loop {
+            let mut rbuf = tokio::io::ReadBuf::new(first_buf);
+            match self.socket.poll_recv_from(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err))
+                    if plumbd_proto::is_transient_udp_recv_error(&err)
+                        || err.kind() == io::ErrorKind::ConnectionAborted =>
+                {
+                    continue;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(addr)) => {
+                    let len = rbuf.filled().len();
+                    meta[0] = RecvMeta {
+                        addr,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    return Poll::Ready(Ok(1));
+                }
             }
         }
     }
@@ -271,6 +318,7 @@ pub(crate) struct CarrierUdpSocket {
     rx: Mutex<UdpFlowReceiver>,
     remote_addr: SocketAddr,
     local_addr: SocketAddr,
+    on_closed: Arc<ClosedSignal>,
 }
 
 impl fmt::Debug for CarrierUdpSocket {
@@ -282,14 +330,24 @@ impl fmt::Debug for CarrierUdpSocket {
 }
 
 impl CarrierUdpSocket {
-    pub(crate) fn new(flow: UdpFlow, remote_addr: SocketAddr) -> Self {
+    pub(crate) fn new(
+        flow: UdpFlow,
+        remote_addr: SocketAddr,
+        on_closed: Arc<ClosedSignal>,
+    ) -> Self {
         let (tx, rx) = flow.split();
-        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let local_ip = if remote_addr.is_ipv6() {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let local_addr = SocketAddr::new(local_ip, 0);
         Self {
             tx,
             rx: Mutex::new(rx),
             remote_addr,
             local_addr,
+            on_closed,
         }
     }
 }
@@ -312,15 +370,22 @@ impl AsyncUdpSocket for CarrierUdpSocket {
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let stride = transmit.segment_size.unwrap_or(transmit.contents.len());
         if stride == 0 {
-            let _ = self.tx.try_send(Bytes::copy_from_slice(transmit.contents));
+            if self
+                .tx
+                .try_send(Bytes::copy_from_slice(transmit.contents))
+                .is_err()
+                && self.tx.is_closed()
+            {
+                // Signal closure asynchronously rather than returning a fatal error to Quinn
+                // (which would kill ConnectionDriver without closing the Connection).
+                self.on_closed.signal();
+            }
             return Ok(());
         }
         for chunk in transmit.contents.chunks(stride) {
             if self.tx.try_send(Bytes::copy_from_slice(chunk)).is_err() && self.tx.is_closed() {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Hysteria 2 carrier UDP flow closed",
-                ));
+                self.on_closed.signal();
+                break;
             }
         }
         Ok(())
@@ -340,11 +405,10 @@ impl AsyncUdpSocket for CarrierUdpSocket {
             match rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
-                    // Do not return `ConnectionReset`: Quinn ignores ECONNRESET and loops forever.
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Hysteria 2 carrier UDP flow closed",
-                    )));
+                    // Notify the session watcher to close `quinn::Connection` explicitly,
+                    // keeping EndpointDriver alive until `connection.close()` completes.
+                    self.on_closed.signal();
+                    return Poll::Pending;
                 }
                 Poll::Ready(Some(pkt)) => {
                     if pkt.len() > first_buf.len() {

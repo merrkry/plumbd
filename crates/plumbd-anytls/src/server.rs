@@ -6,12 +6,13 @@ use crate::{
     session::run_server_session,
 };
 use plumbd_core::{CancelCause, CoreError, Graceful, ScopedStream};
-use plumbd_proto::{InboundHandler, tls, with_handshake_timeout};
+use plumbd_proto::{HandshakeLimiter, InboundHandler, tls, with_handshake_timeout};
 use std::{net::SocketAddr, sync::Arc};
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
+const MAX_HANDSHAKES_PER_IP: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct AnyTlsServerConfig {
@@ -53,7 +54,7 @@ pub async fn spawn(
     let bound_addr = listener.local_addr()?;
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let limiter = HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
 
     work.clone()
         .spawn_unaborted(async move {
@@ -71,7 +72,7 @@ pub async fn spawn(
                     }
                 };
                 let _ = tcp.set_nodelay(true);
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                let Some(permit) = limiter.try_acquire(peer.ip()) else {
                     continue;
                 };
                 let (session_ctx, session_cancel) = work.child();
@@ -270,7 +271,7 @@ mod tests {
         assert_eq!(udp.recv().await.unwrap(), b"uot:dns.example:53:q1"[..]);
         drop(udp);
 
-        // 3. Wrong password fails silently.
+        // 3. Wrong password causes server close, which surfaces as an I/O error (not clean EOF).
         let mut bad_cfg = AnyTlsClientConfig::new(Endpoint::Ip(addr), "wrong");
         bad_cfg.server_name = Some("anytls.test".into());
         bad_cfg.ca_pem = Some(cert_pem);
@@ -282,17 +283,17 @@ mod tests {
             .unwrap();
         let _ = bad_s.write_all(b"nope").await;
         let mut buf = [0u8; 16];
-        assert!(bad_s.read(&mut buf).await.unwrap_or(0) == 0);
+        assert!(bad_s.read(&mut buf).await.is_err());
         bad_client.begin_drain();
 
-        // 4. Clean drain on both client and server.
+        // 4. Server drains cleanly even while client still holds an idle pooled session.
+        assert_eq!(
+            srv_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
         client.begin_drain();
         assert_eq!(
             client_graceful.drain(Some(Duration::from_secs(2))).await,
-            ShutdownOutcome::Drained
-        );
-        assert_eq!(
-            srv_graceful.drain(Some(Duration::from_secs(2))).await,
             ShutdownOutcome::Drained
         );
     }

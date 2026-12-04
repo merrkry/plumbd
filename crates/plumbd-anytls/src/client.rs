@@ -12,9 +12,9 @@ use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
     UdpFlow,
 };
-use plumbd_proto::{tls, with_handshake_timeout};
+use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -52,6 +52,7 @@ struct IdleEntry {
 
 struct PoolState {
     draining: bool,
+    active: HashMap<u64, Arc<ClientSession>>,
     idle: BTreeMap<u64, IdleEntry>,
 }
 
@@ -93,6 +94,7 @@ impl AnyTlsConnector {
 
         let pool = Arc::new(Mutex::new(PoolState {
             draining: false,
+            active: HashMap::new(),
             idle: BTreeMap::new(),
         }));
 
@@ -101,7 +103,7 @@ impl AnyTlsConnector {
         let cleanup_pool = pool.clone();
         let (cleanup_ctx, cleanup_cancel) = owner_ctx.child();
         let cleanup_task_ctx = cleanup_ctx.clone();
-        let idle_timeout = config.idle_session_timeout;
+        let idle_timeout = config.idle_session_timeout.min(MAX_IDLE_TIMEOUT);
         let check_interval = idle_timeout.min(Duration::from_secs(30));
         let _ = cleanup_ctx.spawn(async move {
             loop {
@@ -199,12 +201,13 @@ impl AnyTlsConnector {
             let mut state = self.pool.lock();
             let mut found = None;
             // LIFO: pop newest idle session so oldest idle sessions expire naturally.
-            while let Some((_id, entry)) = state.idle.pop_last() {
+            while let Some((id, entry)) = state.idle.pop_last() {
                 if entry.session.is_closed()
                     || now.duration_since(entry.idle_since) >= self.idle_timeout
                 {
                     stale.push(entry.session);
                 } else {
+                    state.active.insert(id, entry.session.clone());
                     found = Some(entry.session);
                     break;
                 }
@@ -241,9 +244,8 @@ impl AnyTlsConnector {
         .await?;
 
         let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let pool_weak = Arc::downgrade(&self.pool);
-        let holder: Arc<Mutex<Option<std::sync::Weak<ClientSession>>>> = Arc::new(Mutex::new(None));
-        let holder_cb = holder.clone();
+        let pool_idle = Arc::downgrade(&self.pool);
+        let pool_closed = Arc::downgrade(&self.pool);
 
         let session = ClientSession::connect(
             &self.owner_ctx,
@@ -252,28 +254,47 @@ impl AnyTlsConnector {
             self.scheme_tx.clone(),
             self.scheme_rx.clone(),
             move || {
-                let Some(pool) = pool_weak.upgrade() else {
+                let Some(pool) = pool_idle.upgrade() else {
                     return;
                 };
-                let Some(sess) = holder_cb.lock().as_ref().and_then(std::sync::Weak::upgrade)
-                else {
-                    return;
+                let to_close = {
+                    let mut state = pool.lock();
+                    let Some(sess) = state.active.remove(&id) else {
+                        return;
+                    };
+                    if state.draining || sess.is_closed() {
+                        Some(sess)
+                    } else {
+                        state.idle.insert(
+                            id,
+                            IdleEntry {
+                                session: sess,
+                                idle_since: Instant::now(),
+                            },
+                        );
+                        None
+                    }
                 };
-                let mut state = pool.lock();
-                if state.draining {
-                    drop(state);
+                if let Some(sess) = to_close {
                     sess.close();
-                    return;
                 }
-                state.idle.entry(id).or_insert(IdleEntry {
-                    session: sess,
-                    idle_since: Instant::now(),
-                });
+            },
+            move || {
+                if let Some(pool) = pool_closed.upgrade() {
+                    let mut state = pool.lock();
+                    state.active.remove(&id);
+                    state.idle.remove(&id);
+                }
             },
         )
         .await?;
 
-        *holder.lock() = Some(Arc::downgrade(&session));
+        {
+            let mut state = self.pool.lock();
+            if !session.is_closed() {
+                state.active.insert(id, session.clone());
+            }
+        }
         Ok(session)
     }
 
@@ -287,8 +308,13 @@ impl AnyTlsConnector {
             }
         }
         let fresh = self.dial_session(ctx).await?;
-        let stream = fresh.open(target).await?;
-        Ok(Box::pin(stream) as BoxStream)
+        match fresh.open(target).await {
+            Ok(stream) => Ok(Box::pin(stream) as BoxStream),
+            Err(err) => {
+                fresh.close();
+                Err(err)
+            }
+        }
     }
 }
 

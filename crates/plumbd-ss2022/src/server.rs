@@ -13,17 +13,23 @@ use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, Graceful,
     ScopedStream, UdpFlow, queue,
 };
-use plumbd_proto::{InboundHandler, is_transient_udp_recv_error, with_handshake_timeout};
+use plumbd_proto::{
+    HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error,
+    with_handshake_timeout,
+};
 use rand::RngExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, UdpSocket},
-    sync::{Semaphore, mpsc},
+    sync::mpsc,
     time::Instant,
 };
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
+const MAX_HANDSHAKES_PER_IP: usize = 64;
 const MAX_UDP_ASSOCIATIONS: usize = 4096;
+const MAX_FLOWS_PER_ASSOCIATION: usize = 256;
 const MIN_REPLAY_RETENTION: Duration = Duration::from_secs(60);
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -91,6 +97,10 @@ impl UserDirectory {
     }
 }
 
+/// Composite UDP association key isolating users in SIP023 multi-user EIH mode
+/// even if two users pick the same `client_session_id`.
+type AssocKey = (Option<[u8; 16]>, u64);
+
 struct UdpAssociation {
     peer: SocketAddr,
     session_key: RawKey,
@@ -109,12 +119,12 @@ struct ActiveDestFlow {
 
 enum UdpEvent {
     Reply {
-        client_session_id: u64,
+        assoc_key: AssocKey,
         source: Endpoint,
         payload: Bytes,
     },
     FlowFinished {
-        client_session_id: u64,
+        assoc_key: AssocKey,
         destination: Endpoint,
         generation: u64,
     },
@@ -148,7 +158,7 @@ pub async fn spawn(
         let handler = handler.clone();
         let outer_psk = outer_psk.clone();
         let users = users.clone();
-        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+        let limiter = HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
 
         work.clone()
             .spawn_unaborted(async move {
@@ -166,7 +176,7 @@ pub async fn spawn(
                         }
                     };
                     let _ = tcp.set_nodelay(true);
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    let Some(permit) = limiter.try_acquire(peer.ip()) else {
                         continue;
                     };
                     let (session_ctx, session_cancel) = work.child();
@@ -217,16 +227,32 @@ pub async fn spawn(
     {
         let admission = graceful.admission().clone();
         let work = graceful.work().clone();
-        let retention = config.udp_idle_timeout.max(MIN_REPLAY_RETENTION);
+        let retention = config
+            .udp_idle_timeout
+            .clamp(MIN_REPLAY_RETENTION, MAX_IDLE_TIMEOUT);
 
         work.clone()
             .spawn_unaborted(async move {
-                let mut associations = ExpiringTable::<u64, UdpAssociation>::new();
+                let mut associations = ExpiringTable::<AssocKey, UdpAssociation>::new();
                 let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
                 let mut next_gen: u64 = 0;
                 let mut recv_buf = vec![0u8; 65_536];
 
                 loop {
+                    if work.is_cancelled() || admission.is_cancelled() {
+                        let cause = if work.is_cancelled() {
+                            CancelCause::Aborted
+                        } else {
+                            CancelCause::Draining
+                        };
+                        for (_, assoc) in associations.drain_all() {
+                            for (_, flow) in assoc.flows {
+                                flow.cancel.cancel_with(cause.clone());
+                            }
+                        }
+                        break;
+                    }
+
                     let next_expiry = associations.next_expiry();
                     let sleep_expiry = async {
                         match next_expiry {
@@ -236,7 +262,6 @@ pub async fn spawn(
                     };
 
                     tokio::select! {
-                        biased;
                         _ = work.cancelled() => {
                             for (_, assoc) in associations.drain_all() {
                                 for (_, flow) in assoc.flows {
@@ -263,14 +288,14 @@ pub async fn spawn(
                         Some(ev) = event_rx.recv() => {
                             match ev {
                                 UdpEvent::Reply {
-                                    client_session_id,
+                                    assoc_key,
                                     source,
                                     payload,
                                 } => {
                                     let now = Instant::now();
                                     let mut exhaust = false;
                                     if let Some(assoc) =
-                                        associations.get_and_touch(&client_session_id, now + retention)
+                                        associations.get_and_touch(&assoc_key, now + retention)
                                     {
                                         if assoc.next_reply_packet_id >= PACKET_LIMIT {
                                             exhaust = true;
@@ -282,7 +307,7 @@ pub async fn spawn(
                                                 &assoc.session_key,
                                                 assoc.server_session_id,
                                                 pkt_id,
-                                                client_session_id,
+                                                assoc_key.1,
                                                 &source,
                                                 &payload,
                                             ) {
@@ -291,7 +316,7 @@ pub async fn spawn(
                                         }
                                     }
                                     if exhaust
-                                        && let Some(assoc) = associations.remove(&client_session_id)
+                                        && let Some(assoc) = associations.remove(&assoc_key)
                                     {
                                         for (_, flow) in assoc.flows {
                                             flow.cancel.cancel_with(CancelCause::Cancelled);
@@ -299,11 +324,11 @@ pub async fn spawn(
                                     }
                                 }
                                 UdpEvent::FlowFinished {
-                                    client_session_id,
+                                    assoc_key,
                                     destination,
                                     generation,
                                 } => {
-                                    if let Some(assoc) = associations.get_mut(&client_session_id)
+                                    if let Some(assoc) = associations.get_mut(&assoc_key)
                                         && let Some(flow) = assoc.flows.get(&destination)
                                         && flow.generation == generation
                                     {
@@ -328,8 +353,13 @@ pub async fn spawn(
                             };
 
                             let now = Instant::now();
-                            let csid = decoded.client_session_id;
-                            if associations.get_and_touch(&csid, now + retention).is_none() {
+                            let user_tag = if users.is_multi_user() {
+                                Some(user_key_hash(&decoded.session_key))
+                            } else {
+                                None
+                            };
+                            let assoc_key: AssocKey = (user_tag, decoded.client_session_id);
+                            if associations.get_and_touch(&assoc_key, now + retention).is_none() {
                                 if associations.len() >= MAX_UDP_ASSOCIATIONS {
                                     for (_, expired) in associations.evict_expired(now) {
                                         for (_, flow) in expired.flows {
@@ -341,10 +371,10 @@ pub async fn spawn(
                                     }
                                 }
                                 associations.insert(
-                                    csid,
+                                    assoc_key,
                                     UdpAssociation {
                                         peer,
-                                        session_key: decoded.session_key,
+                                        session_key: decoded.session_key.clone(),
                                         server_session_id: rand::rng().random(),
                                         next_reply_packet_id: 1,
                                         replay_filter: PacketWindowFilter::new(),
@@ -354,9 +384,17 @@ pub async fn spawn(
                                 );
                             }
 
-                            let Some(assoc) = associations.get_mut(&csid) else {
+                            let Some(assoc) = associations.get_mut(&assoc_key) else {
                                 continue;
                             };
+                            if !bool::from(
+                                assoc
+                                    .session_key
+                                    .as_bytes()
+                                    .ct_eq(decoded.session_key.as_bytes()),
+                            ) {
+                                continue;
+                            }
                             if !assoc.replay_filter.check_and_record(decoded.packet_id) {
                                 continue;
                             }
@@ -371,6 +409,12 @@ pub async fn spawn(
                                     continue;
                                 }
                                 assoc.flows.remove(&dest);
+                            }
+                            if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
+                                assoc.flows.retain(|_, f| !f.tx.is_closed());
+                                if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
+                                    continue;
+                                }
                             }
 
                             next_gen = next_gen.wrapping_add(1);
@@ -396,7 +440,7 @@ pub async fn spawn(
                                 while let Some(reply) = reply_rx.recv().await {
                                     if reply_events
                                         .send(UdpEvent::Reply {
-                                            client_session_id: csid,
+                                            assoc_key,
                                             source: reply_src.clone(),
                                             payload: reply,
                                         })
@@ -420,7 +464,7 @@ pub async fn spawn(
                                     .await;
                                 let _ = finish_events
                                     .send(UdpEvent::FlowFinished {
-                                        client_session_id: csid,
+                                        assoc_key,
                                         destination: dest,
                                         generation: gen_id,
                                     })
@@ -627,6 +671,7 @@ mod tests {
         let method = CipherMethod::Aes256Gcm;
         let ipsk = random_key_b64(method);
         let upsk = random_key_b64(method);
+        let bob_upsk = random_key_b64(method);
         let wrong_upsk = random_key_b64(method);
 
         let (root, _cancel) = Context::root();
@@ -636,10 +681,16 @@ mod tests {
             ServerConfig {
                 method,
                 password: ipsk.clone(),
-                users: vec![UserPsk {
-                    name: "alice".into(),
-                    password: upsk.clone(),
-                }],
+                users: vec![
+                    UserPsk {
+                        name: "alice".into(),
+                        password: upsk.clone(),
+                    },
+                    UserPsk {
+                        name: "bob".into(),
+                        password: bob_upsk.clone(),
+                    },
+                ],
                 udp_idle_timeout: Duration::from_secs(30),
             },
             graceful.clone(),
@@ -716,6 +767,42 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // User Bob reusing Alice's exact client_session_id with a high packet_id must NOT
+        // poison Alice's replay window or hijack Alice's return address.
+        let bob_keys = crate::KeyChain::parse(method, &format!("{ipsk}:{bob_upsk}")).unwrap();
+        let bob_pkt = crate::udp::encode_client_udp_packet(
+            method,
+            &bob_keys,
+            0x1234_5678,
+            10_000,
+            &Endpoint::Ip("127.0.0.1:53".parse().unwrap()),
+            b"bob",
+        )
+        .unwrap();
+        let bob_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        bob_sock.send_to(&bob_pkt, addr).await.unwrap();
+        let (bn, _) = tokio::time::timeout(Duration::from_secs(2), bob_sock.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bn > 0);
+
+        let alice_pkt2 = crate::udp::encode_client_udp_packet(
+            method,
+            &keys,
+            0x1234_5678,
+            2,
+            &Endpoint::Ip("127.0.0.1:53".parse().unwrap()),
+            b"alice-2",
+        )
+        .unwrap();
+        sock.send_to(&alice_pkt2, addr).await.unwrap();
+        let (an, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(an > 0);
 
         assert_eq!(
             graceful.drain(Some(Duration::from_secs(2))).await,
