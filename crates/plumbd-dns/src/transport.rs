@@ -11,7 +11,7 @@ use http_body_util::{BodyExt, Full};
 use parking_lot::Mutex;
 use plumbd_core::{
     BoxStream, CancelCause, CancelGuard, Connector, Context, CoreError, Endpoint, PlatformHost,
-    SocketHints,
+    SocketHints, context::CancelOnDrop,
 };
 use plumbd_proto::tls;
 use std::{
@@ -300,6 +300,9 @@ struct MuxRequest {
 struct MuxConnection {
     generation: u64,
     tx: mpsc::Sender<MuxRequest>,
+    /// Cancels the mux driver's child context as soon as both the pool and
+    /// every active caller drop their handle, interrupting even a blocked write.
+    _keepalive: Arc<CancelOnDrop>,
 }
 
 enum DialState {
@@ -540,8 +543,10 @@ fn spawn_mux_driver(
 
     let inflight_w = inflight.clone();
     let inflight_r = inflight.clone();
-    let owner_c = owner_ctx.clone();
-    owner_ctx
+    let (driver_ctx, driver_cancel) = owner_ctx.child();
+    let driver_keepalive = Arc::new(driver_cancel.cancel_on_drop(CancelCause::Cancelled));
+    let driver_c = driver_ctx.clone();
+    driver_ctx
         .spawn(async move {
             let writer_task = async move {
                 while let Some(mut req) = rx.recv().await {
@@ -610,7 +615,7 @@ fn spawn_mux_driver(
                 }
             };
 
-            let _ = owner_c
+            let _ = driver_c
                 .run(async {
                     tokio::select! {
                         () = writer_task => {}
@@ -626,7 +631,11 @@ fn spawn_mux_driver(
         })
         .map_err(CoreError::Cancelled)?;
 
-    Ok(MuxConnection { generation, tx })
+    Ok(MuxConnection {
+        generation,
+        tx,
+        _keepalive: driver_keepalive,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -919,9 +928,13 @@ impl DohTransport {
                             .map_err(|err| DnsError::Io(io::Error::other(err)))?
                     }
                 };
-                let body = read_doh_response(resp).await?;
-                Message::from_bytes(&body)
-                    .map_err(|err| DnsError::Protocol(format!("decode DoH DNS reply: {err}")))
+                let (body, age_secs) = read_doh_response(resp).await?;
+                let mut msg = Message::from_bytes(&body)
+                    .map_err(|err| DnsError::Protocol(format!("decode DoH DNS reply: {err}")))?;
+                if age_secs > 0 {
+                    subtract_record_age(&mut msg, age_secs);
+                }
+                Ok(msg)
             })
             .await;
 
@@ -944,13 +957,19 @@ impl DohTransport {
     }
 }
 
-async fn read_doh_response(resp: http::Response<hyper::body::Incoming>) -> Result<Vec<u8>> {
+async fn read_doh_response(resp: http::Response<hyper::body::Incoming>) -> Result<(Vec<u8>, u32)> {
     if resp.status() != http::StatusCode::OK {
         return Err(DnsError::Protocol(format!(
             "DoH server returned HTTP {}",
             resp.status()
         )));
     }
+    let age_secs = resp
+        .headers()
+        .get(http::header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(0, |secs| u32::try_from(secs).unwrap_or(u32::MAX));
     let mut body = resp.into_body();
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
@@ -964,7 +983,18 @@ async fn read_doh_response(resp: http::Response<hyper::body::Incoming>) -> Resul
             out.extend_from_slice(&data);
         }
     }
-    Ok(out)
+    Ok((out, age_secs))
+}
+
+fn subtract_record_age(message: &mut Message, age_secs: u32) {
+    for record in message
+        .answers
+        .iter_mut()
+        .chain(&mut message.authorities)
+        .chain(&mut message.additionals)
+    {
+        record.ttl = record.ttl.saturating_sub(age_secs);
+    }
 }
 
 // ---------------------------------------------------------------------------

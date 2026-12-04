@@ -852,6 +852,7 @@ mod tests {
                                     http::Response::builder()
                                         .status(200)
                                         .header("content-type", "application/dns-message")
+                                        .header("age", "25")
                                         .body(Full::new(Bytes::from(ans)))
                                         .unwrap(),
                                 )
@@ -880,6 +881,16 @@ mod tests {
 
         let ips = doh_client.resolve_ips(&root, "h2.example").await.unwrap();
         assert_eq!(ips.len(), 2);
+
+        // Verify RFC 8484 section 5.1 HTTP Age subtraction (60s - 25s = 35s).
+        let mut q = Message::new(0x1122, MessageType::Query, OpCode::Query);
+        q.metadata.recursion_desired = true;
+        let mut qname = Name::from_utf8("h2-age.example").unwrap();
+        qname.set_fqdn(true);
+        q.add_query(hickory_proto::op::Query::query(qname, RecordType::A));
+        let aged_resp = doh_client.exchange_message(&root, q).await.unwrap();
+        assert_eq!(aged_resp.answers[0].ttl, 35);
+
         let ips2 = doh_client
             .resolve_ips(&root, "h2-second.example")
             .await
