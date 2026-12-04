@@ -50,9 +50,14 @@ interface types {
         system(socket-hints),
     }
 
+    variant inbound-address {
+        socket(string),
+        tun(string),
+    }
+
     record inbound-created {
         id: u64,
-        listen-address: string,
+        address: inbound-address,
     }
 
     variant outbound-target {

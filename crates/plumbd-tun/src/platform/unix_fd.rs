@@ -34,7 +34,6 @@ impl AsRawFd for SharedFd {
 
 struct ExternalReceiver {
     fd: Arc<AsyncFd<SharedFd>>,
-    mtu: usize,
 }
 
 struct ExternalSender {
@@ -47,12 +46,11 @@ impl PacketReceive for ExternalReceiver {
         cx: &mut Context<'_>,
         buffer: &mut ReceiveBuffer,
     ) -> Poll<io::Result<Received>> {
-        let length = self.mtu.max(65535);
         loop {
             let mut guard = ready!(self.fd.poll_read_ready(cx))?;
             let lease = buffer
                 .lease
-                .get_or_insert_with(|| buffer.pool.acquire(length));
+                .get_or_insert_with(|| buffer.pool.acquire(65535));
             match read(&*self.fd.get_ref().0, lease.as_mut()) {
                 Ok(0) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -157,7 +155,6 @@ pub fn bind_external_fd(
         Ok((
             ExternalReceiver {
                 fd: async_fd.clone(),
-                mtu,
             },
             ExternalSender { fd: async_fd },
         ))

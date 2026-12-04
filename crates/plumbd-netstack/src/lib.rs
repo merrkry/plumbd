@@ -5,7 +5,6 @@
 //! passive listen and active `connect`/`SynSent` transitions.
 
 #![expect(
-    dead_code,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::allow_attributes,

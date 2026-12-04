@@ -304,13 +304,13 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             .create_inbound(spec)
             .await
             .map_err(map_engine_error)?;
-        let listen_address = match addr {
-            InboundAddress::Socket(sock) => sock.to_string(),
-            InboundAddress::Tun(name) => name,
+        let address = match addr {
+            InboundAddress::Socket(sock) => types::InboundAddress::Socket(sock.to_string()),
+            InboundAddress::Tun(name) => types::InboundAddress::Tun(name),
         };
         Ok(types::InboundCreated {
             id: id.get(),
-            listen_address,
+            address,
         })
     }
 

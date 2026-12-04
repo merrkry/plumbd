@@ -281,12 +281,15 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (_in_id, addr) = engine
-        .create_inbound(InboundSpec::CustomTun(CustomTun::new(
-            "memtun0",
-            1500,
-            Some(Duration::from_secs(30)),
-            vec![(MemRx(in_rx), MemTx(out_tx))],
-        )))
+        .create_inbound(InboundSpec::CustomTun(
+            CustomTun::new(
+                "memtun0",
+                1500,
+                Some(Duration::from_secs(30)),
+                vec![(MemRx(in_rx), MemTx(out_tx))],
+            )
+            .unwrap(),
+        ))
         .await
         .unwrap();
     assert_eq!(addr, InboundAddress::Tun("memtun0".into()));
@@ -568,4 +571,183 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
 
     echo1_task.abort();
     echo2_task.abort();
+}
+
+#[tokio::test]
+async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
+    for abort_whole_engine in [false, true] {
+        // Server accepts TCP and stays open without ever sending FIN, simulating
+        // an in-progress stream when the outbound or engine is aborted.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            sock.write_all(b"part").await.unwrap();
+            let _ = accepted_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let policy = FixedPolicy::new(None);
+        let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+        let out_id = engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap();
+        policy.set(RouteDecision::Forward {
+            outbound: OutboundTarget::Direct(out_id),
+            destination: Some(Endpoint::Ip(target_addr)),
+        });
+
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        engine
+            .create_inbound(InboundSpec::CustomTun(
+                CustomTun::new(
+                    "abort-tun",
+                    1500,
+                    Some(Duration::from_secs(30)),
+                    vec![(MemRx(in_rx), MemTx(out_tx))],
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let client: SocketAddr = "198.18.0.2:44000".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.40:80".parse().unwrap();
+
+        // Handshake and exchange first partial chunk.
+        in_tx
+            .send(encode_ipv4_tcp(
+                client,
+                remote,
+                100,
+                None,
+                TcpControl::Syn,
+                &[],
+            ))
+            .await
+            .unwrap();
+        let (synack, _) = decode_ipv4_tcp(&out_rx.recv().await.unwrap());
+        assert_eq!(synack.control, TcpControl::Syn);
+        let mut server_seq = synack.seq_number.0 + 1;
+
+        in_tx
+            .send(encode_ipv4_tcp(
+                client,
+                remote,
+                101,
+                Some(server_seq),
+                TcpControl::None,
+                b"ping",
+            ))
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+
+        // Wait until partial response arrives at the TUN client.
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (seg, data) = decode_ipv4_tcp(&raw);
+            if !data.is_empty() {
+                assert_eq!(&data, b"part");
+                server_seq = seg.seq_number.0 + data.len() as i32;
+                break;
+            }
+        }
+        // ACK partial data so client is purely waiting for more bytes (not sending).
+        in_tx
+            .send(encode_ipv4_tcp(
+                client,
+                remote,
+                105,
+                Some(server_seq),
+                TcpControl::None,
+                &[],
+            ))
+            .await
+            .unwrap();
+
+        if abort_whole_engine {
+            engine.abort().await;
+        } else {
+            engine.abort_resource(out_id.into()).await.unwrap();
+        }
+
+        // Client MUST observe RST and MUST NEVER observe a clean FIN.
+        let mut saw_rst = false;
+        while let Ok(Some(raw)) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await
+        {
+            let (seg, _) = decode_ipv4_tcp(&raw);
+            assert_ne!(
+                seg.control,
+                TcpControl::Fin,
+                "aborted TUN stream sent clean FIN instead of RST (abort_whole_engine={abort_whole_engine})"
+            );
+            if seg.control == TcpControl::Rst {
+                saw_rst = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rst,
+            "aborted TUN stream did not emit RST (abort_whole_engine={abort_whole_engine})"
+        );
+
+        engine.abort().await;
+        server_task.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
+    use plumbd_core::CoreError;
+    use plumbd_engine::EngineError;
+    use std::os::fd::OwnedFd;
+
+    struct DeniedTunPlatform;
+    impl PlatformHost for DeniedTunPlatform {
+        fn configure_socket(
+            &self,
+            socket: &socket2::Socket,
+            hints: &SocketHints,
+        ) -> plumbd_core::Result<()> {
+            DefaultPlatformHost.configure_socket(socket, hints)
+        }
+
+        fn external_tun_fd(
+            &self,
+            _config: &TunConfig,
+        ) -> plumbd_core::Result<Option<Arc<OwnedFd>>> {
+            Err(CoreError::Io(io::Error::from(
+                io::ErrorKind::PermissionDenied,
+            )))
+        }
+    }
+
+    let engine = Engine::new(FixedPolicy::new(None), Arc::new(DeniedTunPlatform));
+    let err = engine
+        .create_inbound(InboundSpec::Tun(TunConfig {
+            name: "denied-tun".into(),
+            mtu: 1500,
+            addresses: vec![TunAddress {
+                address: "198.18.0.1".parse().unwrap(),
+                prefix: 24,
+            }],
+            udp_idle_timeout: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Core(CoreError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied),
+        "expected CoreError::Io(PermissionDenied), got {err:?}"
+    );
 }

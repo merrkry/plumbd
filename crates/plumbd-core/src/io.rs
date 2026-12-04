@@ -4,7 +4,7 @@ use crate::{
     pool::{Lease, Pool},
     queue,
 };
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
@@ -58,125 +58,6 @@ impl Default for ChunkBuffer {
     }
 }
 
-/// Buffers one received chunk across `AsyncRead` and `ProxyStream::poll_read_chunk` / `consume_chunk`.
-#[derive(Default)]
-pub struct ChunkReader {
-    pending: Bytes,
-    lent: usize,
-}
-
-impl ChunkReader {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_prefix(bytes: Bytes) -> Self {
-        Self {
-            pending: bytes,
-            lent: 0,
-        }
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub fn is_lent(&self) -> bool {
-        self.lent != 0
-    }
-
-    pub fn set_pending(&mut self, bytes: Bytes) {
-        debug_assert!(self.pending.is_empty());
-        debug_assert_eq!(self.lent, 0);
-        self.pending = bytes;
-    }
-
-    pub fn take_pending(&mut self) -> Bytes {
-        debug_assert_eq!(self.lent, 0);
-        std::mem::take(&mut self.pending)
-    }
-
-    fn poll_fill(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        mut fill: impl FnMut(&mut TaskContext<'_>) -> Poll<io::Result<Option<Bytes>>>,
-    ) -> Poll<io::Result<bool>> {
-        for _ in 0..32 {
-            if !self.pending.is_empty() {
-                return Poll::Ready(Ok(true));
-            }
-            match ready!(fill(cx))? {
-                Some(bytes) => self.pending = bytes,
-                None => return Poll::Ready(Ok(false)),
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-
-    /// Copy up to `out.remaining()` bytes into `out`, returning the byte count written (0 on EOF).
-    pub fn poll_read(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        out: &mut ReadBuf<'_>,
-        fill: impl FnMut(&mut TaskContext<'_>) -> Poll<io::Result<Option<Bytes>>>,
-    ) -> Poll<io::Result<usize>> {
-        debug_assert_eq!(self.lent, 0);
-        if out.remaining() == 0 || !ready!(self.poll_fill(cx, fill))? {
-            return Poll::Ready(Ok(0));
-        }
-        let n = out.remaining().min(self.pending.len());
-        out.put_slice(&self.pending[..n]);
-        self.pending.advance(n);
-        Poll::Ready(Ok(n))
-    }
-
-    /// Lend the next non-empty chunk, or an empty `Bytes` on EOF.
-    /// The caller must release every accepted byte through [`Self::consume_chunk`].
-    pub fn poll_read_chunk(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        fill: impl FnMut(&mut TaskContext<'_>) -> Poll<io::Result<Option<Bytes>>>,
-    ) -> Poll<io::Result<Bytes>> {
-        debug_assert_eq!(self.lent, 0);
-        if !ready!(self.poll_fill(cx, fill))? {
-            return Poll::Ready(Ok(Bytes::new()));
-        }
-        self.lent = self.pending.len();
-        Poll::Ready(Ok(self.pending.clone()))
-    }
-
-    pub fn consume_chunk(&mut self, bytes: usize) {
-        debug_assert!(bytes <= self.lent);
-        self.lent -= bytes;
-        self.pending.advance(bytes);
-    }
-}
-
-/// Write error indicating the peer stopped reading while bytes it sent earlier
-/// may still be readable. Relays keep forwarding the other direction and drain
-/// this direction's input until EOF instead of resetting the source.
-#[derive(Debug)]
-pub struct PeerStoppedReading;
-
-impl PeerStoppedReading {
-    pub fn error() -> io::Error {
-        io::Error::new(io::ErrorKind::BrokenPipe, Self)
-    }
-
-    pub fn is(error: &io::Error) -> bool {
-        error.get_ref().is_some_and(|inner| inner.is::<Self>())
-    }
-}
-
-impl std::fmt::Display for PeerStoppedReading {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("peer stopped reading")
-    }
-}
-
-impl std::error::Error for PeerStoppedReading {}
-
 /// Unified bidirectional byte stream supporting optional zero-copy chunk I/O
 /// and zero-hop direct worker handoff (`take_over`).
 pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
@@ -186,13 +67,12 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
         Poll::Ready(Ok(false))
     }
 
-    /// Optional handoff before relay I/O. Acceptance takes `peer` and any sniffed
-    /// `prefix` bytes and returns a completion future; dropping that future must
-    /// cancel the handoff. Declining leaves both `peer` and `prefix` intact.
+    /// Optional handoff before relay I/O. Acceptance takes `peer` and returns a
+    /// completion future; dropping that future must cancel the handoff. Declining
+    /// leaves `peer` intact.
     fn take_over<'a>(
         self: Pin<&'a mut Self>,
         _peer: &mut Option<BoxStream>,
-        _prefix: &mut Bytes,
         _counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'a, io::Result<()>>> {
         None
@@ -293,10 +173,9 @@ impl ProxyStream for BoxStream {
     fn take_over<'a>(
         self: Pin<&'a mut Self>,
         peer: &mut Option<BoxStream>,
-        prefix: &mut Bytes,
         counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'a, io::Result<()>>> {
-        self.get_mut().as_mut().take_over(peer, prefix, counters)
+        self.get_mut().as_mut().take_over(peer, counters)
     }
 
     fn poll_read_chunk(
@@ -317,135 +196,6 @@ impl ProxyStream for BoxStream {
 
     fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
         self.as_mut().get_mut().as_mut().consume_chunk(bytes);
-    }
-}
-
-struct PrefixStream {
-    bytes: Bytes,
-    inner: BoxStream,
-    prefix_read: bool,
-}
-
-/// Preserve read-ahead bytes (e.g. from sniffing or handshake parsing) without
-/// hiding native chunk I/O or `take_over`.
-pub fn prefix_stream(bytes: Bytes, inner: BoxStream) -> BoxStream {
-    if bytes.is_empty() {
-        return inner;
-    }
-    Box::pin(PrefixStream {
-        bytes,
-        inner,
-        prefix_read: false,
-    })
-}
-
-impl AsyncRead for PrefixStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if !self.bytes.is_empty() {
-            let n = out.remaining().min(self.bytes.len());
-            out.put_slice(&self.bytes.split_to(n));
-            return Poll::Ready(Ok(()));
-        }
-        self.inner.as_mut().poll_read(cx, out)
-    }
-}
-
-impl AsyncWrite for PrefixStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.inner.as_mut().poll_write(cx, bytes)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.inner.as_mut().poll_write_vectored(cx, bytes)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.inner.as_mut().poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.inner.as_mut().poll_shutdown(cx)
-    }
-}
-
-impl ProxyStream for PrefixStream {
-    fn poll_direct(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
-        if self.bytes.is_empty() {
-            self.inner.as_mut().poll_direct(cx)
-        } else {
-            Poll::Ready(Ok(false))
-        }
-    }
-
-    fn take_over<'a>(
-        self: Pin<&'a mut Self>,
-        peer: &mut Option<BoxStream>,
-        prefix: &mut Bytes,
-        counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'a, io::Result<()>>> {
-        let this = self.get_mut();
-        if prefix.is_empty() {
-            this.inner
-                .as_mut()
-                .take_over(peer, &mut this.bytes, counters)
-        } else if this.bytes.is_empty() {
-            this.inner.as_mut().take_over(peer, prefix, counters)
-        } else {
-            let mut combined = BytesMut::with_capacity(prefix.len() + this.bytes.len());
-            combined.extend_from_slice(prefix);
-            combined.extend_from_slice(&this.bytes);
-            let mut combined = combined.freeze();
-            let completion = this
-                .inner
-                .as_mut()
-                .take_over(peer, &mut combined, counters)?;
-            debug_assert!(combined.is_empty());
-            prefix.clear();
-            this.bytes.clear();
-            Some(completion)
-        }
-    }
-
-    fn poll_read_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buffer: &mut ChunkBuffer,
-    ) -> Poll<io::Result<Bytes>> {
-        self.prefix_read = !self.bytes.is_empty();
-        if self.prefix_read {
-            return Poll::Ready(Ok(std::mem::take(&mut self.bytes)));
-        }
-        self.inner.as_mut().poll_read_chunk(cx, buffer)
-    }
-
-    fn poll_write_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &mut Bytes,
-    ) -> Poll<io::Result<usize>> {
-        self.inner.as_mut().poll_write_chunk(cx, bytes)
-    }
-
-    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        if !self.prefix_read {
-            self.inner.as_mut().consume_chunk(bytes);
-        }
     }
 }
 
@@ -519,14 +269,6 @@ impl UdpFlowSender {
     pub async fn send(&self, payload: Bytes) -> Result<()> {
         self.tx.send(payload).await.map_err(|_| CoreError::Closed)
     }
-
-    pub fn try_send(&self, payload: Bytes) -> std::result::Result<(), queue::Error> {
-        self.tx.try_send(payload)
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
-    }
 }
 
 /// Receiving half of a [`UdpFlow`]. Keeps attached nested lifetimes alive until dropped.
@@ -542,10 +284,6 @@ impl UdpFlowReceiver {
 
     pub async fn recv_many(&mut self, out: &mut Vec<Bytes>, limit: usize) -> usize {
         self.rx.recv_many(out, limit).await
-    }
-
-    pub fn try_recv(&mut self) -> std::result::Result<Bytes, queue::TryRecvError> {
-        self.rx.try_recv()
     }
 }
 
@@ -649,21 +387,12 @@ pub trait Connector: Send + Sync {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum RelayPhase {
-    #[default]
-    Copying,
-    /// Destination stopped reading; drain source until EOF without resetting.
-    Draining,
-    Done,
-}
-
 #[derive(Default)]
 struct RelayDirection {
     buffer: ChunkBuffer,
     bytes: Bytes,
     eof: bool,
-    phase: RelayPhase,
+    done: bool,
 }
 
 impl RelayDirection {
@@ -671,53 +400,12 @@ impl RelayDirection {
         &mut self,
         cx: &mut TaskContext<'_>,
         mut reader: Pin<&mut dyn ProxyStream>,
-        writer: Pin<&mut dyn ProxyStream>,
-        record: impl Fn(u64),
-    ) -> Poll<io::Result<()>> {
-        if self.phase == RelayPhase::Copying {
-            match self.transfer(cx, reader.as_mut(), writer, record) {
-                Poll::Ready(Err(error)) if PeerStoppedReading::is(&error) => {
-                    reader.as_mut().consume_chunk(self.bytes.len());
-                    self.bytes = Bytes::new();
-                    self.phase = if self.eof {
-                        RelayPhase::Done
-                    } else {
-                        RelayPhase::Draining
-                    };
-                }
-                result => return result,
-            }
-        }
-        if self.phase == RelayPhase::Draining {
-            return self.drain(cx, reader);
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn drain(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        mut reader: Pin<&mut dyn ProxyStream>,
-    ) -> Poll<io::Result<()>> {
-        for _ in 0..32 {
-            let bytes = ready!(reader.as_mut().poll_read_chunk(cx, &mut self.buffer))?;
-            if bytes.is_empty() {
-                self.phase = RelayPhase::Done;
-                return Poll::Ready(Ok(()));
-            }
-            reader.as_mut().consume_chunk(bytes.len());
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-
-    fn transfer(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        mut reader: Pin<&mut dyn ProxyStream>,
         mut writer: Pin<&mut dyn ProxyStream>,
         record: impl Fn(u64),
     ) -> Poll<io::Result<()>> {
+        if self.done {
+            return Poll::Ready(Ok(()));
+        }
         for _ in 0..32 {
             if self.bytes.is_empty() && !self.eof {
                 match reader.as_mut().poll_read_chunk(cx, &mut self.buffer) {
@@ -734,7 +422,7 @@ impl RelayDirection {
             if self.eof {
                 ready!(writer.as_mut().poll_flush(cx))?;
                 ready!(writer.as_mut().poll_shutdown(cx))?;
-                self.phase = RelayPhase::Done;
+                self.done = true;
                 return Poll::Ready(Ok(()));
             }
             let before = self.bytes.len();
@@ -772,30 +460,6 @@ async fn copy_bidirectional_streams(
     .await
 }
 
-/// Bidirectional TCP relay with chunk I/O, buffered-stream flushing, half-close
-/// propagation, prompt termination on fatal I/O errors, cancellation via `ctx`,
-/// and lock-free byte counting.
-pub async fn relay_tcp<A, B>(
-    ctx: &Context,
-    mut inbound: A,
-    mut outbound: B,
-    counters: &TrafficCounters,
-) -> Result<()>
-where
-    A: ProxyStream,
-    B: ProxyStream,
-{
-    let work = async {
-        copy_bidirectional_streams(Pin::new(&mut inbound), Pin::new(&mut outbound), counters)
-            .await?;
-        Ok::<(), CoreError>(())
-    };
-    match ctx.run(work).await {
-        Ok(result) => result,
-        Err(cause) => Err(CoreError::Cancelled(cause)),
-    }
-}
-
 /// Bidirectional TCP relay on boxed streams that prefers zero-hop direct worker
 /// handoff (`ProxyStream::take_over`) whenever `outbound` supports direct polling.
 pub async fn relay_tcp_boxed(
@@ -808,9 +472,7 @@ pub async fn relay_tcp_boxed(
         let direct = std::future::poll_fn(|cx| outbound.as_mut().poll_direct(cx)).await?;
         if direct {
             let mut peer = Some(outbound);
-            let mut prefix = Bytes::new();
-            if let Some(completion) = inbound.as_mut().take_over(&mut peer, &mut prefix, counters) {
-                debug_assert!(prefix.is_empty());
+            if let Some(completion) = inbound.as_mut().take_over(&mut peer, counters) {
                 completion.await?;
                 return Ok::<(), CoreError>(());
             }
@@ -896,10 +558,10 @@ mod tests {
             let ctx = ctx.clone();
             let counters = counters.clone();
             async move {
-                relay_tcp(
+                relay_tcp_boxed(
                     &ctx,
-                    BufStream::new(in_server),
-                    BufStream::new(out_client),
+                    Box::pin(BufStream::new(in_server)),
+                    Box::pin(BufStream::new(out_client)),
                     &counters,
                 )
                 .await
@@ -960,68 +622,10 @@ mod tests {
         let (ctx, _cancel) = Context::root();
         let (idle_out, _idle_peer) = tokio::io::duplex(64);
         let counters = TrafficCounters::new();
-        let err = relay_tcp(&ctx, ResetReader, idle_out, &counters)
+        let err = relay_tcp_boxed(&ctx, Box::pin(ResetReader), Box::pin(idle_out), &counters)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionReset));
-    }
-
-    #[tokio::test]
-    async fn relay_tcp_drains_upload_when_peer_stops_reading() {
-        struct ClosedPeer(Bytes);
-        impl AsyncRead for ClosedPeer {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                _: &mut TaskContext<'_>,
-                out: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                let n = out.remaining().min(self.0.len());
-                out.put_slice(&self.0.split_to(n));
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl AsyncWrite for ClosedPeer {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _: &mut TaskContext<'_>,
-                _: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                Poll::Ready(Err(PeerStoppedReading::error()))
-            }
-            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _: &mut TaskContext<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl ProxyStream for ClosedPeer {}
-
-        let (ctx, _cancel) = Context::root();
-        let (local, mut app) = tokio::io::duplex(64);
-        let counters = TrafficCounters::new();
-        let client = async {
-            app.write_all(&[1; 4096]).await.unwrap();
-            let mut reply = Vec::new();
-            app.read_to_end(&mut reply).await.unwrap();
-            app.shutdown().await.unwrap();
-            reply
-        };
-        let (res, reply) = tokio::join!(
-            relay_tcp(
-                &ctx,
-                local,
-                ClosedPeer(Bytes::from_static(b"rejected")),
-                &counters
-            ),
-            client
-        );
-        res.unwrap();
-        assert_eq!(reply, b"rejected");
-        assert_eq!(counters.snapshot().rx_bytes, 8);
     }
 
     #[tokio::test]

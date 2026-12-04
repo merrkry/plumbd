@@ -226,6 +226,17 @@ impl Worker {
         self.pool.trim();
     }
 
+    fn abort_all_tcp(&mut self, now: Instant) {
+        self.udp.clear();
+        for (_, mut entry) in self.tcp.drain() {
+            entry
+                .connection
+                .abort_and_emit(now, &self.output, &mut self.arena);
+        }
+        self.half_open_tcp = 0;
+        self.timers.clear();
+    }
+
     fn drive(&mut self, id: FlowId, now: Instant) {
         match id {
             FlowId::Tcp(flow, generation) => self.drive_tcp(flow, generation, now),
@@ -476,7 +487,10 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         }
         let blocked = worker.blocked.min_bytes();
         let event = tokio::select! {
-            _ = shared.stop.cancelled() => return Ok(()),
+            _ = shared.stop.cancelled() => {
+                worker.abort_all_tcp(Instant::now());
+                return Ok(());
+            },
             Ok(()) = pressure.changed() => {
                 let now = Instant::now();
                 for _ in 0..32 {

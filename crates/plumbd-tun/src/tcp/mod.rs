@@ -243,6 +243,42 @@ impl Connection {
         self.socket.state() == State::Closed
     }
 
+    /// Abort an in-flight connection during forced teardown, releasing any
+    /// attached direct relay and attempting to queue a single RST segment.
+    pub fn abort_and_emit(
+        &mut self,
+        now: Instant,
+        output: &queue::Sender<Transmit>,
+        arena: &mut PacketArena,
+    ) {
+        if let Some(direct) = self.direct.take() {
+            direct.finish(Err(reset_error()));
+        }
+        if matches!(
+            self.socket.state(),
+            State::Closed | State::Listen | State::TimeWait
+        ) {
+            return;
+        }
+        self.refresh(now);
+        self.socket.abort();
+        let checksum_offload = self.checksum_offload;
+        let _ = self.socket.dispatch_scattered(
+            &mut self.host,
+            |_, meta, (ip, repr), storage, range| {
+                emit::emit_scattered(
+                    arena,
+                    output,
+                    ip,
+                    repr,
+                    emit::Offload::for_packet(meta.segmentation_offload_size, checksum_offload),
+                    storage.as_tx(),
+                    range,
+                )
+            },
+        );
+    }
+
     pub fn reuse_sequence(&self, ip: &IpRepr, repr: &TcpRepr<'_>) -> Option<TcpSeqNumber> {
         if self.direct.is_some()
             || !self.admitted

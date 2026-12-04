@@ -33,10 +33,6 @@ impl Activity {
         self.0.last.fetch_max(elapsed, Ordering::Relaxed);
     }
 
-    pub fn last(&self) -> Instant {
-        self.0.epoch + Duration::from_nanos(self.0.last.load(Ordering::Relaxed))
-    }
-
     pub async fn until_idle(&self, idle: Duration) {
         loop {
             let last = Duration::from_nanos(self.0.last.load(Ordering::Relaxed));

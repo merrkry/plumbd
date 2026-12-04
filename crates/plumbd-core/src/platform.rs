@@ -1,5 +1,5 @@
 use crate::Result;
-use socket2::Socket;
+pub use socket2::Socket;
 use std::{net::IpAddr, time::Duration};
 #[cfg(unix)]
 use std::{os::fd::OwnedFd, sync::Arc};
@@ -46,7 +46,9 @@ pub struct TunConfig {
 /// Keeps the datapath free of process-global state.
 pub trait PlatformHost: Send + Sync {
     /// Apply routing protection and interface binding to an outbound socket before `connect`/`bind`.
-    fn configure_socket(&self, socket: &Socket, hints: &SocketHints) -> Result<()>;
+    fn configure_socket(&self, socket: &Socket, hints: &SocketHints) -> Result<()> {
+        DefaultPlatformHost.configure_socket(socket, hints)
+    }
 
     /// Optional pre-opened TUN descriptor owned by an external host shell
     /// (for example Android `VpnService.Builder.establish`).

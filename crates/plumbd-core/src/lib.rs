@@ -19,9 +19,8 @@ pub use context::{
 pub use endpoint::{Endpoint, TransportProtocol};
 pub use error::{CoreError, Result};
 pub use io::{
-    BoxFuture, BoxStream, ChunkBuffer, ChunkReader, Connector, PeerStoppedReading, ProxyStream,
-    TrafficCounters, TrafficSnapshot, UdpFlow, UdpFlowReceiver, UdpFlowSender, prefix_stream,
-    relay_tcp, relay_tcp_boxed, relay_udp_flow,
+    BoxFuture, BoxStream, ChunkBuffer, Connector, ProxyStream, TrafficCounters, TrafficSnapshot,
+    UdpFlow, UdpFlowReceiver, UdpFlowSender, relay_tcp_boxed, relay_udp_flow,
 };
 pub use platform::{DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig};
 pub use util::ExpiringTable;

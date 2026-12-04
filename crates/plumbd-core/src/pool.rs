@@ -76,15 +76,6 @@ impl Lease {
         self.len = length;
         Bytes::from_owner(self)
     }
-
-    /// Avoid pinning a large receive allocation for a short message.
-    pub fn publish(self, length: usize) -> Bytes {
-        if length < self.len / 4 {
-            self.pool.copy(&self.bytes[..length])
-        } else {
-            self.freeze(length)
-        }
-    }
 }
 
 impl Pool {
@@ -118,10 +109,6 @@ impl Pool {
             class: index,
         }
         .freeze(src.len())
-    }
-
-    pub fn fill(&self, length: usize, fill: impl FnOnce(&mut [u8])) -> Bytes {
-        self.encode(length, fill).1
     }
 
     pub fn acquire(&self, length: usize) -> Lease {

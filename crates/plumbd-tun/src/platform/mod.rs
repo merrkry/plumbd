@@ -1,6 +1,6 @@
 use crate::{Result, TunContext, TunError};
 use plumbd_core::{BoxFuture, PlatformHost, TunConfig};
-use std::{collections::HashSet, net::IpAddr};
+use std::{collections::HashSet, net::IpAddr, time::Duration};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -19,17 +19,31 @@ pub struct BoundTun {
     pub run: BoxFuture<'static, Result<()>>,
 }
 
-pub fn validate_config(options: &TunConfig, context: &TunContext) -> Result<()> {
-    if !(1280..=65535).contains(&options.mtu) {
+pub fn validate_runtime_params(
+    mtu: usize,
+    udp_idle_timeout: Duration,
+    queue_count: usize,
+) -> Result<()> {
+    if !(1280..=65535).contains(&mtu) {
         return Err(TunError::InvalidConfig(
             "TUN MTU must be between 1280 and 65535".into(),
         ));
     }
-    if context.udp_idle_timeout.is_zero() {
+    if udp_idle_timeout.is_zero() {
         return Err(TunError::InvalidConfig(
             "UDP idle timeout must be positive".into(),
         ));
     }
+    if queue_count == 0 {
+        return Err(TunError::InvalidConfig(
+            "TUN needs at least one queue".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_config(options: &TunConfig, context: &TunContext) -> Result<()> {
+    validate_runtime_params(usize::from(options.mtu), context.udp_idle_timeout, 1)?;
     let mut addresses = HashSet::new();
     let mut ipv4 = false;
     for address in &options.addresses {
@@ -75,10 +89,7 @@ pub fn bind(
     validate_config(&options, &context)?;
 
     #[cfg(unix)]
-    if let Some(fd) = platform
-        .external_tun_fd(&options)
-        .map_err(|e| TunError::Runtime(e.to_string()))?
-    {
+    if let Some(fd) = platform.external_tun_fd(&options)? {
         return unix_fd::bind_external_fd(options.name, usize::from(options.mtu), fd, context);
     }
 

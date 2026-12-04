@@ -3,7 +3,6 @@
 use crossbeam_queue::SegQueue;
 use futures_util::task::AtomicWaker;
 use std::{
-    collections::VecDeque,
     fmt, io,
     sync::{
         Arc,
@@ -18,6 +17,13 @@ use tokio::{sync::Notify, task::coop, time::Instant};
 pub const INITIAL_BYTES: usize = 128 * 1024;
 pub const FEEDBACK_INTERVAL: Duration = Duration::from_millis(16);
 pub const TARGET_DELAY: Duration = Duration::from_micros(512);
+
+fn feedback_target(completed: usize, elapsed_ns: u128, current: usize, initial: usize) -> usize {
+    let sample = (completed as u128).saturating_mul(TARGET_DELAY.as_nanos()) / elapsed_ns;
+    let sample = usize::try_from(sample).unwrap_or(usize::MAX);
+    let periods = (elapsed_ns / FEEDBACK_INTERVAL.as_nanos()).min(usize::BITS as u128 - 1) as u32;
+    sample.max(current >> periods).max(initial)
+}
 
 /// A queue retains `TARGET_DELAY` of its measured consumption.
 /// A stalled consumer cannot increase this target by filling the queue.
@@ -42,12 +48,12 @@ impl Capacity {
     pub fn target(&mut self, now: Instant) -> usize {
         let elapsed = now.saturating_duration_since(self.epoch);
         if elapsed >= FEEDBACK_INTERVAL {
-            let sample = (self.completed as u128).saturating_mul(TARGET_DELAY.as_nanos())
-                / elapsed.as_nanos();
-            let sample = usize::try_from(sample).unwrap_or(usize::MAX);
-            let periods = (elapsed.as_nanos() / FEEDBACK_INTERVAL.as_nanos())
-                .min(usize::BITS as u128 - 1) as u32;
-            self.target = sample.max(self.target >> periods).max(self.initial);
+            self.target = feedback_target(
+                self.completed,
+                elapsed.as_nanos(),
+                self.target,
+                self.initial,
+            );
             self.completed = 0;
             self.epoch = now;
         }
@@ -147,13 +153,12 @@ impl<T> Shared<T> {
         let elapsed = now.saturating_sub(self.updated.load(Ordering::Relaxed));
         if elapsed >= FEEDBACK_INTERVAL.as_nanos() as u64 {
             let completed = self.completed.swap(0, Ordering::AcqRel);
-            let sample = (completed as u128 * TARGET_DELAY.as_nanos() / elapsed as u128)
-                .min(usize::MAX as u128) as usize;
-            let periods =
-                (elapsed / FEEDBACK_INTERVAL.as_nanos() as u64).min(usize::BITS as u64 - 1) as u32;
-            let target = sample
-                .max(self.target.load(Ordering::Relaxed) >> periods)
-                .max(self.initial);
+            let target = feedback_target(
+                completed,
+                elapsed as u128,
+                self.target.load(Ordering::Relaxed),
+                self.initial,
+            );
             self.target.store(target, Ordering::Release);
             self.updated.store(now, Ordering::Release);
         }
@@ -176,11 +181,6 @@ pub struct Sender<T>(Arc<Shared<T>>);
 
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
-    #[expect(
-        clippy::box_collection,
-        reason = "Keep unbuffered per-session receivers small"
-    )]
-    prefix: Option<Box<VecDeque<T>>>,
 }
 
 /// Byte credits include outstanding reservations. Completion counters and target
@@ -201,13 +201,7 @@ pub fn channel<T>(initial: usize, size: fn(&T) -> usize) -> (Sender<T>, Receiver
         writable: Notify::new(),
         size,
     });
-    (
-        Sender(shared.clone()),
-        Receiver {
-            shared,
-            prefix: None,
-        },
-    )
+    (Sender(shared.clone()), Receiver { shared })
 }
 
 impl<T> Clone for Sender<T> {
@@ -324,27 +318,6 @@ impl<T> Drop for Permit<'_, T> {
 }
 
 impl<T> Receiver<T> {
-    /// Replay already consumed items before queued ingress.
-    pub fn prepend(&mut self, items: Vec<T>) {
-        if items.is_empty() {
-            return;
-        }
-
-        let prefix = self.prefix.get_or_insert_with(Default::default);
-        for item in items.into_iter().rev() {
-            prefix.push_front(item);
-        }
-    }
-
-    fn pop_prefix(&mut self) -> Option<T> {
-        let prefix = self.prefix.as_mut()?;
-        let item = prefix.pop_front();
-        if prefix.is_empty() {
-            self.prefix = None;
-        }
-        item
-    }
-
     fn complete(&mut self, cost: usize) {
         self.shared.release(cost);
         self.shared.refresh();
@@ -354,11 +327,6 @@ impl<T> Receiver<T> {
 
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let budget = ready!(coop::poll_proceed(cx));
-        if let Some(item) = self.pop_prefix() {
-            budget.made_progress();
-            return Poll::Ready(Some(item));
-        }
-
         self.shared.readable.register(cx.waker());
         // Pair with Permit::send's and Sender::drop's SeqCst fence so neither
         // an item push nor the last sender drop can miss this registered waker.
@@ -385,10 +353,6 @@ impl<T> Receiver<T> {
     }
 
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        if let Some(item) = self.pop_prefix() {
-            return Ok(item);
-        }
-
         if let Some((item, cost)) = self.shared.items.pop() {
             self.complete(cost);
             return Ok(item);
@@ -424,12 +388,6 @@ impl<T> Receiver<T> {
         let mut count = 1;
         let mut cost = 0;
         while count < limit {
-            if let Some(item) = self.pop_prefix() {
-                out.push(item);
-                count += 1;
-                continue;
-            }
-
             let Some((item, bytes)) = self.shared.items.pop() else {
                 break;
             };
@@ -535,9 +493,5 @@ mod tests {
             io::Error::from(TryRecvError::Closed).kind(),
             io::ErrorKind::BrokenPipe
         );
-
-        rx.prepend(vec![vec![3]]);
-        assert_eq!(rx.try_recv(), Ok(vec![3]));
-        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
     }
 }

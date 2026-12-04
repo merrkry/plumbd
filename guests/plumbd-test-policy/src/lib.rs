@@ -12,6 +12,7 @@ use std::sync::{
 
 struct PolicyConfig {
     slot_id: u64,
+    default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
     swap_on_second_route: bool,
@@ -296,14 +297,57 @@ impl PolicyHandler for TestPolicy {
             }
         }
 
-        let created =
+        let mut default_destination = None;
+        let created = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
+            let raw_addr = env_var("PLUMBD_TUN_ADDR").unwrap_or_else(|| "198.18.0.1/24".to_owned());
+            let (addr, prefix) = match raw_addr.split_once('/') {
+                Some((addr, prefix)) => (addr.to_owned(), prefix.parse::<u8>().unwrap_or(255)),
+                None => (raw_addr, 24),
+            };
+            let result =
+                engine::create_inbound(types::InboundConfig::Tun(types::TunInboundConfig {
+                    name: tun_name.clone(),
+                    mtu: 1500,
+                    addresses: vec![types::TunAddress {
+                        address: addr,
+                        prefix,
+                    }],
+                    udp_idle_timeout_ms: Some(30_000),
+                }))
+                .await;
+            if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
+                match (expect_err.as_str(), result) {
+                    ("io", Err(types::EngineError::Io(_)))
+                    | ("invalid-config", Err(types::EngineError::InvalidConfig(_))) => {
+                        return Ok(());
+                    }
+                    (expected, other) => {
+                        return Err(types::EngineError::Other(format!(
+                            "expected TUN error '{expected}', got {other:?}"
+                        )));
+                    }
+                }
+            }
+            let created = result?;
+            match &created.address {
+                types::InboundAddress::Tun(name) if name == &tun_name => {}
+                other => {
+                    return Err(types::EngineError::Other(format!(
+                        "expected InboundAddress::Tun({tun_name}), got {other:?}"
+                    )));
+                }
+            }
+            default_destination = Some(target);
+            created
+        } else {
             engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
                 listen,
                 destination: target,
                 udp: false,
                 udp_idle_timeout_ms: None,
             }))
-            .await?;
+            .await?
+        };
 
         let concurrent_http_authority = env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY");
         let swap_on_second_route = env_var("PLUMBD_SWAP_ON_SECOND_ROUTE").as_deref() == Some("1");
@@ -311,6 +355,7 @@ impl PolicyHandler for TestPolicy {
 
         let _ = STATE.set(PolicyConfig {
             slot_id,
+            default_destination,
             target_2,
             concurrent_http_authority,
             swap_on_second_route,
@@ -322,12 +367,15 @@ impl PolicyHandler for TestPolicy {
         // Optionally watch session events in a background guest task and report
         // each event to the test server.
         if let Some(report_authority) = env_var("PLUMBD_REPORT_AUTHORITY") {
+            let reported_address = match created.address {
+                types::InboundAddress::Socket(addr) | types::InboundAddress::Tun(addr) => addr,
+            };
             let ready_req = build_http_request(
                 http_types::Method::Post,
                 http_types::Scheme::Http,
                 &report_authority,
                 "/ready",
-                Some(created.listen_address.into_bytes()),
+                Some(reported_address.into_bytes()),
             )
             .map_err(|err| types::EngineError::Other(format!("build ready req: {err:?}")))?;
             let resp = http_client::send(ready_req).await.map_err(|err| {
@@ -392,7 +440,7 @@ impl PolicyHandler for TestPolicy {
         }
 
         // Optionally perform make-before-break slot replacement on the second route.
-        let mut destination = None;
+        let mut destination = cfg.default_destination.clone();
         if cfg.swap_on_second_route && n >= 2 {
             if !cfg.swapped.swap(true, Ordering::SeqCst) {
                 let next_out = engine::create_outbound(&types::OutboundConfig::System(

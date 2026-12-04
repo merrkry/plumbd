@@ -1017,6 +1017,13 @@ impl<T: Send + 'static> Drop for ScopedStream<T> {
     }
 }
 
+fn stream_closed_error(kind: io::ErrorKind, cause: Option<&CancelCause>) -> io::Error {
+    io::Error::new(
+        kind,
+        cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
+    )
+}
+
 impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1027,7 +1034,7 @@ impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
             true,
             cx,
             |io, cx| Pin::new(io).poll_read(cx, buf),
-            |_| Ok(()),
+            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
         )
     }
 }
@@ -1042,12 +1049,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             false,
             cx,
             |io, cx| Pin::new(io).poll_write(cx, buf),
-            |cause| {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
-                ))
-            },
+            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -1060,12 +1062,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             false,
             cx,
             |io, cx| Pin::new(io).poll_write_vectored(cx, bufs),
-            |cause| {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
-                ))
-            },
+            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -1112,7 +1109,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             true,
             cx,
             |io, cx| Pin::new(io).poll_read_chunk(cx, buffer),
-            |_| Ok(bytes::Bytes::new()),
+            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
         )
     }
 
@@ -1125,12 +1122,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             false,
             cx,
             |io, cx| Pin::new(io).poll_write_chunk(cx, bytes),
-            |cause| {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
-                ))
-            },
+            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -1329,7 +1321,8 @@ mod tests {
         tokio::task::yield_now().await;
 
         cancel.cancel();
-        assert_eq!(read_task.await.unwrap().unwrap(), 0);
+        let err = read_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         root.wait().await;
 
         struct SelfCancellingReader(Option<CancelHandle>);
@@ -1349,7 +1342,8 @@ mod tests {
         let mut self_cancel =
             ScopedStream::new(&ctx2, SelfCancellingReader(Some(cancel2))).unwrap();
         let mut out = [0u8; 4];
-        assert_eq!(self_cancel.read(&mut out).await.unwrap(), 0);
+        let err = self_cancel.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         ctx2.wait().await;
 
         struct PanickingReader {

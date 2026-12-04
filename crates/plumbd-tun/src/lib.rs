@@ -19,7 +19,7 @@ pub use endpoint::{
 };
 #[cfg(unix)]
 pub use platform::bind_external_fd;
-pub use platform::{BoundTun, bind, validate_config};
+pub use platform::{BoundTun, bind, validate_config, validate_runtime_params};
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +34,8 @@ pub enum TunError {
     InvalidConfig(String),
     #[error("unsupported TUN operation: {0}")]
     Unsupported(&'static str),
+    #[error("platform TUN error: {0}")]
+    Platform(#[from] plumbd_core::CoreError),
     #[error("TUN I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("TUN runtime error: {0}")]

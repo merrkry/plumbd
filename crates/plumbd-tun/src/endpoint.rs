@@ -231,18 +231,23 @@ impl CustomTun {
         mtu: u16,
         udp_idle_timeout: Option<Duration>,
         queues: Vec<(R, W)>,
-    ) -> Self
+    ) -> Result<Self>
     where
         R: PacketReceive + 'static,
         W: PacketSend + 'static,
     {
         let mtu_usize = usize::from(mtu);
-        Self {
+        crate::validate_runtime_params(
+            mtu_usize,
+            udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT),
+            queues.len(),
+        )?;
+        Ok(Self {
             name: name.into(),
             mtu,
             udp_idle_timeout,
             runner: Box::new(move |context| Box::pin(run(queues, mtu_usize, context))),
-        }
+        })
     }
 
     pub fn into_future(self, context: TunContext) -> BoxFuture<'static, Result<()>> {
@@ -289,21 +294,7 @@ where
     W: PacketSend + 'static,
     Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
 {
-    if !(1280..=65535).contains(&mtu) {
-        return Err(TunError::InvalidConfig(
-            "TUN MTU must be between 1280 and 65535".into(),
-        ));
-    }
-    if context.udp_idle_timeout.is_zero() {
-        return Err(TunError::InvalidConfig(
-            "UDP idle timeout must be positive".into(),
-        ));
-    }
-    if queues.is_empty() {
-        return Err(TunError::InvalidConfig(
-            "TUN needs at least one queue".into(),
-        ));
-    }
+    crate::validate_runtime_params(mtu, context.udp_idle_timeout, queues.len())?;
 
     // Isolate local failures to this TUN inbound's child context.
     let (local_work, local_cancel) = context.work.child();
@@ -418,6 +409,12 @@ where
     .await;
 
     stop_cancel.cancel();
+    // Give workers a bounded OS I/O flush window to emit RST segments for any
+    // aborted TCP flows before forcefully aborting wedged device tasks.
+    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        while workers.join_next().await.is_some() {}
+    })
+    .await;
     workers.abort_all();
     while workers.join_next().await.is_some() {}
     if result.is_err() || local_work.is_cancelled() {
