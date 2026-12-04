@@ -118,6 +118,7 @@ impl EngineLauncher for TestLauncher {
             let hook: ShutdownHook = Box::new(move || {
                 Box::pin(async move {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
                 })
             });
             Ok(Some(hook))
@@ -245,6 +246,7 @@ async fn cancelled_stop_preserves_single_engine_invariant_and_panicking_hook_rec
                         if panic_in_hook {
                             panic!("shutdown hook exploded");
                         }
+                        Ok(())
                     })
                 });
                 Ok(Some(hook))
@@ -303,7 +305,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
     let host = Arc::new(HostRuntime::new(
         Arc::new(DefaultPlatformHost),
         HostConfig {
-            shutdown_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_millis(50),
         },
     ));
 
@@ -464,6 +466,7 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
                 let hook: ShutdownHook = Box::new(move || {
                     Box::pin(async move {
                         hook_ran.store(true, Ordering::SeqCst);
+                        Ok(())
                     })
                 });
                 setup_returned.store(true, Ordering::SeqCst);
@@ -534,6 +537,7 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
                     Box::pin(async move {
                         let _guard = DropFlag(dropped);
                         std::future::pending::<()>().await;
+                        Ok(())
                     })
                 });
                 Ok(Some(hook))

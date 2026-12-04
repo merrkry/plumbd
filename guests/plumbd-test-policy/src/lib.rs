@@ -1,0 +1,419 @@
+//! WASI 0.3 test policy component exercising Plumbd's policy runtime.
+
+use plumbd_policy_sdk::{
+    PolicyHandler, build_http_request, default_socket_hints, engine, export_policy, http_client,
+    http_types, ip_endpoint, process, read_http_response, replace_and_drain_slot, spawn_local,
+    types, wit_stream,
+};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+struct PolicyConfig {
+    slot_id: u64,
+    target_2: Option<types::Endpoint>,
+    concurrent_http_authority: Option<String>,
+    swap_on_second_route: bool,
+    panic_in_route: bool,
+    swapped: AtomicBool,
+    route_count: AtomicU64,
+}
+
+static STATE: OnceLock<PolicyConfig> = OnceLock::new();
+
+fn parse_ip_port(raw: &str) -> Result<types::Endpoint, types::EngineError> {
+    let (host, port_str) = raw.rsplit_once(':').ok_or_else(|| {
+        types::EngineError::InvalidConfig(format!("expected ip:port, got '{raw}'"))
+    })?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port_str.parse().map_err(|err| {
+        types::EngineError::InvalidConfig(format!("invalid port in '{raw}': {err}"))
+    })?;
+    Ok(ip_endpoint(host, port))
+}
+
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+struct TestPolicy;
+
+impl PolicyHandler for TestPolicy {
+    async fn init() -> Result<(), types::EngineError> {
+        if env_var("PLUMBD_SPIN_IN_INIT").as_deref() == Some("1") {
+            let mut acc = 0u64;
+            loop {
+                acc = acc.wrapping_add(1);
+                std::hint::black_box(acc);
+            }
+        }
+
+        let listen = env_var("PLUMBD_LISTEN").unwrap_or_else(|| "127.0.0.1:0".to_owned());
+        let target_raw = env_var("PLUMBD_TARGET").unwrap_or_else(|| "127.0.0.1:9".to_owned());
+        let target = parse_ip_port(&target_raw)?;
+        let target_2 = env_var("PLUMBD_TARGET_2")
+            .as_deref()
+            .map(parse_ip_port)
+            .transpose()?;
+
+        let outbound_id =
+            engine::create_outbound(&types::OutboundConfig::System(default_socket_hints()))?;
+        let slot_id = engine::create_slot(outbound_id)?;
+
+        // Exercise HTTP interception before and after configuring default outbound.
+        if let Some(http_authority) = env_var("PLUMBD_HTTP_AUTHORITY") {
+            let blocked_req = build_http_request(
+                http_types::Method::Get,
+                http_types::Scheme::Http,
+                &http_authority,
+                "/should-fail",
+                None,
+            )
+            .map_err(|err| types::EngineError::Other(format!("build blocked req: {err:?}")))?;
+            match http_client::send(blocked_req).await {
+                Err(http_types::ErrorCode::ConfigurationError) => {}
+                other => {
+                    return Err(types::EngineError::Other(format!(
+                        "expected ConfigurationError before default outbound set, got {other:?}"
+                    )));
+                }
+            }
+
+            engine::set_default_http_outbound(Some(types::OutboundTarget::Slot(slot_id)))?;
+
+            let default_req = build_http_request(
+                http_types::Method::Get,
+                http_types::Scheme::Http,
+                &http_authority,
+                "/via-default",
+                None,
+            )
+            .map_err(|err| types::EngineError::Other(format!("build default req: {err:?}")))?;
+            let resp = http_client::send(default_req).await.map_err(|err| {
+                types::EngineError::Other(format!("default send failed: {err:?}"))
+            })?;
+            let (status, body) = read_http_response(resp)
+                .await
+                .map_err(|err| types::EngineError::Other(format!("read default resp: {err:?}")))?;
+            if status != 200 || body != b"ok:/via-default" {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected default http response: status={status} body={body:?}"
+                )));
+            }
+
+            let explicit_req = build_http_request(
+                http_types::Method::Get,
+                http_types::Scheme::Http,
+                &http_authority,
+                "/via-explicit",
+                None,
+            )
+            .map_err(|err| types::EngineError::Other(format!("build explicit req: {err:?}")))?;
+            let resp = engine::send_http(types::OutboundTarget::Direct(outbound_id), explicit_req)
+                .await
+                .map_err(|err| {
+                    types::EngineError::Other(format!("explicit send failed: {err:?}"))
+                })?;
+            let (status, body) = read_http_response(resp)
+                .await
+                .map_err(|err| types::EngineError::Other(format!("read explicit resp: {err:?}")))?;
+            if status != 200 || body != b"ok:/via-explicit" {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected explicit http response: status={status} body={body:?}"
+                )));
+            }
+
+            // Invalid outbound target (0) must still consume the request resource
+            // and resolve the `request.new` completion future cleanly.
+            let (trailers_tx, trailers_rx) = plumbd_policy_sdk::wit_future::new(|| Ok(None));
+            spawn_local(async move {
+                let _ = trailers_tx.write(Ok(None)).await;
+            });
+            let (invalid_req, req_done) =
+                http_types::Request::new(http_types::Fields::new(), None, trailers_rx, None);
+            invalid_req
+                .set_method(&http_types::Method::Get)
+                .map_err(|()| types::EngineError::Other("set_method failed".to_owned()))?;
+            invalid_req
+                .set_scheme(Some(&http_types::Scheme::Http))
+                .map_err(|()| types::EngineError::Other("set_scheme failed".to_owned()))?;
+            invalid_req
+                .set_authority(Some(&http_authority))
+                .map_err(|()| types::EngineError::Other("set_authority failed".to_owned()))?;
+            invalid_req
+                .set_path_with_query(Some("/invalid-target"))
+                .map_err(|()| types::EngineError::Other("set_path_with_query failed".to_owned()))?;
+            match engine::send_http(types::OutboundTarget::Direct(0), invalid_req).await {
+                Err(http_types::ErrorCode::ConfigurationError) => {}
+                other => {
+                    return Err(types::EngineError::Other(format!(
+                        "expected ConfigurationError for outbound 0, got {other:?}"
+                    )));
+                }
+            }
+            if !matches!(
+                req_done.await,
+                Err(http_types::ErrorCode::ConfigurationError)
+            ) {
+                return Err(types::EngineError::Other(
+                    "expected request completion future to resolve with ConfigurationError"
+                        .to_owned(),
+                ));
+            }
+        } else if env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY").is_some()
+            || env_var("PLUMBD_REPORT_AUTHORITY").is_some()
+        {
+            engine::set_default_http_outbound(Some(types::OutboundTarget::Slot(slot_id)))?;
+        }
+
+        // Exercise raw outbound TCP connection bound to outbound lifecycle.
+        if let Some(tcp_echo_raw) = env_var("PLUMBD_TCP_ECHO") {
+            let echo_ep = parse_ip_port(&tcp_echo_raw)?;
+            let conn = engine::connect_tcp(types::OutboundTarget::Slot(slot_id), echo_ep).await?;
+            conn.write(b"ping-from-wasm".to_vec()).await?;
+            conn.shutdown().await?;
+            let mut received = Vec::new();
+            loop {
+                let chunk = conn.read(1024).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                received.extend_from_slice(&chunk);
+            }
+            if received != b"ping-from-wasm" {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected tcp echo: {received:?}"
+                )));
+            }
+        }
+
+        // Exercise desktop async subprocess capability.
+        if let Some(mode) = env_var("PLUMBD_SUBPROCESS_MODE") {
+            match mode.as_str() {
+                "echo" => {
+                    let (mut stdin_tx, stdin_rx) = wit_stream::new::<u8>();
+                    let options = process::SpawnOptions {
+                        program: "sh".to_owned(),
+                        args: vec!["-c".to_owned(), "cat; echo err-line >&2".to_owned()],
+                        env: Vec::new(),
+                        clear_env: false,
+                        cwd: None,
+                    };
+                    let spawned = process::spawn(options, Some(stdin_rx))
+                        .await
+                        .map_err(|err| {
+                            types::EngineError::Other(format!("subprocess spawn failed: {err:?}"))
+                        })?;
+
+                    let write_task = spawn_local(async move {
+                        let _ = stdin_tx.write_all(b"hello-from-wasm".to_vec()).await;
+                        drop(stdin_tx);
+                    });
+
+                    let stdout_bytes = spawned.stdout.collect().await;
+                    let stderr_bytes = spawned.stderr.collect().await;
+                    let status = spawned.status.await.map_err(|err| {
+                        types::EngineError::Other(format!("subprocess status error: {err:?}"))
+                    })?;
+                    write_task.await;
+
+                    if !status.success || status.code != Some(0) {
+                        return Err(types::EngineError::Other(format!(
+                            "subprocess non-zero exit: {status:?}"
+                        )));
+                    }
+                    if stdout_bytes != b"hello-from-wasm" {
+                        return Err(types::EngineError::Other(format!(
+                            "unexpected subprocess stdout: {stdout_bytes:?}"
+                        )));
+                    }
+                    if stderr_bytes != b"err-line\n" {
+                        return Err(types::EngineError::Other(format!(
+                            "unexpected subprocess stderr: {stderr_bytes:?}"
+                        )));
+                    }
+                }
+                "drop_child" => {
+                    let options = process::SpawnOptions {
+                        program: "sh".to_owned(),
+                        args: vec!["-c".to_owned(), "echo ok-after-drop".to_owned()],
+                        env: Vec::new(),
+                        clear_env: false,
+                        cwd: None,
+                    };
+                    let spawned = process::spawn(options, None).await.map_err(|err| {
+                        types::EngineError::Other(format!("subprocess spawn failed: {err:?}"))
+                    })?;
+                    // Dropping `child` must not terminate the running process.
+                    drop(spawned.child);
+                    let stdout_bytes = spawned.stdout.collect().await;
+                    let status = spawned.status.await.map_err(|err| {
+                        types::EngineError::Other(format!("subprocess status error: {err:?}"))
+                    })?;
+                    if !status.success || status.code != Some(0) {
+                        return Err(types::EngineError::Other(format!(
+                            "subprocess terminated after dropping child handle: {status:?}"
+                        )));
+                    }
+                    if stdout_bytes != b"ok-after-drop\n" {
+                        return Err(types::EngineError::Other(format!(
+                            "unexpected drop_child stdout: {stdout_bytes:?}"
+                        )));
+                    }
+                }
+                "expect_unsupported" => {
+                    let options = process::SpawnOptions {
+                        program: "sh".to_owned(),
+                        args: vec!["-c".to_owned(), "true".to_owned()],
+                        env: Vec::new(),
+                        clear_env: false,
+                        cwd: None,
+                    };
+                    match process::spawn(options, None).await {
+                        Err(process::ProcessError::Unsupported) => {}
+                        Ok(_) => {
+                            return Err(types::EngineError::Other(
+                                "expected ProcessError::Unsupported, but spawn succeeded"
+                                    .to_owned(),
+                            ));
+                        }
+                        Err(other) => {
+                            return Err(types::EngineError::Other(format!(
+                                "expected ProcessError::Unsupported, got {other:?}"
+                            )));
+                        }
+                    }
+                }
+                other => {
+                    return Err(types::EngineError::InvalidConfig(format!(
+                        "unknown PLUMBD_SUBPROCESS_MODE: {other}"
+                    )));
+                }
+            }
+        }
+
+        let created =
+            engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
+                listen,
+                destination: target,
+                udp: false,
+                udp_idle_timeout_ms: None,
+            }))
+            .await?;
+
+        let concurrent_http_authority = env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY");
+        let swap_on_second_route = env_var("PLUMBD_SWAP_ON_SECOND_ROUTE").as_deref() == Some("1");
+        let panic_in_route = env_var("PLUMBD_PANIC_IN_ROUTE").as_deref() == Some("1");
+
+        let _ = STATE.set(PolicyConfig {
+            slot_id,
+            target_2,
+            concurrent_http_authority,
+            swap_on_second_route,
+            panic_in_route,
+            swapped: AtomicBool::new(false),
+            route_count: AtomicU64::new(0),
+        });
+
+        // Optionally watch session events in a background guest task and report
+        // each event to the test server.
+        if let Some(report_authority) = env_var("PLUMBD_REPORT_AUTHORITY") {
+            let ready_req = build_http_request(
+                http_types::Method::Post,
+                http_types::Scheme::Http,
+                &report_authority,
+                "/ready",
+                Some(created.listen_address.into_bytes()),
+            )
+            .map_err(|err| types::EngineError::Other(format!("build ready req: {err:?}")))?;
+            let resp = http_client::send(ready_req).await.map_err(|err| {
+                types::EngineError::Other(format!("report ready failed: {err:?}"))
+            })?;
+            let _ = read_http_response(resp).await;
+
+            if env_var("PLUMBD_WATCH_EVENTS").as_deref() == Some("1") {
+                let mut events = engine::session_events();
+                spawn_local(async move {
+                    while let Some(ev) = events.next().await {
+                        let path = match ev {
+                            types::SessionEvent::Opened(snap) => {
+                                format!("/event/opened/{}", snap.id)
+                            }
+                            types::SessionEvent::Closed(snap) => {
+                                format!("/event/closed/{}", snap.id)
+                            }
+                        };
+                        if let Ok(req) = build_http_request(
+                            http_types::Method::Post,
+                            http_types::Scheme::Http,
+                            &report_authority,
+                            &path,
+                            None,
+                        ) && let Ok(resp) = http_client::send(req).await
+                        {
+                            let _ = read_http_response(resp).await;
+                        }
+                    }
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn route(info: types::SessionInfo) -> Result<types::RouteDecision, types::EngineError> {
+        let Some(cfg) = STATE.get() else {
+            return Ok(types::RouteDecision::Reject);
+        };
+        if cfg.panic_in_route {
+            panic!("intentional guest trap in route");
+        }
+        let n = cfg.route_count.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // If configured, hit an HTTP barrier inside `route()` so the test can
+        // verify two concurrent route() invocations run simultaneously.
+        if let Some(authority) = &cfg.concurrent_http_authority {
+            let req = build_http_request(
+                http_types::Method::Get,
+                http_types::Scheme::Http,
+                authority,
+                &format!("/route-barrier/{}", info.id),
+                None,
+            )
+            .map_err(|err| types::EngineError::Other(format!("build barrier req: {err:?}")))?;
+            let resp = http_client::send(req).await.map_err(|err| {
+                types::EngineError::Other(format!("barrier http failed: {err:?}"))
+            })?;
+            let _ = read_http_response(resp).await;
+        }
+
+        // Optionally perform make-before-break slot replacement on the second route.
+        let mut destination = None;
+        if cfg.swap_on_second_route && n >= 2 {
+            if !cfg.swapped.swap(true, Ordering::SeqCst) {
+                let next_out = engine::create_outbound(&types::OutboundConfig::System(
+                    default_socket_hints(),
+                ))?;
+                let (_prev, drained) =
+                    replace_and_drain_slot(cfg.slot_id, next_out, Some(5_000)).await?;
+                if !drained {
+                    return Err(types::EngineError::Other(
+                        "previous outbound did not drain cleanly".to_owned(),
+                    ));
+                }
+            }
+            destination = cfg.target_2.clone();
+        }
+
+        Ok(types::RouteDecision::Forward(types::ForwardTarget {
+            outbound: types::OutboundTarget::Slot(cfg.slot_id),
+            destination,
+        }))
+    }
+}
+
+export_policy!(TestPolicy);

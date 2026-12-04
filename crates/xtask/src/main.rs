@@ -47,12 +47,29 @@ fn workspace_root() -> Result<PathBuf, String> {
 
 fn format_all(root: &Path) -> Result<(), String> {
     exec(root, "cargo", &["fmt", "--all"])?;
+    exec(
+        root,
+        "cargo",
+        &["fmt", "--manifest-path", "guests/Cargo.toml", "--all"],
+    )?;
     exec(root, "oxfmt", &["--write", "."])?;
     Ok(())
 }
 
 fn check_all(root: &Path) -> Result<(), String> {
     exec(root, "cargo", &["fmt", "--all", "--", "--check"])?;
+    exec(
+        root,
+        "cargo",
+        &[
+            "fmt",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--all",
+            "--",
+            "--check",
+        ],
+    )?;
     exec(root, "oxfmt", &["--check", "."])?;
     exec(root, "rumdl", &["check", "."])?;
     exec(
@@ -60,7 +77,52 @@ fn check_all(root: &Path) -> Result<(), String> {
         "cargo",
         &["deny", "check", "bans", "licenses", "sources"],
     )?;
+    exec(
+        root,
+        "cargo",
+        &[
+            "deny",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--config",
+            "deny.toml",
+            "check",
+            "bans",
+            "licenses",
+            "sources",
+        ],
+    )?;
     exec(root, "cargo-machete", &["--with-metadata", "crates"])?;
+    exec(root, "cargo-machete", &["--with-metadata", "guests"])?;
+    exec(
+        root,
+        "cargo",
+        &[
+            "clippy",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--target",
+            "wasm32-wasip3",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    exec(
+        root,
+        "cargo",
+        &[
+            "build",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--target",
+            "wasm32-wasip3",
+            "--locked",
+            "-p",
+            "plumbd-test-policy",
+        ],
+    )?;
     exec(
         root,
         "cargo",
@@ -74,29 +136,93 @@ fn check_all(root: &Path) -> Result<(), String> {
             "warnings",
         ],
     )?;
-    for lib_crate in ["plumbd-core", "plumbd-engine", "plumbd-host"] {
+    for lib_crate in [
+        "plumbd-core",
+        "plumbd-engine",
+        "plumbd-host",
+        "plumbd-policy",
+    ] {
         exec(
             root,
             "cargo",
             &["check", "--locked", "-p", lib_crate, "--lib"],
         )?;
     }
+    exec(
+        root,
+        "cargo",
+        &[
+            "check",
+            "--locked",
+            "-p",
+            "plumbd-policy",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            "pulley",
+        ],
+    )?;
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
     Ok(())
 }
 
 fn nightly_all(root: &Path) -> Result<(), String> {
     check_all(root)?;
-    // Full WASI, external protocol interop, Linux TUN/netns, benchmark smoke, and
-    // cross-platform build checks plug in here as those suites land.
+    let pulley_cwasm = root.join("target/test-pulley.cwasm");
+    let pulley_cwasm_str = pulley_cwasm
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 target path".to_owned())?;
+    exec_with_env(
+        root,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "plumbd-policy",
+            "--features",
+            "pulley",
+            "--",
+            "--include-ignored",
+        ],
+        &[("PLUMBD_WRITE_PULLEY_CWASM", pulley_cwasm_str)],
+    )?;
+    exec_with_env(
+        root,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "plumbd-policy",
+            "--no-default-features",
+            "--features",
+            "pulley",
+            "--test",
+            "pulley_only",
+        ],
+        &[("PLUMBD_PULLEY_CWASM", pulley_cwasm_str)],
+    )?;
     Ok(())
 }
 
 fn exec(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
+    exec_with_env(root, program, args, &[])
+}
+
+fn exec_with_env(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(), String> {
     eprintln!("+ {program} {}", args.join(" "));
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(root)
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(root);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let status = cmd
         .status()
         .map_err(|error| format!("failed to start `{program}`: {error}"))?;
     if !status.success() {

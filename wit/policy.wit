@@ -1,0 +1,195 @@
+package plumbd:policy@0.1.0;
+
+interface types {
+    enum transport-protocol {
+        tcp,
+        udp,
+    }
+
+    variant host-addr {
+        ip(string),
+        domain(string),
+    }
+
+    record endpoint {
+        host: host-addr,
+        port: u16,
+    }
+
+    record socket-hints {
+        bind-interface: option<string>,
+        mark: option<u32>,
+        protect: bool,
+    }
+
+    record direct-inbound-config {
+        listen: string,
+        destination: endpoint,
+        udp: bool,
+        udp-idle-timeout-ms: option<u64>,
+    }
+
+    variant inbound-config {
+        direct(direct-inbound-config),
+    }
+
+    variant outbound-config {
+        system(socket-hints),
+    }
+
+    record inbound-created {
+        id: u64,
+        listen-address: string,
+    }
+
+    variant outbound-target {
+        direct(u64),
+        slot(u64),
+    }
+
+    record session-info {
+        id: u64,
+        inbound-id: u64,
+        protocol: transport-protocol,
+        source: string,
+        destination: endpoint,
+    }
+
+    record session-snapshot {
+        id: u64,
+        inbound-id: u64,
+        outbound-id: option<u64>,
+        protocol: transport-protocol,
+        source: string,
+        destination: endpoint,
+        tx-bytes: u64,
+        rx-bytes: u64,
+    }
+
+    record forward-target {
+        outbound: outbound-target,
+        destination: option<endpoint>,
+    }
+
+    variant route-decision {
+        forward(forward-target),
+        reject,
+    }
+
+    variant session-event {
+        opened(session-snapshot),
+        closed(session-snapshot),
+    }
+
+    variant engine-error {
+        invalid-config(string),
+        not-found(string),
+        closed(string),
+        io(string),
+        other(string),
+    }
+}
+
+interface engine {
+    use types.{
+        endpoint, engine-error, inbound-config, inbound-created, outbound-config, outbound-target,
+        session-event, session-snapshot,
+    };
+    use wasi:http/types@0.3.0.{
+        error-code as http-error-code, request as http-request, response as http-response,
+    };
+
+    resource tcp-connection {
+        read: async func(max-bytes: u32) -> result<list<u8>, engine-error>;
+        write: async func(data: list<u8>) -> result<_, engine-error>;
+        shutdown: async func() -> result<_, engine-error>;
+    }
+
+    create-inbound: async func(config: inbound-config) -> result<inbound-created, engine-error>;
+    create-outbound: func(config: outbound-config) -> result<u64, engine-error>;
+    create-slot: func(initial: u64) -> result<u64, engine-error>;
+    replace-slot: func(slot-id: u64, next-outbound: u64) -> result<u64, engine-error>;
+    delete-slot: func(slot-id: u64) -> result<u64, engine-error>;
+    drain-resource: async func(resource-id: u64, timeout-ms: option<u64>) -> result<bool, engine-error>;
+    abort-resource: async func(resource-id: u64) -> result<_, engine-error>;
+
+    /// Configure the default outbound used by standard `wasi:http/client@0.3.0.send`.
+    /// Passing `none` clears it so standard `wasi:http` calls fail with `configuration-error`
+    /// instead of bypassing Plumbd's outbounds.
+    set-default-http-outbound: func(target: option<outbound-target>) -> result<_, engine-error>;
+
+    /// Send an HTTP request explicitly through a chosen outbound or slot.
+    send-http: async func(target: outbound-target, req: http-request) -> result<http-response, http-error-code>;
+
+    /// Open a TCP stream bound to the chosen outbound's lifecycle.
+    connect-tcp: async func(target: outbound-target, destination: endpoint) -> result<tcp-connection, engine-error>;
+
+    /// Snapshot active sessions or actively cancel one by id.
+    sessions: func() -> list<session-snapshot>;
+    close-session: func(session-id: u64) -> bool;
+
+    /// Stream session lifecycle events while the engine is running.
+    session-events: func() -> stream<session-event>;
+}
+
+interface process {
+    record spawn-options {
+        program: string,
+        args: list<string>,
+        env: list<tuple<string, string>>,
+        clear-env: bool,
+        cwd: option<string>,
+    }
+
+    variant process-error {
+        unsupported,
+        io(string),
+    }
+
+    record exit-status {
+        code: option<s32>,
+        success: bool,
+    }
+
+    /// Handle to a spawned child process. Dropping this handle does not terminate
+    /// the child process; call `kill()` explicitly to terminate it, or rely on
+    /// engine shutdown which kills and reaps all remaining policy-spawned children.
+    resource child {
+        kill: func() -> result<_, process-error>;
+    }
+
+    record spawned-child {
+        child: child,
+        stdout: stream<u8>,
+        stderr: stream<u8>,
+        status: future<result<exit-status, process-error>>,
+    }
+
+    /// Spawn a child process with async `stream<u8>` stdin/stdout/stderr redirection.
+    /// Returns `process-error::unsupported` when subprocesses are unavailable.
+    spawn: async func(options: spawn-options, stdin: option<stream<u8>>) -> result<spawned-child, process-error>;
+}
+
+interface handler {
+    use types.{engine-error, route-decision, session-info};
+
+    /// Called once during engine startup to create initial resources and start
+    /// any background tasks.
+    init: async func() -> result<_, engine-error>;
+
+    /// Called concurrently for each admitted session to return a routing decision.
+    ///
+    /// If the session is cancelled while routing is in flight, the host stops
+    /// waiting for the decision immediately, while the guest call may run to
+    /// completion (or until engine shutdown drops the Wasmtime store).
+    route: async func(info: session-info) -> result<route-decision, engine-error>;
+}
+
+world policy {
+    import engine;
+    import process;
+    import wasi:http/types@0.3.0;
+    import wasi:http/client@0.3.0;
+
+    export handler;
+}

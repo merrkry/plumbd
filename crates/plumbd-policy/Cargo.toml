@@ -1,0 +1,37 @@
+[package]
+name = "plumbd-policy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["cranelift", "process"]
+cranelift = ["wasmtime/cranelift"]
+pulley = ["wasmtime/pulley"]
+process = ["tokio/process"]
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+parking_lot.workspace = true
+plumbd-core.workspace = true
+plumbd-engine.workspace = true
+plumbd-host.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+wasmtime-wasi-http.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

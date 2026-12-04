@@ -12,7 +12,13 @@ use tokio::{sync::watch, time::Instant};
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
-pub type ShutdownHook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+/// Optional teardown hook returned by [`EngineLauncher::setup`].
+///
+/// Runs after entry points have drained (so already-accepted sessions still in
+/// policy routing can finish) and before service resources (outbounds) are
+/// drained (so policy-owned connections release outbounds cleanly). Returning
+/// an error signals a fatal runtime failure instead of a clean drain.
+pub type ShutdownHook = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send>;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HostError {
@@ -190,10 +196,20 @@ impl HostRuntime {
             > = tokio::select! {
                 biased;
                 _ = start_ctx.cancelled() => {
-                    setup_task.abort();
-                    // If `setup` already finished with a shutdown hook right before
+                    // Let `setup` observe `startup_ctx` and complete its own cleanup
+                    // (such as awaiting teardown of a policy driver and its subprocesses)
+                    // within `shutdown_timeout`, falling back to `abort()` if it ignores
+                    // cancellation.
+                    let joined = match tokio::time::timeout(shutdown_timeout, &mut setup_task).await {
+                        Ok(joined) => joined,
+                        Err(_) => {
+                            setup_task.abort();
+                            setup_task.await
+                        }
+                    };
+                    // If `setup` completed with a shutdown hook right before
                     // cancellation, preserve it so cancelled-startup cleanup still runs it.
-                    let hook = match setup_task.await {
+                    let hook = match joined {
                         Ok(Ok(hook)) => hook,
                         _ => None,
                     };
@@ -355,29 +371,71 @@ impl HostRuntime {
                     };
 
                     let deadline = Instant::now().checked_add(timeout);
-                    let result = if let Some(hook) = running.shutdown_hook.take() {
-                        match run_shutdown_hook(hook, deadline).await {
-                            HookOutcome::Completed => {
-                                let remaining =
-                                    deadline.map(|at| at.saturating_duration_since(Instant::now()));
-                                if remaining.is_some_and(|r| r.is_zero()) {
+                    let remaining_now =
+                        || deadline.map(|at| at.saturating_duration_since(Instant::now()));
+
+                    // Step 1: drain entry points (stopping new admission while letting
+                    // already-accepted sessions, including in-flight policy routes, finish).
+                    let entry_points_drained =
+                        running.engine.drain_entry_points(remaining_now()).await;
+
+                    let result = if entry_points_drained {
+                        // Step 2: stop policy/runtime state so policy-owned connections
+                        // release service resources before Step 3 drains outbounds.
+                        if let Some(hook) = running.shutdown_hook.take() {
+                            match run_shutdown_hook(hook, deadline).await {
+                                HookOutcome::Completed(Ok(())) => {
+                                    let remaining = remaining_now();
+                                    if remaining.is_some_and(|r| r.is_zero()) {
+                                        running.engine.abort().await;
+                                        Ok(ShutdownOutcome::Aborted)
+                                    } else {
+                                        Ok(running.engine.drain(remaining).await)
+                                    }
+                                }
+                                HookOutcome::Completed(Err(err)) => {
+                                    running.engine.abort().await;
+                                    Err(err)
+                                }
+                                HookOutcome::Panicked(message) => {
+                                    running.engine.abort().await;
+                                    Err(HostError::Shutdown(message))
+                                }
+                                HookOutcome::TimedOut => {
                                     running.engine.abort().await;
                                     Ok(ShutdownOutcome::Aborted)
-                                } else {
-                                    Ok(running.engine.drain(remaining).await)
                                 }
                             }
-                            HookOutcome::Panicked(message) => {
-                                running.engine.abort().await;
-                                Err(HostError::Shutdown(message))
-                            }
-                            HookOutcome::TimedOut => {
+                        } else {
+                            let remaining = remaining_now();
+                            if remaining.is_some_and(|r| r.is_zero()) {
                                 running.engine.abort().await;
                                 Ok(ShutdownOutcome::Aborted)
+                            } else {
+                                Ok(running.engine.drain(remaining).await)
                             }
                         }
                     } else {
-                        Ok(running.engine.drain(deadline.map(|_| timeout)).await)
+                        // Entry-point drain timed out or the engine was already aborted
+                        // (for example, after a fatal policy trap). Abort engine resources
+                        // first, then run any shutdown hook so runtime state is torn down
+                        // before `Idle` is published.
+                        running.engine.abort().await;
+                        if let Some(hook) = running.shutdown_hook.take() {
+                            let hook_deadline = remaining_now()
+                                .filter(|r| !r.is_zero())
+                                .or_else(|| Some(timeout.min(Duration::from_secs(5))))
+                                .and_then(|d| Instant::now().checked_add(d));
+                            match run_shutdown_hook(hook, hook_deadline).await {
+                                HookOutcome::Completed(Ok(())) | HookOutcome::TimedOut => {
+                                    Ok(ShutdownOutcome::Aborted)
+                                }
+                                HookOutcome::Completed(Err(err)) => Err(err),
+                                HookOutcome::Panicked(message) => Err(HostError::Shutdown(message)),
+                            }
+                        } else {
+                            Ok(ShutdownOutcome::Aborted)
+                        }
                     };
 
                     *state_ref.lock() = HostState::Idle;
@@ -396,7 +454,7 @@ enum WaitTarget {
 }
 
 enum HookOutcome {
-    Completed,
+    Completed(Result<()>),
     TimedOut,
     Panicked(String),
 }
@@ -404,9 +462,7 @@ enum HookOutcome {
 async fn run_shutdown_hook(hook: ShutdownHook, deadline: Option<Instant>) -> HookOutcome {
     // Invoke `hook()` inside a spawned task so a panic while building or
     // polling the hook future is isolated.
-    let mut hook_task = tokio::spawn(async move {
-        hook().await;
-    });
+    let mut hook_task = tokio::spawn(async move { hook().await });
     let sleep_deadline = async {
         match deadline {
             Some(at) => tokio::time::sleep_until(at).await,
@@ -417,7 +473,7 @@ async fn run_shutdown_hook(hook: ShutdownHook, deadline: Option<Instant>) -> Hoo
     tokio::select! {
         biased;
         joined = &mut hook_task => match joined {
-            Ok(()) => HookOutcome::Completed,
+            Ok(result) => HookOutcome::Completed(result),
             Err(join_err) => HookOutcome::Panicked(format!("shutdown hook failed: {join_err}")),
         },
         () = sleep_deadline => {
