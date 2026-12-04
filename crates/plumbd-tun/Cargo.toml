@@ -1,0 +1,38 @@
+[package]
+name = "plumbd-tun"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahash.workspace = true
+bytes.workspace = true
+crossbeam-queue.workspace = true
+fearless_simd.workspace = true
+futures-util.workspace = true
+plumbd-core.workspace = true
+plumbd-netstack.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tun-rs = { workspace = true, features = ["async"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

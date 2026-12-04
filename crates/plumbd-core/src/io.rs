@@ -1,25 +1,203 @@
-use crate::{CancelGuard, Context, CoreError, Endpoint, Result, WorkGuard, context::CancelOnDrop};
-use bytes::Bytes;
+use crate::{
+    CancelGuard, Context, CoreError, Endpoint, Result, WorkGuard,
+    context::CancelOnDrop,
+    pool::{Lease, Pool},
+    queue,
+};
+use bytes::{Buf, Bytes};
 use parking_lot::Mutex;
 use std::{
+    cell::RefCell,
     future::Future,
+    io,
     pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll, ready},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    task::coop,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin + ?Sized> ProxyStream for T {}
-
 pub type BoxStream = Pin<Box<dyn ProxyStream>>;
+
+thread_local! {
+    // A speculative read must not leave 64 KiB attached to every idle stream.
+    // Reads finish synchronously, so streams on a worker thread share this scratch.
+    static RECEIVE_SCRATCH: RefCell<Option<Lease>> = const { RefCell::new(None) };
+}
+
+fn take_receive_scratch(pool: &Pool) -> Lease {
+    RECEIVE_SCRATCH
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(|| pool.acquire(65536))
+}
+
+fn restore_receive_scratch(lease: Lease) {
+    RECEIVE_SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.is_none() {
+            *scratch = Some(lease);
+        }
+    });
+}
+
+/// Reusable receive storage for I/O implementations that cannot return owned data.
+pub struct ChunkBuffer {
+    pool: Pool,
+}
+
+impl Default for ChunkBuffer {
+    fn default() -> Self {
+        Self {
+            pool: Pool::shared(),
+        }
+    }
+}
+
+/// Unified bidirectional byte stream supporting optional zero-copy chunk I/O
+/// and zero-hop direct worker handoff (`take_over`).
+pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
+    /// True when a worker may poll this established stream directly on its own
+    /// thread via [`Self::take_over`].
+    fn poll_direct(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
+        Poll::Ready(Ok(false))
+    }
+
+    /// Optional handoff before relay I/O. Acceptance takes `peer` and returns a
+    /// completion future; dropping that future must cancel the handoff. Declining
+    /// leaves `peer` intact.
+    fn take_over<'a>(
+        self: Pin<&'a mut Self>,
+        _peer: &mut Option<BoxStream>,
+        _counters: &Arc<TrafficCounters>,
+    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+        None
+    }
+
+    fn poll_read_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        let mut lease = take_receive_scratch(&buffer.pool);
+        let mut out = ReadBuf::new(lease.as_mut());
+        let result = self.as_mut().poll_read(cx, &mut out);
+        let n = out.filled().len();
+        match result {
+            Poll::Pending => {
+                restore_receive_scratch(lease);
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => {
+                restore_receive_scratch(lease);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(())) if n == 0 => {
+                restore_receive_scratch(lease);
+                Poll::Ready(Ok(Bytes::new()))
+            }
+            Poll::Ready(Ok(())) if n < 16384 => {
+                let bytes = buffer.pool.copy(&lease.as_ref()[..n]);
+                restore_receive_scratch(lease);
+                Poll::Ready(Ok(bytes))
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(lease.freeze(n))),
+        }
+    }
+
+    fn poll_write_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(self.as_mut().poll_write(cx, bytes))?;
+        bytes.advance(n);
+        Poll::Ready(Ok(n))
+    }
+
+    fn consume_chunk(self: Pin<&mut Self>, _bytes: usize) {}
+}
+
+impl ProxyStream for tokio::net::TcpStream {
+    fn poll_direct(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
+        Poll::Ready(Ok(true))
+    }
+
+    fn poll_read_chunk(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        let budget = ready!(coop::poll_proceed(cx));
+        loop {
+            ready!(self.poll_read_ready(cx))?;
+            let result: io::Result<Bytes> = RECEIVE_SCRATCH.with_borrow_mut(|scratch| {
+                let lease = scratch.get_or_insert_with(|| buffer.pool.acquire(65536));
+                let n = self.try_read(lease.as_mut())?;
+                if n == 0 {
+                    return Ok(Bytes::new());
+                }
+                if n < 16384 {
+                    return Ok(buffer.pool.copy(&lease.as_ref()[..n]));
+                }
+                #[expect(
+                    clippy::expect_used,
+                    reason = "scratch lease stayed installed during try_read with no suspension"
+                )]
+                Ok(scratch.take().expect("socket read scratch").freeze(n))
+            });
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => {
+                    budget.made_progress();
+                    return Poll::Ready(result);
+                }
+            }
+        }
+    }
+}
+
+impl ProxyStream for tokio::io::DuplexStream {}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> ProxyStream for tokio::io::BufStream<S> {}
+
+impl ProxyStream for BoxStream {
+    fn poll_direct(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
+        self.as_mut().get_mut().as_mut().poll_direct(cx)
+    }
+
+    fn take_over<'a>(
+        self: Pin<&'a mut Self>,
+        peer: &mut Option<BoxStream>,
+        counters: &Arc<TrafficCounters>,
+    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+        self.get_mut().as_mut().take_over(peer, counters)
+    }
+
+    fn poll_read_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        self.as_mut().get_mut().as_mut().poll_read_chunk(cx, buffer)
+    }
+
+    fn poll_write_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        self.as_mut().get_mut().as_mut().poll_write_chunk(cx, bytes)
+    }
+
+    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
+        self.as_mut().get_mut().as_mut().consume_chunk(bytes);
+    }
+}
 
 /// Lock-free atomic traffic counters shared by relay loops and session snapshots.
 #[derive(Debug, Default)]
@@ -83,7 +261,7 @@ impl Drop for FlowLifetime {
 /// Sending half of a [`UdpFlow`]. Keeps attached nested lifetimes alive until dropped.
 #[derive(Clone)]
 pub struct UdpFlowSender {
-    tx: mpsc::Sender<Bytes>,
+    tx: queue::Sender<Bytes>,
     _lifetimes: Arc<Vec<Arc<FlowLifetime>>>,
 }
 
@@ -95,7 +273,7 @@ impl UdpFlowSender {
 
 /// Receiving half of a [`UdpFlow`]. Keeps attached nested lifetimes alive until dropped.
 pub struct UdpFlowReceiver {
-    rx: mpsc::Receiver<Bytes>,
+    rx: queue::Receiver<Bytes>,
     _lifetimes: Arc<Vec<Arc<FlowLifetime>>>,
 }
 
@@ -103,19 +281,23 @@ impl UdpFlowReceiver {
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.rx.recv().await
     }
+
+    pub async fn recv_many(&mut self, out: &mut Vec<Bytes>, limit: usize) -> usize {
+        self.rx.recv_many(out, limit).await
+    }
 }
 
-/// Single-target UDP flow (e.g. direct forward or connected socket).
-/// Avoids cloning an [`Endpoint`] on every datagram and preserves nested carrier
-/// lifetimes when composed across outbounds.
+/// Single-target UDP flow backed by byte-weighted queues with local throughput
+/// feedback. Avoids cloning an [`Endpoint`] on every datagram and preserves
+/// nested carrier lifetimes when composed across outbounds.
 pub struct UdpFlow {
-    tx: mpsc::Sender<Bytes>,
-    rx: mpsc::Receiver<Bytes>,
+    tx: queue::Sender<Bytes>,
+    rx: queue::Receiver<Bytes>,
     lifetimes: Vec<Arc<FlowLifetime>>,
 }
 
 impl UdpFlow {
-    pub fn new(tx: mpsc::Sender<Bytes>, rx: mpsc::Receiver<Bytes>) -> Self {
+    pub fn new(tx: queue::Sender<Bytes>, rx: queue::Receiver<Bytes>) -> Self {
         Self {
             tx,
             rx,
@@ -123,9 +305,12 @@ impl UdpFlow {
         }
     }
 
-    pub fn pair(capacity: usize) -> (Self, Self) {
-        let (a_tx, b_rx) = mpsc::channel(capacity);
-        let (b_tx, a_rx) = mpsc::channel(capacity);
+    /// Create a connected pair of flows using `initial_bytes` as each queue's
+    /// initial byte budget (pass [`queue::INITIAL_BYTES`] for standard workloads).
+    pub fn pair(initial_bytes: usize) -> (Self, Self) {
+        let budget = initial_bytes.max(1);
+        let (a_tx, b_rx) = queue::channel(budget, Bytes::len);
+        let (b_tx, a_rx) = queue::channel(budget, Bytes::len);
         (Self::new(a_tx, a_rx), Self::new(b_tx, b_rx))
     }
 
@@ -202,59 +387,106 @@ pub trait Connector: Send + Sync {
     }
 }
 
-const RELAY_BUF_SIZE: usize = 32 * 1024;
+#[derive(Default)]
+struct RelayDirection {
+    buffer: ChunkBuffer,
+    bytes: Bytes,
+    eof: bool,
+    done: bool,
+}
 
-/// Bidirectional TCP relay with buffered-stream flushing, half-close propagation,
-/// prompt termination on fatal I/O errors in either direction, cancellation via
-/// `ctx`, and lock-free byte counting.
-pub async fn relay_tcp<A, B>(
-    ctx: &Context,
-    inbound: A,
-    outbound: B,
+impl RelayDirection {
+    fn poll(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        mut reader: Pin<&mut dyn ProxyStream>,
+        mut writer: Pin<&mut dyn ProxyStream>,
+        record: impl Fn(u64),
+    ) -> Poll<io::Result<()>> {
+        if self.done {
+            return Poll::Ready(Ok(()));
+        }
+        for _ in 0..32 {
+            if self.bytes.is_empty() && !self.eof {
+                match reader.as_mut().poll_read_chunk(cx, &mut self.buffer) {
+                    Poll::Ready(result) => {
+                        self.bytes = result?;
+                        self.eof = self.bytes.is_empty();
+                    }
+                    Poll::Pending => {
+                        ready!(writer.as_mut().poll_flush(cx))?;
+                        return Poll::Pending;
+                    }
+                }
+            }
+            if self.eof {
+                ready!(writer.as_mut().poll_flush(cx))?;
+                ready!(writer.as_mut().poll_shutdown(cx))?;
+                self.done = true;
+                return Poll::Ready(Ok(()));
+            }
+            let before = self.bytes.len();
+            let n = ready!(writer.as_mut().poll_write_chunk(cx, &mut self.bytes))?;
+            debug_assert_eq!(before - self.bytes.len(), n);
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            reader.as_mut().consume_chunk(n);
+            record(n as u64);
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+async fn copy_bidirectional_streams(
+    mut inbound: Pin<&mut dyn ProxyStream>,
+    mut outbound: Pin<&mut dyn ProxyStream>,
     counters: &TrafficCounters,
-) -> Result<()>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut in_read, mut in_write) = tokio::io::split(inbound);
-    let (mut out_read, mut out_write) = tokio::io::split(outbound);
+) -> io::Result<()> {
+    let mut upload = RelayDirection::default();
+    let mut download = RelayDirection::default();
+    std::future::poll_fn(|cx| {
+        let first = upload.poll(cx, inbound.as_mut(), outbound.as_mut(), |n| {
+            counters.add_tx(n, 0);
+        })?;
+        let second = download.poll(cx, outbound.as_mut(), inbound.as_mut(), |n| {
+            counters.add_rx(n, 0);
+        })?;
+        ready!(first);
+        ready!(second);
+        Poll::Ready(Ok(()))
+    })
+    .await
+}
 
-    let up = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
-        loop {
-            let n = in_read.read(&mut buf).await?;
-            if n == 0 {
-                out_write.flush().await?;
-                out_write.shutdown().await?;
-                return Ok::<(), std::io::Error>(());
-            }
-            out_write.write_all(&buf[..n]).await?;
-            out_write.flush().await?;
-            counters.add_tx(n as u64, 0);
-        }
-    };
-
-    let down = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
-        loop {
-            let n = out_read.read(&mut buf).await?;
-            if n == 0 {
-                in_write.flush().await?;
-                in_write.shutdown().await?;
-                return Ok::<(), std::io::Error>(());
-            }
-            in_write.write_all(&buf[..n]).await?;
-            in_write.flush().await?;
-            counters.add_rx(n as u64, 0);
-        }
-    };
-
+/// Bidirectional TCP relay on boxed streams that prefers zero-hop direct worker
+/// handoff (`ProxyStream::take_over`) whenever `outbound` supports direct polling.
+pub async fn relay_tcp_boxed(
+    ctx: &Context,
+    mut inbound: BoxStream,
+    mut outbound: BoxStream,
+    counters: &Arc<TrafficCounters>,
+) -> Result<()> {
     let work = async {
-        tokio::try_join!(up, down)?;
+        let direct = std::future::poll_fn(|cx| outbound.as_mut().poll_direct(cx)).await?;
+        if direct {
+            let mut peer = Some(outbound);
+            if let Some(completion) = inbound.as_mut().take_over(&mut peer, counters) {
+                completion.await?;
+                return Ok::<(), CoreError>(());
+            }
+            #[expect(
+                clippy::expect_used,
+                reason = "take_over contract leaves a declined peer in its slot"
+            )]
+            {
+                outbound = peer.expect("declined stream takeover");
+            }
+        }
+        copy_bidirectional_streams(inbound.as_mut(), outbound.as_mut(), counters).await?;
         Ok::<(), CoreError>(())
     };
-
     match ctx.run(work).await {
         Ok(result) => result,
         Err(cause) => Err(CoreError::Cancelled(cause)),
@@ -272,22 +504,28 @@ pub async fn relay_udp_flow(
     let (out_tx, mut out_rx) = outbound.split();
 
     let up = async {
-        while let Some(payload) = in_rx.recv().await {
-            let len = payload.len() as u64;
-            if out_tx.send(payload).await.is_err() {
-                break;
+        let mut batch = Vec::with_capacity(32);
+        while in_rx.recv_many(&mut batch, 32).await != 0 {
+            for payload in batch.drain(..) {
+                let len = payload.len() as u64;
+                if out_tx.send(payload).await.is_err() {
+                    return;
+                }
+                counters.add_tx(len, 1);
             }
-            counters.add_tx(len, 1);
         }
     };
 
     let down = async {
-        while let Some(payload) = out_rx.recv().await {
-            let len = payload.len() as u64;
-            if in_tx.send(payload).await.is_err() {
-                break;
+        let mut batch = Vec::with_capacity(32);
+        while out_rx.recv_many(&mut batch, 32).await != 0 {
+            for payload in batch.drain(..) {
+                let len = payload.len() as u64;
+                if in_tx.send(payload).await.is_err() {
+                    return;
+                }
+                counters.add_rx(len, 1);
             }
-            counters.add_rx(len, 1);
         }
     };
 
@@ -307,9 +545,7 @@ pub async fn relay_udp_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
-    use std::task::{Context as TaskContext, Poll};
-    use tokio::io::{BufStream, ReadBuf};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream};
 
     #[tokio::test]
     async fn relay_tcp_flushes_buffered_streams_and_propagates_half_close() {
@@ -322,10 +558,10 @@ mod tests {
             let ctx = ctx.clone();
             let counters = counters.clone();
             async move {
-                relay_tcp(
+                relay_tcp_boxed(
                     &ctx,
-                    BufStream::new(in_server),
-                    BufStream::new(out_client),
+                    Box::pin(BufStream::new(in_server)),
+                    Box::pin(BufStream::new(out_client)),
                     &counters,
                 )
                 .await
@@ -381,11 +617,12 @@ mod tests {
                 Poll::Ready(Ok(()))
             }
         }
+        impl ProxyStream for ResetReader {}
 
         let (ctx, _cancel) = Context::root();
         let (idle_out, _idle_peer) = tokio::io::duplex(64);
         let counters = TrafficCounters::new();
-        let err = relay_tcp(&ctx, ResetReader, idle_out, &counters)
+        let err = relay_tcp_boxed(&ctx, Box::pin(ResetReader), Box::pin(idle_out), &counters)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionReset));
@@ -394,8 +631,8 @@ mod tests {
     #[tokio::test]
     async fn relay_udp_flow_counts_packets_and_stops_on_cancel() {
         let (ctx, cancel) = Context::root();
-        let (mut client, in_flow) = UdpFlow::pair(8);
-        let (out_flow, mut target) = UdpFlow::pair(8);
+        let (mut client, in_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
+        let (out_flow, mut target) = UdpFlow::pair(queue::INITIAL_BYTES);
         let counters = TrafficCounters::new();
 
         let relay = tokio::spawn({

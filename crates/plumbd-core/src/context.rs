@@ -1017,6 +1017,13 @@ impl<T: Send + 'static> Drop for ScopedStream<T> {
     }
 }
 
+fn stream_closed_error(kind: io::ErrorKind, cause: Option<&CancelCause>) -> io::Error {
+    io::Error::new(
+        kind,
+        cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
+    )
+}
+
 impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1027,7 +1034,7 @@ impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
             true,
             cx,
             |io, cx| Pin::new(io).poll_read(cx, buf),
-            |_| Ok(()),
+            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
         )
     }
 }
@@ -1042,13 +1049,26 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             false,
             cx,
             |io, cx| Pin::new(io).poll_write(cx, buf),
-            |cause| {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
-                ))
-            },
+            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_checked_out(
+            false,
+            cx,
+            |io, cx| Pin::new(io).poll_write_vectored(cx, bufs),
+            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
+        )
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        let guard = self.slot.lock();
+        guard.io.as_ref().is_some_and(AsyncWrite::is_write_vectored)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1067,6 +1087,50 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             |io, cx| Pin::new(io).poll_shutdown(cx),
             |_| Err(io::ErrorKind::BrokenPipe.into()),
         )
+    }
+}
+
+impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
+    fn poll_direct(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
+        self.poll_checked_out(
+            false,
+            cx,
+            |io, cx| Pin::new(io).poll_direct(cx),
+            |_| Ok(false),
+        )
+    }
+
+    fn poll_read_chunk(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut crate::ChunkBuffer,
+    ) -> Poll<io::Result<bytes::Bytes>> {
+        self.poll_checked_out(
+            true,
+            cx,
+            |io, cx| Pin::new(io).poll_read_chunk(cx, buffer),
+            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
+        )
+    }
+
+    fn poll_write_chunk(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &mut bytes::Bytes,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_checked_out(
+            false,
+            cx,
+            |io, cx| Pin::new(io).poll_write_chunk(cx, bytes),
+            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
+        )
+    }
+
+    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
+        let mut guard = self.slot.lock();
+        if let Some(io) = guard.io.as_mut() {
+            Pin::new(io).consume_chunk(bytes);
+        }
     }
 }
 
@@ -1257,7 +1321,8 @@ mod tests {
         tokio::task::yield_now().await;
 
         cancel.cancel();
-        assert_eq!(read_task.await.unwrap().unwrap(), 0);
+        let err = read_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         root.wait().await;
 
         struct SelfCancellingReader(Option<CancelHandle>);
@@ -1277,7 +1342,8 @@ mod tests {
         let mut self_cancel =
             ScopedStream::new(&ctx2, SelfCancellingReader(Some(cancel2))).unwrap();
         let mut out = [0u8; 4];
-        assert_eq!(self_cancel.read(&mut out).await.unwrap(), 0);
+        let err = self_cancel.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         ctx2.wait().await;
 
         struct PanickingReader {

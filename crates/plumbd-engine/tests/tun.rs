@@ -1,0 +1,753 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests assert setup and packet parsing"
+)]
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use plumbd_core::{
+    BoxFuture, Context, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
+    TunAddress, TunConfig,
+};
+use plumbd_engine::{
+    Engine, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
+    SessionInfo,
+};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, ShutdownHook};
+use plumbd_netstack::{
+    phy::ChecksumCapabilities,
+    wire::{
+        IpAddress, IpProtocol, IpRepr, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
+        TcpSeqNumber, UdpPacket,
+    },
+};
+use plumbd_tun::{CustomTun, PacketReceive, PacketSend, ReceiveBuffer, Received};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    sync::mpsc,
+};
+
+struct FixedPolicy {
+    decision: Mutex<Option<RouteDecision>>,
+}
+
+impl FixedPolicy {
+    fn new(decision: Option<RouteDecision>) -> Arc<Self> {
+        Arc::new(Self {
+            decision: Mutex::new(decision),
+        })
+    }
+
+    fn set(&self, decision: RouteDecision) {
+        *self.decision.lock() = Some(decision);
+    }
+}
+
+impl Policy for FixedPolicy {
+    fn route<'a>(
+        &'a self,
+        _ctx: &'a Context,
+        _info: SessionInfo,
+    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+        let decision = self
+            .decision
+            .lock()
+            .clone()
+            .unwrap_or(RouteDecision::Reject);
+        Box::pin(async move { Ok(decision) })
+    }
+}
+
+struct MemRx(mpsc::Receiver<Bytes>);
+impl PacketReceive for MemRx {
+    fn poll_frame(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        _: &mut ReceiveBuffer,
+    ) -> Poll<io::Result<Received>> {
+        match self.0.poll_recv(cx) {
+            Poll::Ready(Some(bytes)) => {
+                let len = bytes.len();
+                Poll::Ready(Ok(Received::new(bytes, len)))
+            }
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+struct MemTx(mpsc::UnboundedSender<Bytes>);
+impl PacketSend for MemTx {
+    fn poll_send(&mut self, _: &mut TaskContext<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let _ = self.0.send(Bytes::copy_from_slice(bytes));
+        Poll::Ready(Ok(bytes.len()))
+    }
+}
+
+fn encode_ipv4_tcp(
+    src: SocketAddr,
+    dst: SocketAddr,
+    seq: i32,
+    ack: Option<i32>,
+    control: TcpControl,
+    payload: &[u8],
+) -> Bytes {
+    let repr = TcpRepr {
+        src_port: src.port(),
+        dst_port: dst.port(),
+        control,
+        seq_number: TcpSeqNumber(seq),
+        ack_number: ack.map(TcpSeqNumber),
+        window_len: 65535,
+        window_scale: (control == TcpControl::Syn).then_some(0),
+        max_seg_size: (control == TcpControl::Syn).then_some(1400),
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload,
+    };
+    let ip = IpRepr::new(
+        src.ip().into(),
+        dst.ip().into(),
+        IpProtocol::Tcp,
+        repr.buffer_len(),
+        64,
+    );
+    let mut buf = vec![0u8; ip.buffer_len()];
+    let (ip_buf, tcp_buf) = buf.split_at_mut(ip.header_len());
+    ip.emit(ip_buf, &ChecksumCapabilities::default());
+    let mut tcp = TcpPacket::new_unchecked(tcp_buf);
+    repr.emit(
+        &mut tcp,
+        &ip.src_addr(),
+        &ip.dst_addr(),
+        &ChecksumCapabilities::default(),
+    );
+    Bytes::from(buf)
+}
+
+fn decode_ipv4_tcp(raw: &[u8]) -> (TcpRepr<'static>, Vec<u8>) {
+    let ip = Ipv4Packet::new_checked(raw).unwrap();
+    let src = IpAddress::Ipv4(ip.src_addr());
+    let dst = IpAddress::Ipv4(ip.dst_addr());
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    let repr = TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).unwrap();
+    let payload = repr.payload.to_vec();
+    let owned = TcpRepr {
+        payload: &[],
+        ..repr
+    };
+    (owned, payload)
+}
+
+fn encode_ipv4_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let (SocketAddr::V4(s), SocketAddr::V4(d)) = (src, dst) else {
+        panic!("expected IPv4 addresses");
+    };
+    let udp_len = 8 + payload.len();
+    let mut buf = vec![0u8; 20 + udp_len];
+    let ip = Ipv4Repr {
+        src_addr: *s.ip(),
+        dst_addr: *d.ip(),
+        next_header: IpProtocol::Udp,
+        payload_len: udp_len,
+        hop_limit: 64,
+    };
+    ip.emit(
+        &mut Ipv4Packet::new_unchecked(&mut buf[..20]),
+        &ChecksumCapabilities::default(),
+    );
+    let mut udp = UdpPacket::new_unchecked(&mut buf[20..]);
+    udp.set_src_port(s.port());
+    udp.set_dst_port(d.port());
+    udp.set_len(udp_len as u16);
+    udp.payload_mut().copy_from_slice(payload);
+    udp.fill_checksum(&IpAddress::Ipv4(*s.ip()), &IpAddress::Ipv4(*d.ip()));
+    buf
+}
+
+fn decode_ipv4_udp(raw: &[u8]) -> (SocketAddr, SocketAddr, Vec<u8>) {
+    let ip = Ipv4Packet::new_checked(raw).unwrap();
+    let src_ip = ip.src_addr();
+    let dst_ip = ip.dst_addr();
+    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+    assert!(udp.verify_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip)));
+    (
+        SocketAddr::new(src_ip.into(), udp.src_port()),
+        SocketAddr::new(dst_ip.into(), udp.dst_port()),
+        udp.payload().to_vec(),
+    )
+}
+
+async fn spawn_tcp_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        let _ = sock.shutdown().await;
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+async fn spawn_udp_echo(prefix: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let mut reply = Vec::with_capacity(prefix.len() + n);
+            reply.extend_from_slice(prefix);
+            reply.extend_from_slice(&buf[..n]);
+            let _ = sock.send_to(&reply, peer).await;
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_and_udp() {
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo().await;
+    let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"tun:").await;
+
+    struct RouteByProtocol {
+        outbound: OutboundTarget,
+        tcp_dest: SocketAddr,
+        udp_dest: SocketAddr,
+    }
+    impl Policy for RouteByProtocol {
+        fn route<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            info: SessionInfo,
+        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+            let dest = match info.protocol {
+                plumbd_core::TransportProtocol::Tcp => self.tcp_dest,
+                plumbd_core::TransportProtocol::Udp => self.udp_dest,
+            };
+            let outbound = self.outbound;
+            Box::pin(async move {
+                Ok(RouteDecision::Forward {
+                    outbound,
+                    destination: Some(Endpoint::Ip(dest)),
+                })
+            })
+        }
+    }
+
+    let policy = FixedPolicy::new(None);
+    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    let out_id = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    drop(engine);
+
+    let engine = Arc::new(Engine::new(
+        Arc::new(RouteByProtocol {
+            outbound: OutboundTarget::Direct(out_id),
+            tcp_dest: tcp_echo_addr,
+            udp_dest: udp_echo_addr,
+        }),
+        Arc::new(DefaultPlatformHost),
+    ));
+    let actual_out = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    assert_eq!(actual_out, out_id);
+
+    let (in_tx, in_rx) = mpsc::channel(256);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (_in_id, addr) = engine
+        .create_inbound(InboundSpec::CustomTun(
+            CustomTun::new(
+                "memtun0",
+                1500,
+                Some(Duration::from_secs(30)),
+                vec![(MemRx(in_rx), MemTx(out_tx))],
+            )
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(addr, InboundAddress::Tun("memtun0".into()));
+
+    // 1. TCP session over TUN -> SystemOutbound (takes zero-hop `take_over` path!).
+    let client_tcp: SocketAddr = "198.18.0.2:41000".parse().unwrap();
+    let remote_tcp: SocketAddr = "203.0.113.10:443".parse().unwrap();
+    in_tx
+        .send(encode_ipv4_tcp(
+            client_tcp,
+            remote_tcp,
+            500,
+            None,
+            TcpControl::Syn,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let (synack, _) = decode_ipv4_tcp(&out_rx.recv().await.unwrap());
+    assert_eq!(synack.control, TcpControl::Syn);
+    let mut server_seq = synack.seq_number.0 + 1;
+
+    in_tx
+        .send(encode_ipv4_tcp(
+            client_tcp,
+            remote_tcp,
+            501,
+            Some(server_seq),
+            TcpControl::None,
+            b"zero-hop-tcp!",
+        ))
+        .await
+        .unwrap();
+
+    let mut received = Vec::new();
+    while received.len() < 13 {
+        let raw = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (seg, data) = decode_ipv4_tcp(&raw);
+        if !data.is_empty() {
+            received.extend_from_slice(&data);
+            server_seq = seg.seq_number.0 + data.len() as i32;
+        }
+    }
+    assert_eq!(&received, b"zero-hop-tcp!");
+
+    // Live TrafficCounters must reflect the zero-hop take_over transfer.
+    let snaps = engine.sessions();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].traffic.tx_bytes, 13);
+    assert_eq!(snaps[0].traffic.rx_bytes, 13);
+
+    // 2. UDP session over TUN -> SystemOutbound with target rewrite.
+    let client_udp: SocketAddr = "198.18.0.2:42000".parse().unwrap();
+    let remote_udp: SocketAddr = "203.0.113.20:53".parse().unwrap();
+    in_tx
+        .send(Bytes::from(encode_ipv4_udp(
+            client_udp, remote_udp, b"dns?",
+        )))
+        .await
+        .unwrap();
+    let (reply_src, reply_dst, udp_data) = loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = Ipv4Packet::new_checked(&raw).unwrap();
+        if ip.next_header() == IpProtocol::Udp {
+            break decode_ipv4_udp(&raw);
+        }
+    };
+    assert_eq!(reply_src, remote_udp);
+    assert_eq!(reply_dst, client_udp);
+    assert_eq!(&udp_data, b"tun:dns?");
+
+    // Cleanly close TCP via FIN and verify full graceful drain.
+    in_tx
+        .send(encode_ipv4_tcp(
+            client_tcp,
+            remote_tcp,
+            514,
+            Some(server_seq),
+            TcpControl::Fin,
+            &[],
+        ))
+        .await
+        .unwrap();
+    loop {
+        let raw = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = Ipv4Packet::new_checked(&raw).unwrap();
+        if ip.next_header() == IpProtocol::Tcp {
+            let (seg, _) = decode_ipv4_tcp(&raw);
+            if seg.control == TcpControl::Fin {
+                in_tx
+                    .send(encode_ipv4_tcp(
+                        client_tcp,
+                        remote_tcp,
+                        515,
+                        Some(seg.seq_number.0 + 1),
+                        TcpControl::None,
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    }
+
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+    assert_eq!(engine.resource_count(), 0);
+    tcp_echo_task.abort();
+    udp_echo_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
+    use rustix::{
+        io::{read, write},
+        net::{AddressFamily, SocketFlags, SocketType, socketpair},
+    };
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let (tun_fd, peer_fd) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    let tun_fd = Arc::new(tun_fd);
+    let original_raw_fd = tun_fd.as_raw_fd();
+
+    struct ExternalTunPlatform {
+        fd: Arc<OwnedFd>,
+    }
+
+    impl PlatformHost for ExternalTunPlatform {
+        fn configure_socket(
+            &self,
+            socket: &socket2::Socket,
+            hints: &SocketHints,
+        ) -> plumbd_core::Result<()> {
+            DefaultPlatformHost.configure_socket(socket, hints)
+        }
+
+        fn external_tun_fd(
+            &self,
+            _config: &TunConfig,
+        ) -> plumbd_core::Result<Option<Arc<OwnedFd>>> {
+            Ok(Some(self.fd.clone()))
+        }
+    }
+
+    struct TunLauncher {
+        target: SocketAddr,
+        policy: Arc<FixedPolicy>,
+    }
+
+    impl EngineLauncher for TunLauncher {
+        fn create_policy(&self) -> Arc<dyn Policy> {
+            self.policy.clone()
+        }
+
+        fn setup<'a>(
+            &'a self,
+            _startup_ctx: Context,
+            engine: Arc<Engine>,
+        ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
+            Box::pin(async move {
+                let outbound = engine.create_outbound(OutboundSpec::System {
+                    hints: SocketHints::default(),
+                })?;
+                self.policy.set(RouteDecision::Forward {
+                    outbound: OutboundTarget::Direct(outbound),
+                    destination: Some(Endpoint::Ip(self.target)),
+                });
+                let (_id, addr) = engine
+                    .create_inbound(InboundSpec::Tun(TunConfig {
+                        name: "android-tun0".into(),
+                        mtu: 1500,
+                        addresses: vec![TunAddress {
+                            address: "198.18.0.1".parse().unwrap(),
+                            prefix: 24,
+                        }],
+                        udp_idle_timeout: Some(Duration::from_secs(30)),
+                    }))
+                    .await?;
+                assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
+                Ok(None)
+            })
+        }
+    }
+
+    let (echo1_addr, echo1_task) = spawn_udp_echo(b"gen1:").await;
+    let (echo2_addr, echo2_task) = spawn_udp_echo(b"gen2:").await;
+
+    let platform: Arc<dyn PlatformHost> = Arc::new(ExternalTunPlatform { fd: tun_fd.clone() });
+    let host = HostRuntime::new(
+        platform,
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+
+    // Generation 1: start engine using the external fd.
+    host.start(Arc::new(TunLauncher {
+        target: echo1_addr,
+        policy: FixedPolicy::new(None),
+    }))
+    .await
+    .unwrap();
+
+    let src: SocketAddr = "198.18.0.2:55001".parse().unwrap();
+    let dst: SocketAddr = "203.0.113.55:9999".parse().unwrap();
+    let pkt1 = encode_ipv4_udp(src, dst, b"first");
+    write(&peer_fd, &pkt1).unwrap();
+
+    let mut reply_buf = vec![0u8; 2048];
+    let n = tokio::task::spawn_blocking({
+        let peer_fd = peer_fd.try_clone().unwrap();
+        move || {
+            let n = read(&peer_fd, &mut reply_buf).unwrap();
+            reply_buf.truncate(n);
+            reply_buf
+        }
+    })
+    .await
+    .unwrap();
+    let (r_src, r_dst, r_data) = decode_ipv4_udp(&n);
+    assert_eq!(r_src, dst);
+    assert_eq!(r_dst, src);
+    assert_eq!(&r_data, b"gen1:first");
+
+    // Restart host with Generation 2: the EXACT same OwnedFd stays open and moves cleanly.
+    let (outcome, _engine2) = host
+        .restart(Arc::new(TunLauncher {
+            target: echo2_addr,
+            policy: FixedPolicy::new(None),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(outcome, Some(ShutdownOutcome::Drained));
+    assert_eq!(tun_fd.as_raw_fd(), original_raw_fd);
+
+    let pkt2 = encode_ipv4_udp(src, dst, b"second");
+    write(&peer_fd, &pkt2).unwrap();
+    let mut reply_buf2 = vec![0u8; 2048];
+    let n2 = tokio::task::spawn_blocking({
+        let peer_fd = peer_fd.try_clone().unwrap();
+        move || {
+            let n = read(&peer_fd, &mut reply_buf2).unwrap();
+            reply_buf2.truncate(n);
+            reply_buf2
+        }
+    })
+    .await
+    .unwrap();
+    let (_, _, r_data2) = decode_ipv4_udp(&n2);
+    assert_eq!(&r_data2, b"gen2:second");
+
+    // Stop host cleanly: only `tun_fd` and `ExternalTunPlatform` (held by `host`)
+    // retain Arc refs once the stopped engine handle is dropped.
+    let stop_outcome = host.stop().await.unwrap();
+    assert_eq!(stop_outcome, ShutdownOutcome::Drained);
+    drop(_engine2);
+    assert_eq!(Arc::strong_count(&tun_fd), 2);
+    drop(host);
+    assert_eq!(Arc::strong_count(&tun_fd), 1);
+
+    echo1_task.abort();
+    echo2_task.abort();
+}
+
+#[tokio::test]
+async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
+    for abort_whole_engine in [false, true] {
+        // Server accepts TCP and stays open without ever sending FIN, simulating
+        // an in-progress stream when the outbound or engine is aborted.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).await.unwrap();
+            sock.write_all(b"part").await.unwrap();
+            let _ = accepted_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let policy = FixedPolicy::new(None);
+        let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+        let out_id = engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap();
+        policy.set(RouteDecision::Forward {
+            outbound: OutboundTarget::Direct(out_id),
+            destination: Some(Endpoint::Ip(target_addr)),
+        });
+
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        engine
+            .create_inbound(InboundSpec::CustomTun(
+                CustomTun::new(
+                    "abort-tun",
+                    1500,
+                    Some(Duration::from_secs(30)),
+                    vec![(MemRx(in_rx), MemTx(out_tx))],
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let client: SocketAddr = "198.18.0.2:44000".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.40:80".parse().unwrap();
+
+        // Handshake and exchange first partial chunk.
+        in_tx
+            .send(encode_ipv4_tcp(
+                client,
+                remote,
+                100,
+                None,
+                TcpControl::Syn,
+                &[],
+            ))
+            .await
+            .unwrap();
+        let (synack, _) = decode_ipv4_tcp(&out_rx.recv().await.unwrap());
+        assert_eq!(synack.control, TcpControl::Syn);
+        let mut server_seq = synack.seq_number.0 + 1;
+
+        in_tx
+            .send(encode_ipv4_tcp(
+                client,
+                remote,
+                101,
+                Some(server_seq),
+                TcpControl::None,
+                b"ping",
+            ))
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+
+        // Wait until partial response arrives at the TUN client.
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (seg, data) = decode_ipv4_tcp(&raw);
+            if !data.is_empty() {
+                assert_eq!(&data, b"part");
+                server_seq = seg.seq_number.0 + data.len() as i32;
+                break;
+            }
+        }
+        // ACK partial data so client is purely waiting for more bytes (not sending).
+        in_tx
+            .send(encode_ipv4_tcp(
+                client,
+                remote,
+                105,
+                Some(server_seq),
+                TcpControl::None,
+                &[],
+            ))
+            .await
+            .unwrap();
+
+        if abort_whole_engine {
+            engine.abort().await;
+        } else {
+            engine.abort_resource(out_id.into()).await.unwrap();
+        }
+
+        // Client MUST observe RST and MUST NEVER observe a clean FIN.
+        let mut saw_rst = false;
+        while let Ok(Some(raw)) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await
+        {
+            let (seg, _) = decode_ipv4_tcp(&raw);
+            assert_ne!(
+                seg.control,
+                TcpControl::Fin,
+                "aborted TUN stream sent clean FIN instead of RST (abort_whole_engine={abort_whole_engine})"
+            );
+            if seg.control == TcpControl::Rst {
+                saw_rst = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rst,
+            "aborted TUN stream did not emit RST (abort_whole_engine={abort_whole_engine})"
+        );
+
+        engine.abort().await;
+        server_task.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
+    use plumbd_core::CoreError;
+    use plumbd_engine::EngineError;
+    use std::os::fd::OwnedFd;
+
+    struct DeniedTunPlatform;
+    impl PlatformHost for DeniedTunPlatform {
+        fn configure_socket(
+            &self,
+            socket: &socket2::Socket,
+            hints: &SocketHints,
+        ) -> plumbd_core::Result<()> {
+            DefaultPlatformHost.configure_socket(socket, hints)
+        }
+
+        fn external_tun_fd(
+            &self,
+            _config: &TunConfig,
+        ) -> plumbd_core::Result<Option<Arc<OwnedFd>>> {
+            Err(CoreError::Io(io::Error::from(
+                io::ErrorKind::PermissionDenied,
+            )))
+        }
+    }
+
+    let engine = Engine::new(FixedPolicy::new(None), Arc::new(DeniedTunPlatform));
+    let err = engine
+        .create_inbound(InboundSpec::Tun(TunConfig {
+            name: "denied-tun".into(),
+            mtu: 1500,
+            addresses: vec![TunAddress {
+                address: "198.18.0.1".parse().unwrap(),
+                prefix: 24,
+            }],
+            udp_idle_timeout: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Core(CoreError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied),
+        "expected CoreError::Io(PermissionDenied), got {err:?}"
+    );
+}

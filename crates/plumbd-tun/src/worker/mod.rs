@@ -1,0 +1,614 @@
+mod tcp;
+mod udp;
+
+use crate::{
+    PacketReceive, Result,
+    endpoint::TunContext,
+    packet::{
+        self, Decoder, FlowId, FlowKey, Packet, ReassemblyLimits, RouteKey, TransportProtocol,
+    },
+    tcp as tun_tcp,
+    transmit::Transmit,
+};
+use ahash::{AHashMap as HashMap, RandomState};
+use plumbd_core::{Context as CoreContext, pool::Pool, queue};
+use std::{collections::BTreeMap, future::poll_fn, sync::Arc};
+use tcp::TcpEntry;
+use tokio::{sync::mpsc, time::Instant};
+use udp::UdpEntry;
+
+pub(crate) const DEFAULT_MAX_TCP_FLOWS: usize = 65_536;
+pub(crate) const DEFAULT_MAX_HALF_OPEN_TCP: usize = 4_096;
+pub(crate) const DEFAULT_MAX_UDP_FLOWS: usize = 65_536;
+
+/// Per-worker admission ceilings for active and half-open transport state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlowLimits {
+    pub max_tcp_flows: usize,
+    pub max_half_open_tcp: usize,
+    pub max_udp_flows: usize,
+}
+
+impl FlowLimits {
+    pub fn for_workers(workers: usize) -> Self {
+        debug_assert!(workers > 0);
+        let workers = workers.max(1);
+        Self {
+            max_tcp_flows: DEFAULT_MAX_TCP_FLOWS.div_ceil(workers),
+            max_half_open_tcp: DEFAULT_MAX_HALF_OPEN_TCP.div_ceil(workers),
+            max_udp_flows: DEFAULT_MAX_UDP_FLOWS.div_ceil(workers),
+        }
+    }
+}
+
+pub(crate) struct Shared {
+    pub drained: mpsc::UnboundedSender<usize>,
+    pub hash: RandomState,
+    pub inboxes: Vec<queue::Sender<Forwarded>>,
+    pub reassembly: ReassemblyLimits,
+    pub fragments: crate::fragments::Routes,
+    pub limits: FlowLimits,
+    pub stop: CoreContext,
+}
+
+impl Shared {
+    pub fn owner(&self, key: RouteKey) -> usize {
+        debug_assert!(!self.inboxes.is_empty());
+        (self.hash.hash_one(key) as usize) % self.inboxes.len()
+    }
+}
+
+pub(crate) struct Forwarded {
+    packet: ForwardedPacket,
+}
+
+impl Forwarded {
+    pub(crate) fn size(&self) -> usize {
+        match &self.packet {
+            ForwardedPacket::Frame(frame) => frame.allocation_size,
+            ForwardedPacket::Reassembled(packet) => packet.storage_size(),
+            ForwardedPacket::Fragments(delivery) => delivery.size(),
+        }
+    }
+}
+
+enum ForwardedPacket {
+    Frame(crate::Received),
+    Reassembled(Packet<'static>),
+    Fragments(crate::fragments::Delivery),
+}
+
+struct Statistics {
+    queue: usize,
+    received_packets: u64,
+    received_bytes: u64,
+    forwarded_packets: u64,
+    processed_packets: u64,
+    capacity_drops: u64,
+    forwarding_drops: u64,
+}
+
+impl Drop for Statistics {
+    fn drop(&mut self) {
+        tracing::debug!(
+            queue = self.queue,
+            received_packets = self.received_packets,
+            received_bytes = self.received_bytes,
+            forwarded_packets = self.forwarded_packets,
+            processed_packets = self.processed_packets,
+            capacity_drops = self.capacity_drops,
+            forwarding_drops = self.forwarding_drops,
+            "TUN receive worker stopped"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BlockedToken {
+    seq: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub(super) struct BlockedQueue {
+    by_seq: BTreeMap<u64, (FlowId, usize)>,
+    by_size: BTreeMap<(usize, u64), FlowId>,
+    next_seq: u64,
+}
+
+impl BlockedQueue {
+    pub fn insert(&mut self, id: FlowId, bytes: usize) -> BlockedToken {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let seq = self.next_seq;
+        self.by_seq.insert(seq, (id, bytes));
+        self.by_size.insert((bytes, seq), id);
+        BlockedToken { seq, bytes }
+    }
+
+    pub fn remove(&mut self, token: Option<BlockedToken>) {
+        if let Some(BlockedToken { seq, bytes }) = token {
+            self.by_seq.remove(&seq);
+            self.by_size.remove(&(bytes, seq));
+        }
+    }
+
+    pub fn min_bytes(&self) -> Option<usize> {
+        self.by_size.first_key_value().map(|(&(bytes, _), _)| bytes)
+    }
+
+    pub fn pop_ready(&mut self, output: &queue::Sender<Transmit>) -> Option<FlowId> {
+        let (&head_seq, &(head_id, head_bytes)) = self.by_seq.first_key_value()?;
+        #[expect(
+            clippy::expect_used,
+            reason = "by_seq and by_size always contain the exact same entries"
+        )]
+        let (&(min_bytes, min_seq), &min_id) = self
+            .by_size
+            .first_key_value()
+            .expect("blocked size index out of sync");
+        if head_seq == min_seq || head_bytes == min_bytes || output.try_reserve(head_bytes).is_ok()
+        {
+            self.by_seq.remove(&head_seq);
+            self.by_size.remove(&(head_bytes, head_seq));
+            Some(head_id)
+        } else {
+            self.by_seq.remove(&min_seq);
+            self.by_size.remove(&(min_bytes, min_seq));
+            Some(min_id)
+        }
+    }
+}
+
+struct Worker {
+    id: usize,
+    link: tun_tcp::Link,
+    context: TunContext,
+    shared: Arc<Shared>,
+    limits: FlowLimits,
+    tcp: HashMap<FlowKey, TcpEntry>,
+    half_open_tcp: usize,
+    udp: HashMap<FlowKey, UdpEntry>,
+    done: mpsc::UnboundedSender<(FlowKey, u64)>,
+    output: queue::Sender<Transmit>,
+    ready: mpsc::UnboundedSender<FlowId>,
+    timers: BTreeMap<(Instant, u64), FlowKey>,
+    blocked: BlockedQueue,
+    pool: Pool,
+    arena: crate::storage::PacketArena,
+    generation: u64,
+    stopping: bool,
+    stats: Statistics,
+}
+
+impl Worker {
+    fn next_generation(&mut self) -> u64 {
+        debug_assert_ne!(
+            self.generation,
+            u64::MAX,
+            "TUN connection generation exhausted"
+        );
+        #[expect(
+            clippy::expect_used,
+            reason = "generation IDs must never wrap while old completions may still be queued"
+        )]
+        {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("TUN connection generation exhausted");
+        }
+        self.generation
+    }
+
+    fn pop_blocked(&mut self) -> Option<FlowId> {
+        let id = self.blocked.pop_ready(&self.output)?;
+        match id {
+            FlowId::Tcp(flow, generation) => {
+                if let Some(entry) = self
+                    .tcp
+                    .get_mut(&flow)
+                    .filter(|e| e.generation == generation)
+                {
+                    entry.blocked = None;
+                }
+            }
+        }
+        Some(id)
+    }
+
+    fn begin_stopping(&mut self) {
+        self.stopping = true;
+        // Connectionless UDP flows close promptly on graceful drain.
+        self.udp.clear();
+        for entry in self.tcp.values() {
+            entry.connection.wake();
+        }
+        self.pool.trim();
+    }
+
+    fn abort_all_tcp(&mut self, now: Instant) {
+        self.udp.clear();
+        for (_, mut entry) in self.tcp.drain() {
+            entry
+                .connection
+                .abort_and_emit(now, &self.output, &mut self.arena);
+        }
+        self.half_open_tcp = 0;
+        self.timers.clear();
+    }
+
+    fn drive(&mut self, id: FlowId, now: Instant) {
+        match id {
+            FlowId::Tcp(flow, generation) => self.drive_tcp(flow, generation, now),
+        }
+    }
+
+    fn forwarded(
+        &mut self,
+        forwarded: Forwarded,
+        decoder: &mut Decoder,
+        now: Instant,
+    ) -> Result<()> {
+        match forwarded.packet {
+            ForwardedPacket::Frame(frame) => {
+                if let Some(packet) = decoder.decode_received(&frame.bytes, frame.ip.as_ref(), now)
+                {
+                    self.packet(packet, Some(&frame), now)?;
+                }
+            }
+            ForwardedPacket::Reassembled(packet) => self.packet(packet, None, now)?,
+            ForwardedPacket::Fragments(delivery) => self.fragments(delivery, decoder, now)?,
+        }
+        Ok(())
+    }
+
+    fn frame(
+        &mut self,
+        mut frame: crate::Received,
+        decoder: &mut Decoder,
+        now: Instant,
+    ) -> Result<()> {
+        self.stats.received_packets += 1;
+        self.stats.received_bytes += frame.bytes.len() as u64;
+        let meta = match frame.ip.as_ref() {
+            Some(meta) => meta,
+            None => {
+                let Some(parsed) = packet::parse(&frame.bytes) else {
+                    return Ok(());
+                };
+                frame.ip.insert(parsed.meta(&frame.bytes))
+            }
+        };
+        let parsed = meta.bind(&frame.bytes);
+        let Some(key) = parsed.route() else {
+            return Ok(());
+        };
+        let owner = self.shared.owner(key);
+        if let RouteKey::Fragment(key) = key {
+            let first_owner = parsed.first_route().map(|key| self.shared.owner(key));
+            let admit_new = parsed.is_supported_transport();
+            if let Some(delivery) =
+                self.shared
+                    .fragments
+                    .route(owner, key, first_owner, admit_new, frame, now)
+            {
+                if delivery.owner == self.id {
+                    self.fragments(delivery, decoder, now)?;
+                } else {
+                    let Ok(entry) =
+                        self.shared.inboxes[delivery.owner].try_reserve(delivery.size())
+                    else {
+                        self.stats.forwarding_drops += 1;
+                        return Ok(());
+                    };
+                    self.stats.forwarded_packets += 1 + delivery
+                        .pending
+                        .as_ref()
+                        .map_or(0, |pending| pending.frames.len() as u64);
+                    entry.send(Forwarded {
+                        packet: ForwardedPacket::Fragments(delivery),
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        if owner != self.id {
+            self.forward_raw(frame, owner);
+        } else if let Some(packet) = parsed.decode(decoder, now) {
+            self.packet(packet, Some(&frame), now)?;
+        }
+        Ok(())
+    }
+
+    fn fragments(
+        &mut self,
+        mut delivery: crate::fragments::Delivery,
+        decoder: &mut Decoder,
+        now: Instant,
+    ) -> Result<()> {
+        debug_assert_eq!(delivery.owner, self.id);
+        if let Some(pending) = &mut delivery.pending {
+            for frame in pending.frames.drain(..) {
+                self.fragment(frame, &delivery.binding, decoder, now)?;
+            }
+        }
+        drop(delivery.pending);
+        self.fragment(delivery.frame, &delivery.binding, decoder, now)
+    }
+
+    fn fragment(
+        &mut self,
+        frame: crate::Received,
+        binding: &Arc<crate::fragments::Binding>,
+        decoder: &mut Decoder,
+        now: Instant,
+    ) -> Result<()> {
+        let packet =
+            decoder.decode_fragment_with_meta(&frame.bytes, frame.ip.as_ref(), now, binding);
+        self.shared.fragments.settle(binding, decoder, now);
+        if let Some(packet) = packet {
+            self.packet(packet, None, now)?;
+        }
+        Ok(())
+    }
+
+    fn forward_raw(&mut self, frame: crate::Received, owner: usize) {
+        debug_assert!(owner < self.shared.inboxes.len());
+        debug_assert!(frame.bytes.len() <= 65575);
+        let Ok(entry) = self.shared.inboxes[owner].try_reserve(frame.allocation_size) else {
+            self.stats.forwarding_drops += 1;
+            return;
+        };
+        entry.send(Forwarded {
+            packet: ForwardedPacket::Frame(frame),
+        });
+        self.stats.forwarded_packets += 1;
+    }
+
+    fn forward_packet(&mut self, packet: Packet<'_>, owner: usize) {
+        debug_assert!(owner < self.shared.inboxes.len());
+        debug_assert!(packet.ip.buffer_len() <= 65575);
+        let Ok(entry) = self.shared.inboxes[owner].try_reserve(packet.storage_size()) else {
+            self.stats.forwarding_drops += 1;
+            return;
+        };
+        let packet = packet.into_owned();
+        entry.send(Forwarded {
+            packet: ForwardedPacket::Reassembled(packet),
+        });
+        self.stats.forwarded_packets += 1;
+    }
+
+    fn packet(
+        &mut self,
+        packet: Packet<'_>,
+        frame: Option<&crate::Received>,
+        now: Instant,
+    ) -> Result<()> {
+        let verified =
+            frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
+        let processed = match packet.transport() {
+            Some(TransportProtocol::Tcp) => self.handle_tcp(packet, frame, verified, now)?,
+            Some(TransportProtocol::Udp) if !self.stopping => {
+                self.handle_udp(packet, frame, verified)?
+            }
+            _ => true,
+        };
+        if processed {
+            self.stats.processed_packets += 1;
+        }
+        Ok(())
+    }
+}
+
+enum Input {
+    Forwarded(Forwarded),
+    Read(crate::Received),
+}
+
+pub(crate) async fn dispatch<R: PacketReceive>(
+    id: usize,
+    mut device: R,
+    mut inbox: queue::Receiver<Forwarded>,
+    shared: Arc<Shared>,
+    link: tun_tcp::Link,
+    context: TunContext,
+    output: queue::Sender<Transmit>,
+) -> Result<()> {
+    let (done, mut completed) = mpsc::unbounded_channel();
+    let mut pressure = shared.reassembly.pressure();
+    let (ready, mut runnable) = mpsc::unbounded_channel();
+    let pool = Pool::shared();
+    let limits = shared.limits;
+    let mut worker = Worker {
+        id,
+        link,
+        context,
+        shared: shared.clone(),
+        limits,
+        tcp: HashMap::new(),
+        half_open_tcp: 0,
+        udp: HashMap::new(),
+        done,
+        output,
+        ready,
+        timers: BTreeMap::new(),
+        blocked: BlockedQueue::default(),
+        pool: pool.clone(),
+        arena: crate::storage::PacketArena::with_pool(pool.clone()),
+        generation: 0,
+        stopping: false,
+        stats: Statistics {
+            queue: id,
+            received_packets: 0,
+            received_bytes: 0,
+            forwarded_packets: 0,
+            processed_packets: 0,
+            capacity_drops: 0,
+            forwarding_drops: 0,
+        },
+    };
+    let mut decoder = Decoder::new(shared.reassembly.clone());
+    let mut buffer = crate::ReceiveBuffer::with_pool(pool);
+    let mut turns = 0;
+    let mut reported_drained = false;
+
+    let writable = worker.output.clone();
+    let expiry_sleep = tokio::time::sleep_until(Instant::now());
+    let tcp_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(expiry_sleep, tcp_sleep);
+    let mut armed_expiry: Option<Instant> = None;
+    let mut armed_tcp: Option<Instant> = None;
+
+    loop {
+        if worker.stopping && worker.tcp.is_empty() && !reported_drained {
+            let _ = shared.drained.send(id);
+            reported_drained = true;
+        }
+        turns += 1;
+        if turns >= 64 {
+            tokio::task::yield_now().await;
+            turns = 0;
+        }
+        let expiry = decoder.deadline();
+        if expiry != armed_expiry {
+            armed_expiry = expiry;
+            if let Some(at) = expiry {
+                expiry_sleep.as_mut().reset(at);
+            }
+        }
+        let tcp_deadline = worker.timers.first_key_value().map(|(&(at, _), _)| at);
+        if tcp_deadline != armed_tcp {
+            armed_tcp = tcp_deadline;
+            if let Some(at) = tcp_deadline {
+                tcp_sleep.as_mut().reset(at);
+            }
+        }
+        let blocked = worker.blocked.min_bytes();
+        let event = tokio::select! {
+            _ = shared.stop.cancelled() => {
+                worker.abort_all_tcp(Instant::now());
+                return Ok(());
+            },
+            Ok(()) = pressure.changed() => {
+                let now = Instant::now();
+                for _ in 0..32 {
+                    if !shared.reassembly.needs_headroom(now) { break; }
+                    if shared.fragments.discard_oldest_pending(id) { continue; }
+                    let Some(binding) = decoder.discard_oldest() else { break; };
+                    shared.fragments.settle(&binding, &decoder, now);
+                }
+                continue;
+            },
+            _ = worker.context.admission.cancelled(), if !worker.stopping => {
+                buffer.clear();
+                worker.begin_stopping();
+                continue;
+            },
+            Some((flow, generation)) = completed.recv() => {
+                if worker.udp.get(&flow).is_some_and(|e| e.generation == generation) {
+                    worker.remove_udp(&flow);
+                }
+                continue;
+            },
+            () = &mut expiry_sleep, if armed_expiry.is_some() => {
+                armed_expiry = None;
+                decoder.expire(Instant::now());
+                continue;
+            },
+            Some(id) = runnable.recv() => {
+                let now = Instant::now();
+                worker.drive(id, now);
+                for _ in 0..31 {
+                    let Ok(next) = runnable.try_recv() else {
+                        break;
+                    };
+                    turns += 1;
+                    worker.drive(next, now);
+                }
+                continue;
+            },
+            () = &mut tcp_sleep, if armed_tcp.is_some() => {
+                armed_tcp = None;
+                let now = Instant::now();
+                for _ in 0..32 {
+                    let Some((&(at, _), _)) = worker.timers.first_key_value() else {
+                        break;
+                    };
+                    if at > now {
+                        break;
+                    }
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "first_key_value just confirmed the timer map is non-empty"
+                    )]
+                    let ((_, generation), flow) = worker
+                        .timers
+                        .pop_first()
+                        .expect("expired TCP timer disappeared");
+                    worker.drive(FlowId::Tcp(flow, generation), now);
+                    turns += 1;
+                }
+                continue;
+            },
+            permit = writable.reserve(blocked.unwrap_or(0)), if blocked.is_some() => {
+                drop(permit.map_err(|e| crate::TunError::Io(e.into()))?);
+                let now = Instant::now();
+                if let Some(id) = worker.pop_blocked() {
+                    worker.drive(id, now);
+                    for _ in 0..31 {
+                        let Some(min_bytes) = worker.blocked.min_bytes() else {
+                            break;
+                        };
+                        let Ok(permit) = worker.output.try_reserve(min_bytes) else {
+                            break;
+                        };
+                        drop(permit);
+                        let Some(next) = worker.pop_blocked() else {
+                            break;
+                        };
+                        worker.drive(next, now);
+                        turns += 1;
+                    }
+                }
+                continue;
+            },
+            event = async {
+                tokio::select! {
+                    Some(forwarded) = inbox.recv() => Ok(Input::Forwarded(forwarded)),
+                    len = poll_fn(|cx| device.poll_frame(cx, &mut buffer)) => len.map(Input::Read),
+                }
+            } => event?,
+        };
+
+        let now = Instant::now();
+        match event {
+            Input::Forwarded(forwarded) => {
+                worker.forwarded(forwarded, &mut decoder, now)?;
+                for _ in 0..31 {
+                    let Ok(forwarded) = inbox.try_recv() else {
+                        break;
+                    };
+                    worker.forwarded(forwarded, &mut decoder, now)?;
+                    turns += 1;
+                }
+            }
+            Input::Read(frame) => {
+                worker.frame(frame, &mut decoder, now)?;
+                for _ in 0..31 {
+                    let next =
+                        poll_fn(|cx| std::task::Poll::Ready(device.poll_frame(cx, &mut buffer)))
+                            .await;
+                    match next {
+                        std::task::Poll::Ready(frame) => {
+                            worker.frame(frame?, &mut decoder, now)?;
+                            turns += 1;
+                        }
+                        std::task::Poll::Pending => break,
+                    }
+                }
+            }
+        }
+    }
+}

@@ -29,17 +29,35 @@ interface types {
         udp-idle-timeout-ms: option<u64>,
     }
 
+    record tun-address {
+        address: string,
+        prefix: u8,
+    }
+
+    record tun-inbound-config {
+        name: string,
+        mtu: u16,
+        addresses: list<tun-address>,
+        udp-idle-timeout-ms: option<u64>,
+    }
+
     variant inbound-config {
         direct(direct-inbound-config),
+        tun(tun-inbound-config),
     }
 
     variant outbound-config {
         system(socket-hints),
     }
 
+    variant inbound-address {
+        socket(string),
+        tun(string),
+    }
+
     record inbound-created {
         id: u64,
-        listen-address: string,
+        address: inbound-address,
     }
 
     variant outbound-target {

@@ -73,6 +73,7 @@ pub enum OutboundTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundAddress {
     Socket(SocketAddr),
+    Tun(String),
 }
 
 pub enum InboundSpec {
@@ -89,6 +90,11 @@ pub enum InboundSpec {
         /// Defaults to 60 seconds when `None`.
         udp_idle_timeout: Option<Duration>,
     },
+    /// L3 TUN inbound (uses `PlatformHost::external_tun_fd` when present,
+    /// otherwise creates a platform-managed Linux multi-queue TUN device).
+    Tun(plumbd_core::TunConfig),
+    /// Custom packet-queue TUN inbound for embedded harnesses and rootless tests.
+    CustomTun(plumbd_tun::CustomTun),
 }
 
 pub enum OutboundSpec {
@@ -200,16 +206,22 @@ impl ResourceGraph {
             .and_then(|e| e.inbound_address.clone())
     }
 
-    pub(crate) fn register_inbound(
-        &self,
-        root: &Context,
-        address: InboundAddress,
-    ) -> Result<(InboundId, Graceful)> {
-        let raw = self.alloc_id()?;
-        let id = InboundId::from_raw(raw);
-        let rid = ResourceId::from(id);
-        let graceful = Graceful::new(root);
+    pub(crate) fn alloc_inbound_id(&self) -> Result<InboundId> {
+        let state = self.state.lock();
+        if !state.accepting {
+            return Err(EngineError::Stopped);
+        }
+        drop(state);
+        Ok(InboundId::from_raw(self.alloc_id()?))
+    }
 
+    pub(crate) fn commit_inbound(
+        &self,
+        id: InboundId,
+        graceful: Graceful,
+        address: InboundAddress,
+    ) -> Result<()> {
+        let rid = ResourceId::from(id);
         let mut state = self.state.lock();
         if !state.accepting {
             return Err(EngineError::Stopped);
@@ -218,13 +230,24 @@ impl ResourceGraph {
             rid,
             ResourceEntry {
                 tier: Tier::EntryPoint,
-                graceful: graceful.clone(),
+                graceful,
                 uses: Vec::new(),
                 users: 0,
                 closing: false,
                 inbound_address: Some(address),
             },
         );
+        Ok(())
+    }
+
+    pub(crate) fn register_inbound(
+        &self,
+        root: &Context,
+        address: InboundAddress,
+    ) -> Result<(InboundId, Graceful)> {
+        let id = self.alloc_inbound_id()?;
+        let graceful = Graceful::new(root);
+        self.commit_inbound(id, graceful.clone(), address)?;
         Ok((id, graceful))
     }
 

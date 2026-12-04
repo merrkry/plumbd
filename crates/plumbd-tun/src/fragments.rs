@@ -1,0 +1,470 @@
+//! Bind IP datagrams to their transport worker when the offset-zero fragment arrives.
+//! Earlier fragments retain their receive blocks under the shared reassembly budget.
+
+use crate::{
+    Received,
+    packet::{FragmentKey, REASSEMBLY_LIFETIME},
+    reassembly::{Lease, Limits},
+};
+use ahash::AHashMap as HashMap;
+use std::{
+    mem::size_of,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{sync::Notify, time::Instant};
+
+const MAX_PENDING_FRAGMENTS: usize = 128;
+const MAX_ENTRIES_PER_SHARD: usize = 1024;
+const MAX_IPV6_IDENTITIES_PER_SHARD: usize = 1024;
+
+pub(crate) struct Binding {
+    pub key: FragmentKey,
+    pub expires: Instant,
+    shard: usize,
+    active: AtomicBool,
+    rejected: AtomicBool,
+    _lease: Lease,
+}
+
+impl Binding {
+    pub fn active(&self, now: Instant) -> bool {
+        now < self.expires && self.active.load(Ordering::Acquire)
+    }
+
+    pub fn reject(&self) -> bool {
+        !self.rejected.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn is_rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct Pending {
+    pub frames: Vec<Received>,
+    retained: usize,
+    lease: Lease,
+}
+
+impl Pending {
+    fn push(&mut self, frame: Received, now: Instant) -> bool {
+        debug_assert!(frame.allocation_size >= frame.bytes.len());
+        if self.frames.len() >= MAX_PENDING_FRAGMENTS {
+            return false;
+        }
+        let retained = self.retained + frame.allocation_size;
+        if self.frames.len() == self.frames.capacity() {
+            let exact = self.frames.len() + 1;
+            let step = if self.frames.capacity() == 0 {
+                4
+            } else {
+                (self.frames.capacity() * 2).min(MAX_PENDING_FRAGMENTS)
+            };
+            let target = if step > exact
+                && self
+                    .lease
+                    .try_resize(retained + step * size_of::<Received>(), now)
+            {
+                step
+            } else if self
+                .lease
+                .resize(retained + exact * size_of::<Received>(), now)
+            {
+                exact
+            } else {
+                return false;
+            };
+            self.frames.reserve_exact(target - self.frames.len());
+            if self.frames.capacity() > target
+                && !self.lease.resize(
+                    retained + self.frames.capacity() * size_of::<Received>(),
+                    now,
+                )
+            {
+                return false;
+            }
+        } else if !self.lease.resize(
+            retained + self.frames.capacity() * size_of::<Received>(),
+            now,
+        ) {
+            return false;
+        }
+        self.retained = retained;
+        self.frames.push(frame);
+        true
+    }
+
+    fn size(&self) -> usize {
+        self.retained + self.frames.capacity() * size_of::<Received>()
+    }
+}
+
+pub(crate) struct Delivery {
+    pub owner: usize,
+    pub binding: Arc<Binding>,
+    pub frame: Received,
+    pub pending: Option<Pending>,
+}
+
+impl Delivery {
+    pub fn size(&self) -> usize {
+        self.frame.allocation_size + self.pending.as_ref().map_or(0, Pending::size)
+    }
+}
+
+struct Entry {
+    binding: Arc<Binding>,
+    owner: Option<usize>,
+    pending: Option<Pending>,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.binding.active.store(false, Ordering::Release);
+    }
+}
+
+const ENTRY_BYTES: usize =
+    size_of::<(FragmentKey, Entry)>() + size_of::<Binding>() + 2 * size_of::<usize>();
+
+#[derive(Default)]
+struct Shard {
+    entries: HashMap<FragmentKey, Entry>,
+    active_ipv6: usize,
+    next_expiry: Option<Instant>,
+    rejected: HashMap<FragmentKey, Instant>,
+    next_rejected_expiry: Option<Instant>,
+}
+
+impl Shard {
+    fn insert_entry(&mut self, key: FragmentKey, entry: Entry) {
+        let replaced = self.entries.insert(key, entry);
+        debug_assert!(replaced.is_none());
+        if key.is_ipv6() {
+            self.active_ipv6 += 1;
+        }
+    }
+
+    fn remove_entry(&mut self, key: &FragmentKey) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        if key.is_ipv6() {
+            debug_assert!(self.active_ipv6 > 0);
+            self.active_ipv6 -= 1;
+        }
+        if self.entries.is_empty() {
+            self.next_expiry = None;
+        }
+        Some(entry)
+    }
+
+    fn is_rejected(&mut self, key: &FragmentKey, now: Instant) -> bool {
+        let Some(&expires) = self.rejected.get(key) else {
+            return false;
+        };
+        if expires <= now {
+            self.expire(now);
+            return false;
+        }
+        true
+    }
+
+    fn record_rejected(&mut self, key: FragmentKey, expires: Instant, now: Instant) -> bool {
+        if !key.is_ipv6() || expires <= now || self.rejected.contains_key(&key) {
+            return false;
+        }
+        self.rejected.insert(key, expires);
+        let earlier = self.next_rejected_expiry.is_none_or(|at| expires < at);
+        if earlier {
+            self.next_rejected_expiry = Some(expires);
+        }
+        earlier
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let active = if self.entries.is_empty() {
+            None
+        } else {
+            self.next_expiry
+        };
+        let rejected = if self.rejected.is_empty() {
+            None
+        } else {
+            self.next_rejected_expiry
+        };
+        match (active, rejected) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_some_and(|at| at <= now) {
+            self.entries.retain(|key, entry| {
+                let keep = entry.binding.expires > now;
+                if !keep && key.is_ipv6() {
+                    debug_assert!(self.active_ipv6 > 0);
+                    self.active_ipv6 -= 1;
+                }
+                keep
+            });
+            self.next_expiry = self
+                .entries
+                .values()
+                .map(|entry| entry.binding.expires)
+                .min();
+        }
+        if self.next_rejected_expiry.is_some_and(|at| at <= now) {
+            self.rejected.retain(|_, &mut expires| expires > now);
+            self.next_rejected_expiry = self.rejected.values().copied().min();
+        }
+    }
+}
+
+pub(crate) struct Routes {
+    shards: Vec<Mutex<Shard>>,
+    limits: Limits,
+    max_entries: usize,
+    max_ipv6_identities: usize,
+    changed: Notify,
+}
+
+impl Routes {
+    pub fn new(count: usize, limits: Limits) -> Self {
+        Self::with_caps(
+            count,
+            limits,
+            MAX_ENTRIES_PER_SHARD,
+            MAX_IPV6_IDENTITIES_PER_SHARD,
+        )
+    }
+
+    pub(crate) fn with_caps(
+        count: usize,
+        limits: Limits,
+        max_entries: usize,
+        max_ipv6_identities: usize,
+    ) -> Self {
+        debug_assert!(count > 0);
+        Self {
+            shards: (0..count).map(|_| Mutex::new(Shard::default())).collect(),
+            limits,
+            max_entries,
+            max_ipv6_identities,
+            changed: Notify::new(),
+        }
+    }
+
+    fn lock(&self, shard: usize) -> MutexGuard<'_, Shard> {
+        debug_assert!(shard < self.shards.len());
+        #[expect(
+            clippy::expect_used,
+            reason = "only internal routing/accounting runs under this shard lock; poisoning is fatal"
+        )]
+        self.shards[shard]
+            .lock()
+            .expect("fragment routing poisoned")
+    }
+
+    pub fn route(
+        &self,
+        shard: usize,
+        key: FragmentKey,
+        first_owner: Option<usize>,
+        admit_new: bool,
+        frame: Received,
+        now: Instant,
+    ) -> Option<Delivery> {
+        let mut state = self.lock(shard);
+        state.expire(now);
+
+        if key.is_ipv6() && state.is_rejected(&key, now) {
+            return None;
+        }
+
+        if !state.entries.contains_key(&key) {
+            if !admit_new || state.entries.len() >= self.max_entries {
+                return None;
+            }
+            if key.is_ipv6() && state.active_ipv6 + state.rejected.len() >= self.max_ipv6_identities
+            {
+                return None;
+            }
+            let lease = self.limits.reserve(ENTRY_BYTES, now)?;
+            let expires = now + REASSEMBLY_LIFETIME;
+            state.insert_entry(
+                key,
+                Entry {
+                    binding: Arc::new(Binding {
+                        key,
+                        expires,
+                        shard,
+                        active: AtomicBool::new(true),
+                        rejected: AtomicBool::new(false),
+                        _lease: lease,
+                    }),
+                    owner: None,
+                    pending: None,
+                },
+            );
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+            if state.next_expiry.is_none_or(|at| expires < at) {
+                state.next_expiry = Some(expires);
+                self.changed.notify_one();
+            }
+        }
+
+        if !admit_new {
+            #[expect(
+                clippy::expect_used,
+                reason = "missing-key branch above returns early when !admit_new"
+            )]
+            let entry = state.remove_entry(&key).expect("fragment route entry");
+            let newly_rejected = entry.binding.reject();
+            if state.record_rejected(key, entry.binding.expires, now) {
+                self.changed.notify_one();
+            }
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+            return newly_rejected
+                .then_some(entry.owner)
+                .flatten()
+                .map(|owner| Delivery {
+                    owner,
+                    binding: entry.binding.clone(),
+                    frame: Received::new(bytes::Bytes::new(), 0),
+                    pending: None,
+                });
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "key was found or inserted above under the same shard lock"
+        )]
+        if state
+            .entries
+            .get(&key)
+            .expect("fragment route entry")
+            .binding
+            .is_rejected()
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "entry presence was checked immediately above under the same lock"
+            )]
+            let entry = state.remove_entry(&key).expect("fragment route entry");
+            if state.record_rejected(key, entry.binding.expires, now) {
+                self.changed.notify_one();
+            }
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+            return None;
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "entry remains present under the same shard lock"
+        )]
+        let entry = state.entries.get_mut(&key).expect("fragment route entry");
+        if entry.owner.is_none() {
+            entry.owner = first_owner;
+        }
+        if let Some(owner) = entry.owner {
+            return Some(Delivery {
+                owner,
+                binding: entry.binding.clone(),
+                frame,
+                pending: entry.pending.take(),
+            });
+        }
+
+        let pending = match entry.pending.as_mut() {
+            Some(pending) => pending,
+            None => entry.pending.insert(Pending {
+                frames: Vec::new(),
+                retained: 0,
+                lease: self.limits.reserve(0, now)?,
+            }),
+        };
+        if !pending.push(frame, now) {
+            state.remove_entry(&key);
+        }
+        None
+    }
+
+    pub fn settle(&self, binding: &Arc<Binding>, decoder: &crate::packet::Decoder, now: Instant) {
+        if binding.is_rejected() {
+            self.reject(binding, now);
+        } else if !decoder.retains(binding) {
+            self.finish(binding);
+        }
+    }
+
+    fn finish(&self, binding: &Arc<Binding>) {
+        let mut state = self.lock(binding.shard);
+        if state
+            .entries
+            .get(&binding.key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.binding, binding))
+        {
+            state.remove_entry(&binding.key);
+        }
+    }
+
+    fn reject(&self, binding: &Arc<Binding>, now: Instant) {
+        let mut state = self.lock(binding.shard);
+        state.expire(now);
+        binding.reject();
+        let removed = state
+            .entries
+            .get(&binding.key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.binding, binding))
+            && state.remove_entry(&binding.key).is_some();
+        if removed && state.record_rejected(binding.key, binding.expires, now) {
+            self.changed.notify_one();
+        }
+        debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+    }
+
+    pub fn discard_oldest_pending(&self, shard: usize) -> bool {
+        let mut state = self.lock(shard);
+        let key = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.pending.is_some())
+            .min_by_key(|(_, entry)| entry.binding.expires)
+            .map(|(key, _)| *key);
+        if let Some(key) = key {
+            state.remove_entry(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn expire(&self) {
+        loop {
+            let next = self
+                .shards
+                .iter()
+                .enumerate()
+                .filter_map(|(index, _)| self.lock(index).next_deadline())
+                .min();
+            tokio::select! {
+                _ = self.changed.notified() => {},
+                _ = async {
+                    match next {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now = Instant::now();
+                    for index in 0..self.shards.len() {
+                        self.lock(index).expire(now);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}

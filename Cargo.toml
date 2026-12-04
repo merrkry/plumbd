@@ -1,6 +1,8 @@
 [workspace]
 members = [
   "crates/plumbd-core",
+  "crates/plumbd-netstack",
+  "crates/plumbd-tun",
   "crates/plumbd-engine",
   "crates/plumbd-host",
   "crates/plumbd-policy",
@@ -18,8 +20,12 @@ publish = false
 [workspace.dependencies]
 ahash = "0.8.15"
 arc-swap = "1.9.5"
+byteorder = "1.5.0"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
+crossbeam-queue = "0.3"
+fearless_simd = "1.3.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 http = "1.5.0"
 http-body = "1.0.1"
 http-body-util = "0.1.3"
@@ -28,7 +34,11 @@ parking_lot = "0.13.0"
 plumbd-core = { path = "crates/plumbd-core" }
 plumbd-engine = { path = "crates/plumbd-engine" }
 plumbd-host = { path = "crates/plumbd-host" }
+plumbd-netstack = { path = "crates/plumbd-netstack" }
 plumbd-policy = { path = "crates/plumbd-policy" }
+plumbd-tun = { path = "crates/plumbd-tun" }
+rand = "0.10.2"
+rustix = "1.1.4"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = "2.0.21"
@@ -41,6 +51,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
   "json",
   "ansi",
 ] }
+tun-rs = "2.8.9"
 wasmtime = { version = "51.0.0", default-features = false, features = [
   "async",
   "component-model",

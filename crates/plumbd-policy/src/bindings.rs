@@ -128,6 +128,27 @@ pub(crate) fn inbound_config_from_wit(
                 udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
             })
         }
+        types::InboundConfig::Tun(tun) => {
+            let mut addresses = Vec::with_capacity(tun.addresses.len());
+            for addr in tun.addresses {
+                let ip = addr.address.parse().map_err(|err| {
+                    types::EngineError::InvalidConfig(format!(
+                        "invalid TUN address '{}': {err}",
+                        addr.address
+                    ))
+                })?;
+                addresses.push(plumbd_core::TunAddress {
+                    address: ip,
+                    prefix: addr.prefix,
+                });
+            }
+            Ok(InboundSpec::Tun(plumbd_core::TunConfig {
+                name: tun.name,
+                mtu: tun.mtu,
+                addresses,
+                udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
+            }))
+        }
     }
 }
 

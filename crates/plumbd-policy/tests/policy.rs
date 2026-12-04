@@ -732,3 +732,172 @@ async fn wasi_policy_executes_on_pulley_bytecode_backend() {
     target_task.abort();
     report_task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
+    use plumbd_core::{CoreError, PlatformHost, TunConfig};
+    use std::{
+        io,
+        os::{fd::OwnedFd, unix::net::UnixDatagram},
+    };
+    use tokio::net::UdpSocket;
+
+    fn rfc1071_checksum(chunks: &[&[u8]]) -> u16 {
+        let mut sum = 0u32;
+        for chunk in chunks {
+            let (pairs, rem) = chunk.as_chunks::<2>();
+            for &pair in pairs {
+                sum += u32::from(u16::from_be_bytes(pair));
+            }
+            if let [odd] = rem {
+                sum += u32::from(*odd) << 8;
+            }
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn build_ipv4_udp(
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; usize::from(total_len)];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src_ip);
+        pkt[16..20].copy_from_slice(&dst_ip);
+        let ip_csum = rfc1071_checksum(&[&pkt[..20]]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        let mut pseudo = [0u8; 12];
+        pseudo[0..4].copy_from_slice(&src_ip);
+        pseudo[4..8].copy_from_slice(&dst_ip);
+        pseudo[9] = 17;
+        pseudo[10..12].copy_from_slice(&udp_len.to_be_bytes());
+        let udp_csum = rfc1071_checksum(&[&pseudo, &pkt[20..]]);
+        pkt[26..28].copy_from_slice(&if udp_csum == 0 { 0xffff } else { udp_csum }.to_be_bytes());
+        pkt
+    }
+
+    struct ExternalTunPlatform(Option<Arc<OwnedFd>>);
+    impl PlatformHost for ExternalTunPlatform {
+        fn external_tun_fd(
+            &self,
+            _config: &TunConfig,
+        ) -> plumbd_core::Result<Option<Arc<OwnedFd>>> {
+            match &self.0 {
+                Some(fd) => Ok(Some(fd.clone())),
+                None => Err(CoreError::Io(io::Error::from(
+                    io::ErrorKind::PermissionDenied,
+                ))),
+            }
+        }
+    }
+
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let wasm = test_policy_wasm();
+
+    // 1. Happy path: Wasm policy creates TUN inbound backed by an external fd and forwards UDP.
+    let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_echo_addr = udp_echo.local_addr().unwrap();
+    let udp_echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let mut reply = b"wasm-tun:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = udp_echo.send_to(&reply, peer).await;
+        }
+    });
+
+    let (tun_sock, peer_sock) = UnixDatagram::pair().unwrap();
+    let tun_fd = Arc::new(OwnedFd::from(tun_sock));
+    let host = HostRuntime::new(
+        Arc::new(ExternalTunPlatform(Some(tun_fd.clone()))),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(wasm.clone()),
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "wasm-tun0".into()),
+                ("PLUMBD_TUN_ADDR".into(), "198.18.0.1/24".into()),
+                ("PLUMBD_TARGET".into(), udp_echo_addr.to_string()),
+            ],
+            ..Default::default()
+        },
+    );
+    let _engine = host.start(launcher).await.unwrap();
+
+    let pkt = build_ipv4_udp([198, 18, 0, 2], 45001, [203, 0, 113, 9], 5353, b"hello");
+    peer_sock.send(&pkt).unwrap();
+    let reply = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; 2048];
+        let n = peer_sock.recv(&mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    })
+    .await
+    .unwrap();
+    assert_eq!(&reply[12..16], &[203, 0, 113, 9]);
+    assert_eq!(&reply[16..20], &[198, 18, 0, 2]);
+    assert_eq!(&reply[28..], b"wasm-tun:hello");
+    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    udp_echo_task.abort();
+
+    // 2. Platform PermissionDenied surfaces to the Wasm policy as EngineError::Io.
+    let denied_host = HostRuntime::new(
+        Arc::new(ExternalTunPlatform(None)),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let denied_launcher = runtime.launcher(
+        PolicySource::Bytes(wasm.clone()),
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "denied-tun0".into()),
+                ("PLUMBD_TUN_EXPECT_ERROR".into(), "io".into()),
+            ],
+            ..Default::default()
+        },
+    );
+    denied_host.start(denied_launcher).await.unwrap();
+    assert_eq!(denied_host.stop().await.unwrap(), ShutdownOutcome::Drained);
+
+    // 3. Invalid TUN address surfaces to the Wasm policy as EngineError::InvalidConfig.
+    let bad_cfg_host = HostRuntime::new(
+        Arc::new(ExternalTunPlatform(Some(tun_fd))),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let bad_cfg_launcher = runtime.launcher(
+        PolicySource::Bytes(wasm),
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "bad-tun0".into()),
+                ("PLUMBD_TUN_ADDR".into(), "not-an-ip/24".into()),
+                ("PLUMBD_TUN_EXPECT_ERROR".into(), "invalid-config".into()),
+            ],
+            ..Default::default()
+        },
+    );
+    bad_cfg_host.start(bad_cfg_launcher).await.unwrap();
+    assert_eq!(bad_cfg_host.stop().await.unwrap(), ShutdownOutcome::Drained);
+}
