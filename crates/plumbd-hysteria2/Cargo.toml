@@ -1,0 +1,34 @@
+[package]
+name = "plumbd-hysteria2"
+edition.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[features]
+default = []
+server = ["dep:ahash", "plumbd-proto/server"]
+
+[dependencies]
+ahash = { workspace = true, optional = true }
+blake2.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+plumbd-core.workspace = true
+plumbd-proto = { workspace = true, default-features = false }
+quinn.workspace = true
+rand.workspace = true
+rustls.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+
+[lints]
+workspace = true
