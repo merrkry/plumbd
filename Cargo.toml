@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/xtask"]
+members = [
+  "crates/plumbd-core",
+  "crates/plumbd-engine",
+  "crates/plumbd-host",
+  "crates/plumbd-cli",
+  "crates/xtask",
+]
 resolver = "3"
 
 [workspace.package]
@@ -8,6 +14,24 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+ahash = "0.8.15"
+arc-swap = "1.9.5"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+parking_lot = "0.13.0"
+plumbd-core = { path = "crates/plumbd-core" }
+plumbd-engine = { path = "crates/plumbd-engine" }
+plumbd-host = { path = "crates/plumbd-host" }
+socket2 = { version = "0.6.5", features = ["all"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+  "env-filter",
+  "fmt",
+  "json",
+  "ansi",
+] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
