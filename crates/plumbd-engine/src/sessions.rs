@@ -19,6 +19,10 @@ use tokio::sync::broadcast;
 pub struct SessionId(NonZeroU64);
 
 impl SessionId {
+    pub fn from_raw(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+
     pub fn get(self) -> u64 {
         self.0.get()
     }

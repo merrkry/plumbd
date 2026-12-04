@@ -42,6 +42,8 @@ pub enum EngineError {
     HasDependents(usize),
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    #[error("policy error: {0}")]
+    Policy(String),
     #[error(transparent)]
     Core(#[from] CoreError),
 }
@@ -120,6 +122,10 @@ impl Engine {
         *self.inner.phase.borrow()
     }
 
+    pub fn phase_subscribe(&self) -> watch::Receiver<EnginePhase> {
+        self.inner.phase.subscribe()
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.inner.sessions.subscribe()
     }
@@ -183,6 +189,48 @@ impl Engine {
         Ok(())
     }
 
+    /// Stop accepting new resources and drain all entry points (inbounds and
+    /// already-accepted sessions, including in-flight policy routing calls) while
+    /// keeping service resources (outbounds) alive.
+    ///
+    /// Returns `true` if all entry points drained before `timeout`, or `false` if
+    /// `timeout` elapsed first or the engine was aborted.
+    pub async fn drain_entry_points(&self, timeout: Option<Duration>) -> bool {
+        if matches!(self.phase(), EnginePhase::Aborting | EnginePhase::Stopped) {
+            return false;
+        }
+        self.inner.graph.stop_accepting();
+        self.inner.phase.send_if_modified(|p| {
+            if *p == EnginePhase::Running {
+                *p = EnginePhase::Draining;
+                true
+            } else {
+                false
+            }
+        });
+
+        let mut phase_rx = self.inner.phase.subscribe();
+        let drain_fut = self.inner.graph.drain_tier_concurrently(Tier::EntryPoint);
+        let aborted_fut = async {
+            let _ = phase_rx
+                .wait_for(|p| matches!(*p, EnginePhase::Aborting | EnginePhase::Stopped))
+                .await;
+        };
+        let sleep_fut = async {
+            match timeout {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = aborted_fut => false,
+            () = drain_fut => !matches!(self.phase(), EnginePhase::Aborting | EnginePhase::Stopped),
+            () = sleep_fut => false,
+        }
+    }
+
     /// Gracefully drain entry points, then service resources in reverse
     /// dependency order. Falls back to abort if `timeout` elapses. Calling
     /// `drain` with an earlier timeout tightens any in-progress drain.
@@ -199,15 +247,47 @@ impl Engine {
     /// Holds only a weak engine reference (so composing carriers never creates
     /// a reference cycle) and checks live admission/tracking on every dial.
     pub fn outbound_connector(&self, id: OutboundId) -> Result<Arc<dyn Connector>> {
-        let acquired = self
-            .inner
-            .graph
-            .acquire_outbound(OutboundTarget::Direct(id), &self.inner.root)?;
-        drop(acquired);
+        self.validate_outbound_target(OutboundTarget::Direct(id))?;
         Ok(Arc::new(BoundConnector {
             engine: Arc::downgrade(&self.inner),
             id,
         }))
+    }
+
+    /// Verify that `target` currently resolves to a live, accepting outbound.
+    pub fn validate_outbound_target(&self, target: OutboundTarget) -> Result<()> {
+        let acquired = self
+            .inner
+            .graph
+            .acquire_outbound(target, &self.inner.root)?;
+        drop(acquired);
+        Ok(())
+    }
+
+    /// Dial a TCP stream directly through `target` (a concrete outbound or a
+    /// mutable slot), bound to both `ctx` and the resolved outbound's lifetime.
+    pub async fn connect_tcp_via(
+        &self,
+        ctx: &Context,
+        target: OutboundTarget,
+        destination: &Endpoint,
+    ) -> Result<BoxStream> {
+        let acquired = self.inner.graph.acquire_outbound(target, ctx)?;
+        let caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
+
+        let stream = acquired
+            .ctx
+            .run(acquired.connector.connect_tcp(&acquired.ctx, destination))
+            .await
+            .map_err(CoreError::Cancelled)??;
+
+        let scoped = ScopedStream::new(&acquired.ctx, stream).map_err(CoreError::Cancelled)?;
+        Ok(Box::pin(OwnedBoundStream {
+            stream: scoped,
+            _cancel_on_drop: cancel_on_drop,
+            _caller_link: caller_link,
+        }) as BoxStream)
     }
 }
 

@@ -1,0 +1,726 @@
+mod bindings;
+mod host_engine;
+mod host_process;
+mod http_transport;
+
+use crate::{
+    bindings::{PolicyBindings, route_decision_from_wit, session_info_to_wit, types},
+    http_transport::PlumbdHttpHooks,
+};
+use parking_lot::{Mutex, RwLock};
+use plumbd_core::{BoxFuture, CancelCause, Context, CoreError};
+use plumbd_engine::{Engine, EngineError, OutboundTarget, Policy, RouteDecision, SessionInfo};
+use plumbd_host::{EngineLauncher, HostError, ShutdownHook};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+use wasmtime::{
+    Config, Store, UpdateDeadline,
+    component::{Component, HasSelf, Linker, ResourceTable},
+};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
+
+const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    #[error("failed to load policy source: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("wasmtime error: {0}")]
+    Wasmtime(String),
+    #[error("compiler backend unavailable: {0}")]
+    BackendUnavailable(&'static str),
+}
+
+pub type Result<T> = std::result::Result<T, PolicyError>;
+
+/// Compilation backend used by [`PolicyRuntime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompilerBackend {
+    /// Select Cranelift when enabled, otherwise Pulley bytecode interpretation.
+    #[default]
+    Auto,
+    /// Native JIT compilation via Cranelift (requires `cranelift` feature).
+    Cranelift,
+    /// Portable Pulley bytecode execution (requires `pulley` feature; suitable for Android).
+    Pulley,
+}
+
+#[derive(Debug, Clone)]
+pub struct PolicyRuntimeConfig {
+    pub backend: CompilerBackend,
+    /// Default subprocess permission for policy instances launched from this runtime.
+    pub allow_subprocess: bool,
+}
+
+impl Default for PolicyRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            backend: CompilerBackend::Auto,
+            allow_subprocess: cfg!(all(
+                feature = "process",
+                any(all(unix, not(target_os = "android")), windows)
+            )),
+        }
+    }
+}
+
+/// Precompiled Wasmtime component bytes produced by [`PolicyRuntime::precompile`]
+/// for a matching target and Wasmtime configuration.
+#[derive(Clone)]
+pub struct PrecompiledComponent {
+    bytes: Vec<u8>,
+}
+
+impl PrecompiledComponent {
+    /// Wrap precompiled bytes created by [`PolicyRuntime::precompile`].
+    ///
+    /// # Safety
+    ///
+    /// The bytes must be a valid, trusted Wasmtime precompiled component
+    /// matching the target runtime configuration. Wasmtime's deserialization
+    /// executes embedded code without re-validating WebAssembly safety.
+    pub unsafe fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Input artifact for launching a WASI 0.3 policy component.
+#[derive(Clone)]
+pub enum PolicySource {
+    /// Raw WebAssembly component bytes (`.wasm`).
+    Bytes(Vec<u8>),
+    /// Precompiled Wasmtime component artifact (`.cwasm`).
+    Precompiled(PrecompiledComponent),
+    /// Path to a `.wasm` component on disk.
+    File(PathBuf),
+}
+
+/// Per-instance WASI environment and capability settings for a policy launch.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyInstanceConfig {
+    pub env: Vec<(String, String)>,
+    pub args: Vec<String>,
+    pub inherit_stdio: bool,
+    pub preopened_dirs: Vec<(PathBuf, String)>,
+    /// Override runtime-level subprocess allowance when `Some`.
+    pub allow_subprocess: Option<bool>,
+}
+
+/// Background OS thread that advances the Wasmtime epoch clock so CPU-bound or
+/// spinning guest code yields to Tokio even on `current_thread` runtimes.
+struct EpochTicker {
+    stop: Arc<(std::sync::Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EpochTicker {
+    fn start(engine: &Arc<wasmtime::Engine>) -> Result<Self> {
+        let weak_engine = Arc::downgrade(engine);
+        let stop = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let stop_thread = stop.clone();
+
+        let thread = std::thread::Builder::new()
+            .name("plumbd-wasm-epoch".into())
+            .spawn(move || {
+                let (lock, cvar) = &*stop_thread;
+                let mut stopped = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*stopped {
+                    let (guard, _) = match cvar.wait_timeout(stopped, EPOCH_TICK_INTERVAL) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    let Some(engine) = weak_engine.upgrade() else {
+                        break;
+                    };
+                    engine.increment_epoch();
+                }
+            })
+            .map_err(PolicyError::Io)?;
+
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Reusable Wasmtime runtime hosting one or more WASI 0.3 policy instances.
+///
+/// Works on both `current_thread` and `multi_thread` Tokio runtimes and
+/// requires no host filesystem access unless explicitly configured per instance.
+#[derive(Clone)]
+pub struct PolicyRuntime {
+    wasm_engine: Arc<wasmtime::Engine>,
+    epoch_ticker: Arc<EpochTicker>,
+    config: PolicyRuntimeConfig,
+}
+
+impl PolicyRuntime {
+    pub fn new(config: PolicyRuntimeConfig) -> Result<Self> {
+        let mut wt = Config::new();
+        wt.wasm_component_model(true);
+        wt.wasm_component_model_async(true);
+        wt.epoch_interruption(true);
+
+        match config.backend {
+            CompilerBackend::Auto => {
+                #[cfg(all(not(feature = "cranelift"), feature = "pulley"))]
+                {
+                    wt.target(pulley_target_name())
+                        .map_err(|err| PolicyError::Wasmtime(err.to_string()))?;
+                }
+                #[cfg(all(not(feature = "cranelift"), not(feature = "pulley")))]
+                {
+                    return Err(PolicyError::BackendUnavailable(
+                        "enable either the `cranelift` or `pulley` feature",
+                    ));
+                }
+            }
+            CompilerBackend::Cranelift => {
+                #[cfg(not(feature = "cranelift"))]
+                {
+                    return Err(PolicyError::BackendUnavailable(
+                        "cranelift feature is not enabled",
+                    ));
+                }
+            }
+            CompilerBackend::Pulley => {
+                #[cfg(feature = "pulley")]
+                {
+                    wt.target(pulley_target_name())
+                        .map_err(|err| PolicyError::Wasmtime(err.to_string()))?;
+                }
+                #[cfg(not(feature = "pulley"))]
+                {
+                    return Err(PolicyError::BackendUnavailable(
+                        "pulley feature is not enabled",
+                    ));
+                }
+            }
+        }
+
+        let wasm_engine = Arc::new(
+            wasmtime::Engine::new(&wt).map_err(|err| PolicyError::Wasmtime(err.to_string()))?,
+        );
+        let epoch_ticker = Arc::new(EpochTicker::start(&wasm_engine)?);
+        Ok(Self {
+            wasm_engine,
+            epoch_ticker,
+            config,
+        })
+    }
+
+    /// Precompile a WASI 0.3 `.wasm` component for this runtime's target backend.
+    /// Requires the `cranelift` feature (including when targeting `CompilerBackend::Pulley`).
+    pub fn precompile(&self, wasm_bytes: &[u8]) -> Result<PrecompiledComponent> {
+        #[cfg(feature = "cranelift")]
+        {
+            let bytes = self
+                .wasm_engine
+                .precompile_component(wasm_bytes)
+                .map_err(|err| PolicyError::Wasmtime(err.to_string()))?;
+            Ok(PrecompiledComponent { bytes })
+        }
+        #[cfg(not(feature = "cranelift"))]
+        {
+            let _ = wasm_bytes;
+            Err(PolicyError::BackendUnavailable(
+                "precompiling .wasm requires the `cranelift` feature",
+            ))
+        }
+    }
+
+    /// Create an [`EngineLauncher`] that instantiates `source` inside `HostRuntime`.
+    pub fn launcher(
+        &self,
+        source: PolicySource,
+        instance: PolicyInstanceConfig,
+    ) -> Arc<WasiPolicyLauncher> {
+        Arc::new(WasiPolicyLauncher {
+            runtime: self.clone(),
+            source,
+            instance,
+            pending_rx: Mutex::new(None),
+        })
+    }
+
+    fn load_component(&self, source: &PolicySource) -> Result<Component> {
+        match source {
+            PolicySource::Bytes(bytes) => {
+                #[cfg(feature = "cranelift")]
+                {
+                    Component::new(&self.wasm_engine, bytes)
+                        .map_err(|err| PolicyError::Wasmtime(err.to_string()))
+                }
+                #[cfg(not(feature = "cranelift"))]
+                {
+                    let _ = bytes;
+                    Err(PolicyError::BackendUnavailable(
+                        "compiling raw .wasm requires the `cranelift` feature; pass PolicySource::Precompiled",
+                    ))
+                }
+            }
+            PolicySource::File(path) => load_component_from_file(&self.wasm_engine, path),
+            PolicySource::Precompiled(precompiled) => {
+                // SAFETY: `PrecompiledComponent` enforces at construction that
+                // bytes came from a trusted `PolicyRuntime::precompile` call.
+                unsafe { Component::deserialize(&self.wasm_engine, &precompiled.bytes) }
+                    .map_err(|err| PolicyError::Wasmtime(err.to_string()))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pulley")]
+fn pulley_target_name() -> &'static str {
+    if cfg!(target_pointer_width = "64") {
+        "pulley64"
+    } else {
+        "pulley32"
+    }
+}
+
+fn load_component_from_file(engine: &wasmtime::Engine, path: &Path) -> Result<Component> {
+    #[cfg(feature = "cranelift")]
+    {
+        let bytes = std::fs::read(path)?;
+        Component::new(engine, &bytes).map_err(|err| PolicyError::Wasmtime(err.to_string()))
+    }
+    #[cfg(not(feature = "cranelift"))]
+    {
+        let _ = (engine, path);
+        Err(PolicyError::BackendUnavailable(
+            "compiling raw .wasm files requires the `cranelift` feature; pass PolicySource::Precompiled",
+        ))
+    }
+}
+
+/// [`EngineLauncher`] implementation backed by a WASI 0.3 component.
+pub struct WasiPolicyLauncher {
+    runtime: PolicyRuntime,
+    source: PolicySource,
+    instance: PolicyInstanceConfig,
+    pending_rx: Mutex<Option<mpsc::UnboundedReceiver<RouteRequest>>>,
+}
+
+impl EngineLauncher for WasiPolicyLauncher {
+    fn create_policy(&self) -> Arc<dyn Policy> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.pending_rx.lock() = Some(rx);
+        Arc::new(WasiPolicy { tx })
+    }
+
+    fn setup<'a>(
+        &'a self,
+        startup_ctx: Context,
+        engine: Arc<Engine>,
+    ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
+        Box::pin(async move {
+            let route_rx = self.pending_rx.lock().take().ok_or_else(|| {
+                HostError::Startup("create_policy must be called before setup".into())
+            })?;
+
+            let runtime = self.runtime.clone();
+            let source = self.source.clone();
+            let component = startup_ctx
+                .run(tokio::task::spawn_blocking(move || {
+                    runtime.load_component(&source)
+                }))
+                .await
+                .map_err(|_| HostError::Startup("startup cancelled during compilation".into()))?
+                .map_err(|err| HostError::Startup(format!("compile task failed: {err}")))?
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+
+            let mut linker = Linker::<PolicyState>::new(&self.runtime.wasm_engine);
+            // Link standard WASI 0.3 interfaces excluding raw `wasi:sockets` so
+            // policy networking cannot bypass Plumbd's outbounds.
+            wasmtime_wasi::p3::cli::add_to_linker(&mut linker)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            wasmtime_wasi::p3::random::add_to_linker(&mut linker)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            wasmtime_wasi_http::p3::add_to_linker(&mut linker)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+
+            let mut wasi_builder = WasiCtx::builder();
+            if self.instance.inherit_stdio {
+                wasi_builder.inherit_stdio();
+            }
+            if !self.instance.args.is_empty() {
+                wasi_builder.args(&self.instance.args);
+            }
+            if !self.instance.env.is_empty() {
+                wasi_builder.envs(&self.instance.env);
+            }
+            for (host_path, guest_path) in &self.instance.preopened_dirs {
+                wasi_builder
+                    .preopened_dir(host_path, guest_path, FsPerms::ReadWrite)
+                    .map_err(|err| {
+                        HostError::Startup(format!(
+                            "failed to preopen '{}': {err}",
+                            host_path.display()
+                        ))
+                    })?;
+            }
+
+            let (driver_ctx, driver_cancel) = Context::root();
+            let default_http_outbound = Arc::new(RwLock::new(None));
+            let allow_subprocess = self
+                .instance
+                .allow_subprocess
+                .unwrap_or(self.runtime.config.allow_subprocess);
+
+            let state = PolicyState {
+                wasi: wasi_builder.build(),
+                http_ctx: WasiHttpCtx::new(),
+                http_hooks: PlumbdHttpHooks {
+                    engine: Arc::downgrade(&engine),
+                    driver_ctx: driver_ctx.clone(),
+                    default_outbound: default_http_outbound.clone(),
+                },
+                table: ResourceTable::new(),
+                engine: Arc::downgrade(&engine),
+                driver_ctx: driver_ctx.clone(),
+                default_http_outbound,
+                allow_subprocess,
+            };
+
+            let store_terminating = Arc::new(AtomicBool::new(false));
+            let mut store = Store::new(&self.runtime.wasm_engine, state);
+            store.set_epoch_deadline(1);
+            {
+                let terminating = store_terminating.clone();
+                store.epoch_deadline_callback(move |_| {
+                    if terminating.load(Ordering::Acquire) {
+                        Ok(UpdateDeadline::Interrupt)
+                    } else {
+                        Ok(UpdateDeadline::YieldCustom(
+                            1,
+                            Box::pin(tokio::task::yield_now()),
+                        ))
+                    }
+                });
+            }
+
+            let bindings = startup_ctx
+                .run(PolicyBindings::instantiate_async(
+                    &mut store, &component, &linker,
+                ))
+                .await
+                .map_err(|_| HostError::Startup("startup cancelled during instantiation".into()))?
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+
+            let (init_tx, init_rx) = oneshot::channel::<std::result::Result<(), String>>();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+            let driver_handle = tokio::spawn(run_policy_driver(
+                store,
+                bindings,
+                route_rx,
+                init_tx,
+                shutdown_rx,
+                driver_ctx,
+                driver_cancel,
+                store_terminating.clone(),
+                fatal_error.clone(),
+                Arc::downgrade(&engine),
+                self.runtime.epoch_ticker.clone(),
+            ));
+
+            // If startup is cancelled while `handler::init` is running (including
+            // inside a CPU-bound loop), interrupt the store epoch and signal shutdown.
+            struct CancelDriverOnDrop {
+                shutdown_tx: Option<oneshot::Sender<()>>,
+                store_terminating: Arc<AtomicBool>,
+                wasm_engine: Arc<wasmtime::Engine>,
+            }
+            impl Drop for CancelDriverOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.shutdown_tx.take() {
+                        self.store_terminating.store(true, Ordering::Release);
+                        self.wasm_engine.increment_epoch();
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let mut cancel_driver = CancelDriverOnDrop {
+                shutdown_tx: Some(shutdown_tx),
+                store_terminating: store_terminating.clone(),
+                wasm_engine: self.runtime.wasm_engine.clone(),
+            };
+
+            let init_result = startup_ctx.run(init_rx).await;
+            match init_result {
+                Ok(Ok(Ok(()))) => {
+                    let shutdown_tx = cancel_driver.shutdown_tx.take();
+                    let wasm_engine = self.runtime.wasm_engine.clone();
+                    let hook: ShutdownHook = Box::new(move || {
+                        Box::pin(async move {
+                            store_terminating.store(true, Ordering::Release);
+                            wasm_engine.increment_epoch();
+                            if let Some(tx) = shutdown_tx {
+                                let _ = tx.send(());
+                            }
+                            let _ = driver_handle.await;
+                            if let Some(err) = fatal_error.lock().clone() {
+                                return Err(HostError::Shutdown(err));
+                            }
+                            Ok(())
+                        })
+                    });
+                    Ok(Some(hook))
+                }
+                Ok(Ok(Err(msg))) => {
+                    drop(cancel_driver);
+                    let _ = driver_handle.await;
+                    Err(HostError::Startup(format!("policy init failed: {msg}")))
+                }
+                Ok(Err(_)) => {
+                    drop(cancel_driver);
+                    let _ = driver_handle.await;
+                    Err(HostError::Startup(
+                        "policy driver exited before completing init".into(),
+                    ))
+                }
+                Err(_) => {
+                    drop(cancel_driver);
+                    let _ = driver_handle.await;
+                    Err(HostError::Startup("startup cancelled during init".into()))
+                }
+            }
+        })
+    }
+}
+
+struct RouteRequest {
+    info: types::SessionInfo,
+    reply_tx: oneshot::Sender<plumbd_engine::Result<RouteDecision>>,
+}
+
+/// [`Policy`] handle forwarding routing queries to the WASI 0.3 store driver.
+pub struct WasiPolicy {
+    tx: mpsc::UnboundedSender<RouteRequest>,
+}
+
+impl Policy for WasiPolicy {
+    fn route<'a>(
+        &'a self,
+        ctx: &'a Context,
+        info: SessionInfo,
+    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+        Box::pin(async move {
+            if let Some(cause) = ctx.cause() {
+                return Err(EngineError::Core(CoreError::Cancelled(cause)));
+            }
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let req = RouteRequest {
+                info: session_info_to_wit(&info),
+                reply_tx,
+            };
+            self.tx
+                .send(req)
+                .map_err(|_| EngineError::Policy("policy runtime is stopped".into()))?;
+
+            // If `ctx` is cancelled while routing is in flight, stop waiting
+            // immediately. Wasmtime 51 cannot cancel a single in-flight guest
+            // component task without dropping the store, so the guest call runs
+            // to completion or until policy shutdown.
+            match ctx.run(reply_rx).await {
+                Ok(Ok(decision)) => decision,
+                Ok(Err(_)) => Err(EngineError::Policy(
+                    "policy route task terminated without returning a decision".into(),
+                )),
+                Err(cause) => Err(EngineError::Core(CoreError::Cancelled(cause))),
+            }
+        })
+    }
+}
+
+pub(crate) struct PolicyState {
+    pub(crate) wasi: WasiCtx,
+    pub(crate) http_ctx: WasiHttpCtx,
+    pub(crate) http_hooks: PlumbdHttpHooks,
+    pub(crate) table: ResourceTable,
+    pub(crate) engine: Weak<Engine>,
+    pub(crate) driver_ctx: Context,
+    pub(crate) default_http_outbound: Arc<RwLock<Option<OutboundTarget>>>,
+    pub(crate) allow_subprocess: bool,
+}
+
+impl WasiView for PolicyState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+impl WasiHttpView for PolicyState {
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView {
+            hooks: &mut self.http_hooks,
+            table: &mut self.table,
+            ctx: &mut self.http_ctx,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal store driver task coordinates explicit ownership across channels"
+)]
+async fn run_policy_driver(
+    mut store: Store<PolicyState>,
+    bindings: PolicyBindings,
+    mut route_rx: mpsc::UnboundedReceiver<RouteRequest>,
+    init_tx: oneshot::Sender<std::result::Result<(), String>>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    driver_ctx: Context,
+    driver_cancel: plumbd_core::CancelHandle,
+    store_terminating: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<String>>>,
+    engine: Weak<Engine>,
+    _epoch_ticker: Arc<EpochTicker>,
+) {
+    let bindings = Arc::new(bindings);
+    let fatal_for_loop = fatal_error.clone();
+    let run_result = store
+        .run_concurrent(async move |accessor| {
+            let init_res = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => {
+                    let _ = init_tx.send(Err("shutdown requested during init".into()));
+                    return;
+                }
+                res = bindings.plumbd_policy_handler().call_init(accessor) => res,
+            };
+
+            match init_res {
+                Ok(Ok(())) => {
+                    let _ = init_tx.send(Ok(()));
+                }
+                Ok(Err(err)) => {
+                    let _ = init_tx.send(Err(format!("{err:?}")));
+                    return;
+                }
+                Err(trap) => {
+                    let _ = init_tx.send(Err(format!("guest trapped in init: {trap}")));
+                    return;
+                }
+            }
+
+            let (trap_tx, mut trap_rx) = mpsc::unbounded_channel::<String>();
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    Some(trap_msg) = trap_rx.recv() => {
+                        let mut slot = fatal_for_loop.lock();
+                        if slot.is_none() {
+                            *slot = Some(trap_msg);
+                        }
+                        break;
+                    }
+                    maybe_req = route_rx.recv() => {
+                        let Some(req) = maybe_req else {
+                            break;
+                        };
+                        let handler_bindings = bindings.clone();
+                        let reply_tx = req.reply_tx;
+                        let info = req.info;
+                        let task_trap_tx = trap_tx.clone();
+                        if let Err(err) = accessor.spawn(async move |accessor| {
+                            let decision = match handler_bindings
+                                .plumbd_policy_handler()
+                                .call_route(accessor, info)
+                                .await
+                            {
+                                Ok(Ok(wit_decision)) => route_decision_from_wit(wit_decision),
+                                Ok(Err(err)) => Err(EngineError::Policy(format!("{err:?}"))),
+                                Err(trap) => {
+                                    let msg = format!("guest trapped in route: {trap}");
+                                    let _ = task_trap_tx.send(msg.clone());
+                                    Err(EngineError::Policy(msg))
+                                }
+                            };
+                            let _ = reply_tx.send(decision);
+                            Ok(())
+                        }) {
+                            let msg = format!("failed to spawn guest route task: {err}");
+                            let _ = trap_tx.send(msg);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+    if let Err(err) = run_result
+        && !store_terminating.load(Ordering::Acquire)
+    {
+        tracing::warn!(%err, "policy concurrent driver exited with error");
+        let mut slot = fatal_error.lock();
+        if slot.is_none() {
+            *slot = Some(format!("policy concurrent driver failed: {err}"));
+        }
+    }
+
+    // Drop the Wasmtime store first so all guest-held resources (TCP sockets,
+    // HTTP streams, child handles) are released, then cancel and await all
+    // driver background tasks (child reapers, session event bridges).
+    drop(store);
+    driver_cancel.cancel_with(CancelCause::Draining);
+    driver_ctx.wait().await;
+
+    // A guest trap or unexpected driver exit is fatal for this engine generation:
+    // abort the engine immediately so listeners stop admitting traffic instead of
+    // accepting and resetting connections indefinitely.
+    if fatal_error.lock().is_some()
+        && let Some(engine) = engine.upgrade()
+    {
+        engine.abort().await;
+    }
+}

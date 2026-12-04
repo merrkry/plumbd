@@ -6,10 +6,12 @@ use plumbd_engine::{
     Engine, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision, SessionInfo,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, ShutdownHook};
+use plumbd_policy::{PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource};
 use std::{
     future::Future,
     io::IsTerminal,
     net::SocketAddr,
+    path::PathBuf,
     process::ExitCode,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -48,6 +50,31 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         shutdown_timeout: u64,
     },
+    /// Run a WASI 0.3 policy component (`.wasm`) until SIGINT or SIGTERM.
+    Run {
+        /// Path to the compiled WASI 0.3 policy `.wasm` component.
+        #[arg(long)]
+        policy: PathBuf,
+        /// Environment variables passed to the policy (`KEY=VALUE`).
+        #[arg(long = "env", value_parser = parse_key_val)]
+        envs: Vec<(String, String)>,
+        /// Disable the optional subprocess capability for the policy.
+        #[arg(long, default_value_t = false)]
+        no_subprocess: bool,
+        /// Seconds to drain active work before forcing abort.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        shutdown_timeout: u64,
+    },
+}
+
+fn parse_key_val(raw: &str) -> Result<(String, String), String> {
+    let (key, value) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid KEY=VALUE entry: '{raw}'"))?;
+    if key.is_empty() {
+        return Err("environment variable name must not be empty".into());
+    }
+    Ok((key.to_owned(), value.to_owned()))
 }
 
 struct StaticDirectPolicy {
@@ -151,6 +178,63 @@ fn install_shutdown_signal() -> Result<impl Future<Output = ()>, String> {
     }
 }
 
+async fn serve_launcher(
+    launcher: Arc<dyn EngineLauncher>,
+    shutdown_timeout: u64,
+) -> Result<(), String> {
+    let shutdown_signal = install_shutdown_signal()?;
+    tokio::pin!(shutdown_signal);
+
+    let host = HostRuntime::new(
+        Arc::new(DefaultPlatformHost),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(shutdown_timeout),
+        },
+    );
+    let engine = tokio::select! {
+        biased;
+        () = &mut shutdown_signal => {
+            tracing::info!(event = "engine_stopping", "engine stopping during startup");
+            host.wait_idle().await;
+            if host.active_engine().is_some() {
+                let _ = host.stop().await;
+            }
+            tracing::info!(event = "engine_stopped", "engine stopped");
+            return Ok(());
+        }
+        started = host.start(launcher) => started.map_err(|e: HostError| e.to_string())?,
+    };
+    tracing::info!(
+        event = "engine_ready",
+        resources = engine.resource_count(),
+        "engine ready"
+    );
+
+    let mut phase_rx = engine.phase_subscribe();
+    let engine_stopped = async {
+        let _ = phase_rx
+            .wait_for(|phase| *phase == plumbd_engine::EnginePhase::Stopped)
+            .await;
+    };
+
+    tokio::select! {
+        biased;
+        () = &mut shutdown_signal => {
+            tracing::info!(event = "engine_stopping", "engine stopping");
+        }
+        () = engine_stopped => {
+            tracing::warn!(event = "engine_stopping", "engine stopped unexpectedly");
+        }
+    }
+
+    let outcome = host.stop().await.map_err(|e| e.to_string())?;
+    if outcome == ShutdownOutcome::Aborted {
+        return Err("shutdown deadline exceeded; remaining work was aborted".into());
+    }
+    tracing::info!(event = "engine_stopped", "engine stopped");
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Direct {
@@ -159,15 +243,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             udp,
             shutdown_timeout,
         } => {
-            let shutdown_signal = install_shutdown_signal()?;
-
-            let host = HostRuntime::new(
-                Arc::new(DefaultPlatformHost),
-                HostConfig {
-                    shutdown_timeout: Duration::from_secs(shutdown_timeout),
-                },
-            );
-            let launcher = Arc::new(DirectLauncher {
+            let launcher: Arc<dyn EngineLauncher> = Arc::new(DirectLauncher {
                 policy: Arc::new(StaticDirectPolicy {
                     outbound: OnceLock::new(),
                 }),
@@ -175,25 +251,28 @@ async fn run(cli: Cli) -> Result<(), String> {
                 target,
                 udp,
             });
-            let engine = host
-                .start(launcher)
-                .await
-                .map_err(|e: HostError| e.to_string())?;
-            tracing::info!(
-                event = "engine_ready",
-                resources = engine.resource_count(),
-                "engine ready"
-            );
-
-            shutdown_signal.await;
-            tracing::info!(event = "engine_stopping", "engine stopping");
-
-            let outcome = host.stop().await.map_err(|e| e.to_string())?;
-            if outcome == ShutdownOutcome::Aborted {
-                return Err("shutdown deadline exceeded; remaining work was aborted".into());
+            serve_launcher(launcher, shutdown_timeout).await
+        }
+        Command::Run {
+            policy,
+            envs,
+            no_subprocess,
+            shutdown_timeout,
+        } => {
+            let mut runtime_cfg = PolicyRuntimeConfig::default();
+            if no_subprocess {
+                runtime_cfg.allow_subprocess = false;
             }
-            tracing::info!(event = "engine_stopped", "engine stopped");
-            Ok(())
+            let runtime = PolicyRuntime::new(runtime_cfg).map_err(|e| e.to_string())?;
+            let launcher = runtime.launcher(
+                PolicySource::File(policy),
+                PolicyInstanceConfig {
+                    env: envs,
+                    inherit_stdio: true,
+                    ..Default::default()
+                },
+            );
+            serve_launcher(launcher, shutdown_timeout).await
         }
     }
 }
