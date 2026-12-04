@@ -1,0 +1,14 @@
+# Architecture Decision Records
+
+This directory records architectural decisions that are hard to reverse, surprising without context, and the outcome of a real trade-off among genuine alternatives. Explicit non-goals and rejected approaches belong here so they are not accidentally reintroduced.
+
+## Conventions
+
+- Format: [MADR 4.0](https://adr.github.io/madr/), using `-` list markers and unwrapped paragraphs to match the rest of the repository.
+- Naming: `NNNN-slug.md`, named after the decision rather than a module or subsystem.
+- Lifecycle: accepted ADRs are immutable in substance. When a decision changes, add a new ADR and update the old one's `status` to `superseded by ADR-NNNN`. Valid statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
+
+## Index
+
+- [0001: Use WASI 0.3 and Wasmtime for the policy runtime](0001-use-wasi-for-policy-runtime.md) (`accepted`)
+- [0002: Replace resources instead of hot-reloading policy](0002-replace-resources-not-policy.md) (`accepted`)

@@ -1,0 +1,12 @@
+[global]
+cache = false
+disable = ["MD013"]
+flavor = "gfm"
+
+[MD004]
+style = "dash"
+
+[MD054]
+collapsed = false
+full = false
+shortcut = false

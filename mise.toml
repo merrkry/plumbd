@@ -1,0 +1,3 @@
+[tools]
+"github:oxc-project/oxc" = { version = "0.80.0", version_prefix = "oxfmt_v", rename_exe = "oxfmt" }
+rumdl = "0.3.7"
