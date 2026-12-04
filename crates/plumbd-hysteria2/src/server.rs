@@ -38,7 +38,6 @@ const MAX_CONNECTIONS_PER_IP: usize = 64;
 const MAX_CONCURRENT_H3_REQUESTS: usize = 16;
 const TCP_ADMISSION_BUFFER: usize = 256;
 const MAX_SERVER_UDP_FLOWS: usize = 4096;
-const MAX_FLOWS_PER_SESSION: usize = 256;
 const MIN_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
@@ -584,22 +583,12 @@ async fn serve_udp_datagrams(
                     dec_session(&mut sessions, sid);
                 }
 
-                // Evict expired flows before enforcing per-session and connection-wide caps.
-                if flows.len() >= MAX_SERVER_UDP_FLOWS
-                    || sessions
-                        .get(&sid)
-                        .is_some_and(|m| m.flow_count >= MAX_FLOWS_PER_SESSION)
-                {
+                // Evict expired flows before enforcing the connection-wide LRU cap.
+                if flows.len() >= MAX_SERVER_UDP_FLOWS {
                     for ((exp_sid, _), f) in flows.evict_expired(now) {
                         dec_session(&mut sessions, exp_sid);
                         f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                     }
-                }
-                if sessions
-                    .get(&sid)
-                    .is_some_and(|m| m.flow_count >= MAX_FLOWS_PER_SESSION)
-                {
-                    continue;
                 }
                 while flows.len() >= MAX_SERVER_UDP_FLOWS {
                     if let Some(((old_sid, _), oldest)) = flows.evict_oldest() {

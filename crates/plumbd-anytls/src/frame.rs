@@ -146,9 +146,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 let len = usize::from(u16::from_be_bytes([self.buf[5], self.buf[6]]));
                 let total = HEADER_LEN + len;
                 if self.buf.len() >= total {
-                    self.buf.advance(HEADER_LEN);
-                    let payload = self.buf.split_to(len).freeze();
-                    return decode_frame(cmd, sid, payload).map(Some);
+                    let frame = decode_frame(cmd, sid, &self.buf[HEADER_LEN..total]);
+                    self.buf.advance(total);
+                    return frame.map(Some);
                 }
                 self.buf.reserve(total - self.buf.len());
             } else {
@@ -169,7 +169,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
-fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
+fn decode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Result<Frame> {
     let len = payload.len();
     match cmd {
         CMD_WASTE => Ok(Frame::Waste),
@@ -183,7 +183,12 @@ fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
             if sid == 0 {
                 return Err(AnyTlsError::Protocol("PUSH frame with sid=0".into()));
             }
-            Ok(Frame::Push { sid, data: payload })
+            // Copy into an exact-size allocation so held Push payloads never
+            // pin FrameReader's shared read buffer.
+            Ok(Frame::Push {
+                sid,
+                data: Bytes::copy_from_slice(payload),
+            })
         }
         CMD_FIN => {
             if sid == 0 || len != 0 {
@@ -195,7 +200,7 @@ fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
             if sid != 0 || len == 0 {
                 return Err(AnyTlsError::Protocol("malformed Settings frame".into()));
             }
-            Ok(Frame::Settings(payload))
+            Ok(Frame::Settings(Bytes::copy_from_slice(payload)))
         }
         CMD_ALERT => {
             if sid != 0 {
@@ -203,7 +208,7 @@ fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
                     "Alert frame with non-zero sid".into(),
                 ));
             }
-            let msg = String::from_utf8_lossy(&payload).into_owned();
+            let msg = String::from_utf8_lossy(payload).into_owned();
             Ok(Frame::Alert(msg))
         }
         CMD_UPDATE_PADDING_SCHEME => {
@@ -212,7 +217,7 @@ fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
                     "malformed UpdatePaddingScheme frame".into(),
                 ));
             }
-            Ok(Frame::UpdatePaddingScheme(payload))
+            Ok(Frame::UpdatePaddingScheme(Bytes::copy_from_slice(payload)))
         }
         CMD_SYN_ACK => {
             if sid == 0 {
@@ -221,7 +226,7 @@ fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
             let error = if len == 0 {
                 None
             } else {
-                Some(String::from_utf8_lossy(&payload).into_owned())
+                Some(String::from_utf8_lossy(payload).into_owned())
             };
             Ok(Frame::SynAck { sid, error })
         }
@@ -245,7 +250,7 @@ fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
                     "malformed ServerSettings frame".into(),
                 ));
             }
-            Ok(Frame::ServerSettings(payload))
+            Ok(Frame::ServerSettings(Bytes::copy_from_slice(payload)))
         }
         _ => Ok(Frame::Unknown),
     }
@@ -275,4 +280,55 @@ pub(crate) fn decode_settings(raw: &[u8]) -> Result<BTreeMap<String, String>> {
         }
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn small_push_payloads_do_not_pin_reader_buffer() {
+        let mut wire = Vec::new();
+        let waste_len = usize::from(u16::MAX);
+        let pairs = 32usize;
+        for i in 0..pairs {
+            // 1-byte Push frame
+            wire.push(CMD_PUSH);
+            wire.extend_from_slice(&1u32.to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.push(i as u8);
+            // 65535-byte Waste frame to force read buffer growth if shared
+            wire.push(CMD_WASTE);
+            wire.extend_from_slice(&0u32.to_be_bytes());
+            wire.extend_from_slice(&u16::MAX.to_be_bytes());
+            wire.resize(wire.len() + waste_len, 0xAA);
+        }
+
+        let mut reader = FrameReader::new(std::io::Cursor::new(wire));
+        let mut held = Vec::with_capacity(pairs);
+        for i in 0..pairs {
+            match reader.read_next().await.unwrap() {
+                Some(Frame::Push { sid: 1, data }) => {
+                    assert_eq!(&data[..], &[i as u8]);
+                    held.push(data);
+                }
+                other => panic!("expected Push frame, got {other:?}"),
+            }
+            assert!(matches!(
+                reader.read_next().await.unwrap(),
+                Some(Frame::Waste)
+            ));
+        }
+        assert!(reader.read_next().await.unwrap().is_none());
+
+        // Each held Push payload must own a 1-byte allocation instead of pinning
+        // FrameReader's ~64 KiB read buffer.
+        for payload in held {
+            let owned = payload
+                .try_into_mut()
+                .expect("Push payload must be uniquely owned");
+            assert_eq!(owned.capacity(), 1);
+        }
+        assert!(reader.buf.capacity() <= 256 * 1024);
+    }
 }
