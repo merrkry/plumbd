@@ -239,7 +239,16 @@ impl Inspector {
                     return None;
                 }
             }
-            self.crypto.insert(start, slice.to_vec());
+            match self.crypto.entry(start) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(slice.to_vec());
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if slice.len() > entry.get().len() {
+                        entry.insert(slice.to_vec());
+                    }
+                }
+            }
         }
 
         // Advance contiguous buffer across any now-adjacent pending segments.
@@ -332,5 +341,20 @@ impl<'a> Cursor<'a> {
             val = (val << 8) | u64::from(self.u8()?);
         }
         Some(val)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorter_retransmission_retains_longer_pending_crypto_fragment() {
+        let full: Vec<u8> = (0u8..200).collect();
+        let mut inspector = Inspector::new();
+        assert!(inspector.insert_crypto(100, &full[100..200]).is_some());
+        assert!(inspector.insert_crypto(100, &full[100..150]).is_some());
+        assert!(inspector.insert_crypto(0, &full[0..100]).is_some());
+        assert_eq!(inspector.contiguous, full);
     }
 }

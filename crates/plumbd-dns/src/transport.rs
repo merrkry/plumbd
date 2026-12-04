@@ -361,20 +361,27 @@ impl StreamPool {
         loop {
             let (conn, reused) = self.acquire(ctx, deadline).await?;
             let (reply_tx, reply_rx) = oneshot::channel();
-            let send_res = conn
-                .tx
-                .send(MuxRequest {
-                    wire: wire.to_vec(),
-                    reply: reply_tx,
-                })
-                .await;
-            if send_res.is_err() {
-                self.evict(conn.generation);
-                if reused && !reconnected {
-                    reconnected = true;
-                    continue;
+            let send_res = run_with_deadline(ctx, deadline, async {
+                conn.tx
+                    .send(MuxRequest {
+                        wire: wire.to_vec(),
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| DnsError::Core(CoreError::Closed))
+            })
+            .await;
+            match send_res {
+                Ok(()) => {}
+                Err(DnsError::Core(CoreError::Closed)) => {
+                    self.evict(conn.generation);
+                    if reused && !reconnected {
+                        reconnected = true;
+                        continue;
+                    }
+                    return Err(DnsError::Core(CoreError::Closed));
                 }
-                return Err(DnsError::Core(CoreError::Closed));
+                Err(err) => return Err(err),
             }
             let outcome = run_with_deadline(ctx, deadline, async {
                 reply_rx
