@@ -74,6 +74,13 @@ fn check_all(root: &Path) -> Result<(), String> {
             "warnings",
         ],
     )?;
+    for lib_crate in ["plumbd-core", "plumbd-engine", "plumbd-host"] {
+        exec(
+            root,
+            "cargo",
+            &["check", "--locked", "-p", lib_crate, "--lib"],
+        )?;
+    }
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
     Ok(())
 }
