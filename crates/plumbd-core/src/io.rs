@@ -199,6 +199,119 @@ impl ProxyStream for BoxStream {
     }
 }
 
+struct PrefixStream {
+    bytes: Bytes,
+    inner: BoxStream,
+    prefix_read: bool,
+}
+
+/// Replay read-ahead bytes (from protocol handshakes or lossless sniffing)
+/// ahead of `inner` without losing `ProxyStream` chunk I/O.
+pub fn prefix_stream(bytes: Bytes, inner: BoxStream) -> BoxStream {
+    if bytes.is_empty() {
+        return inner;
+    }
+    Box::pin(PrefixStream {
+        bytes,
+        inner,
+        prefix_read: false,
+    })
+}
+
+impl AsyncRead for PrefixStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.bytes.is_empty() {
+            let n = out.remaining().min(self.bytes.len());
+            out.put_slice(&self.bytes.split_to(n));
+            return Poll::Ready(Ok(()));
+        }
+        self.inner.as_mut().poll_read(cx, out)
+    }
+}
+
+impl AsyncWrite for PrefixStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.as_mut().poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.as_mut().poll_write_vectored(cx, bytes)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
+impl ProxyStream for PrefixStream {
+    fn poll_direct(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
+        if self.bytes.is_empty() {
+            self.inner.as_mut().poll_direct(cx)
+        } else {
+            Poll::Ready(Ok(false))
+        }
+    }
+
+    fn take_over<'a>(
+        self: Pin<&'a mut Self>,
+        peer: &mut Option<BoxStream>,
+        counters: &Arc<TrafficCounters>,
+    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+        let this = self.get_mut();
+        if this.bytes.is_empty() {
+            this.inner.as_mut().take_over(peer, counters)
+        } else {
+            None
+        }
+    }
+
+    fn poll_read_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buffer: &mut ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        self.prefix_read = !self.bytes.is_empty();
+        if self.prefix_read {
+            return Poll::Ready(Ok(std::mem::take(&mut self.bytes)));
+        }
+        self.inner.as_mut().poll_read_chunk(cx, buffer)
+    }
+
+    fn poll_write_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        self.inner.as_mut().poll_write_chunk(cx, bytes)
+    }
+
+    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
+        if !self.prefix_read {
+            self.inner.as_mut().consume_chunk(bytes);
+        }
+    }
+}
+
 /// Lock-free atomic traffic counters shared by relay loops and session snapshots.
 #[derive(Debug, Default)]
 pub struct TrafficCounters {
@@ -365,6 +478,11 @@ impl UdpFlow {
 
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.rx.recv().await
+    }
+
+    /// Replay inspected ingress datagrams in arrival order before subsequent receives.
+    pub fn prepend(&mut self, items: Vec<Bytes>) {
+        self.rx.prepend(items);
     }
 }
 
