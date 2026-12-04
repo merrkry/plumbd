@@ -1,9 +1,9 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, build_http_request, default_socket_hints, engine, export_policy, http_client,
-    http_types, ip_endpoint, process, read_http_response, replace_and_drain_slot, spawn_local,
-    types, wit_stream,
+    PolicyHandler, build_http_request, default_sniff_config, default_socket_hints,
+    default_system_outbound, engine, export_policy, http_client, http_types, ip_endpoint, process,
+    read_http_response, replace_and_drain_slot, spawn_local, types, wit_stream,
 };
 use std::sync::{
     OnceLock,
@@ -15,6 +15,7 @@ struct PolicyConfig {
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
+    require_sniff_host: Option<String>,
     swap_on_second_route: bool,
     panic_in_route: bool,
     swapped: AtomicBool,
@@ -62,8 +63,26 @@ impl PolicyHandler for TestPolicy {
             .transpose()?;
 
         let outbound_id =
-            engine::create_outbound(&types::OutboundConfig::System(default_socket_hints()))?;
+            engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
         let slot_id = engine::create_slot(outbound_id)?;
+
+        // Exercise DNS resolver creation + async `resolve_host` from Wasm.
+        if let Some(upstream_dns_raw) = env_var("PLUMBD_UPSTREAM_DNS") {
+            let dns_ep = parse_ip_port(&upstream_dns_raw)?;
+            let resolver_id = engine::create_dns_resolver(&types::DnsResolverConfig {
+                upstream: types::DnsUpstream::Udp(dns_ep),
+                carrier_id: Some(outbound_id),
+                socket_hints: default_socket_hints(),
+                timeout_ms: Some(5_000),
+                cache_capacity: Some(64),
+            })?;
+            let resolved = engine::resolve_host(resolver_id, "wasm.local".to_owned()).await?;
+            if resolved != vec!["127.0.0.1".to_owned()] {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected resolve_host result: {resolved:?}"
+                )));
+            }
+        }
 
         // Exercise HTTP interception before and after configuring default outbound.
         if let Some(http_authority) = env_var("PLUMBD_HTTP_AUTHORITY") {
@@ -298,6 +317,7 @@ impl PolicyHandler for TestPolicy {
         }
 
         let mut default_destination = None;
+        let require_sniff_host = env_var("PLUMBD_REQUIRE_SNIFF_HOST");
         let created = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
             let raw_addr = env_var("PLUMBD_TUN_ADDR").unwrap_or_else(|| "198.18.0.1/24".to_owned());
             let (addr, prefix) = match raw_addr.split_once('/') {
@@ -313,6 +333,7 @@ impl PolicyHandler for TestPolicy {
                         prefix,
                     }],
                     udp_idle_timeout_ms: Some(30_000),
+                    sniff: None,
                 }))
                 .await;
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
@@ -339,12 +360,21 @@ impl PolicyHandler for TestPolicy {
             }
             default_destination = Some(target);
             created
+        } else if env_var("PLUMBD_INBOUND_KIND").as_deref() == Some("http") {
+            default_destination = Some(target);
+            engine::create_inbound(types::InboundConfig::Http(types::HttpInboundConfig {
+                listen,
+                credentials: None,
+                sniff: require_sniff_host.as_ref().map(|_| default_sniff_config()),
+            }))
+            .await?
         } else {
             engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
                 listen,
                 destination: target,
                 udp: false,
                 udp_idle_timeout_ms: None,
+                sniff: require_sniff_host.as_ref().map(|_| default_sniff_config()),
             }))
             .await?
         };
@@ -358,6 +388,7 @@ impl PolicyHandler for TestPolicy {
             default_destination,
             target_2,
             concurrent_http_authority,
+            require_sniff_host,
             swap_on_second_route,
             panic_in_route,
             swapped: AtomicBool::new(false),
@@ -439,12 +470,20 @@ impl PolicyHandler for TestPolicy {
             let _ = read_http_response(resp).await;
         }
 
+        if let Some(expected_host) = &cfg.require_sniff_host {
+            let matched = info.sniffed.as_ref().and_then(|s| s.domain.as_deref())
+                == Some(expected_host.as_str());
+            if !matched {
+                return Ok(types::RouteDecision::Reject);
+            }
+        }
+
         // Optionally perform make-before-break slot replacement on the second route.
         let mut destination = cfg.default_destination.clone();
         if cfg.swap_on_second_route && n >= 2 {
             if !cfg.swapped.swap(true, Ordering::SeqCst) {
                 let next_out = engine::create_outbound(&types::OutboundConfig::System(
-                    default_socket_hints(),
+                    default_system_outbound(),
                 ))?;
                 let (_prev, drained) =
                     replace_and_drain_slot(cfg.slot_id, next_out, Some(5_000)).await?;

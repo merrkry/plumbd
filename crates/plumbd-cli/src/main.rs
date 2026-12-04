@@ -118,6 +118,7 @@ impl EngineLauncher for DirectLauncher {
         Box::pin(async move {
             let outbound = engine.create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
+                dns: None,
             })?;
             let _ = self.policy.outbound.set(OutboundTarget::Direct(outbound));
 
@@ -127,6 +128,7 @@ impl EngineLauncher for DirectLauncher {
                     destination: Endpoint::Ip(self.target),
                     udp: self.udp,
                     udp_idle_timeout: None,
+                    sniff: None,
                 })
                 .await?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");

@@ -140,6 +140,8 @@ fn check_all(root: &Path) -> Result<(), String> {
         "plumbd-core",
         "plumbd-netstack",
         "plumbd-tun",
+        "plumbd-proto",
+        "plumbd-dns",
         "plumbd-engine",
         "plumbd-host",
         "plumbd-policy",
@@ -148,6 +150,20 @@ fn check_all(root: &Path) -> Result<(), String> {
             root,
             "cargo",
             &["check", "--locked", "-p", lib_crate, "--lib"],
+        )?;
+    }
+    for no_server_crate in ["plumbd-proto", "plumbd-dns", "plumbd-engine"] {
+        exec(
+            root,
+            "cargo",
+            &[
+                "check",
+                "--locked",
+                "-p",
+                no_server_crate,
+                "--lib",
+                "--no-default-features",
+            ],
         )?;
     }
     exec(
@@ -165,6 +181,20 @@ fn check_all(root: &Path) -> Result<(), String> {
         ],
     )?;
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
+    for server_crate in ["plumbd-proto", "plumbd-dns"] {
+        exec(
+            root,
+            "cargo",
+            &[
+                "test",
+                "--locked",
+                "-p",
+                server_crate,
+                "--features",
+                "server",
+            ],
+        )?;
+    }
     Ok(())
 }
 

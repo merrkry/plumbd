@@ -3,9 +3,11 @@ use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    CancelCause, CancelHandle, Connector, Context, Graceful, ShutdownOutcome, SocketHints,
-    WorkGuard,
+    CancelCause, CancelGuard, CancelHandle, Connector, Context, Graceful, ShutdownOutcome,
+    SocketHints, WorkGuard,
 };
+use plumbd_dns::{DnsClient, DnsConfig};
+use plumbd_proto::{Credentials, sniff::SniffConfig};
 use std::{
     fmt,
     net::SocketAddr,
@@ -44,6 +46,7 @@ macro_rules! define_id {
 define_id!(ResourceId);
 define_id!(InboundId);
 define_id!(OutboundId);
+define_id!(DnsResolverId);
 define_id!(SlotId);
 
 impl From<InboundId> for ResourceId {
@@ -54,6 +57,12 @@ impl From<InboundId> for ResourceId {
 
 impl From<OutboundId> for ResourceId {
     fn from(id: OutboundId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl From<DnsResolverId> for ResourceId {
+    fn from(id: DnsResolverId) -> Self {
         Self(id.0)
     }
 }
@@ -89,23 +98,105 @@ pub enum InboundSpec {
         /// Idle lifetime for UDP peer sessions during normal operation.
         /// Defaults to 60 seconds when `None`.
         udp_idle_timeout: Option<Duration>,
+        /// Optional lossless TLS/HTTP/QUIC protocol sniffing before policy routing.
+        sniff: Option<SniffConfig>,
     },
     /// L3 TUN inbound (uses `PlatformHost::external_tun_fd` when present,
     /// otherwise creates a platform-managed Linux multi-queue TUN device).
-    Tun(plumbd_core::TunConfig),
+    Tun {
+        config: plumbd_core::TunConfig,
+        sniff: Option<SniffConfig>,
+    },
     /// Custom packet-queue TUN inbound for embedded harnesses and rootless tests.
-    CustomTun(plumbd_tun::CustomTun),
+    CustomTun {
+        tun: plumbd_tun::CustomTun,
+        sniff: Option<SniffConfig>,
+    },
+    /// HTTP/1.1 CONNECT proxy inbound.
+    #[cfg(feature = "server")]
+    Http {
+        listen: SocketAddr,
+        credentials: Option<Credentials>,
+        sniff: Option<SniffConfig>,
+    },
+    /// SOCKS5 TCP CONNECT + UDP ASSOCIATE proxy inbound.
+    #[cfg(feature = "server")]
+    Socks5 {
+        listen: SocketAddr,
+        credentials: Option<Credentials>,
+        udp_idle_timeout: Option<Duration>,
+        sniff: Option<SniffConfig>,
+    },
+    /// Standalone UDP/TCP DNS listener backed by a registered [`DnsResolverId`].
+    #[cfg(feature = "server")]
+    Dns {
+        listen: SocketAddr,
+        udp: bool,
+        tcp: bool,
+        resolver: DnsResolverId,
+    },
 }
 
 pub enum OutboundSpec {
     System {
         hints: SocketHints,
+        /// Optional DNS resolver used for domain targets (Happy Eyeballs).
+        /// Falls back to OS resolution (`lookup_host`) when `None`.
+        dns: Option<DnsResolverId>,
+    },
+    Http {
+        server: plumbd_core::Endpoint,
+        credentials: Option<Credentials>,
+        carrier: OutboundId,
+    },
+    Socks5 {
+        server: plumbd_core::Endpoint,
+        credentials: Option<Credentials>,
+        carrier: OutboundId,
     },
     Custom {
         connector: Arc<dyn Connector>,
         /// Carrier outbounds this outbound depends on (typed to prevent depending on inbounds).
         uses: Vec<OutboundId>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsResolverSpec {
+    pub config: DnsConfig,
+    /// Carrier outbound used by UDP/TCP/DoT/DoH transports. Must be `Some` for
+    /// those transports and `None` for DoQ (which opens a direct QUIC UDP socket).
+    pub carrier: Option<OutboundId>,
+}
+
+pub(crate) struct ResolverEntry {
+    pub(crate) client: Arc<DnsClient>,
+    pub(crate) graceful: Graceful,
+    _on_drain: CancelGuard,
+}
+
+pub(crate) struct AcquiredResolver {
+    pub(crate) client: Arc<DnsClient>,
+    pub(crate) ctx: Context,
+    pub(crate) cancel: CancelHandle,
+    pub(crate) work: WorkGuard,
+}
+
+impl ResolverEntry {
+    pub(crate) fn acquire(&self, caller_ctx: &Context) -> Result<AcquiredResolver> {
+        let (ctx, cancel) = self.graceful.work().child_also_tracked_by(caller_ctx);
+        let work = ctx.track().map_err(|_| EngineError::Closed)?;
+        if !self.graceful.is_admitting() {
+            drop(work);
+            return Err(EngineError::Closed);
+        }
+        Ok(AcquiredResolver {
+            client: self.client.clone(),
+            ctx,
+            cancel,
+            work,
+        })
+    }
 }
 
 pub(crate) struct OutboundEntry {
@@ -163,6 +254,7 @@ pub(crate) struct ResourceGraph {
     next_id: AtomicU64,
     state: Mutex<GraphState>,
     outbounds: ArcSwap<AHashMap<OutboundId, Arc<OutboundEntry>>>,
+    resolvers: ArcSwap<AHashMap<DnsResolverId, Arc<ResolverEntry>>>,
     slot_refs: ArcSwap<AHashMap<SlotId, Arc<ArcSwap<OutboundEntry>>>>,
     changed: Notify,
 }
@@ -177,6 +269,7 @@ impl ResourceGraph {
                 slots: AHashMap::new(),
             }),
             outbounds: ArcSwap::from_pointee(AHashMap::new()),
+            resolvers: ArcSwap::from_pointee(AHashMap::new()),
             slot_refs: ArcSwap::from_pointee(AHashMap::new()),
             changed: Notify::new(),
         })
@@ -220,18 +313,37 @@ impl ResourceGraph {
         id: InboundId,
         graceful: Graceful,
         address: InboundAddress,
+        uses: Vec<ResourceId>,
     ) -> Result<()> {
         let rid = ResourceId::from(id);
         let mut state = self.state.lock();
         if !state.accepting {
             return Err(EngineError::Stopped);
         }
+        for dep in &uses {
+            let Some(entry) = state.entries.get(dep) else {
+                return Err(EngineError::NotFound(format!("dependency {dep}")));
+            };
+            if entry.tier != Tier::Service {
+                return Err(EngineError::InvalidConfig(format!(
+                    "dependency {dep} is not a service resource"
+                )));
+            }
+            if entry.closing || !entry.graceful.is_admitting() {
+                return Err(EngineError::Closed);
+            }
+        }
+        for dep in &uses {
+            if let Some(entry) = state.entries.get_mut(dep) {
+                entry.users += 1;
+            }
+        }
         state.entries.insert(
             rid,
             ResourceEntry {
                 tier: Tier::EntryPoint,
                 graceful,
-                uses: Vec::new(),
+                uses,
                 users: 0,
                 closing: false,
                 inbound_address: Some(address),
@@ -247,7 +359,7 @@ impl ResourceGraph {
     ) -> Result<(InboundId, Graceful)> {
         let id = self.alloc_inbound_id()?;
         let graceful = Graceful::new(root);
-        self.commit_inbound(id, graceful.clone(), address)?;
+        self.commit_inbound(id, graceful.clone(), address, Vec::new())?;
         Ok((id, graceful))
     }
 
@@ -255,12 +367,12 @@ impl ResourceGraph {
         &self,
         root: &Context,
         connector: Arc<dyn Connector>,
-        uses: Vec<OutboundId>,
+        uses: Vec<ResourceId>,
     ) -> Result<OutboundId> {
         let raw = self.alloc_id()?;
         let id = OutboundId::from_raw(raw);
         let rid = ResourceId::from(id);
-        let dep_rids: Vec<ResourceId> = uses.into_iter().map(ResourceId::from).collect();
+        let dep_rids = uses;
 
         let prev_map = {
             let mut state = self.state.lock();
@@ -270,11 +382,11 @@ impl ResourceGraph {
 
             for dep in &dep_rids {
                 let Some(entry) = state.entries.get(dep) else {
-                    return Err(EngineError::NotFound(format!("carrier {dep}")));
+                    return Err(EngineError::NotFound(format!("dependency {dep}")));
                 };
                 if entry.tier != Tier::Service {
                     return Err(EngineError::InvalidConfig(format!(
-                        "carrier {dep} is not an outbound"
+                        "dependency {dep} is not a service resource"
                     )));
                 }
                 if entry.closing || !entry.graceful.is_admitting() {
@@ -314,6 +426,84 @@ impl ResourceGraph {
         drop(prev_map);
 
         Ok(id)
+    }
+
+    pub(crate) fn register_resolver(
+        &self,
+        graceful: Graceful,
+        client: Arc<DnsClient>,
+        uses: Vec<ResourceId>,
+    ) -> Result<DnsResolverId> {
+        let raw = self.alloc_id()?;
+        let id = DnsResolverId::from_raw(raw);
+        let rid = ResourceId::from(id);
+
+        let prev_map = {
+            let mut state = self.state.lock();
+            if !state.accepting {
+                return Err(EngineError::Stopped);
+            }
+            for dep in &uses {
+                let Some(entry) = state.entries.get(dep) else {
+                    return Err(EngineError::NotFound(format!("carrier {dep}")));
+                };
+                if entry.tier != Tier::Service {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "carrier {dep} is not a service resource"
+                    )));
+                }
+                if entry.closing || !entry.graceful.is_admitting() {
+                    return Err(EngineError::Closed);
+                }
+            }
+            for dep in &uses {
+                if let Some(entry) = state.entries.get_mut(dep) {
+                    entry.users += 1;
+                }
+            }
+
+            state.entries.insert(
+                rid,
+                ResourceEntry {
+                    tier: Tier::Service,
+                    graceful: graceful.clone(),
+                    uses,
+                    users: 0,
+                    closing: false,
+                    inbound_address: None,
+                },
+            );
+
+            let client_for_drain = client.clone();
+            let on_drain = graceful
+                .admission()
+                .after_cancel(move |_| client_for_drain.close_idle_pools());
+            let resolver_entry = Arc::new(ResolverEntry {
+                client,
+                graceful,
+                _on_drain: on_drain,
+            });
+            let mut next_map = (**self.resolvers.load()).clone();
+            next_map.insert(id, resolver_entry);
+            self.resolvers.swap(Arc::new(next_map))
+        };
+        drop(prev_map);
+
+        Ok(id)
+    }
+
+    pub(crate) fn acquire_resolver(
+        &self,
+        id: DnsResolverId,
+        caller_ctx: &Context,
+    ) -> Result<AcquiredResolver> {
+        let entry = self
+            .resolvers
+            .load()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| EngineError::NotFound(format!("dns resolver {id}")))?;
+        entry.acquire(caller_ctx)
     }
 
     pub(crate) fn create_slot(&self, initial: OutboundId) -> Result<SlotId> {
@@ -583,7 +773,7 @@ impl ResourceGraph {
         self.clear_slots();
 
         loop {
-            let (wave_uses, retired_map) = {
+            let (wave_uses, retired_outbounds, retired_resolvers) = {
                 let mut state = self.state.lock();
                 state.accepting = false;
                 if state.entries.is_empty() {
@@ -606,7 +796,9 @@ impl ResourceGraph {
 
                 let mut uses = Vec::new();
                 let mut next_outbounds = (**self.outbounds.load()).clone();
-                let mut map_changed = false;
+                let mut next_resolvers = (**self.resolvers.load()).clone();
+                let mut outbounds_changed = false;
+                let mut resolvers_changed = false;
 
                 for id in wave {
                     if let Some(entry) = state.entries.remove(&id) {
@@ -614,19 +806,29 @@ impl ResourceGraph {
                     }
                     let out_id = OutboundId::from_raw(id.0);
                     if next_outbounds.remove(&out_id).is_some() {
-                        map_changed = true;
+                        outbounds_changed = true;
+                    }
+                    let res_id = DnsResolverId::from_raw(id.0);
+                    if next_resolvers.remove(&res_id).is_some() {
+                        resolvers_changed = true;
                     }
                 }
 
-                let retired_map = if map_changed {
+                let retired_outbounds = if outbounds_changed {
                     Some(self.outbounds.swap(Arc::new(next_outbounds)))
                 } else {
                     None
                 };
-                (uses, retired_map)
+                let retired_resolvers = if resolvers_changed {
+                    Some(self.resolvers.swap(Arc::new(next_resolvers)))
+                } else {
+                    None
+                };
+                (uses, retired_outbounds, retired_resolvers)
             };
 
-            drop(retired_map);
+            drop(retired_outbounds);
+            drop(retired_resolvers);
 
             let mut state = self.state.lock();
             for dep in wave_uses {
@@ -638,26 +840,35 @@ impl ResourceGraph {
         }
     }
 
-    /// Remove `id` from the live graph, drop its connector snapshot OUTSIDE the
+    /// Remove `id` from the live graph, drop its connector/resolver snapshot OUTSIDE the
     /// lock, and ONLY THEN decrement its carriers' `users` counts.
     fn release_entry(&self, id: ResourceId) {
-        let (uses, retired_map) = {
+        let (uses, retired_outbounds, retired_resolvers) = {
             let mut state = self.state.lock();
             let Some(entry) = state.entries.remove(&id) else {
                 return;
             };
             let out_id = OutboundId::from_raw(id.0);
-            let retired_map = if self.outbounds.load().contains_key(&out_id) {
+            let retired_outbounds = if self.outbounds.load().contains_key(&out_id) {
                 let mut next_map = (**self.outbounds.load()).clone();
                 next_map.remove(&out_id);
                 Some(self.outbounds.swap(Arc::new(next_map)))
             } else {
                 None
             };
-            (entry.uses, retired_map)
+            let res_id = DnsResolverId::from_raw(id.0);
+            let retired_resolvers = if self.resolvers.load().contains_key(&res_id) {
+                let mut next_map = (**self.resolvers.load()).clone();
+                next_map.remove(&res_id);
+                Some(self.resolvers.swap(Arc::new(next_map)))
+            } else {
+                None
+            };
+            (entry.uses, retired_outbounds, retired_resolvers)
         };
 
-        drop(retired_map);
+        drop(retired_outbounds);
+        drop(retired_resolvers);
 
         let mut state = self.state.lock();
         for dep in uses {

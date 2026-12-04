@@ -101,6 +101,7 @@ impl EngineLauncher for TestLauncher {
         Box::pin(async move {
             let outbound = engine.create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
+                dns: None,
             })?;
             let _ = self.policy.outbound.set(OutboundTarget::Direct(outbound));
 
@@ -110,6 +111,7 @@ impl EngineLauncher for TestLauncher {
                     destination: Endpoint::Ip(self.target),
                     udp: false,
                     udp_idle_timeout: None,
+                    sniff: None,
                 })
                 .await?
             else {
@@ -339,6 +341,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                         destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
                         udp: false,
                         udp_idle_timeout: None,
+                        sniff: None,
                     })
                     .await?
                 else {
