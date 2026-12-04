@@ -132,8 +132,27 @@ impl Connector for SystemOutbound {
     ) -> BoxFuture<'a, Result<UdpFlow>> {
         Box::pin(async move {
             let (ips, port) = self.resolve_target(ctx, target).await?;
-            let addr = SocketAddr::new(ips[0], port);
-            let socket = Arc::new(self.open_udp_socket(addr).await?);
+            let mut last_err = None;
+            let mut connected = None;
+            for ip in ips {
+                match self.open_udp_socket(SocketAddr::new(ip, port)).await {
+                    Ok(sock) => {
+                        connected = Some(sock);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            let socket = Arc::new(connected.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    CoreError::Io(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "no reachable UDP address",
+                    ))
+                })
+            })?);
             let (caller_flow, driver_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
             let (driver_tx, mut driver_rx) = driver_flow.split();
 

@@ -85,6 +85,9 @@ pub fn decode(buf: &[u8]) -> Result<(Endpoint, usize)> {
             }
             let host = std::str::from_utf8(&buf[2..2 + len])
                 .map_err(|_| ProtoError::Protocol("non-UTF-8 SOCKS5 domain".into()))?;
+            if !crate::authority::is_valid_hostname(host) {
+                return Err(ProtoError::Protocol("invalid SOCKS5 domain name".into()));
+            }
             let port = u16::from_be_bytes([buf[2 + len], buf[3 + len]]);
             Ok((
                 Endpoint::Domain {
@@ -129,6 +132,9 @@ pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Endpoint> {
             reader.read_exact(&mut buf).await?;
             let host = std::str::from_utf8(&buf[..len])
                 .map_err(|_| ProtoError::Protocol("non-UTF-8 SOCKS5 domain".into()))?;
+            if !crate::authority::is_valid_hostname(host) {
+                return Err(ProtoError::Protocol("invalid SOCKS5 domain name".into()));
+            }
             let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
             Ok(Endpoint::Domain {
                 host: host.to_owned(),
@@ -170,5 +176,22 @@ mod tests {
         assert!(decode(&[]).is_err());
         assert!(decode(&[ATYP_DOMAIN, 0, 0, 80]).is_err());
         assert!(decode(&[0x09, 0, 0, 0]).is_err());
+
+        // Reject CRLF / whitespace / authority injection in SOCKS5 ATYP=DOMAIN.
+        for bad in [
+            "evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+            "bad host.example",
+            "user@example.com",
+            "host:443",
+        ] {
+            let mut raw = Vec::new();
+            raw.push(ATYP_DOMAIN);
+            raw.push(bad.len() as u8);
+            raw.extend_from_slice(bad.as_bytes());
+            raw.extend_from_slice(&443u16.to_be_bytes());
+            assert!(decode(&raw).is_err(), "decode must reject '{bad}'");
+            let mut slice: &[u8] = &raw;
+            assert!(read(&mut slice).await.is_err(), "read must reject '{bad}'");
+        }
     }
 }

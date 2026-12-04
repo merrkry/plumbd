@@ -39,8 +39,9 @@ impl Connector for HttpConnector {
         target: &'a Endpoint,
     ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
         Box::pin(async move {
-            let mut stream = self.carrier.connect_tcp(ctx, &self.server).await?;
             let target_auth = authority::format(target);
+            authority::parse(&target_auth).map_err(CoreError::from)?;
+            let mut stream = self.carrier.connect_tcp(ctx, &self.server).await?;
             let mut request = format!("CONNECT {target_auth} HTTP/1.1\r\nHost: {target_auth}\r\n");
             if let Some(creds) = &self.credentials {
                 let raw = format!("{}:{}", creds.username, creds.password);
@@ -431,6 +432,20 @@ mod tests {
         let mut raw_resp = Vec::new();
         raw.read_to_end(&mut raw_resp).await.unwrap();
         assert!(raw_resp.starts_with(b"HTTP/1.1 400 Bad Request"));
+
+        // 4. Client rejects CRLF-injected domain targets before sending any request.
+        assert!(
+            client
+                .connect_tcp(
+                    &root,
+                    &Endpoint::Domain {
+                        host: "evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n".into(),
+                        port: 443,
+                    },
+                )
+                .await
+                .is_err()
+        );
 
         graceful
             .drain(Some(std::time::Duration::from_secs(2)))

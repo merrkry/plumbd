@@ -26,6 +26,8 @@ const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const REP_SUCCEEDED: u8 = 0x00;
 #[cfg(feature = "server")]
 const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
+#[cfg(feature = "server")]
+const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 const MAX_UDP_WIRE: usize = 65507;
 
 /// Encode a SOCKS5 UDP datagram header (`[0, 0, 0, ATYP, ...addr..., port]`) + payload.
@@ -345,7 +347,8 @@ pub mod server {
                     let handler = handler.clone();
                     let credentials = credentials.clone();
                     let admission = admission.clone();
-                    let tcp_local = tcp.local_addr().unwrap_or(local_addr);
+                    let peer = canonical_addr(peer);
+                    let tcp_local = canonical_addr(tcp.local_addr().unwrap_or(local_addr));
                     let task_ctx = session_ctx.clone();
 
                     let _ = session_ctx.spawn(async move {
@@ -457,7 +460,14 @@ pub mod server {
                 "malformed SOCKS5 request header".into(),
             ));
         }
-        let destination = socks5_addr::read(stream).await?;
+        let destination = match socks5_addr::read(stream).await {
+            Ok(dest) => dest,
+            Err(err) => {
+                let zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                let _ = write_reply(stream, REP_ADDRESS_TYPE_NOT_SUPPORTED, zero).await;
+                return Err(err);
+            }
+        };
         match req_head[1] {
             CMD_CONNECT => {
                 // Per docs/conformance/socks5.md, reply with local inbound TCP endpoint.
@@ -500,6 +510,7 @@ pub mod server {
         let Ok(udp_local) = udp_sock.local_addr() else {
             return;
         };
+        let udp_local = canonical_addr(udp_local);
         if write_reply(&mut control, REP_SUCCEEDED, udp_local)
             .await
             .is_err()
@@ -808,6 +819,57 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        graceful
+            .drain(Some(std::time::Duration::from_secs(2)))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_socks5_reports_canonical_ipv4_to_ipv4_clients() {
+        let (root, _cancel) = Context::root();
+        let graceful = Graceful::new(&root);
+        let Ok(listen) = server::spawn(
+            "[::]:0".parse().unwrap(),
+            None,
+            std::time::Duration::from_secs(10),
+            graceful.clone(),
+            Arc::new(EchoHandler),
+        )
+        .await
+        else {
+            return;
+        };
+        let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen.port());
+
+        // 1. CONNECT reply BND.ADDR must be ATYP=IPv4 (not ::ffff:127.0.0.1).
+        let mut tcp = TcpStream::connect(v4_target).await.unwrap();
+        tcp.write_all(&[VERSION, 1, AUTH_NONE]).await.unwrap();
+        let mut m = [0u8; 2];
+        tcp.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [VERSION, AUTH_NONE]);
+        let mut req = vec![VERSION, CMD_CONNECT, 0x00];
+        socks5_addr::encode(&Endpoint::Ip("127.0.0.1:443".parse().unwrap()), &mut req).unwrap();
+        tcp.write_all(&req).await.unwrap();
+        let mut rep = [0u8; 3];
+        tcp.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep, [VERSION, REP_SUCCEEDED, 0x00]);
+        let bnd = socks5_addr::read(&mut tcp).await.unwrap();
+        assert!(
+            matches!(bnd, Endpoint::Ip(SocketAddr::V4(_))),
+            "got {bnd:?}"
+        );
+        drop(tcp);
+
+        // 2. UDP ASSOCIATE reply BND.ADDR must be ATYP=IPv4 and relay works over IPv4.
+        let client = Socks5Connector::new(Endpoint::Ip(v4_target), None, Arc::new(DirectCarrier));
+        let mut flow = client
+            .connect_udp_flow(&root, &Endpoint::Ip("127.0.0.1:53".parse().unwrap()))
+            .await
+            .unwrap();
+        flow.send(Bytes::from_static(b"v4-ok")).await.unwrap();
+        assert_eq!(flow.recv().await.unwrap(), b"udp:127.0.0.1:53:v4-ok"[..]);
+        drop(flow);
 
         graceful
             .drain(Some(std::time::Duration::from_secs(2)))

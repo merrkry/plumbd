@@ -178,6 +178,7 @@ pub mod listener {
     const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const MAX_UDP_CONCURRENCY: usize = 1024;
     const MAX_TCP_CONCURRENCY: usize = 512;
+    const MAX_TCP_PIPELINED_QUERIES: usize = 64;
 
     /// Bind and spawn a standalone UDP and/or TCP DNS listener.
     pub async fn spawn(
@@ -264,7 +265,7 @@ pub mod listener {
                         _ = admission.cancelled() => break,
                         res = listener.accept() => res,
                     };
-                    let (mut stream, _peer) = match accepted {
+                    let (stream, _peer) = match accepted {
                         Ok(pair) => pair,
                         Err(_) => continue,
                     };
@@ -278,13 +279,20 @@ pub mod listener {
                     let task_ctx = conn_ctx.clone();
                     let _ = conn_ctx.spawn(async move {
                         let _permit = permit;
+                        let write_fail_cancel = conn_cancel.clone();
                         let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+                        let (mut reader, writer) = tokio::io::split(stream);
+                        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+                        let query_permits = Arc::new(Semaphore::new(MAX_TCP_PIPELINED_QUERIES));
+                        let (queries_ctx, _queries_cancel) = task_ctx.child();
                         let mut len_buf = [0u8; 2];
+
                         loop {
                             let read_len = tokio::select! {
                                 biased;
                                 _ = admission.cancelled() => break,
-                                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut len_buf)) => res,
+                                _ = task_ctx.cancelled() => break,
+                                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut len_buf)) => res,
                             };
                             let Ok(Ok(_)) = read_len else {
                                 break;
@@ -294,25 +302,51 @@ pub mod listener {
                                 break;
                             }
                             let mut query = vec![0u8; len];
-                            let Ok(Ok(_)) =
-                                tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
-                                    .await
-                            else {
+                            let read_body = tokio::select! {
+                                biased;
+                                _ = task_ctx.cancelled() => break,
+                                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut query)) => res,
+                            };
+                            let Ok(Ok(_)) = read_body else {
                                 break;
                             };
-                            if let Some(reply) = responder.respond(&task_ctx, &query, true).await {
-                                let Ok(reply_len) = u16::try_from(reply.len()) else {
-                                    break;
-                                };
-                                if stream.write_all(&reply_len.to_be_bytes()).await.is_err()
-                                    || stream.write_all(&reply).await.is_err()
-                                    || stream.flush().await.is_err()
-                                {
-                                    break;
+
+                            let q_permit = tokio::select! {
+                                biased;
+                                _ = admission.cancelled() => break,
+                                _ = task_ctx.cancelled() => break,
+                                res = query_permits.clone().acquire_owned() => match res {
+                                    Ok(p) => p,
+                                    Err(_) => break,
+                                },
+                            };
+
+                            let responder = responder.clone();
+                            let writer = writer.clone();
+                            let q_ctx = queries_ctx.clone();
+                            let fail_cancel = write_fail_cancel.clone();
+                            let _ = queries_ctx.spawn(async move {
+                                let _q_permit = q_permit;
+                                if let Some(reply) = responder.respond(&q_ctx, &query, true).await {
+                                    let Ok(reply_len) = u16::try_from(reply.len()) else {
+                                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                                        return;
+                                    };
+                                    let mut w = writer.lock().await;
+                                    if w.write_all(&reply_len.to_be_bytes()).await.is_err()
+                                        || w.write_all(&reply).await.is_err()
+                                        || w.flush().await.is_err()
+                                    {
+                                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                                    }
                                 }
-                            }
+                            });
                         }
-                        let _ = stream.shutdown().await;
+
+                        // Wait for already-admitted pipelined queries to finish before closing.
+                        let _ = task_ctx.run(queries_ctx.wait()).await;
+                        let mut w = writer.lock().await;
+                        let _ = w.shutdown().await;
                     });
                 }
             })
@@ -685,8 +719,11 @@ mod tests {
         let doq_addr = doq_endpoint.local_addr().unwrap();
         let doq_resp = responder.clone();
         let doq_ctx = root.clone();
+        let doq_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let doq_accepts_srv = doq_accepts.clone();
         let doq_task = tokio::spawn(async move {
             while let Some(incoming) = doq_endpoint.accept().await {
+                doq_accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let resp = doq_resp.clone();
                 let ctx = doq_ctx.clone();
                 tokio::spawn(async move {
@@ -730,6 +767,290 @@ mod tests {
         .unwrap();
         let doq_ips = doq_client.resolve_ips(&root, "doq.example").await.unwrap();
         assert_eq!(doq_ips.len(), 2);
+
+        // A cancelled caller must NOT evict the healthy pooled DoQ connection.
+        let (cancelled_ctx, cancel_handle) = root.child();
+        cancel_handle.cancel();
+        assert!(
+            doq_client
+                .resolve_ips(&cancelled_ctx, "cancelled.example")
+                .await
+                .is_err()
+        );
+        let doq_ips2 = doq_client.resolve_ips(&root, "doq2.example").await.unwrap();
+        assert_eq!(doq_ips2.len(), 2);
+        assert_eq!(
+            doq_accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cancelled caller must not force a new DoQ handshake"
+        );
         doq_task.abort();
+    }
+
+    #[tokio::test]
+    async fn doh_http2_sets_https_authority_and_reuses_single_connection() {
+        use http_body_util::{BodyExt, Full};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_rustls::TlsAcceptor;
+
+        #[derive(Clone, Copy)]
+        struct TestExec;
+        impl<F> hyper::rt::Executor<F> for TestExec
+        where
+            F: std::future::Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            fn execute(&self, fut: F) {
+                tokio::spawn(fut);
+            }
+        }
+
+        let (root, root_cancel) = Context::root();
+        let graceful = Graceful::new(&root);
+        let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
+            truncate_udp_txt: false,
+        })));
+        let (cert_pem, key_pem) = test_cert_pair();
+
+        let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let expected_authority = format!("dns.test:{}", h2_addr.port());
+        let h2_tls = tls::server_config(&cert_pem, &key_pem, vec![b"h2".to_vec()]).unwrap();
+        let h2_acceptor = TlsAcceptor::from(Arc::new(h2_tls));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let h2_resp = responder.clone();
+        let h2_ctx = root.clone();
+        let exp_auth_srv = expected_authority.clone();
+        let h2_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = h2_listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = h2_acceptor.clone();
+                let resp = h2_resp.clone();
+                let ctx = h2_ctx.clone();
+                let exp_auth = exp_auth_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let resp = resp.clone();
+                            let ctx = ctx.clone();
+                            let exp_auth = exp_auth.clone();
+                            async move {
+                                assert_eq!(req.version(), http::Version::HTTP_2);
+                                assert_eq!(req.uri().scheme_str(), Some("https"));
+                                assert_eq!(
+                                    req.uri().authority().map(|a| a.as_str()),
+                                    Some(exp_auth.as_str())
+                                );
+                                assert_eq!(req.uri().path(), "/dns-query");
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let ans = resp.respond(&ctx, &body, true).await.unwrap();
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/dns-message")
+                                        .body(Full::new(Bytes::from(ans)))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(TestExec)
+                        .serve_connection(crate::transport::HyperIo(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let doh_client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Doh {
+                server: Endpoint::Ip(h2_addr),
+                server_name: Some("dns.test".into()),
+                path: "/dns-query".into(),
+                ca_pem: Some(cert_pem),
+            }),
+            Arc::new(DirectCarrier),
+            Arc::new(DefaultPlatformHost),
+            graceful.work().clone(),
+        )
+        .unwrap();
+
+        let ips = doh_client.resolve_ips(&root, "h2.example").await.unwrap();
+        assert_eq!(ips.len(), 2);
+        let ips2 = doh_client
+            .resolve_ips(&root, "h2-second.example")
+            .await
+            .unwrap();
+        assert_eq!(ips2.len(), 2);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all concurrent and subsequent DoH/h2 queries must reuse a single TLS+h2 connection"
+        );
+
+        doh_client.close_idle_pools();
+        assert_eq!(
+            graceful.drain(Some(Duration::from_secs(2))).await,
+            plumbd_core::ShutdownOutcome::Drained
+        );
+        root_cancel.cancel();
+        h2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_pool_shared_dial_survives_first_caller_cancellation_and_pipelining_is_concurrent()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        // 1. Shared dial survival: first caller is cancelled mid-dial, second caller succeeds.
+        struct GatedCarrier {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl Connector for GatedCarrier {
+            fn connect_tcp<'a>(
+                &'a self,
+                ctx: &'a Context,
+                target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+                let Endpoint::Ip(addr) = *target else {
+                    panic!("expected IP endpoint");
+                };
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    started.notify_one();
+                    ctx.run(release.notified())
+                        .await
+                        .map_err(CoreError::Cancelled)?;
+                    let s = tokio::net::TcpStream::connect(addr).await?;
+                    Ok(Box::pin(plumbd_core::ScopedStream::new(ctx, s)?) as BoxStream)
+                })
+            }
+            fn connect_udp_flow<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+                Box::pin(async { Err(CoreError::Unsupported("udp unused")) })
+            }
+        }
+
+        // 2. Also test TCP listener concurrency (RFC 7766 §6.2.1.1): block `slow.example.`
+        //    while `fast.example.` overtakes it on the SAME TCP connection.
+        struct SlowFastHandler {
+            slow_entered: Arc<Notify>,
+            slow_release: Arc<Notify>,
+            fast_answered: Arc<AtomicBool>,
+        }
+        impl DnsHandler for SlowFastHandler {
+            fn handle<'a>(
+                &'a self,
+                ctx: &'a Context,
+                query: Message,
+            ) -> BoxFuture<'a, crate::Result<DnsHandlerResult>> {
+                let slow_entered = self.slow_entered.clone();
+                let slow_release = self.slow_release.clone();
+                let fast_answered = self.fast_answered.clone();
+                Box::pin(async move {
+                    let q = &query.queries[0];
+                    if q.name().to_utf8().starts_with("slow.") {
+                        slow_entered.notify_one();
+                        let _ = ctx.run(slow_release.notified()).await;
+                    } else if q.name().to_utf8().starts_with("fast.") {
+                        fast_answered.store(true, Ordering::SeqCst);
+                    }
+                    let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+                    reply.metadata.recursion_desired = query.metadata.recursion_desired;
+                    reply.metadata.recursion_available = true;
+                    reply.add_query(q.clone());
+                    if q.query_type() == RecordType::A {
+                        reply.add_answer(Record::from_rdata(
+                            q.name().clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 9))),
+                        ));
+                    }
+                    Ok(DnsHandlerResult::Reply(reply))
+                })
+            }
+        }
+
+        let (root, root_cancel) = Context::root();
+        let srv_graceful = Graceful::new(&root);
+        let slow_entered = Arc::new(Notify::new());
+        let slow_release = Arc::new(Notify::new());
+        let fast_answered = Arc::new(AtomicBool::new(false));
+        let responder = Arc::new(Responder::new(Arc::new(SlowFastHandler {
+            slow_entered: slow_entered.clone(),
+            slow_release: slow_release.clone(),
+            fast_answered: fast_answered.clone(),
+        })));
+        let addr = listener::spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            true,
+            srv_graceful.clone(),
+            responder,
+        )
+        .await
+        .unwrap();
+
+        let dial_started = Arc::new(Notify::new());
+        let dial_release = Arc::new(Notify::new());
+        let client = Arc::new(
+            DnsClient::new(
+                DnsConfig::new(DnsUpstream::Tcp {
+                    server: Endpoint::Ip(addr),
+                }),
+                Arc::new(GatedCarrier {
+                    started: dial_started.clone(),
+                    release: dial_release.clone(),
+                }),
+                Arc::new(DefaultPlatformHost),
+                root.clone(),
+            )
+            .unwrap(),
+        );
+
+        let (ctx_a, cancel_a) = root.child();
+        let c1 = client.clone();
+        let task_a = tokio::spawn(async move { c1.resolve_ips(&ctx_a, "first.example").await });
+        dial_started.notified().await;
+
+        let c2 = client.clone();
+        let root_b = root.clone();
+        let task_b = tokio::spawn(async move { c2.resolve_ips(&root_b, "second.example").await });
+        tokio::task::yield_now().await;
+
+        // Cancel caller A before the dial completes; caller B must still succeed.
+        cancel_a.cancel();
+        assert!(task_a.await.unwrap().is_err());
+        dial_release.notify_one();
+        let ips_b = task_b.await.unwrap().unwrap();
+        assert_eq!(ips_b, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
+
+        // Now send a slow query and a pipelined fast query on the SAME pooled TCP connection.
+        let c_slow = client.clone();
+        let root_s = root.clone();
+        let slow_task =
+            tokio::spawn(async move { c_slow.resolve_ips(&root_s, "slow.example").await });
+        slow_entered.notified().await;
+
+        let fast_ips = client.resolve_ips(&root, "fast.example").await.unwrap();
+        assert_eq!(fast_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
+        assert!(fast_answered.load(Ordering::SeqCst));
+
+        slow_release.notify_waiters();
+        let slow_ips = slow_task.await.unwrap().unwrap();
+        assert_eq!(slow_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
+
+        client.close_idle_pools();
+        root_cancel.cancel();
+        srv_graceful.abort().await;
     }
 }
