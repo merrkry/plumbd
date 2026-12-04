@@ -1,7 +1,7 @@
 //! AnyTLS v2 7-byte frame codec, settings map codec, and SHA-256 auth preamble.
 
 use crate::{AnyTlsError, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "server")]
 use std::collections::BTreeMap;
@@ -74,6 +74,7 @@ pub(crate) async fn verify_auth_preamble<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+#[cfg(feature = "server")]
 async fn discard_exact<R: AsyncRead + Unpin>(
     reader: &mut R,
     mut len: usize,
@@ -119,54 +120,82 @@ fn write_raw(out: &mut BytesMut, cmd: u8, sid: u32, payload: &[u8]) {
     out.put_slice(&payload[..usize::from(len)]);
 }
 
-/// Read the next frame from `reader`, returning `Ok(None)` on clean EOF at a frame boundary.
-pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>> {
-    let mut hdr = [0u8; HEADER_LEN];
-    let first = reader.read(&mut hdr[..1]).await?;
-    if first == 0 {
-        return Ok(None);
-    }
-    reader.read_exact(&mut hdr[1..]).await?;
+/// Cancel-safe incremental AnyTLS v2 frame reader.
+///
+/// Buffers incoming bytes in `self.buf` via `AsyncReadExt::read_buf` and only
+/// consumes a frame once its full header and payload are available, so dropping
+/// a `read_next` future inside `tokio::select!` never loses mid-frame bytes.
+pub(crate) struct FrameReader<R> {
+    reader: R,
+    buf: BytesMut,
+}
 
-    let cmd = hdr[0];
-    let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-    let len = usize::from(u16::from_be_bytes([hdr[5], hdr[6]]));
-
-    match cmd {
-        CMD_WASTE => {
-            discard_exact(reader, len).await?;
-            Ok(Some(Frame::Waste))
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(8 * 1024),
         }
+    }
+
+    pub(crate) async fn read_next(&mut self) -> Result<Option<Frame>> {
+        loop {
+            if self.buf.len() >= HEADER_LEN {
+                let cmd = self.buf[0];
+                let sid = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
+                let len = usize::from(u16::from_be_bytes([self.buf[5], self.buf[6]]));
+                let total = HEADER_LEN + len;
+                if self.buf.len() >= total {
+                    self.buf.advance(HEADER_LEN);
+                    let payload = self.buf.split_to(len).freeze();
+                    return decode_frame(cmd, sid, payload).map(Some);
+                }
+                self.buf.reserve(total - self.buf.len());
+            } else {
+                self.buf.reserve(HEADER_LEN - self.buf.len());
+            }
+
+            let n = self.reader.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(AnyTlsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated AnyTLS frame",
+                )));
+            }
+        }
+    }
+}
+
+fn decode_frame(cmd: u8, sid: u32, payload: Bytes) -> Result<Frame> {
+    let len = payload.len();
+    match cmd {
+        CMD_WASTE => Ok(Frame::Waste),
         CMD_SYN => {
             if sid == 0 || len != 0 {
                 return Err(AnyTlsError::Protocol("malformed SYN frame".into()));
             }
-            Ok(Some(Frame::Syn { sid }))
+            Ok(Frame::Syn { sid })
         }
         CMD_PUSH => {
             if sid == 0 {
                 return Err(AnyTlsError::Protocol("PUSH frame with sid=0".into()));
             }
-            let mut data = vec![0u8; len];
-            reader.read_exact(&mut data).await?;
-            Ok(Some(Frame::Push {
-                sid,
-                data: Bytes::from(data),
-            }))
+            Ok(Frame::Push { sid, data: payload })
         }
         CMD_FIN => {
             if sid == 0 || len != 0 {
                 return Err(AnyTlsError::Protocol("malformed FIN frame".into()));
             }
-            Ok(Some(Frame::Fin { sid }))
+            Ok(Frame::Fin { sid })
         }
         CMD_SETTINGS => {
             if sid != 0 || len == 0 {
                 return Err(AnyTlsError::Protocol("malformed Settings frame".into()));
             }
-            let mut data = vec![0u8; len];
-            reader.read_exact(&mut data).await?;
-            Ok(Some(Frame::Settings(Bytes::from(data))))
+            Ok(Frame::Settings(payload))
         }
         CMD_ALERT => {
             if sid != 0 {
@@ -174,10 +203,8 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<O
                     "Alert frame with non-zero sid".into(),
                 ));
             }
-            let mut data = vec![0u8; len];
-            reader.read_exact(&mut data).await?;
-            let msg = String::from_utf8_lossy(&data).into_owned();
-            Ok(Some(Frame::Alert(msg)))
+            let msg = String::from_utf8_lossy(&payload).into_owned();
+            Ok(Frame::Alert(msg))
         }
         CMD_UPDATE_PADDING_SCHEME => {
             if sid != 0 || len == 0 {
@@ -185,9 +212,7 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<O
                     "malformed UpdatePaddingScheme frame".into(),
                 ));
             }
-            let mut data = vec![0u8; len];
-            reader.read_exact(&mut data).await?;
-            Ok(Some(Frame::UpdatePaddingScheme(Bytes::from(data))))
+            Ok(Frame::UpdatePaddingScheme(payload))
         }
         CMD_SYN_ACK => {
             if sid == 0 {
@@ -196,17 +221,15 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<O
             let error = if len == 0 {
                 None
             } else {
-                let mut data = vec![0u8; len];
-                reader.read_exact(&mut data).await?;
-                Some(String::from_utf8_lossy(&data).into_owned())
+                Some(String::from_utf8_lossy(&payload).into_owned())
             };
-            Ok(Some(Frame::SynAck { sid, error }))
+            Ok(Frame::SynAck { sid, error })
         }
         CMD_HEART_REQUEST => {
             if sid != 0 || len != 0 {
                 return Err(AnyTlsError::Protocol("malformed HeartRequest frame".into()));
             }
-            Ok(Some(Frame::HeartRequest))
+            Ok(Frame::HeartRequest)
         }
         CMD_HEART_RESPONSE => {
             if sid != 0 || len != 0 {
@@ -214,7 +237,7 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<O
                     "malformed HeartResponse frame".into(),
                 ));
             }
-            Ok(Some(Frame::HeartResponse))
+            Ok(Frame::HeartResponse)
         }
         CMD_SERVER_SETTINGS => {
             if sid != 0 || len == 0 {
@@ -222,15 +245,9 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<O
                     "malformed ServerSettings frame".into(),
                 ));
             }
-            let mut data = vec![0u8; len];
-            reader.read_exact(&mut data).await?;
-            Ok(Some(Frame::ServerSettings(Bytes::from(data))))
+            Ok(Frame::ServerSettings(payload))
         }
-        _ => {
-            // Forward compatibility: discard unknown frame payloads zero-alloc.
-            discard_exact(reader, len).await?;
-            Ok(Some(Frame::Unknown))
-        }
+        _ => Ok(Frame::Unknown),
     }
 }
 

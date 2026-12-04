@@ -18,6 +18,7 @@ use plumbd_core::{
 };
 use plumbd_proto::{HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, with_handshake_timeout};
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc,
@@ -36,8 +37,8 @@ const MAX_CONNECTIONS: usize = 1024;
 const MAX_CONNECTIONS_PER_IP: usize = 64;
 const MAX_CONCURRENT_H3_REQUESTS: usize = 16;
 const TCP_ADMISSION_BUFFER: usize = 256;
-const MAX_SERVER_UDP_ASSOCIATIONS: usize = 4096;
-const MAX_FLOWS_PER_ASSOCIATION: usize = 256;
+const MAX_SERVER_UDP_FLOWS: usize = 4096;
+const MAX_FLOWS_PER_SESSION: usize = 256;
 const MIN_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
@@ -61,9 +62,9 @@ impl Hysteria2ServerConfig {
     }
 }
 
-struct ServerUdpAssoc {
+struct SessionUdpMeta {
+    flow_count: usize,
     next_reply_packet_id: u16,
-    flows: ExpiringTable<Endpoint, ServerUdpFlow>,
 }
 
 struct ServerUdpFlow {
@@ -470,13 +471,17 @@ async fn serve_udp_datagrams(
     handler: Arc<dyn InboundHandler>,
 ) {
     let mut reasm = UdpReassembler::new();
-    let mut associations = ExpiringTable::<u32, ServerUdpAssoc>::new();
+    let mut flows = ExpiringTable::<(u32, Endpoint), ServerUdpFlow>::new();
+    let mut sessions = HashMap::<u32, SessionUdpMeta>::new();
     let (event_tx, mut event_rx) = mpsc::channel::<UdpServerEvent>(256);
     let mut next_gen: u64 = 0;
 
-    let cancel_assoc = |mut assoc: ServerUdpAssoc, cause: CancelCause| {
-        for (_, f) in assoc.flows.drain_all() {
-            f.cancel.cancel_with(cause.clone());
+    let dec_session = |sessions: &mut HashMap<u32, SessionUdpMeta>, sid: u32| {
+        if let Some(meta) = sessions.get_mut(&sid) {
+            meta.flow_count = meta.flow_count.saturating_sub(1);
+            if meta.flow_count == 0 {
+                sessions.remove(&sid);
+            }
         }
     };
 
@@ -487,21 +492,14 @@ async fn serve_udp_datagrams(
             } else {
                 CancelCause::Draining
             };
-            for (_, assoc) in associations.drain_all() {
-                cancel_assoc(assoc, cause.clone());
+            for (_, f) in flows.drain_all() {
+                f.cancel.cancel_with(cause.clone());
             }
+            sessions.clear();
             break;
         }
 
-        let mut next_expiry = associations.next_expiry();
-        for assoc in associations.values_mut() {
-            if let Some(flow_exp) = assoc.flows.next_expiry() {
-                next_expiry = Some(match next_expiry {
-                    Some(cur) => cur.min(flow_exp),
-                    None => flow_exp,
-                });
-            }
-        }
+        let next_expiry = flows.next_expiry();
         let sleep_expiry = async {
             match next_expiry {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -511,54 +509,53 @@ async fn serve_udp_datagrams(
 
         tokio::select! {
             _ = conn_ctx.cancelled() => {
-                for (_, assoc) in associations.drain_all() {
-                    cancel_assoc(assoc, CancelCause::Aborted);
+                for (_, f) in flows.drain_all() {
+                    f.cancel.cancel_with(CancelCause::Aborted);
                 }
+                sessions.clear();
                 break;
             }
             _ = admission.cancelled() => {
-                for (_, assoc) in associations.drain_all() {
-                    cancel_assoc(assoc, CancelCause::Draining);
+                for (_, f) in flows.drain_all() {
+                    f.cancel.cancel_with(CancelCause::Draining);
                 }
+                sessions.clear();
                 break;
             }
             () = sleep_expiry => {
-                let now = Instant::now();
-                for (_, assoc) in associations.evict_expired(now) {
-                    cancel_assoc(assoc, CancelCause::DeadlineExceeded);
-                }
-                for assoc in associations.values_mut() {
-                    for (_, f) in assoc.flows.evict_expired(now) {
-                        f.cancel.cancel_with(CancelCause::DeadlineExceeded);
-                    }
+                for ((sid, _), f) in flows.evict_expired(Instant::now()) {
+                    dec_session(&mut sessions, sid);
+                    f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                 }
             }
             Some(ev) = event_rx.recv() => {
                 match ev {
                     UdpServerEvent::Reply { session_id, source, payload } => {
                         let now = Instant::now();
-                        if let Some(assoc) = associations.get_and_touch(&session_id, now + idle_timeout) {
-                            let _ = assoc.flows.get_and_touch(&source, now + idle_timeout);
-                            if let Some(max_dgram) = connection.max_datagram_size() {
-                                let pid = assoc.next_reply_packet_id;
-                                assoc.next_reply_packet_id = pid.wrapping_add(1);
-                                if let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram) {
-                                    for frag in frags {
-                                        match connection.send_datagram(frag) {
-                                            Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
-                                            Err(_) => break,
-                                        }
+                        let key = (session_id, source.clone());
+                        if flows.get_and_touch(&key, now + idle_timeout).is_some()
+                            && let Some(meta) = sessions.get_mut(&session_id)
+                            && let Some(max_dgram) = connection.max_datagram_size()
+                        {
+                            let pid = meta.next_reply_packet_id;
+                            meta.next_reply_packet_id = pid.wrapping_add(1);
+                            if let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram) {
+                                for frag in frags {
+                                    match connection.send_datagram(frag) {
+                                        Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
+                                        Err(_) => break,
                                     }
                                 }
                             }
                         }
                     }
                     UdpServerEvent::Finished { session_id, destination, generation } => {
-                        if let Some(assoc) = associations.get_mut(&session_id)
-                            && let Some(flow) = assoc.flows.get_mut(&destination)
+                        let key = (session_id, destination);
+                        if let Some(flow) = flows.get_mut(&key)
                             && flow.generation == generation
                         {
-                            assoc.flows.remove(&destination);
+                            flows.remove(&key);
+                            dec_session(&mut sessions, session_id);
                         }
                     }
                 }
@@ -578,45 +575,38 @@ async fn serve_udp_datagrams(
                 };
 
                 let now = Instant::now();
-                if associations.get_and_touch(&sid, now + idle_timeout).is_none() {
-                    if associations.len() >= MAX_SERVER_UDP_ASSOCIATIONS {
-                        for (_, expired) in associations.evict_expired(now) {
-                            cancel_assoc(expired, CancelCause::DeadlineExceeded);
-                        }
-                        if associations.len() >= MAX_SERVER_UDP_ASSOCIATIONS {
-                            continue;
-                        }
-                    }
-                    associations.insert(
-                        sid,
-                        ServerUdpAssoc {
-                            next_reply_packet_id: 0,
-                            flows: ExpiringTable::new(),
-                        },
-                        now + idle_timeout,
-                    );
-                }
-
-                let Some(assoc) = associations.get_mut(&sid) else {
-                    continue;
-                };
-                if let Some(existing) = assoc.flows.get_and_touch(&dest, now + idle_timeout) {
+                let key = (sid, dest.clone());
+                if let Some(existing) = flows.get_and_touch(&key, now + idle_timeout) {
                     if existing.tx.try_send(payload.clone()).is_ok() || !existing.tx.is_closed() {
                         continue;
                     }
-                    assoc.flows.remove(&dest);
+                    flows.remove(&key);
+                    dec_session(&mut sessions, sid);
                 }
 
-                if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
-                    for (_, expired) in assoc.flows.evict_expired(now) {
-                        expired.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                // Evict expired flows before enforcing per-session and connection-wide caps.
+                if flows.len() >= MAX_SERVER_UDP_FLOWS
+                    || sessions
+                        .get(&sid)
+                        .is_some_and(|m| m.flow_count >= MAX_FLOWS_PER_SESSION)
+                {
+                    for ((exp_sid, _), f) in flows.evict_expired(now) {
+                        dec_session(&mut sessions, exp_sid);
+                        f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                     }
-                    while assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
-                        if let Some((_, oldest)) = assoc.flows.evict_oldest() {
-                            oldest.cancel.cancel_with(CancelCause::Cancelled);
-                        } else {
-                            break;
-                        }
+                }
+                if sessions
+                    .get(&sid)
+                    .is_some_and(|m| m.flow_count >= MAX_FLOWS_PER_SESSION)
+                {
+                    continue;
+                }
+                while flows.len() >= MAX_SERVER_UDP_FLOWS {
+                    if let Some(((old_sid, _), oldest)) = flows.evict_oldest() {
+                        dec_session(&mut sessions, old_sid);
+                        oldest.cancel.cancel_with(CancelCause::Cancelled);
+                    } else {
+                        break;
                     }
                 }
 
@@ -626,8 +616,8 @@ async fn serve_udp_datagrams(
                 let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let (reply_tx, mut reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let _ = in_tx.try_send(payload);
-                assoc.flows.insert(
-                    dest.clone(),
+                flows.insert(
+                    key,
                     ServerUdpFlow {
                         generation: gen_id,
                         tx: in_tx,
@@ -635,6 +625,13 @@ async fn serve_udp_datagrams(
                     },
                     now + idle_timeout,
                 );
+                sessions
+                    .entry(sid)
+                    .and_modify(|m| m.flow_count += 1)
+                    .or_insert(SessionUdpMeta {
+                        flow_count: 1,
+                        next_reply_packet_id: 0,
+                    });
 
                 let reply_events = event_tx.clone();
                 let reply_src = dest.clone();

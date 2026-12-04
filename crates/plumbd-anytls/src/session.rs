@@ -4,7 +4,7 @@
 use crate::frame::decode_settings;
 use crate::{
     AnyTlsError, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
-    frame::{Frame, encode_frame, encode_settings, read_frame, write_auth_preamble},
+    frame::{Frame, FrameReader, encode_frame, encode_settings, write_auth_preamble},
     padding::write_shaped_packet,
 };
 use bytes::{Bytes, BytesMut};
@@ -528,12 +528,13 @@ impl ClientSession {
 
 async fn run_client_reader<R: AsyncRead + Unpin>(
     ctx: &Context,
-    mut reader: R,
+    reader: R,
     shared: Arc<SessionShared>,
     recv_budget: Arc<Semaphore>,
     ctrl_tx: mpsc::Sender<CtrlItem>,
     scheme_tx: watch::Sender<Arc<PaddingScheme>>,
 ) -> Option<String> {
+    let mut frames = FrameReader::new(reader);
     loop {
         let state_notified = shared.state_notify.notified();
         tokio::pin!(state_notified);
@@ -556,7 +557,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 return Some("AnyTLS SYNACK timed out".into());
             }
             () = &mut state_notified => continue,
-            res = read_frame(&mut reader) => match res {
+            res = frames.read_next() => match res {
                 Ok(Some(f)) => f,
                 Ok(None) => return Some("AnyTLS peer closed session unexpectedly".into()),
                 Err(err) => return Some(format!("AnyTLS read error: {err}")),
@@ -792,7 +793,8 @@ pub(crate) async fn run_server_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, writer) = tokio::io::split(tls_stream);
+    let (reader, writer) = tokio::io::split(tls_stream);
+    let mut frames = FrameReader::new(reader);
     let (writes_tx, writes_rx) = mpsc::channel::<WriteItem>(WRITE_QUEUE_CAP);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlItem>(CONTROL_QUEUE_CAP);
     let (fin_tx, fin_rx) = mpsc::unbounded_channel::<u32>();
@@ -836,7 +838,7 @@ pub(crate) async fn run_server_session<S>(
             shared.close_all(Some("AnyTLS server draining"));
             return;
         }
-        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)) => match res {
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, frames.read_next()) => match res {
             Ok(Ok(Some(f))) => f,
             _ => {
                 shared.close_all(Some("AnyTLS initial Settings timeout or EOF"));
@@ -932,7 +934,7 @@ pub(crate) async fn run_server_session<S>(
             () = drain_when_idle => break Some("AnyTLS server draining".into()),
             () = idle_sleep => break Some("AnyTLS server idle timeout".into()),
             () = &mut state_notified => continue,
-            res = read_frame(&mut reader) => match res {
+            res = frames.read_next() => match res {
                 Ok(Some(f)) => f,
                 Ok(None) => break Some("AnyTLS client closed connection".into()),
                 Err(err) => break Some(format!("AnyTLS read error: {err}")),
@@ -1113,5 +1115,100 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(sess.is_closed());
+    }
+
+    #[tokio::test]
+    async fn notify_mid_frame_does_not_desync_reader() {
+        let (ctx, _cancel) = Context::root();
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+        let sess = ClientSession::connect(
+            &ctx,
+            client_io,
+            &[0u8; 32],
+            scheme_tx,
+            scheme_rx,
+            || {},
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let mut s1 = sess
+            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .await
+            .unwrap();
+
+        // Build a 100-byte Push for stream 1 whose tail contains an encoded Push for stream 2.
+        let mut fake_s2 = BytesMut::new();
+        encode_frame(
+            &Frame::Push {
+                sid: 2,
+                data: Bytes::from_static(b"INJECTED-BY-STREAM-1-PAYLOAD-0123456789abc"),
+            },
+            &mut fake_s2,
+        );
+        let mut s1_payload = vec![b'A'; 100 - fake_s2.len()];
+        s1_payload.extend_from_slice(&fake_s2);
+        assert_eq!(s1_payload.len(), 100);
+
+        let mut wire = BytesMut::new();
+        encode_frame(
+            &Frame::SynAck {
+                sid: 1,
+                error: None,
+            },
+            &mut wire,
+        );
+        encode_frame(
+            &Frame::Push {
+                sid: 1,
+                data: Bytes::from(s1_payload.clone()),
+            },
+            &mut wire,
+        );
+
+        // Deliver SynAck + first part of stream 1 Push, pausing right before `fake_s2`.
+        let split_at = wire.len() - fake_s2.len();
+        server_io.write_all(&wire[..split_at]).await.unwrap();
+        server_io.flush().await.unwrap();
+        tokio::task::yield_now().await;
+
+        // Open stream 2 (fires `state_notify` mid-frame!).
+        let mut s2 = sess
+            .open(&Endpoint::Ip("127.0.0.1:81".parse().unwrap()))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+
+        // Deliver the remaining bytes of stream 1 Push plus a real Push + Fin for stream 2.
+        let mut tail = BytesMut::new();
+        tail.extend_from_slice(&wire[split_at..]);
+        encode_frame(
+            &Frame::SynAck {
+                sid: 2,
+                error: None,
+            },
+            &mut tail,
+        );
+        encode_frame(
+            &Frame::Push {
+                sid: 2,
+                data: Bytes::from_static(b"legit-s2"),
+            },
+            &mut tail,
+        );
+        encode_frame(&Frame::Fin { sid: 2 }, &mut tail);
+        server_io.write_all(&tail).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        // Stream 1 receives its full 100 bytes intact; stream 2 receives ONLY "legit-s2".
+        let mut got_s1 = vec![0u8; 100];
+        s1.read_exact(&mut got_s1).await.unwrap();
+        assert_eq!(got_s1, s1_payload);
+
+        let mut got_s2 = Vec::new();
+        s2.read_to_end(&mut got_s2).await.unwrap();
+        assert_eq!(got_s2, b"legit-s2");
     }
 }

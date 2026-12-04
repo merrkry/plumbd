@@ -91,10 +91,6 @@ where
         evicted
     }
 
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.entries.values_mut().map(|(v, _, _)| v)
-    }
-
     pub fn evict_oldest(&mut self) -> Option<(K, V)> {
         let (_, _, key) = self.order.pop_first()?;
         let (value, _, _) = self.entries.remove(&key)?;

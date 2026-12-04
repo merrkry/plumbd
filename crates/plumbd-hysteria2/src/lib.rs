@@ -91,7 +91,10 @@ pub(crate) fn quinn_server_transport_config() -> Arc<quinn::TransportConfig> {
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     cfg.max_concurrent_bidi_streams(8u32.into());
     cfg.max_concurrent_uni_streams(16u32.into());
-    cfg.stream_receive_window((256u32 * 1024).into());
+    // Keep per-stream window at 8 MiB because Quinn 0.11 only exposes a per-connection
+    // setter for the connection-level window; pre-auth memory stays capped by the 512 KiB
+    // connection window and 8-stream limit until authentication raises them.
+    cfg.stream_receive_window((8u32 * 1024 * 1024).into());
     cfg.receive_window((512u32 * 1024).into());
     cfg.datagram_receive_buffer_size(Some(1024 * 1024));
     cfg.datagram_send_buffer_size(1024 * 1024);
