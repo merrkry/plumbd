@@ -83,6 +83,12 @@ pub fn reject() -> types::RouteDecision {
     types::RouteDecision::Reject
 }
 
+/// Evict cached upstream connection pools and DNS caches without disabling
+/// future pooling (for example, on mobile network changes).
+pub fn reset_pools() {
+    engine::reset_pools();
+}
+
 /// Atomically replace `slot_id` with `next_outbound` and gracefully drain the
 /// previously active outbound. Returns `(previous_outbound_id, drained_cleanly)`.
 pub async fn replace_and_drain_slot(

@@ -239,6 +239,7 @@ pub(crate) struct OutboundEntry {
     pub(crate) connector: Arc<dyn Connector>,
     pub(crate) graceful: Graceful,
     _on_drain: Option<CancelGuard>,
+    on_reset_pools: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct AcquiredOutbound {
@@ -405,7 +406,7 @@ impl ResourceGraph {
         connector: Arc<dyn Connector>,
         uses: Vec<ResourceId>,
     ) -> Result<OutboundId> {
-        self.register_outbound_with_graceful(Graceful::new(root), connector, uses, None)
+        self.register_outbound_with_graceful(Graceful::new(root), connector, uses, None, None)
     }
 
     pub(crate) fn register_outbound_with_graceful(
@@ -414,6 +415,7 @@ impl ResourceGraph {
         connector: Arc<dyn Connector>,
         uses: Vec<ResourceId>,
         on_drain: Option<CancelGuard>,
+        on_reset_pools: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<OutboundId> {
         let raw = self.alloc_id()?;
         let id = OutboundId::from_raw(raw);
@@ -463,6 +465,7 @@ impl ResourceGraph {
                 connector,
                 graceful,
                 _on_drain: on_drain,
+                on_reset_pools,
             });
             let mut next_map = (**self.outbounds.load()).clone();
             next_map.insert(id, outbound_entry);
@@ -535,6 +538,19 @@ impl ResourceGraph {
         drop(prev_map);
 
         Ok(id)
+    }
+
+    pub(crate) fn reset_pools(&self) {
+        let outbounds = self.outbounds.load();
+        for entry in outbounds.values() {
+            if let Some(reset) = &entry.on_reset_pools {
+                reset();
+            }
+        }
+        let resolvers = self.resolvers.load();
+        for entry in resolvers.values() {
+            entry.client.reset_pools();
+        }
     }
 
     pub(crate) fn acquire_resolver(

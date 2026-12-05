@@ -174,6 +174,15 @@ impl Transport {
         }
     }
 
+    pub(crate) fn reset_pools(&self) {
+        match self {
+            Self::Udp { tcp_fallback, .. } => tcp_fallback.reset_pools(),
+            Self::Stream(pool) => pool.reset_pools(),
+            Self::Doh(doh) => doh.reset_pools(),
+            Self::Doq(doq) => doq.reset_pools(),
+        }
+    }
+
     pub(crate) async fn exchange(
         &self,
         ctx: &Context,
@@ -411,6 +420,13 @@ impl StreamPool {
     fn begin_drain(&self) {
         let mut guard = self.state.lock();
         guard.draining = true;
+        if matches!(guard.slot, PoolSlot::Ready(_)) {
+            guard.slot = PoolSlot::Empty;
+        }
+    }
+
+    fn reset_pools(&self) {
+        let mut guard = self.state.lock();
         if matches!(guard.slot, PoolSlot::Ready(_)) {
             guard.slot = PoolSlot::Empty;
         }
@@ -732,6 +748,13 @@ impl DohTransport {
         }
     }
 
+    fn reset_pools(&self) {
+        let mut guard = self.state.lock();
+        if matches!(guard.slot, DohPoolSlot::Ready(_)) {
+            guard.slot = DohPoolSlot::Empty;
+        }
+    }
+
     fn evict(&self, generation: u64) {
         let mut guard = self.state.lock();
         if matches!(&guard.slot, DohPoolSlot::Ready(c) if c.generation == generation) {
@@ -1048,6 +1071,14 @@ impl DoqTransport {
         let mut guard = self.state.lock();
         guard.draining = true;
         guard.slot = DoqSlot::Empty;
+    }
+
+    fn reset_pools(&self) {
+        let detached = {
+            let mut guard = self.state.lock();
+            std::mem::replace(&mut guard.slot, DoqSlot::Empty)
+        };
+        drop(detached);
     }
 
     fn evict(&self, stable_id: usize) {

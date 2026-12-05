@@ -7,7 +7,7 @@ publish.workspace = true
 [dependencies]
 parking_lot.workspace = true
 plumbd-core.workspace = true
-plumbd-engine.workspace = true
+plumbd-engine = { workspace = true, default-features = false }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 

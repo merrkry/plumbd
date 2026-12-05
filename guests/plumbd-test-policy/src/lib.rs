@@ -83,6 +83,21 @@ impl PolicyHandler for TestPolicy {
                     "unexpected resolve_host result: {resolved:?}"
                 )));
             }
+            // Second lookup should hit the DNS response cache.
+            let cached = engine::resolve_host(resolver_id, "wasm.local".to_owned()).await?;
+            if cached != resolved {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected cached resolve_host result: {cached:?}"
+                )));
+            }
+            // Resetting pools clears the DNS cache so the third lookup re-queries upstream.
+            plumbd_policy_sdk::reset_pools();
+            let refreshed = engine::resolve_host(resolver_id, "wasm.local".to_owned()).await?;
+            if refreshed != resolved {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected post-reset resolve_host result: {refreshed:?}"
+                )));
+            }
         }
 
         // Exercise HTTP interception before and after configuring default outbound.

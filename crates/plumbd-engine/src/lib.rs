@@ -221,6 +221,12 @@ impl Engine {
         self.inner.graph.delete_slot(slot)
     }
 
+    /// Evict cached upstream connection pools and DNS caches across all live
+    /// outbounds and DNS resolvers without disabling future pooling.
+    pub fn reset_pools(&self) {
+        self.inner.graph.reset_pools();
+    }
+
     /// Stop accepting new work on `id` and wait for accepted work to complete.
     /// Falls back to abort if `timeout` elapses first.
     pub async fn drain_resource(
@@ -712,11 +718,16 @@ impl EngineInner {
                 let on_drain = graceful
                     .admission()
                     .after_cancel(move |_| drain_ref.begin_drain());
+                let reset_ref = anytls.clone();
+                let on_reset: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    reset_ref.reset_pools();
+                });
                 let res = self.graph.register_outbound_with_graceful(
                     graceful,
                     anytls.clone(),
                     vec![ResourceId::from(carrier)],
                     Some(on_drain),
+                    Some(on_reset),
                 );
                 if res.is_err() {
                     anytls.begin_drain();
@@ -734,11 +745,16 @@ impl EngineInner {
                 let on_drain = graceful
                     .admission()
                     .after_cancel(move |_| drain_ref.begin_drain());
+                let reset_ref = hy2.clone();
+                let on_reset: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    reset_ref.reset_pools();
+                });
                 let res = self.graph.register_outbound_with_graceful(
                     graceful,
                     hy2.clone(),
                     vec![ResourceId::from(carrier)],
                     Some(on_drain),
+                    Some(on_reset),
                 );
                 if res.is_err() {
                     hy2.begin_drain();

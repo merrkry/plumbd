@@ -910,11 +910,16 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
         rr::{RData, Record, RecordType, rdata::A},
         serialize::binary::{BinDecodable, BinEncodable},
     };
-    use std::net::Ipv4Addr;
+    use std::{
+        net::Ipv4Addr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     // Minimal authoritative UDP DNS responder returning 127.0.0.1 for A queries.
     let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dns_addr = dns_sock.local_addr().unwrap();
+    let a_queries = Arc::new(AtomicUsize::new(0));
+    let a_queries_srv = a_queries.clone();
     let dns_task = tokio::spawn(async move {
         let mut buf = [0u8; 512];
         while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
@@ -926,6 +931,7 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
                 reply.metadata.recursion_available = true;
                 reply.add_query(q.clone());
                 if q.query_type() == RecordType::A {
+                    a_queries_srv.fetch_add(1, Ordering::AcqRel);
                     reply.add_answer(Record::from_rdata(
                         q.name().clone(),
                         60,
@@ -967,6 +973,11 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
     let _engine = host.start(launcher).await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let proxy_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
+    assert_eq!(
+        a_queries.load(Ordering::Acquire),
+        2,
+        "expected 1 cached hit and 1 post-reset_pools upstream A query"
+    );
 
     // Connect through HTTP CONNECT inbound and send an HTTP/1.1 request with matching Host.
     let mut client = TcpStream::connect(proxy_addr).await.unwrap();

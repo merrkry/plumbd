@@ -717,19 +717,28 @@ impl Hysteria2Connector {
     }
 
     /// Evict any cached QUIC session without disabling future reuse (used on
-    /// mobile network changes).
+    /// Detach any cached QUIC session without disabling future pooling (used on
+    /// mobile network changes). Idle sessions close immediately; sessions with
+    /// active leases close once their remaining leases drop.
     pub fn reset_pools(&self) {
         let to_close = {
             let mut guard = self.inner.state.lock();
-            if let SessionSlot::Ready {
-                session,
-                idle_timer,
-            } = std::mem::replace(&mut guard.slot, SessionSlot::Empty)
-            {
+            if matches!(&guard.slot, SessionSlot::Ready { .. }) {
+                let SessionSlot::Ready {
+                    session,
+                    idle_timer,
+                } = std::mem::replace(&mut guard.slot, SessionSlot::Empty)
+                else {
+                    unreachable!()
+                };
                 if let Some(t) = idle_timer {
                     t.cancel_with(CancelCause::Cancelled);
                 }
-                Some(session)
+                if session.leases.load(Ordering::Acquire) == 0 {
+                    Some(session)
+                } else {
+                    None
+                }
             } else {
                 None
             }

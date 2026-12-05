@@ -102,6 +102,13 @@ impl DnsClient {
         self.transport.begin_drain();
     }
 
+    /// Evict cached upstream connections and clear the DNS response cache
+    /// without disabling future pooling (used on mobile network changes).
+    pub fn reset_pools(&self) {
+        self.transport.reset_pools();
+        self.cache.clear();
+    }
+
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
     pub async fn exchange_message(&self, ctx: &Context, request: Message) -> Result<Message> {
         validate_query(&request)?;

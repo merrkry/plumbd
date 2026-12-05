@@ -72,6 +72,12 @@ impl ResponseCache {
         Self { cache: Some(cache) }
     }
 
+    pub(crate) fn clear(&self) {
+        if let Some(cache) = self.cache.as_ref() {
+            cache.invalidate_all();
+        }
+    }
+
     pub(crate) fn get(&self, request: &Message) -> Option<Message> {
         let cache = self.cache.as_ref()?;
         let key = cache_key(request)?;

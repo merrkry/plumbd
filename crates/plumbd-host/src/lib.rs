@@ -319,6 +319,19 @@ impl HostRuntime {
         }
     }
 
+    /// Evict pooled upstream connections and DNS caches on the currently running
+    /// engine (if any) without disabling future pooling. Intended for platform
+    /// network-change callbacks such as Android `ConnectivityManager`.
+    pub fn reset_pools(&self) {
+        let engine = match &*self.state.lock() {
+            HostState::Running(running) => Some(running.engine.clone()),
+            HostState::Idle | HostState::Starting(_) | HostState::Stopping(_) => None,
+        };
+        if let Some(engine) = engine {
+            engine.reset_pools();
+        }
+    }
+
     /// Wait for any in-flight `Starting` or `Stopping` transition to settle.
     pub async fn wait_idle(&self) {
         loop {

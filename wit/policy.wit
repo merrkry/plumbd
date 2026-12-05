@@ -315,6 +315,10 @@ interface engine {
     sessions: func() -> list<session-snapshot>;
     close-session: func(session-id: u64) -> bool;
 
+    /// Evict cached upstream connection pools and DNS caches without disabling
+    /// future pooling (for example, on mobile network changes).
+    reset-pools: func();
+
     /// Stream session lifecycle events while the engine is running.
     session-events: func() -> stream<session-event>;
 }
