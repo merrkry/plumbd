@@ -143,3 +143,39 @@ pub(crate) fn validate_obfs_password(obfs: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::Endpoint;
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let mut client = Hysteria2ClientConfig::new(
+            Endpoint::Domain {
+                host: "hy2.example".into(),
+                port: 443,
+            },
+            "hy2-client-secret",
+        );
+        client.obfs_password = Some("hy2-obfs-secret".into());
+        let client_dbg = format!("{client:?}");
+        assert!(client_dbg.contains("hy2.example"));
+        assert!(!client_dbg.contains("hy2-client-secret"));
+        assert!(!client_dbg.contains("hy2-obfs-secret"));
+
+        #[cfg(feature = "server")]
+        {
+            let mut server = server::Hysteria2ServerConfig::new(
+                "hy2-server-secret",
+                b"cert-bytes".to_vec(),
+                b"hy2-key-secret".to_vec(),
+            );
+            server.obfs_password = Some("hy2-srv-obfs-secret".into());
+            let server_dbg = format!("{server:?}");
+            assert!(!server_dbg.contains("hy2-server-secret"));
+            assert!(!server_dbg.contains("hy2-key-secret"));
+            assert!(!server_dbg.contains("hy2-srv-obfs-secret"));
+        }
+    }
+}

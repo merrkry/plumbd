@@ -56,10 +56,19 @@ impl From<ProtoError> for CoreError {
 }
 
 /// Optional username/password credentials used by HTTP Basic Auth and SOCKS5 RFC 1929.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -188,5 +197,21 @@ pub async fn with_handshake_timeout<T>(
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err(ProtoError::Timeout),
         Err(cause) => Err(ProtoError::Core(CoreError::Cancelled(cause))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_debug_redacts_password() {
+        let creds = Credentials {
+            username: "alice".into(),
+            password: "super-secret-password".into(),
+        };
+        let dbg = format!("{creds:?}");
+        assert!(dbg.contains("alice"));
+        assert!(!dbg.contains("super-secret-password"));
     }
 }

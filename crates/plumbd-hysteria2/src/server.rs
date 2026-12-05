@@ -40,13 +40,28 @@ const TCP_ADMISSION_BUFFER: usize = 256;
 const MAX_SERVER_UDP_FLOWS: usize = 4096;
 const MIN_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Hysteria2ServerConfig {
     pub password: String,
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
     pub obfs_password: Option<String>,
     pub udp_idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for Hysteria2ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria2ServerConfig")
+            .field("password", &"<redacted>")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .field(
+                "obfs_password",
+                &self.obfs_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("udp_idle_timeout", &self.udp_idle_timeout)
+            .finish()
+    }
 }
 
 impl Hysteria2ServerConfig {

@@ -24,13 +24,25 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 use tokio_rustls::TlsConnector;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnyTlsClientConfig {
     pub server: Endpoint,
     pub password: String,
     pub server_name: Option<String>,
     pub ca_pem: Option<Vec<u8>>,
     pub idle_session_timeout: Duration,
+}
+
+impl std::fmt::Debug for AnyTlsClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyTlsClientConfig")
+            .field("server", &self.server)
+            .field("password", &"<redacted>")
+            .field("server_name", &self.server_name)
+            .field("ca_pem_len", &self.ca_pem.as_ref().map(Vec::len))
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .finish()
+    }
 }
 
 impl AnyTlsClientConfig {
