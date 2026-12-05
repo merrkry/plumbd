@@ -665,32 +665,43 @@ async fn run_policy_driver(
                         break;
                     }
                     maybe_req = route_rx.recv() => {
-                        let Some(req) = maybe_req else {
+                        let Some(first) = maybe_req else {
                             break;
                         };
-                        let handler_bindings = bindings.clone();
-                        let reply_tx = req.reply_tx;
-                        let info = req.info;
-                        let task_trap_tx = trap_tx.clone();
-                        if let Err(err) = accessor.spawn(async move |accessor| {
-                            let decision = match handler_bindings
-                                .plumbd_policy_handler()
-                                .call_route(accessor, info)
-                                .await
-                            {
-                                Ok(Ok(wit_decision)) => route_decision_from_wit(wit_decision),
-                                Ok(Err(err)) => Err(EngineError::Policy(format!("{err:?}"))),
-                                Err(trap) => {
-                                    let msg = format!("guest trapped in route: {trap}");
-                                    let _ = task_trap_tx.send(msg.clone());
-                                    Err(EngineError::Policy(msg))
-                                }
+                        let mut current = Some(first);
+                        for _ in 0..32 {
+                            let req = match current.take() {
+                                Some(req) => req,
+                                None => match route_rx.try_recv() {
+                                    Ok(req) => req,
+                                    Err(_) => break,
+                                },
                             };
-                            let _ = reply_tx.send(decision);
-                            Ok(())
-                        }) {
-                            let msg = format!("failed to spawn guest route task: {err}");
-                            let _ = trap_tx.send(msg);
+                            let handler_bindings = bindings.clone();
+                            let reply_tx = req.reply_tx;
+                            let info = req.info;
+                            let task_trap_tx = trap_tx.clone();
+                            if let Err(err) = accessor.spawn(async move |accessor| {
+                                let decision = match handler_bindings
+                                    .plumbd_policy_handler()
+                                    .call_route(accessor, info)
+                                    .await
+                                {
+                                    Ok(Ok(wit_decision)) => route_decision_from_wit(wit_decision),
+                                    Ok(Err(err)) => Err(EngineError::Policy(format!("{err:?}"))),
+                                    Err(trap) => {
+                                        let msg = format!("guest trapped in route: {trap}");
+                                        let _ = task_trap_tx.send(msg.clone());
+                                        Err(EngineError::Policy(msg))
+                                    }
+                                };
+                                let _ = reply_tx.send(decision);
+                                Ok(())
+                            }) {
+                                let msg = format!("failed to spawn guest route task: {err}");
+                                let _ = trap_tx.send(msg);
+                                break;
+                            }
                         }
                     }
                 }
