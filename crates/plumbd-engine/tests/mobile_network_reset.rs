@@ -30,13 +30,14 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::Notify,
 };
 
 struct CountingConnector {
@@ -494,6 +495,392 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             "{label} must not recycle a session that was active during reset_pools"
         );
     }
+
+    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(
+        backend.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+    dns_task.abort();
+    tcp_echo_task.abort();
+}
+
+/// Carrier connector that stalls its first dial until dropped/cancelled (without
+/// ever opening `gate`), letting tests verify that `reset_pools()` evicts and
+/// cancels an in-flight `Connecting` slot so post-reset callers dial immediately.
+struct GatedFirstDialConnector {
+    inner: Arc<dyn Connector>,
+    tcp_dials: Arc<AtomicUsize>,
+    udp_dials: Arc<AtomicUsize>,
+    gate_tcp: bool,
+    gate_udp: bool,
+    first_entered: Arc<Notify>,
+    first_aborted: Arc<Notify>,
+    aborted_flag: Arc<AtomicBool>,
+    gate: Arc<Notify>,
+}
+
+struct AbortSignalOnDrop {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl Drop for AbortSignalOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+impl Connector for GatedFirstDialConnector {
+    fn connect_tcp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        target: &'a Endpoint,
+    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+        let seq = self.tcp_dials.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.gate_tcp && seq == 1 {
+            let entered = self.first_entered.clone();
+            let gate = self.gate.clone();
+            let aborted = self.first_aborted.clone();
+            let flag = self.aborted_flag.clone();
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                let mut guard = AbortSignalOnDrop {
+                    flag,
+                    notify: aborted,
+                    armed: true,
+                };
+                entered.notify_waiters();
+                if let Err(cause) = ctx.run(gate.notified()).await {
+                    return Err(plumbd_core::CoreError::Cancelled(cause));
+                }
+                guard.armed = false;
+                inner.connect_tcp(ctx, target).await
+            })
+        } else {
+            self.inner.connect_tcp(ctx, target)
+        }
+    }
+
+    fn connect_udp_flow<'a>(
+        &'a self,
+        ctx: &'a Context,
+        target: &'a Endpoint,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+        let seq = self.udp_dials.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.gate_udp && seq == 1 {
+            let entered = self.first_entered.clone();
+            let gate = self.gate.clone();
+            let aborted = self.first_aborted.clone();
+            let flag = self.aborted_flag.clone();
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                let mut guard = AbortSignalOnDrop {
+                    flag,
+                    notify: aborted,
+                    armed: true,
+                };
+                entered.notify_waiters();
+                if let Err(cause) = ctx.run(gate.notified()).await {
+                    return Err(plumbd_core::CoreError::Cancelled(cause));
+                }
+                guard.armed = false;
+                inner.connect_udp_flow(ctx, target).await
+            })
+        } else {
+            self.inner.connect_udp_flow(ctx, target)
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
+    let (dns_addr, _dns_accepts, _dns_queries, dns_task) = spawn_counting_tcp_dns().await;
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo(b"echo:").await;
+    let (hy2_cert, hy2_key) = generate_self_signed("hy2.inflight.test");
+
+    let backend_policy = StaticPolicy::new();
+    let backend = Arc::new(Engine::new(
+        backend_policy.clone(),
+        Arc::new(DefaultPlatformHost),
+    ));
+    let backend_sys = backend
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+            dns: None,
+        })
+        .unwrap();
+    backend_policy.set(RouteDecision::Forward {
+        outbound: OutboundTarget::Direct(backend_sys),
+        destination: None,
+    });
+    let (_, InboundAddress::Socket(hy2_addr)) = backend
+        .create_inbound(InboundSpec::Hysteria2 {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
+            sniff: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected socket address for Hysteria 2 inbound");
+    };
+
+    let dns_dials = Arc::new(AtomicUsize::new(0));
+    let dns_entered = Arc::new(Notify::new());
+    let dns_aborted = Arc::new(Notify::new());
+    let dns_aborted_flag = Arc::new(AtomicBool::new(false));
+    let dns_gate = Arc::new(Notify::new());
+
+    let hy2_dials = Arc::new(AtomicUsize::new(0));
+    let hy2_entered = Arc::new(Notify::new());
+    let hy2_aborted = Arc::new(Notify::new());
+    let hy2_aborted_flag = Arc::new(AtomicBool::new(false));
+    let hy2_gate = Arc::new(Notify::new());
+
+    struct InflightLauncher {
+        dns_addr: SocketAddr,
+        hy2_addr: SocketAddr,
+        hy2_cert: Vec<u8>,
+        dns_dials: Arc<AtomicUsize>,
+        dns_entered: Arc<Notify>,
+        dns_aborted: Arc<Notify>,
+        dns_aborted_flag: Arc<AtomicBool>,
+        dns_gate: Arc<Notify>,
+        hy2_dials: Arc<AtomicUsize>,
+        hy2_entered: Arc<Notify>,
+        hy2_aborted: Arc<Notify>,
+        hy2_aborted_flag: Arc<AtomicBool>,
+        hy2_gate: Arc<Notify>,
+        ids: Arc<OnceLock<(DnsResolverId, OutboundId)>>,
+    }
+
+    impl EngineLauncher for InflightLauncher {
+        fn create_policy(&self) -> Arc<dyn Policy> {
+            StaticPolicy::new()
+        }
+
+        fn setup<'a>(
+            &'a self,
+            _startup_ctx: Context,
+            engine: Arc<Engine>,
+        ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
+            Box::pin(async move {
+                let sys = engine.create_outbound(OutboundSpec::System {
+                    hints: SocketHints::default(),
+                    dns: None,
+                })?;
+                let sys_conn = engine.outbound_connector(sys)?;
+
+                let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
+                    connector: Arc::new(GatedFirstDialConnector {
+                        inner: sys_conn.clone(),
+                        tcp_dials: self.dns_dials.clone(),
+                        udp_dials: Arc::new(AtomicUsize::new(0)),
+                        gate_tcp: true,
+                        gate_udp: false,
+                        first_entered: self.dns_entered.clone(),
+                        first_aborted: self.dns_aborted.clone(),
+                        aborted_flag: self.dns_aborted_flag.clone(),
+                        gate: self.dns_gate.clone(),
+                    }),
+                    uses: vec![sys],
+                })?;
+
+                let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
+                    connector: Arc::new(GatedFirstDialConnector {
+                        inner: sys_conn,
+                        tcp_dials: Arc::new(AtomicUsize::new(0)),
+                        udp_dials: self.hy2_dials.clone(),
+                        gate_tcp: false,
+                        gate_udp: true,
+                        first_entered: self.hy2_entered.clone(),
+                        first_aborted: self.hy2_aborted.clone(),
+                        aborted_flag: self.hy2_aborted_flag.clone(),
+                        gate: self.hy2_gate.clone(),
+                    }),
+                    uses: vec![sys],
+                })?;
+
+                let resolver = engine.create_dns_resolver(DnsResolverSpec {
+                    config: DnsConfig::new(DnsUpstream::Tcp {
+                        server: Endpoint::Ip(self.dns_addr),
+                    }),
+                    carrier: Some(dns_carrier),
+                })?;
+
+                let mut hy2_cfg =
+                    Hysteria2ClientConfig::new(Endpoint::Ip(self.hy2_addr), "inflight-pass");
+                hy2_cfg.server_name = Some("hy2.inflight.test".into());
+                hy2_cfg.ca_pem = Some(self.hy2_cert.clone());
+                let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
+                    config: hy2_cfg,
+                    carrier: hy2_carrier,
+                })?;
+
+                let _ = self.ids.set((resolver, hy2_out));
+                Ok(None)
+            })
+        }
+    }
+
+    let host = HostRuntime::new(
+        Arc::new(DefaultPlatformHost),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let ids = Arc::new(OnceLock::new());
+    let engine = host
+        .start(Arc::new(InflightLauncher {
+            dns_addr,
+            hy2_addr,
+            hy2_cert,
+            dns_dials: dns_dials.clone(),
+            dns_entered: dns_entered.clone(),
+            dns_aborted: dns_aborted.clone(),
+            dns_aborted_flag: dns_aborted_flag.clone(),
+            dns_gate: dns_gate.clone(),
+            hy2_dials: hy2_dials.clone(),
+            hy2_entered: hy2_entered.clone(),
+            hy2_aborted: hy2_aborted.clone(),
+            hy2_aborted_flag: hy2_aborted_flag.clone(),
+            hy2_gate: hy2_gate.clone(),
+            ids: ids.clone(),
+        }))
+        .await
+        .unwrap();
+
+    let &(resolver_id, hy2_out) = ids.get().unwrap();
+    let (ctx, _cancel) = Context::root();
+
+    // Start pre-reset callers whose first dials stall inside `Connecting`.
+    let dns_wait_entered = dns_entered.notified();
+    let hy2_wait_entered = hy2_entered.notified();
+    tokio::pin!(dns_wait_entered);
+    tokio::pin!(hy2_wait_entered);
+    dns_wait_entered.as_mut().enable();
+    hy2_wait_entered.as_mut().enable();
+
+    let dns_first = {
+        let eng = engine.clone();
+        let c = ctx.clone();
+        tokio::spawn(async move { eng.resolve_ips(&c, resolver_id, "inflight.test").await })
+    };
+    let hy2_first = {
+        let eng = engine.clone();
+        let c = ctx.clone();
+        tokio::spawn(async move {
+            eng.connect_tcp_via(
+                &c,
+                OutboundTarget::Direct(hy2_out),
+                &Endpoint::Ip(tcp_echo_addr),
+            )
+            .await
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), dns_wait_entered)
+        .await
+        .expect("DNS first dial should enter carrier");
+    tokio::time::timeout(Duration::from_secs(2), hy2_wait_entered)
+        .await
+        .expect("Hysteria 2 first dial should enter carrier");
+    assert_eq!(dns_dials.load(Ordering::Acquire), 1);
+    assert_eq!(hy2_dials.load(Ordering::Acquire), 1);
+
+    // Arm abort notifications before calling `reset_pools()`.
+    let dns_wait_aborted = dns_aborted.notified();
+    let hy2_wait_aborted = hy2_aborted.notified();
+    tokio::pin!(dns_wait_aborted);
+    tokio::pin!(hy2_wait_aborted);
+    dns_wait_aborted.as_mut().enable();
+    hy2_wait_aborted.as_mut().enable();
+
+    // Trigger network-change reset while BOTH pools are in `Connecting`.
+    // The gates are never opened; both stale dials must be aborted promptly.
+    host.reset_pools();
+
+    if !dns_aborted_flag.load(Ordering::Acquire) {
+        tokio::time::timeout(Duration::from_secs(2), dns_wait_aborted)
+            .await
+            .expect("reset_pools must cancel stalled DNS dial");
+    }
+    if !hy2_aborted_flag.load(Ordering::Acquire) {
+        tokio::time::timeout(Duration::from_secs(2), hy2_wait_aborted)
+            .await
+            .expect("reset_pools must cancel stalled Hysteria 2 dial");
+    }
+
+    // Post-reset callers must succeed immediately on fresh dial #2 without waiting on dial #1.
+    let dns_post = tokio::time::timeout(
+        Duration::from_secs(3),
+        engine.resolve_ips(&ctx, resolver_id, "post-reset.test"),
+    )
+    .await
+    .expect("post-reset DNS lookup must not block on pre-reset dial")
+    .unwrap();
+    assert_eq!(dns_post, vec![Ipv4Addr::LOCALHOST]);
+
+    let mut hy2_post = tokio::time::timeout(
+        Duration::from_secs(3),
+        engine.connect_tcp_via(
+            &ctx,
+            OutboundTarget::Direct(hy2_out),
+            &Endpoint::Ip(tcp_echo_addr),
+        ),
+    )
+    .await
+    .expect("post-reset Hysteria 2 dial must not block on pre-reset dial")
+    .unwrap();
+    echo_round_trip(&mut hy2_post, b"post").await;
+    close_stream_cleanly(hy2_post).await;
+
+    // Pre-reset callers also recover onto the post-reset dial instead of failing with Closed.
+    let dns_first_res = tokio::time::timeout(Duration::from_secs(3), dns_first)
+        .await
+        .expect("pre-reset DNS caller should finish after recovery")
+        .unwrap()
+        .unwrap();
+    assert_eq!(dns_first_res, vec![Ipv4Addr::LOCALHOST]);
+
+    let mut hy2_first_stream = tokio::time::timeout(Duration::from_secs(3), hy2_first)
+        .await
+        .expect("pre-reset Hysteria 2 caller should finish after recovery")
+        .unwrap()
+        .unwrap();
+    echo_round_trip(&mut hy2_first_stream, b"rec").await;
+    close_stream_cleanly(hy2_first_stream).await;
+
+    // Both pools must have dialed exactly twice (aborted dial #1 + shared post-reset dial #2),
+    // and subsequent requests must continue reusing dial #2.
+    assert_eq!(dns_dials.load(Ordering::Acquire), 2);
+    assert_eq!(hy2_dials.load(Ordering::Acquire), 2);
+
+    assert_eq!(
+        engine
+            .resolve_ips(&ctx, resolver_id, "reuse-after-reset.test")
+            .await
+            .unwrap(),
+        vec![Ipv4Addr::LOCALHOST]
+    );
+    let mut hy2_reuse = engine
+        .connect_tcp_via(
+            &ctx,
+            OutboundTarget::Direct(hy2_out),
+            &Endpoint::Ip(tcp_echo_addr),
+        )
+        .await
+        .unwrap();
+    echo_round_trip(&mut hy2_reuse, b"reuse").await;
+    close_stream_cleanly(hy2_reuse).await;
+
+    assert_eq!(dns_dials.load(Ordering::Acquire), 2);
+    assert_eq!(hy2_dials.load(Ordering::Acquire), 2);
 
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
     assert_eq!(
