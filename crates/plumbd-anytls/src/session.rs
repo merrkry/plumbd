@@ -78,6 +78,9 @@ struct StreamEntry {
 
 struct SessionShared {
     closed: AtomicBool,
+    /// Set when a logical stream drops before any server reply (`SynAck`/`Push`/`Fin`)
+    /// arrived for it, so the session is closed once idle instead of pooled.
+    tainted: AtomicBool,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     unacked: Mutex<HashMap<u32, Instant>>,
     writes_tx: mpsc::Sender<WriteItem>,
@@ -114,8 +117,23 @@ impl SessionShared {
         }
     }
 
+    fn on_local_stream_shutdown(&self, sid: u32) {
+        let entry = self.streams.lock().remove(&sid);
+        if self.unacked.lock().remove(&sid).is_some() {
+            self.tainted.store(true, Ordering::Release);
+        }
+        if let Some(entry) = entry {
+            let _ = entry.tx.send(StreamEvent::Eof);
+            self.state_notify.notify_waiters();
+        }
+        self.maybe_notify_idle();
+    }
+
     fn on_local_stream_drop(&self, sid: u32, send_fin: bool) {
         let removed = self.streams.lock().remove(&sid).is_some();
+        if self.unacked.lock().remove(&sid).is_some() {
+            self.tainted.store(true, Ordering::Release);
+        }
         if removed && send_fin && !self.is_closed() {
             // Prefer the main write channel so drop-FIN stays in FIFO order behind
             // earlier opening batches and PUSH frames; fall back to the unbounded
@@ -289,6 +307,10 @@ impl AsyncWrite for LogicalStream {
         Poll::Ready(Ok(()))
     }
 
+    /// AnyTLS has no half-close: `CMD_FIN` terminates both directions (matching
+    /// `anytls-go` and `sing-box`). Once `FIN` and all earlier writes are flushed
+    /// to the transport, remove the stream and signal EOF to any local reader so
+    /// relays do not stall waiting for a reply `FIN` the peer will never send.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if self.fin_sent {
             if let Some(rx) = self.pending_flush.as_mut() {
@@ -296,6 +318,7 @@ impl AsyncWrite for LogicalStream {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(_) => {
                         self.pending_flush = None;
+                        self.shared.on_local_stream_shutdown(self.sid);
                         Poll::Ready(Ok(()))
                     }
                 };
@@ -305,6 +328,7 @@ impl AsyncWrite for LogicalStream {
 
         if self.shared.is_closed() {
             self.fin_sent = true;
+            self.shared.on_local_stream_shutdown(self.sid);
             return Poll::Ready(Ok(()));
         }
 
@@ -317,6 +341,7 @@ impl AsyncWrite for LogicalStream {
                 Poll::Ready(Ok(p)) => p,
                 Poll::Ready(Err(())) => {
                     self.fin_sent = true;
+                    self.shared.on_local_stream_shutdown(self.sid);
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -325,6 +350,7 @@ impl AsyncWrite for LogicalStream {
                 Ok(p) => p,
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.fin_sent = true;
+                    self.shared.on_local_stream_shutdown(self.sid);
                     return Poll::Ready(Ok(()));
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -339,6 +365,7 @@ impl AsyncWrite for LogicalStream {
                         Poll::Ready(Ok(p)) => p,
                         Poll::Ready(Err(())) => {
                             self.fin_sent = true;
+                            self.shared.on_local_stream_shutdown(self.sid);
                             return Poll::Ready(Ok(()));
                         }
                     }
@@ -399,6 +426,7 @@ impl ClientSession {
 
         let shared = Arc::new(SessionShared {
             closed: AtomicBool::new(false),
+            tainted: AtomicBool::new(false),
             streams: Mutex::new(HashMap::new()),
             unacked: Mutex::new(HashMap::new()),
             writes_tx,
@@ -453,6 +481,10 @@ impl ClientSession {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.shared.is_closed()
+    }
+
+    pub(crate) fn is_tainted(&self) -> bool {
+        self.shared.tainted.load(Ordering::Acquire)
     }
 
     pub(crate) fn close(&self) {
@@ -607,6 +639,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 shared.maybe_notify_idle();
             }
             Frame::Push { sid, data } => {
+                shared.unacked.lock().remove(&sid);
                 let cost = (data.len() + FRAME_OVERHEAD_PERMIT).min(RECEIVE_BUDGET_BYTES) as u32;
                 let Ok(Ok(permit)) = ctx.run(recv_budget.clone().acquire_many_owned(cost)).await
                 else {
@@ -620,6 +653,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 }
             }
             Frame::Fin { sid } => {
+                shared.unacked.lock().remove(&sid);
                 if let Some(entry) = shared.streams.lock().get_mut(&sid) {
                     entry.fin_received = true;
                     let _ = entry.tx.send(StreamEvent::Eof);
@@ -837,6 +871,7 @@ pub(crate) async fn run_server_session<S>(
 
     let shared = Arc::new(SessionShared {
         closed: AtomicBool::new(false),
+        tainted: AtomicBool::new(false),
         streams: Mutex::new(HashMap::new()),
         unacked: Mutex::new(HashMap::new()),
         writes_tx,

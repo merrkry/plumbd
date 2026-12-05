@@ -4,6 +4,8 @@ Plumbd follows the reference `anytls-go` implementation where it differs from th
 
 The protocol has no per-stream flow control. When a session's receive budget is full, Plumbd stops reading that TLS connection, as the reference does, instead of closing the stream. A stalled stream therefore delays its siblings on the same session; official clients open one stream per session at a time.
 
-Like the reference client, clients return a stream once SYN is queued, and a SYNACK carrying an error closes it. A session returns to the pool only after SYNACK, and one that leaves a stream unacknowledged for the handshake timeout is retired; the reference watches only reused sessions, with a shorter deadline.
+Like the reference client, clients return a stream once SYN is queued, and a SYNACK carrying an error closes it. A session returns to the pool only after SYNACK (or a data/FIN frame from peers that omit SYNACK on UoT streams), and one that leaves a stream unacknowledged for the handshake timeout is retired; the reference watches only reused sessions, with a shorter deadline.
+
+AnyTLS has no half-close: `CMD_FIN` terminates both directions. Once `shutdown()` flushes `CMD_FIN` to the transport, the stream is removed and its local read side signals EOF without waiting for a peer `CMD_FIN`.
 
 Servers acknowledge SYN when they admit the stream, before routing, which the protocol permits. They reject clients older than protocol version 2.

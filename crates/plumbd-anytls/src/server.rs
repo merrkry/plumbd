@@ -250,10 +250,12 @@ mod tests {
             .await
             .unwrap();
         s1.write_all(b"first").await.unwrap();
+        let expected = b"tcp:example.com:443:first";
+        let mut r1 = vec![0u8; expected.len()];
+        s1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(r1, expected);
         s1.shutdown().await.unwrap();
-        let mut r1 = Vec::new();
-        s1.read_to_end(&mut r1).await.unwrap();
-        assert_eq!(r1, b"tcp:example.com:443:first");
+        assert_eq!(s1.read(&mut r1).await.unwrap(), 0);
         drop(s1);
 
         // 2. UoT v2 UDP flow reuses the pooled session seamlessly.
