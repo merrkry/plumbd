@@ -1,5 +1,5 @@
 [workspace]
-members = ["plumbd-policy-sdk", "plumbd-test-policy"]
+members = ["plumbd-policy-sdk", "plumbd-test-policy", "plumbd-e2e-policy"]
 resolver = "3"
 
 [workspace.package]
