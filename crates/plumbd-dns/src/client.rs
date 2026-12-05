@@ -105,6 +105,9 @@ impl DnsClient {
     /// Evict cached upstream connections and clear the DNS response cache
     /// without disabling future pooling (used on mobile network changes).
     pub fn reset_pools(&self) {
+        // Clear transport pools before swapping the cache instance so every
+        // query snapshotting the new cache is guaranteed to use post-reset
+        // connections, while in-flight pre-reset queries cannot populate it.
         self.transport.reset_pools();
         self.cache.clear();
     }
@@ -112,12 +115,13 @@ impl DnsClient {
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
     pub async fn exchange_message(&self, ctx: &Context, request: Message) -> Result<Message> {
         validate_query(&request)?;
-        if let Some(hit) = self.cache.get(&request) {
+        let cache = self.cache.snapshot();
+        if let Some(hit) = cache.get(&request) {
             return Ok(hit);
         }
         let deadline = Instant::now() + self.timeout;
         let response = self.transport.exchange(ctx, &request, deadline).await?;
-        self.cache.insert(&request, &response);
+        cache.insert(&request, &response);
         Ok(response)
     }
 
