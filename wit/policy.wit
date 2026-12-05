@@ -300,6 +300,9 @@ interface engine {
     create-slot: func(initial: u64) -> result<u64, engine-error>;
     replace-slot: func(slot-id: u64, next-outbound: u64) -> result<u64, engine-error>;
     delete-slot: func(slot-id: u64) -> result<u64, engine-error>;
+    /// Drain or abort a resource (inbound, outbound, or DNS resolver) by id.
+    /// Outbound slots are not resources and must be removed with `delete-slot`;
+    /// passing a slot id returns `engine-error::not-found`.
     drain-resource: async func(resource-id: u64, timeout-ms: option<u64>) -> result<bool, engine-error>;
     abort-resource: async func(resource-id: u64) -> result<_, engine-error>;
 
@@ -323,6 +326,9 @@ interface engine {
     reset-pools: func();
 
     /// Stream session lifecycle events while the engine is running.
+    /// Events are delivered over a bounded broadcast buffer; slow consumers may
+    /// miss events without an explicit lag marker and should reconcile against
+    /// `sessions()` when an exact view is required.
     session-events: func() -> stream<session-event>;
 }
 
@@ -360,7 +366,8 @@ interface process {
     }
 
     /// Spawn a child process with async `stream<u8>` stdin/stdout/stderr redirection.
-    /// Returns `process-error::unsupported` when subprocesses are unavailable.
+    /// Returns `process-error::unsupported` when subprocesses are unavailable
+    /// (disabled by default on Android or when disallowed by host configuration).
     spawn: async func(options: spawn-options, stdin: option<stream<u8>>) -> result<spawned-child, process-error>;
 }
 

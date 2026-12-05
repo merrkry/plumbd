@@ -5,6 +5,7 @@ This directory records deliberate deviations, omissions, and interoperability ch
 ## Notes
 
 - [AnyTLS](anytls.md)
+- [HTTP CONNECT](http.md)
 - [Hysteria 2](hysteria2.md)
 - [SOCKS5](socks5.md)
 - [TUN](tun.md)

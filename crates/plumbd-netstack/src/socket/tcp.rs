@@ -1060,39 +1060,8 @@ impl<B: Buffer> Socket<B> {
 
     /// Connect to a given endpoint.
     ///
-    /// The local port must be provided explicitly. Assuming `fn get_ephemeral_port() -> u16`
-    /// allocates a port between 49152 and 65535, a connection may be established as follows:
-    ///
-    /// ```no_run
-    /// # #[cfg(all(
-    /// #     feature = "medium-ethernet",
-    /// #     feature = "proto-ipv4",
-    /// # ))]
-    /// # {
-    /// # use smoltcp::socket::tcp::{Socket, SocketBuffer};
-    /// # use smoltcp::iface::Interface;
-    /// # use smoltcp::wire::IpAddress;
-    /// #
-    /// # fn get_ephemeral_port() -> u16 {
-    /// #     49152
-    /// # }
-    /// #
-    /// # let mut socket = Socket::new(
-    /// #     SocketBuffer::new(vec![0; 1200]),
-    /// #     SocketBuffer::new(vec![0; 1200])
-    /// # );
-    /// #
-    /// # let mut iface: Interface = todo!();
-    /// #
-    /// socket.connect(
-    ///     iface.context(),
-    ///     (IpAddress::v4(10, 0, 0, 1), 80),
-    ///     get_ephemeral_port()
-    /// ).unwrap();
-    /// # }
-    /// ```
-    ///
-    /// The local address may optionally be provided.
+    /// The local port must be provided explicitly, and the local address may
+    /// optionally be provided.
     ///
     /// This function returns an error if the socket was open; see [is_open](#method.is_open).
     /// It also returns an error if the local or remote port is zero, or if the remote address
@@ -2430,7 +2399,7 @@ impl<B: Buffer> Socket<B> {
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
         if !self.assembler.is_empty() || !assembler_was_empty || fin_consumed {
             // Note that we change the transmitter state here.
-            // This is fine because smoltcp assumes that it can always transmit zero or one
+            // This is fine because the TCP socket assumes that it can always transmit zero or one
             // packets for every packet it receives.
             tcp_trace!("ACKing incoming segment");
             Some(self.ack_reply(ip_repr, repr))
