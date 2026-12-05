@@ -10,8 +10,8 @@ use hickory_proto::{
 use http_body_util::{BodyExt, Full};
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelGuard, Connector, Context, CoreError, Endpoint, PlatformHost,
-    SocketHints, context::CancelOnDrop,
+    BoxStream, CancelCause, CancelGuard, CancelHandle, Connector, Context, CoreError, Endpoint,
+    PlatformHost, SocketHints, context::CancelOnDrop,
 };
 use plumbd_proto::tls;
 use std::{
@@ -117,12 +117,7 @@ impl Transport {
                     path,
                     tls: TlsConnector::from(Arc::new(cfg)),
                     carrier,
-                    owner_ctx,
-                    state: Mutex::new(DohPoolInner {
-                        next_gen: 0,
-                        draining: false,
-                        slot: DohPoolSlot::Empty,
-                    }),
+                    pool: Arc::new(SingleFlight::new(owner_ctx)),
                 })))
             }
             DnsUpstream::Doq {
@@ -154,12 +149,7 @@ impl Transport {
                     client_cfg,
                     platform,
                     socket_hints,
-                    owner_ctx,
-                    state: Mutex::new(DoqState {
-                        draining: false,
-                        slot: DoqSlot::Empty,
-                    }),
-                    dial_lock: tokio::sync::Mutex::new(()),
+                    pool: Arc::new(SingleFlight::new(owner_ctx)),
                 })))
             }
         }
@@ -171,6 +161,15 @@ impl Transport {
             Self::Stream(pool) => pool.begin_drain(),
             Self::Doh(doh) => doh.begin_drain(),
             Self::Doq(doq) => doq.begin_drain(),
+        }
+    }
+
+    pub(crate) fn reset_pools(&self) {
+        match self {
+            Self::Udp { tcp_fallback, .. } => tcp_fallback.reset_pools(),
+            Self::Stream(pool) => pool.reset_pools(),
+            Self::Doh(doh) => doh.reset_pools(),
+            Self::Doq(doq) => doq.reset_pools(),
         }
     }
 
@@ -288,7 +287,295 @@ async fn exchange_udp(
 }
 
 // ---------------------------------------------------------------------------
-// Multiplexed TCP / DoT connection pool with single-flight dialing
+// Generic single-flight connection pool shared by TCP/DoT, DoH, and DoQ
+// ---------------------------------------------------------------------------
+
+struct SingleFlightEntry<T> {
+    generation: u64,
+    value: T,
+}
+
+impl<T: Clone> Clone for SingleFlightEntry<T> {
+    fn clone(&self) -> Self {
+        Self {
+            generation: self.generation,
+            value: self.value.clone(),
+        }
+    }
+}
+
+enum SingleFlightDial<T> {
+    Pending,
+    Ready(SingleFlightEntry<T>),
+    Reset,
+    Failed(String),
+}
+
+enum SingleFlightSlot<T> {
+    Empty,
+    Connecting {
+        generation: u64,
+        rx: watch::Receiver<SingleFlightDial<T>>,
+        dial_cancel: CancelHandle,
+    },
+    Ready(SingleFlightEntry<T>),
+}
+
+struct SingleFlightState<T> {
+    next_gen: u64,
+    draining: bool,
+    slot: SingleFlightSlot<T>,
+}
+
+struct SingleFlight<T> {
+    owner_ctx: Context,
+    state: Mutex<SingleFlightState<T>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
+    fn new(owner_ctx: Context) -> Self {
+        Self {
+            owner_ctx,
+            state: Mutex::new(SingleFlightState {
+                next_gen: 0,
+                draining: false,
+                slot: SingleFlightSlot::Empty,
+            }),
+        }
+    }
+
+    fn owner_ctx(&self) -> &Context {
+        &self.owner_ctx
+    }
+
+    fn begin_drain(&self) {
+        let detached = {
+            let mut guard = self.state.lock();
+            guard.draining = true;
+            if matches!(guard.slot, SingleFlightSlot::Ready(_)) {
+                Some(std::mem::replace(&mut guard.slot, SingleFlightSlot::Empty))
+            } else {
+                None
+            }
+        };
+        drop(detached);
+    }
+
+    fn reset_pools(&self) {
+        let detached = {
+            let mut guard = self.state.lock();
+            std::mem::replace(&mut guard.slot, SingleFlightSlot::Empty)
+        };
+        if let SingleFlightSlot::Connecting { dial_cancel, .. } = detached {
+            dial_cancel.cancel_with(CancelCause::Cancelled);
+        }
+        // Dropping `detached` outside the lock releases any idle `Ready` entry immediately.
+    }
+
+    fn evict(&self, generation: u64) {
+        let detached = {
+            let mut guard = self.state.lock();
+            if matches!(&guard.slot, SingleFlightSlot::Ready(e) if e.generation == generation) {
+                Some(std::mem::replace(&mut guard.slot, SingleFlightSlot::Empty))
+            } else {
+                None
+            }
+        };
+        drop(detached);
+    }
+
+    async fn acquire<F, Fut>(
+        self: &Arc<Self>,
+        ctx: &Context,
+        deadline: Instant,
+        is_usable: fn(&T) -> bool,
+        mut dial: F,
+    ) -> Result<(SingleFlightEntry<T>, bool)>
+    where
+        F: FnMut(Context) -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        enum Action<T> {
+            Reuse(SingleFlightEntry<T>),
+            Wait(watch::Receiver<SingleFlightDial<T>>, bool),
+            Spawn {
+                generation: u64,
+                dial_ctx: Context,
+                tx: watch::Sender<SingleFlightDial<T>>,
+                rx: watch::Receiver<SingleFlightDial<T>>,
+            },
+        }
+
+        const MAX_RESET_RETRIES: usize = 2;
+        let mut reset_retries = 0usize;
+
+        loop {
+            let (action, stale) = {
+                let mut guard = self.state.lock();
+                match &guard.slot {
+                    SingleFlightSlot::Ready(entry) if is_usable(&entry.value) => {
+                        (Action::Reuse(entry.clone()), None)
+                    }
+                    SingleFlightSlot::Connecting { rx, .. } => {
+                        (Action::Wait(rx.clone(), true), None)
+                    }
+                    SingleFlightSlot::Empty | SingleFlightSlot::Ready(_) => {
+                        guard.next_gen = guard.next_gen.wrapping_add(1);
+                        let generation = guard.next_gen;
+                        let (tx, rx) = watch::channel(SingleFlightDial::Pending);
+                        let (dial_ctx, dial_cancel) = self.owner_ctx.child();
+                        let prev = std::mem::replace(
+                            &mut guard.slot,
+                            SingleFlightSlot::Connecting {
+                                generation,
+                                rx: rx.clone(),
+                                dial_cancel,
+                            },
+                        );
+                        (
+                            Action::Spawn {
+                                generation,
+                                dial_ctx,
+                                tx,
+                                rx,
+                            },
+                            Some(prev),
+                        )
+                    }
+                }
+            };
+            drop(stale);
+
+            let (mut rx, joined) = match action {
+                Action::Reuse(entry) => return Ok((entry, true)),
+                Action::Wait(rx, joined) => (rx, joined),
+                Action::Spawn {
+                    generation,
+                    dial_ctx,
+                    tx,
+                    rx,
+                } => {
+                    let dial_fut = dial(dial_ctx.clone());
+                    let pool = Arc::clone(self);
+                    // Run the shared dial under a child of `owner_ctx` rather than the
+                    // first caller's context so cancelling one caller does not abort
+                    // sibling waiters, while `reset_pools()` can still abort stale dials.
+                    if let Err(cause) = self.owner_ctx.spawn(async move {
+                        let dial_res = match dial_ctx
+                            .run(tokio::time::timeout(SHARED_DIAL_TIMEOUT, dial_fut))
+                            .await
+                        {
+                            Ok(Ok(res)) => res,
+                            Ok(Err(_)) => Err(DnsError::Timeout),
+                            Err(cause) => Err(DnsError::Core(CoreError::Cancelled(cause))),
+                        };
+
+                        match dial_res {
+                            Ok(value) => {
+                                let entry = SingleFlightEntry { generation, value };
+                                let outcome = {
+                                    let mut guard = pool.state.lock();
+                                    let installed = matches!(
+                                        &guard.slot,
+                                        SingleFlightSlot::Connecting { generation: g, .. } if *g == generation
+                                    );
+                                    if installed {
+                                        guard.slot = if guard.draining {
+                                            SingleFlightSlot::Empty
+                                        } else {
+                                            SingleFlightSlot::Ready(entry.clone())
+                                        };
+                                        Ok(entry)
+                                    } else {
+                                        Err((entry, guard.draining))
+                                    }
+                                };
+                                match outcome {
+                                    Ok(entry) => {
+                                        let _ = tx.send(SingleFlightDial::Ready(entry));
+                                    }
+                                    Err((stale, draining)) => {
+                                        drop(stale);
+                                        let _ = tx.send(if draining {
+                                            SingleFlightDial::Failed("closed".into())
+                                        } else {
+                                            SingleFlightDial::Reset
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let state = {
+                                    let mut guard = pool.state.lock();
+                                    let installed = matches!(
+                                        &guard.slot,
+                                        SingleFlightSlot::Connecting { generation: g, .. } if *g == generation
+                                    );
+                                    if installed {
+                                        guard.slot = SingleFlightSlot::Empty;
+                                        SingleFlightDial::Failed(err.to_string())
+                                    } else if guard.draining {
+                                        SingleFlightDial::Failed(err.to_string())
+                                    } else {
+                                        SingleFlightDial::Reset
+                                    }
+                                };
+                                let _ = tx.send(state);
+                            }
+                        }
+                    }) {
+                        let mut guard = self.state.lock();
+                        if matches!(
+                            &guard.slot,
+                            SingleFlightSlot::Connecting { generation: g, .. } if *g == generation
+                        ) {
+                            guard.slot = SingleFlightSlot::Empty;
+                        }
+                        return Err(DnsError::Core(CoreError::Cancelled(cause)));
+                    }
+                    (rx, false)
+                }
+            };
+
+            enum WaitOutcome<T> {
+                Ready(SingleFlightEntry<T>),
+                Reset,
+            }
+            let outcome = run_with_deadline(ctx, deadline, async move {
+                loop {
+                    match &*rx.borrow() {
+                        SingleFlightDial::Pending => {}
+                        SingleFlightDial::Ready(entry) => {
+                            return Ok(WaitOutcome::Ready(entry.clone()));
+                        }
+                        SingleFlightDial::Reset => return Ok(WaitOutcome::Reset),
+                        SingleFlightDial::Failed(msg) => {
+                            return Err(DnsError::Io(io::Error::other(msg.clone())));
+                        }
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err(DnsError::Core(CoreError::Closed));
+                    }
+                }
+            })
+            .await?;
+
+            match outcome {
+                WaitOutcome::Ready(entry) => return Ok((entry, joined)),
+                WaitOutcome::Reset => {
+                    if reset_retries < MAX_RESET_RETRIES && !self.state.lock().draining {
+                        reset_retries += 1;
+                        continue;
+                    }
+                    return Err(DnsError::Core(CoreError::Closed));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multiplexed TCP / DoT connection pool
 // ---------------------------------------------------------------------------
 
 struct MuxRequest {
@@ -298,40 +585,17 @@ struct MuxRequest {
 
 #[derive(Clone)]
 struct MuxConnection {
-    generation: u64,
     tx: mpsc::Sender<MuxRequest>,
     /// Cancels the mux driver's child context as soon as both the pool and
     /// every active caller drop their handle, interrupting even a blocked write.
     _keepalive: Arc<CancelOnDrop>,
 }
 
-enum DialState {
-    Pending,
-    Ready(MuxConnection),
-    Failed(String),
-}
-
-enum PoolSlot {
-    Empty,
-    Connecting {
-        generation: u64,
-        rx: watch::Receiver<DialState>,
-    },
-    Ready(MuxConnection),
-}
-
-struct PoolInner {
-    next_gen: u64,
-    draining: bool,
-    slot: PoolSlot,
-}
-
 pub(crate) struct StreamPool {
     server: Endpoint,
     tls: Option<(TlsConnector, rustls::pki_types::ServerName<'static>)>,
     carrier: Arc<dyn Connector>,
-    owner_ctx: Context,
-    state: Mutex<PoolInner>,
+    pool: Arc<SingleFlight<MuxConnection>>,
 }
 
 impl StreamPool {
@@ -345,13 +609,16 @@ impl StreamPool {
             server,
             tls,
             carrier,
-            owner_ctx,
-            state: Mutex::new(PoolInner {
-                next_gen: 0,
-                draining: false,
-                slot: PoolSlot::Empty,
-            }),
+            pool: Arc::new(SingleFlight::new(owner_ctx)),
         }
+    }
+
+    fn begin_drain(&self) {
+        self.pool.begin_drain();
+    }
+
+    fn reset_pools(&self) {
+        self.pool.reset_pools();
     }
 
     async fn exchange(
@@ -362,10 +629,32 @@ impl StreamPool {
     ) -> Result<Message> {
         let mut reconnected = false;
         loop {
-            let (conn, reused) = self.acquire(ctx, deadline).await?;
+            let (entry, reused) = self
+                .pool
+                .acquire(
+                    ctx,
+                    deadline,
+                    |conn| !conn.tx.is_closed(),
+                    |dial_ctx| {
+                        let this = Arc::clone(self);
+                        async move {
+                            let raw = this.carrier.connect_tcp(&dial_ctx, &this.server).await?;
+                            let stream: BoxStream = if let Some((connector, sni)) = &this.tls {
+                                let tls_stream = connector.connect(sni.clone(), raw).await?;
+                                Box::pin(TlsProxyStream(tls_stream))
+                            } else {
+                                raw
+                            };
+                            spawn_mux_driver(this.pool.owner_ctx(), stream)
+                        }
+                    },
+                )
+                .await?;
             let (reply_tx, reply_rx) = oneshot::channel();
             let send_res = run_with_deadline(ctx, deadline, async {
-                conn.tx
+                entry
+                    .value
+                    .tx
                     .send(MuxRequest {
                         wire: wire.to_vec(),
                         reply: reply_tx,
@@ -377,7 +666,7 @@ impl StreamPool {
             match send_res {
                 Ok(()) => {}
                 Err(DnsError::Core(CoreError::Closed)) => {
-                    self.evict(conn.generation);
+                    self.pool.evict(entry.generation);
                     if reused && !reconnected {
                         reconnected = true;
                         continue;
@@ -396,7 +685,7 @@ impl StreamPool {
                 Ok(msg) => return Ok(msg),
                 Err(err) => {
                     if matches!(err, DnsError::Core(CoreError::Closed) | DnsError::Io(_)) {
-                        self.evict(conn.generation);
+                        self.pool.evict(entry.generation);
                         if reused && !reconnected {
                             reconnected = true;
                             continue;
@@ -407,134 +696,9 @@ impl StreamPool {
             }
         }
     }
-
-    fn begin_drain(&self) {
-        let mut guard = self.state.lock();
-        guard.draining = true;
-        if matches!(guard.slot, PoolSlot::Ready(_)) {
-            guard.slot = PoolSlot::Empty;
-        }
-    }
-
-    fn evict(&self, generation: u64) {
-        let mut guard = self.state.lock();
-        if matches!(&guard.slot, PoolSlot::Ready(c) if c.generation == generation) {
-            guard.slot = PoolSlot::Empty;
-        }
-    }
-
-    async fn acquire(
-        self: &Arc<Self>,
-        ctx: &Context,
-        deadline: Instant,
-    ) -> Result<(MuxConnection, bool)> {
-        enum Action {
-            Reuse(MuxConnection),
-            Wait(watch::Receiver<DialState>, bool),
-        }
-
-        let action = {
-            let mut guard = self.state.lock();
-            match &guard.slot {
-                PoolSlot::Ready(conn) if !conn.tx.is_closed() => Action::Reuse(conn.clone()),
-                PoolSlot::Connecting { rx, .. } => Action::Wait(rx.clone(), true),
-                PoolSlot::Empty | PoolSlot::Ready(_) => {
-                    guard.next_gen = guard.next_gen.wrapping_add(1);
-                    let generation = guard.next_gen;
-                    let (tx, rx) = watch::channel(DialState::Pending);
-                    guard.slot = PoolSlot::Connecting {
-                        generation,
-                        rx: rx.clone(),
-                    };
-                    let pool = Arc::clone(self);
-                    // Run the shared dial under `owner_ctx` rather than the first caller's
-                    // context so cancelling one caller does not abort sibling waiters.
-                    if let Err(cause) = self.owner_ctx.spawn(async move {
-                        let dial_res = match pool
-                            .owner_ctx
-                            .run(tokio::time::timeout(SHARED_DIAL_TIMEOUT, async {
-                                let raw = pool
-                                    .carrier
-                                    .connect_tcp(&pool.owner_ctx, &pool.server)
-                                    .await?;
-                                let stream: BoxStream = if let Some((connector, sni)) = &pool.tls {
-                                    let tls_stream = connector.connect(sni.clone(), raw).await?;
-                                    Box::pin(TlsProxyStream(tls_stream))
-                                } else {
-                                    raw
-                                };
-                                spawn_mux_driver(&pool.owner_ctx, generation, stream)
-                            }))
-                            .await
-                        {
-                            Ok(Ok(res)) => res,
-                            Ok(Err(_)) => Err(DnsError::Timeout),
-                            Err(cause) => Err(DnsError::Core(CoreError::Cancelled(cause))),
-                        };
-
-                        match dial_res {
-                            Ok(conn) => {
-                                let mut guard = pool.state.lock();
-                                if matches!(
-                                    &guard.slot,
-                                    PoolSlot::Connecting { generation: g, .. } if *g == generation
-                                ) {
-                                    guard.slot = if guard.draining {
-                                        PoolSlot::Empty
-                                    } else {
-                                        PoolSlot::Ready(conn.clone())
-                                    };
-                                }
-                                let _ = tx.send(DialState::Ready(conn));
-                            }
-                            Err(err) => {
-                                let mut guard = pool.state.lock();
-                                if matches!(
-                                    &guard.slot,
-                                    PoolSlot::Connecting { generation: g, .. } if *g == generation
-                                ) {
-                                    guard.slot = PoolSlot::Empty;
-                                }
-                                let _ = tx.send(DialState::Failed(err.to_string()));
-                            }
-                        }
-                    }) {
-                        guard.slot = PoolSlot::Empty;
-                        return Err(DnsError::Core(CoreError::Cancelled(cause)));
-                    }
-                    Action::Wait(rx, false)
-                }
-            }
-        };
-
-        match action {
-            Action::Reuse(conn) => Ok((conn, true)),
-            Action::Wait(mut rx, joined) => {
-                run_with_deadline(ctx, deadline, async move {
-                    loop {
-                        match &*rx.borrow() {
-                            DialState::Pending => {}
-                            DialState::Ready(conn) => return Ok((conn.clone(), joined)),
-                            DialState::Failed(msg) => {
-                                return Err(DnsError::Io(io::Error::other(msg.clone())));
-                            }
-                        }
-                        if rx.changed().await.is_err() {
-                            return Err(DnsError::Core(CoreError::Closed));
-                        }
-                    }
-                })
-                .await
-            }
-        }
-    }
 }
 
-fn spawn_mux_driver(
-    owner_ctx: &Context,
-    generation: u64,
-    stream: BoxStream,
-) -> Result<MuxConnection> {
+fn spawn_mux_driver(owner_ctx: &Context, stream: BoxStream) -> Result<MuxConnection> {
     let (tx, mut rx) = mpsc::channel::<MuxRequest>(256);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let inflight: Arc<Mutex<HashMap<u16, oneshot::Sender<Result<Message>>>>> =
@@ -632,7 +796,6 @@ fn spawn_mux_driver(
         .map_err(CoreError::Cancelled)?;
 
     Ok(MuxConnection {
-        generation,
         tx,
         _keepalive: driver_keepalive,
     })
@@ -685,33 +848,6 @@ impl DohConn {
     }
 }
 
-#[derive(Clone)]
-struct PooledDoh {
-    generation: u64,
-    conn: DohConn,
-}
-
-enum DohDialState {
-    Pending,
-    Ready(PooledDoh),
-    Failed(String),
-}
-
-enum DohPoolSlot {
-    Empty,
-    Connecting {
-        generation: u64,
-        rx: watch::Receiver<DohDialState>,
-    },
-    Ready(PooledDoh),
-}
-
-struct DohPoolInner {
-    next_gen: u64,
-    draining: bool,
-    slot: DohPoolSlot,
-}
-
 pub(crate) struct DohTransport {
     server: Endpoint,
     sni: rustls::pki_types::ServerName<'static>,
@@ -719,156 +855,16 @@ pub(crate) struct DohTransport {
     path: String,
     tls: TlsConnector,
     carrier: Arc<dyn Connector>,
-    owner_ctx: Context,
-    state: Mutex<DohPoolInner>,
+    pool: Arc<SingleFlight<DohConn>>,
 }
 
 impl DohTransport {
     fn begin_drain(&self) {
-        let mut guard = self.state.lock();
-        guard.draining = true;
-        if matches!(guard.slot, DohPoolSlot::Ready(_)) {
-            guard.slot = DohPoolSlot::Empty;
-        }
+        self.pool.begin_drain();
     }
 
-    fn evict(&self, generation: u64) {
-        let mut guard = self.state.lock();
-        if matches!(&guard.slot, DohPoolSlot::Ready(c) if c.generation == generation) {
-            guard.slot = DohPoolSlot::Empty;
-        }
-    }
-
-    async fn acquire(
-        self: &Arc<Self>,
-        ctx: &Context,
-        deadline: Instant,
-    ) -> Result<(PooledDoh, bool)> {
-        enum Action {
-            Reuse(PooledDoh),
-            Wait(watch::Receiver<DohDialState>, bool),
-        }
-
-        let action = {
-            let mut guard = self.state.lock();
-            match &guard.slot {
-                DohPoolSlot::Ready(pooled) if !pooled.conn.is_closed() => {
-                    Action::Reuse(pooled.clone())
-                }
-                DohPoolSlot::Connecting { rx, .. } => Action::Wait(rx.clone(), true),
-                DohPoolSlot::Empty | DohPoolSlot::Ready(_) => {
-                    guard.next_gen = guard.next_gen.wrapping_add(1);
-                    let generation = guard.next_gen;
-                    let (tx, rx) = watch::channel(DohDialState::Pending);
-                    guard.slot = DohPoolSlot::Connecting {
-                        generation,
-                        rx: rx.clone(),
-                    };
-                    let transport = Arc::clone(self);
-                    if let Err(cause) = self.owner_ctx.spawn(async move {
-                        let dial_res = match transport
-                            .owner_ctx
-                            .run(tokio::time::timeout(SHARED_DIAL_TIMEOUT, async {
-                                let tcp = transport
-                                    .carrier
-                                    .connect_tcp(&transport.owner_ctx, &transport.server)
-                                    .await?;
-                                let tls_stream =
-                                    transport.tls.connect(transport.sni.clone(), tcp).await?;
-                                let is_h2 = tls_stream.get_ref().1.alpn_protocol()
-                                    == Some(b"h2".as_slice());
-                                let driver_ctx = transport.owner_ctx.clone();
-                                let conn = if is_h2 {
-                                    let (sender, conn) = hyper::client::conn::http2::handshake(
-                                        ContextExecutor(transport.owner_ctx.clone()),
-                                        HyperIo(tls_stream),
-                                    )
-                                    .await
-                                    .map_err(|err| DnsError::Io(io::Error::other(err)))?;
-                                    transport
-                                        .owner_ctx
-                                        .spawn(async move {
-                                            let _ = driver_ctx.run(conn).await;
-                                        })
-                                        .map_err(CoreError::Cancelled)?;
-                                    DohConn::H2(sender)
-                                } else {
-                                    let (sender, conn) =
-                                        hyper::client::conn::http1::handshake(HyperIo(tls_stream))
-                                            .await
-                                            .map_err(|err| DnsError::Io(io::Error::other(err)))?;
-                                    transport
-                                        .owner_ctx
-                                        .spawn(async move {
-                                            let _ = driver_ctx.run(conn).await;
-                                        })
-                                        .map_err(CoreError::Cancelled)?;
-                                    DohConn::Http1(Arc::new(tokio::sync::Mutex::new(sender)))
-                                };
-                                Ok(PooledDoh { generation, conn })
-                            }))
-                            .await
-                        {
-                            Ok(Ok(res)) => res,
-                            Ok(Err(_)) => Err(DnsError::Timeout),
-                            Err(cause) => Err(DnsError::Core(CoreError::Cancelled(cause))),
-                        };
-
-                        match dial_res {
-                            Ok(pooled) => {
-                                let mut guard = transport.state.lock();
-                                if matches!(
-                                    &guard.slot,
-                                    DohPoolSlot::Connecting { generation: g, .. } if *g == generation
-                                ) {
-                                    guard.slot = if guard.draining {
-                                        DohPoolSlot::Empty
-                                    } else {
-                                        DohPoolSlot::Ready(pooled.clone())
-                                    };
-                                }
-                                let _ = tx.send(DohDialState::Ready(pooled));
-                            }
-                            Err(err) => {
-                                let mut guard = transport.state.lock();
-                                if matches!(
-                                    &guard.slot,
-                                    DohPoolSlot::Connecting { generation: g, .. } if *g == generation
-                                ) {
-                                    guard.slot = DohPoolSlot::Empty;
-                                }
-                                let _ = tx.send(DohDialState::Failed(err.to_string()));
-                            }
-                        }
-                    }) {
-                        guard.slot = DohPoolSlot::Empty;
-                        return Err(DnsError::Core(CoreError::Cancelled(cause)));
-                    }
-                    Action::Wait(rx, false)
-                }
-            }
-        };
-
-        match action {
-            Action::Reuse(pooled) => Ok((pooled, true)),
-            Action::Wait(mut rx, joined) => {
-                run_with_deadline(ctx, deadline, async move {
-                    loop {
-                        match &*rx.borrow() {
-                            DohDialState::Pending => {}
-                            DohDialState::Ready(pooled) => return Ok((pooled.clone(), joined)),
-                            DohDialState::Failed(msg) => {
-                                return Err(DnsError::Io(io::Error::other(msg.clone())));
-                            }
-                        }
-                        if rx.changed().await.is_err() {
-                            return Err(DnsError::Core(CoreError::Closed));
-                        }
-                    }
-                })
-                .await
-            }
-        }
+    fn reset_pools(&self) {
+        self.pool.reset_pools();
     }
 
     fn build_request(&self, is_h2: bool, wire: &[u8]) -> Result<http::Request<Full<Bytes>>> {
@@ -900,10 +896,57 @@ impl DohTransport {
     ) -> Result<Message> {
         let mut reconnected = false;
         loop {
-            let (pooled, reused) = self.acquire(ctx, deadline).await?;
-            let generation = pooled.generation;
+            let (entry, reused) = self
+                .pool
+                .acquire(
+                    ctx,
+                    deadline,
+                    |conn| !conn.is_closed(),
+                    |dial_ctx| {
+                        let transport = Arc::clone(self);
+                        async move {
+                            let tcp = transport
+                                .carrier
+                                .connect_tcp(&dial_ctx, &transport.server)
+                                .await?;
+                            let tls_stream =
+                                transport.tls.connect(transport.sni.clone(), tcp).await?;
+                            let is_h2 =
+                                tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                            let owner_ctx = transport.pool.owner_ctx();
+                            let driver_ctx = owner_ctx.clone();
+                            if is_h2 {
+                                let (sender, conn) = hyper::client::conn::http2::handshake(
+                                    ContextExecutor(owner_ctx.clone()),
+                                    HyperIo(tls_stream),
+                                )
+                                .await
+                                .map_err(|err| DnsError::Io(io::Error::other(err)))?;
+                                owner_ctx
+                                    .spawn(async move {
+                                        let _ = driver_ctx.run(conn).await;
+                                    })
+                                    .map_err(CoreError::Cancelled)?;
+                                Ok(DohConn::H2(sender))
+                            } else {
+                                let (sender, conn) =
+                                    hyper::client::conn::http1::handshake(HyperIo(tls_stream))
+                                        .await
+                                        .map_err(|err| DnsError::Io(io::Error::other(err)))?;
+                                owner_ctx
+                                    .spawn(async move {
+                                        let _ = driver_ctx.run(conn).await;
+                                    })
+                                    .map_err(CoreError::Cancelled)?;
+                                Ok(DohConn::Http1(Arc::new(tokio::sync::Mutex::new(sender))))
+                            }
+                        }
+                    },
+                )
+                .await?;
+            let generation = entry.generation;
             let res = run_with_deadline(ctx, deadline, async {
-                let resp = match pooled.conn {
+                let resp = match entry.value {
                     DohConn::H2(mut sender) => {
                         sender
                             .ready()
@@ -944,7 +987,7 @@ impl DohTransport {
                     return Err(err);
                 }
                 Err(err) if matches!(err, DnsError::Io(_) | DnsError::Core(CoreError::Closed)) => {
-                    self.evict(generation);
+                    self.pool.evict(generation);
                     if reused && !reconnected {
                         reconnected = true;
                         continue;
@@ -1001,18 +1044,25 @@ fn subtract_record_age(message: &mut Message, age_secs: u32) {
 // DoQ (RFC 9250) over Quinn (ring)
 // ---------------------------------------------------------------------------
 
-enum DoqSlot {
-    Empty,
-    Ready {
-        endpoint: quinn::Endpoint,
-        connection: quinn::Connection,
-        _cancel_guard: CancelGuard,
-    },
+struct DoqKeepalive {
+    endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    _cancel_guard: CancelGuard,
 }
 
-struct DoqState {
-    draining: bool,
-    slot: DoqSlot,
+impl Drop for DoqKeepalive {
+    fn drop(&mut self) {
+        self.connection.close(0u32.into(), b"closed");
+        self.endpoint.close(0u32.into(), b"closed");
+    }
+}
+
+#[derive(Clone)]
+struct PooledDoq {
+    connection: quinn::Connection,
+    /// Closes the QUIC connection and endpoint once both the pool slot and
+    /// every active query drop their handle (or when `owner_ctx` cancels).
+    _keepalive: Arc<DoqKeepalive>,
 }
 
 pub(crate) struct DoqTransport {
@@ -1021,149 +1071,111 @@ pub(crate) struct DoqTransport {
     client_cfg: quinn::ClientConfig,
     platform: Arc<dyn PlatformHost>,
     socket_hints: SocketHints,
-    owner_ctx: Context,
-    state: Mutex<DoqState>,
-    dial_lock: tokio::sync::Mutex<()>,
-}
-
-impl Drop for DoqTransport {
-    fn drop(&mut self) {
-        if let DoqSlot::Ready {
-            endpoint,
-            connection,
-            ..
-        } = std::mem::replace(&mut self.state.lock().slot, DoqSlot::Empty)
-        {
-            connection.close(0u32.into(), b"shutdown");
-            endpoint.close(0u32.into(), b"shutdown");
-        }
-    }
+    pool: Arc<SingleFlight<PooledDoq>>,
 }
 
 impl DoqTransport {
     fn begin_drain(&self) {
-        // One-way drain transition: detach any cached QUIC slot and prevent
-        // subsequent dials from caching new idle connections while existing
-        // cloned `quinn::Connection` handles finish in-flight streams.
-        let mut guard = self.state.lock();
-        guard.draining = true;
-        guard.slot = DoqSlot::Empty;
+        self.pool.begin_drain();
     }
 
-    fn evict(&self, stable_id: usize) {
-        let mut guard = self.state.lock();
-        if matches!(
-            &guard.slot,
-            DoqSlot::Ready { connection, .. } if connection.stable_id() == stable_id
-        ) {
-            guard.slot = DoqSlot::Empty;
-        }
+    fn reset_pools(&self) {
+        self.pool.reset_pools();
     }
 
-    async fn acquire(&self, ctx: &Context, deadline: Instant) -> Result<(quinn::Connection, bool)> {
-        if let DoqSlot::Ready { connection, .. } = &self.state.lock().slot
-            && connection.close_reason().is_none()
-        {
-            return Ok((connection.clone(), true));
-        }
-
-        let _dial_guard =
-            run_with_deadline(ctx, deadline, async { Ok(self.dial_lock.lock().await) }).await?;
-
-        if let DoqSlot::Ready { connection, .. } = &self.state.lock().slot
-            && connection.close_reason().is_none()
-        {
-            return Ok((connection.clone(), true));
-        }
-
-        let target_addr = run_with_deadline(ctx, deadline, async {
-            match &self.server {
-                Endpoint::Ip(addr) => Ok(*addr),
-                Endpoint::Domain { host, port } => {
-                    let mut addrs = tokio::net::lookup_host((host.as_str(), *port)).await?;
-                    addrs.next().ok_or_else(|| {
-                        DnsError::Io(io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            format!("failed to resolve DoQ server '{host}'"),
-                        ))
-                    })
-                }
-            }
-        })
-        .await?;
-
-        let domain = match target_addr {
-            SocketAddr::V4(_) => socket2::Domain::IPV4,
-            SocketAddr::V6(_) => socket2::Domain::IPV6,
-        };
-        let sock =
-            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        self.platform.configure_socket(&sock, &self.socket_hints)?;
-        let bind_addr = match target_addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        sock.bind(&bind_addr.into())?;
-        sock.set_nonblocking(true)?;
-        let std_udp: std::net::UdpSocket = sock.into();
-
-        let mut endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            std_udp,
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        endpoint.set_default_client_config(self.client_cfg.clone());
-
-        let connecting = endpoint
-            .connect(target_addr, &self.sni)
-            .map_err(|err| DnsError::InvalidConfig(format!("DoQ connect: {err}")))?;
-        let connection = run_with_deadline(ctx, deadline, async {
-            connecting
-                .await
-                .map_err(|err| DnsError::Io(io::Error::other(err)))
-        })
-        .await?;
-
-        // Close endpoint automatically if the owning DNS client is cancelled.
-        let conn_for_cancel = connection.clone();
-        let ep_for_cancel = endpoint.clone();
-        let cancel_guard = self.owner_ctx.after_cancel(move |_| {
-            conn_for_cancel.close(0u32.into(), b"cancelled");
-            ep_for_cancel.close(0u32.into(), b"cancelled");
-        });
-
-        let prev = {
-            let mut guard = self.state.lock();
-            if guard.draining {
-                None
-            } else {
-                Some(std::mem::replace(
-                    &mut guard.slot,
-                    DoqSlot::Ready {
-                        endpoint,
-                        connection: connection.clone(),
-                        _cancel_guard: cancel_guard,
-                    },
-                ))
-            }
-        };
-        if let Some(DoqSlot::Ready {
-            endpoint: old_ep,
-            connection: old_conn,
-            ..
-        }) = prev
-        {
-            old_conn.close(0u32.into(), b"replaced");
-            old_ep.close(0u32.into(), b"replaced");
-        }
-        Ok((connection, false))
-    }
-
-    async fn exchange(&self, ctx: &Context, wire: &[u8], deadline: Instant) -> Result<Message> {
+    async fn exchange(
+        self: &Arc<Self>,
+        ctx: &Context,
+        wire: &[u8],
+        deadline: Instant,
+    ) -> Result<Message> {
         let mut reconnected = false;
         loop {
-            let (conn, reused) = self.acquire(ctx, deadline).await?;
+            let (entry, reused) = self
+                .pool
+                .acquire(
+                    ctx,
+                    deadline,
+                    |pooled| pooled.connection.close_reason().is_none(),
+                    |_dial_ctx| {
+                        let transport = Arc::clone(self);
+                        async move {
+                            let target_addr = match &transport.server {
+                                Endpoint::Ip(addr) => *addr,
+                                Endpoint::Domain { host, port } => {
+                                    let mut addrs =
+                                        tokio::net::lookup_host((host.as_str(), *port)).await?;
+                                    addrs.next().ok_or_else(|| {
+                                        DnsError::Io(io::Error::new(
+                                            io::ErrorKind::AddrNotAvailable,
+                                            format!("failed to resolve DoQ server '{host}'"),
+                                        ))
+                                    })?
+                                }
+                            };
+
+                            let domain = match target_addr {
+                                SocketAddr::V4(_) => socket2::Domain::IPV4,
+                                SocketAddr::V6(_) => socket2::Domain::IPV6,
+                            };
+                            let sock = socket2::Socket::new(
+                                domain,
+                                socket2::Type::DGRAM,
+                                Some(socket2::Protocol::UDP),
+                            )?;
+                            transport
+                                .platform
+                                .configure_socket(&sock, &transport.socket_hints)?;
+                            let bind_addr = match target_addr {
+                                SocketAddr::V4(_) => {
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                                }
+                                SocketAddr::V6(_) => {
+                                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                                }
+                            };
+                            sock.bind(&bind_addr.into())?;
+                            sock.set_nonblocking(true)?;
+                            let std_udp: std::net::UdpSocket = sock.into();
+
+                            let mut endpoint = quinn::Endpoint::new(
+                                quinn::EndpointConfig::default(),
+                                None,
+                                std_udp,
+                                Arc::new(quinn::TokioRuntime),
+                            )?;
+                            endpoint.set_default_client_config(transport.client_cfg.clone());
+
+                            let connecting = endpoint
+                                .connect(target_addr, &transport.sni)
+                                .map_err(|err| {
+                                    DnsError::InvalidConfig(format!("DoQ connect: {err}"))
+                                })?;
+                            let connection = connecting
+                                .await
+                                .map_err(|err| DnsError::Io(io::Error::other(err)))?;
+
+                            // Close endpoint automatically if the owning DNS client is cancelled.
+                            let conn_for_cancel = connection.clone();
+                            let ep_for_cancel = endpoint.clone();
+                            let cancel_guard = transport.pool.owner_ctx().after_cancel(move |_| {
+                                conn_for_cancel.close(0u32.into(), b"cancelled");
+                                ep_for_cancel.close(0u32.into(), b"cancelled");
+                            });
+
+                            Ok(PooledDoq {
+                                connection: connection.clone(),
+                                _keepalive: Arc::new(DoqKeepalive {
+                                    endpoint,
+                                    connection,
+                                    _cancel_guard: cancel_guard,
+                                }),
+                            })
+                        }
+                    },
+                )
+                .await?;
+            let conn = &entry.value.connection;
             let res = run_with_deadline(ctx, deadline, async {
                 let (mut send, mut recv) = conn
                     .open_bi()
@@ -1210,7 +1222,7 @@ impl DoqTransport {
                 }
                 Err(err) => {
                     if conn.close_reason().is_some() {
-                        self.evict(conn.stable_id());
+                        self.pool.evict(entry.generation);
                         if reused && !reconnected {
                             reconnected = true;
                             continue;

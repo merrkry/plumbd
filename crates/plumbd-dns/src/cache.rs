@@ -5,7 +5,11 @@ use hickory_proto::{
     rr::{DNSClass, Name, RData, Record, RecordType},
 };
 use moka::{Expiry, sync::Cache};
-use std::time::{Duration, Instant as StdInstant};
+use parking_lot::RwLock;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant as StdInstant},
+};
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,22 +60,22 @@ impl Expiry<CacheKey, CacheEntry> for EntryExpiry {
     }
 }
 
-pub(crate) struct ResponseCache {
-    cache: Option<Cache<CacheKey, CacheEntry>>,
+fn build_cache(capacity: u64) -> Cache<CacheKey, CacheEntry> {
+    Cache::builder()
+        .max_capacity(capacity)
+        .expire_after(EntryExpiry)
+        .build()
 }
 
-impl ResponseCache {
-    pub(crate) fn new(capacity: u64) -> Self {
-        if capacity == 0 {
-            return Self { cache: None };
-        }
-        let cache = Cache::builder()
-            .max_capacity(capacity)
-            .expire_after(EntryExpiry)
-            .build();
-        Self { cache: Some(cache) }
-    }
+/// Generation-pinned handle to the active cache instance at the time a query
+/// started. When `ResponseCache::clear()` swaps in a fresh cache, any in-flight
+/// pre-reset query holding an older handle can never populate the post-reset cache.
+#[derive(Clone)]
+pub(crate) struct CacheHandle {
+    cache: Option<Arc<Cache<CacheKey, CacheEntry>>>,
+}
 
+impl CacheHandle {
     pub(crate) fn get(&self, request: &Message) -> Option<Message> {
         let cache = self.cache.as_ref()?;
         let key = cache_key(request)?;
@@ -95,6 +99,11 @@ impl ResponseCache {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
+        // Skip work if `ResponseCache::clear()` already detached this instance
+        // and no other handle references it.
+        if Arc::strong_count(cache) <= 1 {
+            return;
+        }
         let Some(key) = cache_key(request) else {
             return;
         };
@@ -137,6 +146,38 @@ impl ResponseCache {
                 ttl: Duration::from_secs(u64::from(ttl_secs)),
             },
         );
+    }
+}
+
+pub(crate) struct ResponseCache {
+    capacity: u64,
+    inner: RwLock<Option<Arc<Cache<CacheKey, CacheEntry>>>>,
+}
+
+impl ResponseCache {
+    pub(crate) fn new(capacity: u64) -> Self {
+        let inner = (capacity > 0).then(|| Arc::new(build_cache(capacity)));
+        Self {
+            capacity,
+            inner: RwLock::new(inner),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> CacheHandle {
+        CacheHandle {
+            cache: self.inner.read().clone(),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if self.capacity == 0 {
+            return;
+        }
+        let fresh = Arc::new(build_cache(self.capacity));
+        let prev = self.inner.write().replace(fresh);
+        if let Some(old) = prev {
+            old.invalidate_all();
+        }
     }
 }
 
@@ -236,6 +277,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cache_ages_positive_and_negative_soa_ttls_and_expires() {
         let cache = ResponseCache::new(64);
+        let handle = cache.snapshot();
 
         let req = make_query(1, "Example.COM.", RecordType::A);
         let mut resp = req.clone();
@@ -245,16 +287,16 @@ mod tests {
             60,
             RData::A(A(Ipv4Addr::new(198, 51, 100, 1))),
         ));
-        cache.insert(&req, &resp);
+        handle.insert(&req, &resp);
 
         tokio::time::advance(Duration::from_secs(20)).await;
         let req2 = make_query(99, "example.com.", RecordType::A);
-        let hit = cache.get(&req2).unwrap();
+        let hit = cache.snapshot().get(&req2).unwrap();
         assert_eq!(hit.metadata.id, 99);
         assert_eq!(hit.answers[0].ttl, 40);
 
         tokio::time::advance(Duration::from_secs(41)).await;
-        assert!(cache.get(&req2).is_none());
+        assert!(cache.snapshot().get(&req2).is_none());
 
         let nx_req = make_query(5, "missing.example.", RecordType::A);
         let mut nx_resp = nx_req.clone();
@@ -273,12 +315,51 @@ mod tests {
                 15,
             )),
         ));
-        cache.insert(&nx_req, &nx_resp);
+        cache.snapshot().insert(&nx_req, &nx_resp);
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        let nx_hit = cache.get(&nx_req).unwrap();
+        let nx_hit = cache.snapshot().get(&nx_req).unwrap();
         assert_eq!(nx_hit.authorities[0].ttl, 10);
         tokio::time::advance(Duration::from_secs(11)).await;
-        assert!(cache.get(&nx_req).is_none());
+        assert!(cache.snapshot().get(&nx_req).is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_detaches_previous_generation_so_inflight_inserts_cannot_repopulate() {
+        let cache = ResponseCache::new(64);
+        let pre_reset = cache.snapshot();
+
+        let req = make_query(1, "split.example.", RecordType::A);
+        let mut stale_resp = req.clone();
+        stale_resp.metadata.message_type = MessageType::Response;
+        stale_resp.add_answer(Record::from_rdata(
+            Name::from_ascii("split.example.").unwrap(),
+            60,
+            RData::A(A(Ipv4Addr::new(10, 0, 0, 1))),
+        ));
+
+        let mut fresh_resp = req.clone();
+        fresh_resp.metadata.message_type = MessageType::Response;
+        fresh_resp.add_answer(Record::from_rdata(
+            Name::from_ascii("split.example.").unwrap(),
+            60,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+        ));
+
+        cache.clear();
+        let post_reset = cache.snapshot();
+
+        // A pre-reset query finishing after `clear()` must not populate the new cache.
+        pre_reset.insert(&req, &stale_resp);
+        assert!(post_reset.get(&req).is_none());
+
+        // Nor may it overwrite a post-reset entry if a fresh answer arrived first.
+        post_reset.insert(&req, &fresh_resp);
+        pre_reset.insert(&req, &stale_resp);
+        let hit = cache.snapshot().get(&req).unwrap();
+        assert_eq!(
+            hit.answers[0].data,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 9)))
+        );
     }
 }

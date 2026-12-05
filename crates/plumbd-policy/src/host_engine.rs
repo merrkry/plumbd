@@ -303,6 +303,12 @@ impl wit_engine::Host for PolicyState {
         };
         engine.close_session(SessionId::from_raw(raw))
     }
+
+    fn reset_pools(&mut self) {
+        if let Ok(engine) = upgrade_engine(self) {
+            engine.reset_pools();
+        }
+    }
 }
 
 impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
