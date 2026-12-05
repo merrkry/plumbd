@@ -480,16 +480,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         return reexec_in_isolated_netns(&[]);
     }
 
-    let artifacts = TunArtifacts {
-        plumbd_bin: crate::netns::built_binary_path(root, "plumbd", use_release),
-        traffic_bin: crate::netns::built_binary_path(root, "plumbd-tun-traffic", use_release),
-        e2e_policy_wasm: crate::netns::e2e_policy_wasm_path(root, use_release),
-        xtask_bin: if use_release {
-            crate::netns::built_binary_path(root, "xtask", true)
-        } else {
-            std::env::current_exe().context("resolve xtask binary")?
-        },
-    };
+    let artifacts = TunArtifacts::resolve(root, use_release)?;
 
     if args.udp_churn_check {
         return run_udp_churn_regression(&artifacts, args.runner);

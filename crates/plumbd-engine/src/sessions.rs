@@ -1,11 +1,10 @@
-use crate::{InboundId, OutboundId, SessionInfo};
+use crate::{InboundId, OutboundId, SessionInfo, resources::define_id};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
     CancelCause, CancelHandle, Endpoint, TrafficCounters, TrafficSnapshot, TransportProtocol,
 };
 use std::{
-    fmt,
     net::SocketAddr,
     num::NonZeroU64,
     sync::{
@@ -15,24 +14,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SessionId(NonZeroU64);
-
-impl SessionId {
-    pub fn from_raw(raw: NonZeroU64) -> Self {
-        Self(raw)
-    }
-
-    pub fn get(self) -> u64 {
-        self.0.get()
-    }
-}
-
-impl fmt::Display for SessionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+define_id!(SessionId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshot {

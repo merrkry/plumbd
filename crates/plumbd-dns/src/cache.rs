@@ -2,7 +2,7 @@
 
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
-    rr::{DNSClass, Name, RData, Record, RecordType},
+    rr::{DNSClass, Name, RData, RecordType},
 };
 use moka::{Expiry, sync::Cache};
 use parking_lot::RwLock;
@@ -89,9 +89,7 @@ impl CacheHandle {
         let mut response = entry.message;
         response.metadata.id = request.metadata.id;
         response.queries = request.queries.clone();
-        age_records(&mut response.answers, aged_secs);
-        age_records(&mut response.authorities, aged_secs);
-        age_records(&mut response.additionals, aged_secs);
+        age_message(&mut response, aged_secs);
         Some(response)
     }
 
@@ -252,8 +250,13 @@ fn compute_ttl(key: &CacheKey, response: &Message) -> Option<u32> {
     Some(all_min.map_or(soa_ttl, |m| m.min(soa_ttl)))
 }
 
-fn age_records(records: &mut [Record], elapsed_secs: u32) {
-    for record in records {
+pub(crate) fn age_message(message: &mut Message, elapsed_secs: u32) {
+    for record in message
+        .answers
+        .iter_mut()
+        .chain(&mut message.authorities)
+        .chain(&mut message.additionals)
+    {
         record.ttl = record.ttl.saturating_sub(elapsed_secs);
     }
 }
@@ -261,7 +264,10 @@ fn age_records(records: &mut [Record], elapsed_secs: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::rr::rdata::{A, SOA};
+    use hickory_proto::rr::{
+        Record,
+        rdata::{A, SOA},
+    };
     use std::net::Ipv4Addr;
 
     fn make_query(id: u16, name: &str, rtype: RecordType) -> Message {

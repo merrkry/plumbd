@@ -61,6 +61,20 @@ pub fn server_name(override_sni: Option<&str>, endpoint: &Endpoint) -> Result<Se
     }
 }
 
+/// Derive and validate a TLS SNI string (for APIs like Quinn `Endpoint::connect`
+/// that accept `&str`) from an explicit override or an [`Endpoint`].
+pub fn server_name_str(override_sni: Option<&str>, endpoint: &Endpoint) -> Result<String> {
+    let sni = match override_sni {
+        Some(name) => name.to_owned(),
+        None => match endpoint {
+            Endpoint::Domain { host, .. } => host.clone(),
+            Endpoint::Ip(addr) => addr.ip().to_string(),
+        },
+    };
+    let _ = server_name(Some(&sni), endpoint)?;
+    Ok(sni)
+}
+
 /// Build a `rustls::ClientConfig` with optional custom CA roots and ALPN protocols.
 pub fn client_config(
     extra_ca_pem: Option<&[u8]>,

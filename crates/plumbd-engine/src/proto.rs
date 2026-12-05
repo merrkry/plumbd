@@ -1,12 +1,13 @@
 use crate::{
     DnsResolverId, EngineError, EngineInner, InboundAddress, InboundId, ResourceId, Result,
+    map_dns_error, map_proto_error,
 };
 use plumbd_core::{BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, UdpFlow};
 use plumbd_dns::{
     DnsError, DnsHandler, DnsHandlerResult,
     server::{Responder, listener},
 };
-use plumbd_proto::{Credentials, InboundHandler, ProtoError, http, sniff::SniffConfig, socks5};
+use plumbd_proto::{Credentials, InboundHandler, http, sniff::SniffConfig, socks5};
 use std::{
     net::SocketAddr,
     sync::{Arc, Weak},
@@ -83,24 +84,6 @@ impl DnsHandler for EngineDnsHandler {
                 })?;
             Ok(DnsHandlerResult::Reply(reply))
         })
-    }
-}
-
-fn map_proto_error(error: ProtoError) -> EngineError {
-    match error {
-        ProtoError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-        ProtoError::Core(c) => EngineError::Core(c),
-        ProtoError::Io(io) => EngineError::Core(CoreError::Io(io)),
-        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-    }
-}
-
-fn map_dns_error(error: DnsError) -> EngineError {
-    match error {
-        DnsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-        DnsError::Core(c) => EngineError::Core(c),
-        DnsError::Io(io) => EngineError::Core(CoreError::Io(io)),
-        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
     }
 }
 
