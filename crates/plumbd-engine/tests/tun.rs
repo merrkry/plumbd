@@ -1,6 +1,5 @@
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "integration tests assert setup and packet parsing"
 )]
 
@@ -230,7 +229,7 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"tun:").await;
 
     struct RouteByProtocol {
-        outbound: OutboundTarget,
+        outbound: std::sync::OnceLock<OutboundTarget>,
         tcp_dest: SocketAddr,
         udp_dest: SocketAddr,
     }
@@ -244,7 +243,7 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
                 plumbd_core::TransportProtocol::Tcp => self.tcp_dest,
                 plumbd_core::TransportProtocol::Udp => self.udp_dest,
             };
-            let outbound = self.outbound;
+            let outbound = *self.outbound.get().unwrap();
             Box::pin(async move {
                 Ok(RouteDecision::Forward {
                     outbound,
@@ -254,31 +253,22 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
         }
     }
 
-    let policy = FixedPolicy::new(None);
+    let policy = Arc::new(RouteByProtocol {
+        outbound: std::sync::OnceLock::new(),
+        tcp_dest: tcp_echo_addr,
+        udp_dest: udp_echo_addr,
+    });
     let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
-    let out_id = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-            dns: None,
-        })
-        .unwrap();
-    drop(engine);
-
-    let engine = Arc::new(Engine::new(
-        Arc::new(RouteByProtocol {
-            outbound: OutboundTarget::Direct(out_id),
-            tcp_dest: tcp_echo_addr,
-            udp_dest: udp_echo_addr,
-        }),
-        Arc::new(DefaultPlatformHost),
-    ));
     let actual_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
             dns: None,
         })
         .unwrap();
-    assert_eq!(actual_out, out_id);
+    policy
+        .outbound
+        .set(OutboundTarget::Direct(actual_out))
+        .unwrap();
 
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();

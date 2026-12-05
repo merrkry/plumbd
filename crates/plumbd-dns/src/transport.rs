@@ -126,15 +126,7 @@ impl Transport {
                 ca_pem,
             } => {
                 validate_port(&server)?;
-                let sni = match server_name {
-                    Some(name) => name,
-                    None => match &server {
-                        Endpoint::Domain { host, .. } => host.clone(),
-                        Endpoint::Ip(addr) => addr.ip().to_string(),
-                    },
-                };
-                // Validate server name syntax eagerly.
-                let _ = tls::server_name(Some(&sni), &server)?;
+                let sni = tls::server_name_str(server_name.as_deref(), &server)?;
                 let tls_cfg = tls::client_config(ca_pem.as_deref(), vec![b"doq".to_vec()])?;
                 let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
                     .map_err(|err| DnsError::InvalidConfig(format!("DoQ TLS config: {err}")))?;
@@ -975,7 +967,7 @@ impl DohTransport {
                 let mut msg = Message::from_bytes(&body)
                     .map_err(|err| DnsError::Protocol(format!("decode DoH DNS reply: {err}")))?;
                 if age_secs > 0 {
-                    subtract_record_age(&mut msg, age_secs);
+                    crate::cache::age_message(&mut msg, age_secs);
                 }
                 Ok(msg)
             })
@@ -1027,17 +1019,6 @@ async fn read_doh_response(resp: http::Response<hyper::body::Incoming>) -> Resul
         }
     }
     Ok((out, age_secs))
-}
-
-fn subtract_record_age(message: &mut Message, age_secs: u32) {
-    for record in message
-        .answers
-        .iter_mut()
-        .chain(&mut message.authorities)
-        .chain(&mut message.additionals)
-    {
-        record.ttl = record.ttl.saturating_sub(age_secs);
-    }
 }
 
 // ---------------------------------------------------------------------------

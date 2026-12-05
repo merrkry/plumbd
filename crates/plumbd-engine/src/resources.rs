@@ -9,7 +9,6 @@ use plumbd_core::{
 use plumbd_dns::{DnsClient, DnsConfig};
 use plumbd_proto::{Credentials, sniff::SniffConfig};
 use std::{
-    fmt,
     net::SocketAddr,
     num::NonZeroU64,
     sync::{
@@ -23,10 +22,10 @@ use tokio::{sync::Notify, task::JoinSet};
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(NonZeroU64);
+        pub struct $name(::std::num::NonZeroU64);
 
         impl $name {
-            pub fn from_raw(raw: NonZeroU64) -> Self {
+            pub fn from_raw(raw: ::std::num::NonZeroU64) -> Self {
                 Self(raw)
             }
 
@@ -35,13 +34,15 @@ macro_rules! define_id {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 write!(f, "{}", self.0)
             }
         }
     };
 }
+
+pub(crate) use define_id;
 
 define_id!(ResourceId);
 define_id!(InboundId);
@@ -285,6 +286,35 @@ struct GraphState {
     slots: AHashMap<SlotId, OutboundId>,
 }
 
+impl GraphState {
+    /// Validate that every dependency in `uses` is an active service resource
+    /// and increment each dependency's `users` count atomically.
+    fn retain_dependencies(&mut self, uses: &[ResourceId], label: &str) -> Result<()> {
+        if !self.accepting {
+            return Err(EngineError::Stopped);
+        }
+        for dep in uses {
+            let Some(entry) = self.entries.get(dep) else {
+                return Err(EngineError::NotFound(format!("{label} {dep}")));
+            };
+            if entry.tier != Tier::Service {
+                return Err(EngineError::InvalidConfig(format!(
+                    "{label} {dep} is not a service resource"
+                )));
+            }
+            if entry.closing || !entry.graceful.is_admitting() {
+                return Err(EngineError::Closed);
+            }
+        }
+        for dep in uses {
+            if let Some(entry) = self.entries.get_mut(dep) {
+                entry.users += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Owns the acyclic resource dependency graph, lock-free hot-path outbound
 /// snapshots, make-before-break outbound slots, and caller-independent teardown.
 pub(crate) struct ResourceGraph {
@@ -354,27 +384,7 @@ impl ResourceGraph {
     ) -> Result<()> {
         let rid = ResourceId::from(id);
         let mut state = self.state.lock();
-        if !state.accepting {
-            return Err(EngineError::Stopped);
-        }
-        for dep in &uses {
-            let Some(entry) = state.entries.get(dep) else {
-                return Err(EngineError::NotFound(format!("dependency {dep}")));
-            };
-            if entry.tier != Tier::Service {
-                return Err(EngineError::InvalidConfig(format!(
-                    "dependency {dep} is not a service resource"
-                )));
-            }
-            if entry.closing || !entry.graceful.is_admitting() {
-                return Err(EngineError::Closed);
-            }
-        }
-        for dep in &uses {
-            if let Some(entry) = state.entries.get_mut(dep) {
-                entry.users += 1;
-            }
-        }
+        state.retain_dependencies(&uses, "dependency")?;
         state.entries.insert(
             rid,
             ResourceEntry {
@@ -424,29 +434,7 @@ impl ResourceGraph {
 
         let prev_map = {
             let mut state = self.state.lock();
-            if !state.accepting {
-                return Err(EngineError::Stopped);
-            }
-
-            for dep in &dep_rids {
-                let Some(entry) = state.entries.get(dep) else {
-                    return Err(EngineError::NotFound(format!("dependency {dep}")));
-                };
-                if entry.tier != Tier::Service {
-                    return Err(EngineError::InvalidConfig(format!(
-                        "dependency {dep} is not a service resource"
-                    )));
-                }
-                if entry.closing || !entry.graceful.is_admitting() {
-                    return Err(EngineError::Closed);
-                }
-            }
-
-            for dep in &dep_rids {
-                if let Some(entry) = state.entries.get_mut(dep) {
-                    entry.users += 1;
-                }
-            }
+            state.retain_dependencies(&dep_rids, "dependency")?;
 
             state.entries.insert(
                 rid,
@@ -488,27 +476,7 @@ impl ResourceGraph {
 
         let prev_map = {
             let mut state = self.state.lock();
-            if !state.accepting {
-                return Err(EngineError::Stopped);
-            }
-            for dep in &uses {
-                let Some(entry) = state.entries.get(dep) else {
-                    return Err(EngineError::NotFound(format!("carrier {dep}")));
-                };
-                if entry.tier != Tier::Service {
-                    return Err(EngineError::InvalidConfig(format!(
-                        "carrier {dep} is not a service resource"
-                    )));
-                }
-                if entry.closing || !entry.graceful.is_admitting() {
-                    return Err(EngineError::Closed);
-                }
-            }
-            for dep in &uses {
-                if let Some(entry) = state.entries.get_mut(dep) {
-                    entry.users += 1;
-                }
-            }
+            state.retain_dependencies(&uses, "carrier")?;
 
             state.entries.insert(
                 rid,

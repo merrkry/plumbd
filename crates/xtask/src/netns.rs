@@ -547,33 +547,50 @@ pub fn e2e_policy_wasm_path(root: &Path, release: bool) -> PathBuf {
         .join("plumbd_e2e_policy.wasm")
 }
 
-/// Build the host binaries (`plumbd`, `plumbd-tun-traffic`) and guest WASI
-/// component (`plumbd-e2e-policy`) before entering the isolated netns.
-pub fn build_e2e_artifacts(root: &Path, release: bool) -> Result<TunArtifacts> {
-    let mut host_args = vec![
-        "build",
-        "--locked",
-        "-p",
-        "plumbd-cli",
-        "-p",
-        "plumbd-tun-traffic",
-    ];
-    if release {
-        host_args.push("--release");
+impl TunArtifacts {
+    /// Resolve pre-built artifact paths for the given profile (used after
+    /// re-execing inside the isolated network namespace).
+    pub fn resolve(root: &Path, release: bool) -> Result<Self> {
+        Ok(Self {
+            plumbd_bin: built_binary_path(root, "plumbd", release),
+            traffic_bin: built_binary_path(root, "plumbd-tun-traffic", release),
+            e2e_policy_wasm: e2e_policy_wasm_path(root, release),
+            xtask_bin: if release {
+                built_binary_path(root, "xtask", true)
+            } else {
+                env::current_exe().context("resolve current xtask binary")?
+            },
+        })
     }
-    eprintln!("+ cargo {}", host_args.join(" "));
+}
+
+/// Build one or more host workspace packages (`cargo build --locked`).
+pub fn build_host_packages(root: &Path, packages: &[&str], release: bool) -> Result<()> {
+    let mut args = vec!["build", "--locked"];
+    for pkg in packages {
+        args.push("-p");
+        args.push(pkg);
+    }
+    if release {
+        args.push("--release");
+    }
+    eprintln!("+ cargo {}", args.join(" "));
     let status = Command::new("cargo")
-        .args(&host_args)
+        .args(&args)
         .current_dir(root)
         .status()
-        .context("build plumbd and plumbd-tun-traffic")?;
+        .with_context(|| format!("build host packages: {}", packages.join(", ")))?;
     ensure!(
         status.success(),
         "cargo {} failed with {status}",
-        host_args.join(" ")
+        args.join(" ")
     );
+    Ok(())
+}
 
-    let mut guest_args = vec![
+/// Build the `plumbd-e2e-policy` WASI 0.3 guest component and return its `.wasm` path.
+pub fn build_e2e_policy_wasm(root: &Path, release: bool) -> Result<PathBuf> {
+    let mut args = vec![
         "build",
         "--manifest-path",
         "guests/Cargo.toml",
@@ -584,36 +601,30 @@ pub fn build_e2e_artifacts(root: &Path, release: bool) -> Result<TunArtifacts> {
         "plumbd-e2e-policy",
     ];
     if release {
-        guest_args.push("--release");
+        args.push("--release");
     }
-    eprintln!("+ cargo {}", guest_args.join(" "));
+    eprintln!("+ cargo {}", args.join(" "));
     let status = Command::new("cargo")
-        .args(&guest_args)
+        .args(&args)
         .current_dir(root)
         .status()
         .context("build plumbd-e2e-policy wasm")?;
     ensure!(
         status.success(),
         "cargo {} failed with {status}",
-        guest_args.join(" ")
+        args.join(" ")
     );
+    Ok(e2e_policy_wasm_path(root, release))
+}
 
-    let xtask_bin = if release {
-        let status = Command::new("cargo")
-            .args(["build", "--locked", "--release", "-p", "xtask"])
-            .current_dir(root)
-            .status()
-            .context("build release xtask for native fixture")?;
-        ensure!(status.success(), "release xtask build failed with {status}");
-        built_binary_path(root, "xtask", true)
-    } else {
-        env::current_exe().context("resolve current xtask binary")?
-    };
-
-    Ok(TunArtifacts {
-        plumbd_bin: built_binary_path(root, "plumbd", release),
-        traffic_bin: built_binary_path(root, "plumbd-tun-traffic", release),
-        e2e_policy_wasm: e2e_policy_wasm_path(root, release),
-        xtask_bin,
-    })
+/// Build the host binaries (`plumbd`, `plumbd-tun-traffic`) and guest WASI
+/// component (`plumbd-e2e-policy`) before entering the isolated netns.
+pub fn build_e2e_artifacts(root: &Path, release: bool) -> Result<TunArtifacts> {
+    let mut packages = vec!["plumbd-cli", "plumbd-tun-traffic"];
+    if release {
+        packages.push("xtask");
+    }
+    build_host_packages(root, &packages, release)?;
+    let _ = build_e2e_policy_wasm(root, release)?;
+    TunArtifacts::resolve(root, release)
 }

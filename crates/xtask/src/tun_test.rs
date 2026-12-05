@@ -228,16 +228,7 @@ pub fn run(root: &Path, args: TunTestArgs) -> Result<()> {
         return reexec_in_isolated_netns(&[]);
     }
 
-    let artifacts = TunArtifacts {
-        plumbd_bin: crate::netns::built_binary_path(root, "plumbd", args.release),
-        traffic_bin: crate::netns::built_binary_path(root, "plumbd-tun-traffic", args.release),
-        e2e_policy_wasm: crate::netns::e2e_policy_wasm_path(root, args.release),
-        xtask_bin: if args.release {
-            crate::netns::built_binary_path(root, "xtask", true)
-        } else {
-            std::env::current_exe().context("resolve xtask binary")?
-        },
-    };
+    let artifacts = TunArtifacts::resolve(root, args.release)?;
 
     configure_isolated_network(EPHEMERAL_PORT_RANGE)?;
 

@@ -870,7 +870,7 @@ struct StreamSlot<T> {
 
 /// Wraps an `AsyncRead + AsyncWrite` stream with a [`Context`] using `after_cancel`:
 /// when the context cancels, the underlying stream is dropped immediately (even if
-/// never polled again) and any waiting reader/writer is woken — with zero `unsafe`,
+/// never polled again) and any waiting reader/writer is woken, with zero `unsafe`,
 /// zero parked background tasks, no mutex held across inner polls, and strict
 /// `io`-before-`work` drop ordering even if an inner poll panics.
 pub struct ScopedStream<T: Send + 'static> {

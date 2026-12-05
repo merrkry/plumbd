@@ -6,7 +6,7 @@ version.workspace = true
 
 [features]
 default = []
-server = ["dep:ahash", "plumbd-proto/server"]
+server = ["dep:ahash", "dep:parking_lot", "dep:tracing", "plumbd-proto/server"]
 
 [dependencies]
 aes.workspace = true
@@ -16,14 +16,14 @@ base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
-parking_lot.workspace = true
+parking_lot = { workspace = true, optional = true }
 plumbd-core.workspace = true
 plumbd-proto = { workspace = true, default-features = false }
 rand.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

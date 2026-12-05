@@ -185,11 +185,6 @@ impl KeyChain {
         &self.keys[0]
     }
 
-    /// Identity keys preceding `uPSK` (empty for single-user).
-    pub fn identity_keys(&self) -> &[RawKey] {
-        &self.keys[..self.keys.len() - 1]
-    }
-
     pub fn all_keys(&self) -> &[RawKey] {
         &self.keys
     }

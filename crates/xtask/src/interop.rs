@@ -2,7 +2,7 @@
 //! `sing-box` and `hysteria` binaries, exercising real `plumbd run --policy`
 //! WASI 0.3 daemons end-to-end.
 
-use crate::netns::{PlumbdDaemon, built_binary_path, e2e_policy_wasm_path};
+use crate::netns::{PlumbdDaemon, build_e2e_policy_wasm, build_host_packages, built_binary_path};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use clap::{Args, ValueEnum};
@@ -350,41 +350,9 @@ async fn verify_udp_datagrams(entry: SocketAddr, sizes: &[usize]) -> Result<()> 
 }
 
 fn build_interop_binaries(root: &Path, release: bool) -> Result<(PathBuf, PathBuf)> {
-    let mut host = vec!["build", "--locked", "-p", "plumbd-cli"];
-    if release {
-        host.push("--release");
-    }
-    eprintln!("+ cargo {}", host.join(" "));
-    let st = Command::new("cargo")
-        .args(&host)
-        .current_dir(root)
-        .status()?;
-    ensure!(st.success(), "build plumbd-cli failed");
-
-    let mut guest = vec![
-        "build",
-        "--manifest-path",
-        "guests/Cargo.toml",
-        "--target",
-        "wasm32-wasip3",
-        "--locked",
-        "-p",
-        "plumbd-e2e-policy",
-    ];
-    if release {
-        guest.push("--release");
-    }
-    eprintln!("+ cargo {}", guest.join(" "));
-    let st = Command::new("cargo")
-        .args(&guest)
-        .current_dir(root)
-        .status()?;
-    ensure!(st.success(), "build plumbd-e2e-policy failed");
-
-    Ok((
-        built_binary_path(root, "plumbd", release),
-        e2e_policy_wasm_path(root, release),
-    ))
+    build_host_packages(root, &["plumbd-cli"], release)?;
+    let policy_wasm = build_e2e_policy_wasm(root, release)?;
+    Ok((built_binary_path(root, "plumbd", release), policy_wasm))
 }
 
 struct InteropCtx {

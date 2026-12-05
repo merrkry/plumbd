@@ -361,7 +361,7 @@ struct FlowLifetime {
     work: Arc<Mutex<Option<WorkGuard>>>,
     _release_on_cancel: CancelGuard,
     _cancel_on_drop: CancelOnDrop,
-    _caller_link: CancelGuard,
+    _caller_link: Option<CancelGuard>,
 }
 
 impl Drop for FlowLifetime {
@@ -447,7 +447,7 @@ impl UdpFlow {
         flow_ctx: &Context,
         work: WorkGuard,
         cancel_on_drop: CancelOnDrop,
-        caller_link: CancelGuard,
+        caller_link: Option<CancelGuard>,
     ) -> Self {
         let work = Arc::new(Mutex::new(Some(work)));
         let weak_work = Arc::downgrade(&work);
