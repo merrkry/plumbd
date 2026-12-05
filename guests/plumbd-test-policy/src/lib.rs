@@ -548,6 +548,14 @@ impl PolicyHandler for TestPolicy {
                         "previous outbound did not drain cleanly".to_owned(),
                     ));
                 }
+                // Re-applying the same outbound must be a successful no-op.
+                let (same_prev, same_drained) =
+                    replace_and_drain_slot(cfg.slot_id, next_out, Some(5_000)).await?;
+                if same_prev != next_out || !same_drained {
+                    return Err(types::EngineError::Other(format!(
+                        "idempotent slot replace returned ({same_prev}, {same_drained})"
+                    )));
+                }
             }
             destination = cfg.target_2.clone();
         }
