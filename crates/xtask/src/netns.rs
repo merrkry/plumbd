@@ -1,0 +1,619 @@
+//! Isolated Linux network namespace setup and daemon lifecycle helpers for
+//! TUN correctness tests and benchmarks.
+#![cfg(target_os = "linux")]
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::ValueEnum;
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::{BufRead, BufReader},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const TUN_NAME: &str = "ktest0";
+pub const TUN_V4_CIDR: &str = "192.0.2.1/30";
+pub const TUN_V6_CIDR: &str = "fd00::1/126";
+pub const CLIENT_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+pub const REMOTE_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
+pub const CLIENT_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2));
+pub const REMOTE_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
+
+const PARENT_NETNS_ENV: &str = "PLUMBD_TUN_PARENT_NETNS";
+
+/// Selects how TUN tests and benchmarks launch the Plumbd datapath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RunnerMode {
+    /// Full end-to-end `plumbd run --policy <plumbd_e2e_policy.wasm>` including
+    /// WASI 0.3 async handoff and `plumbd-policy-sdk` guest routing.
+    Wasi,
+    /// Native Rust `xtask tun-fixture` driving `plumbd-engine` directly without WASI.
+    Native,
+}
+
+impl RunnerMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wasi => "plumbd-wasi",
+            Self::Native => "plumbd-native",
+        }
+    }
+}
+
+/// Pre-built binaries and guest policy artifacts passed into the isolated netns.
+#[derive(Clone, Debug)]
+pub struct TunArtifacts {
+    pub plumbd_bin: PathBuf,
+    pub traffic_bin: PathBuf,
+    pub e2e_policy_wasm: PathBuf,
+    pub xtask_bin: PathBuf,
+}
+
+fn current_netns_id() -> Result<String> {
+    let link = fs::read_link("/proc/self/ns/net").context("read /proc/self/ns/net")?;
+    Ok(link.to_string_lossy().into_owned())
+}
+
+/// Returns `true` if we are already executing inside an isolated child netns
+/// launched by [`reexec_in_isolated_netns`].
+pub fn in_isolated_netns() -> Result<bool> {
+    let Some(parent) = env::var_os(PARENT_NETNS_ENV) else {
+        return Ok(false);
+    };
+    let parent = parent.to_string_lossy();
+    let current = current_netns_id()?;
+    ensure!(
+        parent != current,
+        "refusing to run TUN network setup in the host network namespace ({current})"
+    );
+    Ok(true)
+}
+
+/// Re-executes the current `xtask` binary with the same arguments inside an
+/// isolated Linux network namespace, trying unprivileged `unshare -Urn` first
+/// and falling back to `unshare --net` (when root) or `sudo -n unshare --net`.
+pub fn reexec_in_isolated_netns(extra_env: &[(&str, &str)]) -> Result<()> {
+    let parent = current_netns_id()?;
+    let exe = env::current_exe().context("resolve current xtask executable")?;
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    let is_root = unsafe { libc::geteuid() == 0 };
+
+    let (program, cmd_args) = if is_root {
+        let mut cmd_args = vec!["--net".to_owned(), "--".to_owned()];
+        cmd_args.push(exe.to_string_lossy().into_owned());
+        cmd_args.extend(args.iter().cloned());
+        ("unshare", cmd_args)
+    } else {
+        let unpriv_ok = Command::new("unshare")
+            .args([
+                "-Urn",
+                "sh",
+                "-c",
+                "ip link set lo up && sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null && ip tuntap add mode tun dev probe0 && ip link del probe0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+
+        if unpriv_ok {
+            let mut cmd_args = vec!["-Urn".to_owned(), "--".to_owned()];
+            cmd_args.push(exe.to_string_lossy().into_owned());
+            cmd_args.extend(args.iter().cloned());
+            ("unshare", cmd_args)
+        } else {
+            let mut cmd_args = vec![
+                "-n".to_owned(),
+                "env".to_owned(),
+                format!("{PARENT_NETNS_ENV}={parent}"),
+            ];
+            for (k, v) in extra_env {
+                cmd_args.push(format!("{k}={v}"));
+            }
+            cmd_args.extend([
+                "unshare".to_owned(),
+                "--net".to_owned(),
+                "--".to_owned(),
+                exe.to_string_lossy().into_owned(),
+            ]);
+            cmd_args.extend(args.iter().cloned());
+            ("sudo", cmd_args)
+        }
+    };
+
+    let mut cmd = Command::new(program);
+    cmd.args(&cmd_args).env(PARENT_NETNS_ENV, &parent);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to launch isolated netns via `{program}`"))?;
+    if !status.success() {
+        bail!("isolated netns command exited with {status}");
+    }
+    Ok(())
+}
+
+/// Configure loopback addresses, sysctls, and policy routing rules inside the
+/// isolated netns so client-bound sockets route through the TUN interface while
+/// the daemon's own outbound sockets reach local echo servers directly.
+pub fn configure_isolated_network(ephemeral_port_range: &str) -> Result<()> {
+    ensure!(
+        in_isolated_netns()?,
+        "configure_isolated_network called outside isolated netns"
+    );
+
+    run_cmd(
+        "sysctl",
+        &[
+            "-q",
+            "-w",
+            "net.ipv4.conf.all.rp_filter=0",
+            "net.ipv4.conf.default.rp_filter=0",
+            "net.ipv4.conf.all.accept_local=1",
+            "net.ipv4.conf.default.accept_local=1",
+            "net.ipv4.tcp_tw_reuse=1",
+            &format!("net.ipv4.ip_local_port_range={ephemeral_port_range}"),
+            "net.ipv4.ip_local_reserved_ports=22222-22224",
+        ],
+    )?;
+
+    run_cmd("ip", &["link", "set", "lo", "up"])?;
+    for cidr in [
+        "192.0.2.2/32",
+        "198.18.0.1/32",
+        "fd00::2/128",
+        "2001:db8::1/128",
+    ] {
+        let mut args = vec!["addr", "replace", cidr, "dev", "lo"];
+        if cidr.contains(':') {
+            args.push("nodad");
+        }
+        run_cmd("ip", &args)?;
+    }
+
+    // Move kernel `local` lookup below our source-based TUN routing rule (table 100)
+    // so packets sourced from CLIENT_V4/CLIENT_V6 enter the TUN device instead of
+    // short-circuiting to `lo`, while the daemon's unbound sockets still hit `local`.
+    for (family, client) in [("-4", "192.0.2.2/32"), ("-6", "fd00::2/128")] {
+        let _ = Command::new("ip")
+            .args([family, "rule", "add", "priority", "1000", "lookup", "local"])
+            .status();
+        let _ = Command::new("ip")
+            .args([family, "rule", "del", "priority", "0"])
+            .status();
+        let _ = Command::new("ip")
+            .args([
+                family, "rule", "del", "priority", "100", "from", client, "lookup", "100",
+            ])
+            .stderr(Stdio::null())
+            .status();
+        run_cmd(
+            "ip",
+            &[
+                family, "rule", "add", "priority", "100", "from", client, "lookup", "100",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Point table 100 default IPv4 and IPv6 routes at `dev` once the TUN device is up.
+pub fn configure_tun_routes(dev: &str) -> Result<()> {
+    ensure!(
+        in_isolated_netns()?,
+        "configure_tun_routes called outside isolated netns"
+    );
+    run_cmd(
+        "ip",
+        &[
+            "-4", "route", "replace", "default", "dev", dev, "table", "100",
+        ],
+    )?;
+    run_cmd(
+        "ip",
+        &[
+            "-6", "route", "replace", "default", "dev", dev, "table", "100",
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn tun_exists(dev: &str) -> bool {
+    let Ok(c_dev) = std::ffi::CString::new(dev) else {
+        return false;
+    };
+    // SAFETY: `c_dev` is a valid NUL-terminated C string; `if_nametoindex`
+    // queries the current network namespace regardless of `/sys` mount state.
+    unsafe { libc::if_nametoindex(c_dev.as_ptr()) != 0 }
+}
+
+pub fn wait_tun_removed(dev: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !tun_exists(dev) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    bail!("TUN interface `{dev}` was still present after {timeout:?}");
+}
+
+pub fn tun_is_up(dev: &str) -> bool {
+    let Ok(output) = Command::new("ip")
+        .args(["-j", "link", "show", "dev", dev])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(links) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return false;
+    };
+    links.as_array().is_some_and(|arr| {
+        arr.iter().any(|link| {
+            link["ifname"].as_str() == Some(dev)
+                && link["flags"]
+                    .as_array()
+                    .is_some_and(|flags| flags.iter().any(|f| f.as_str() == Some("UP")))
+        })
+    })
+}
+
+pub fn wait_tun_up(dev: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if tun_is_up(dev) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    bail!("TUN interface `{dev}` did not come UP within {timeout:?}");
+}
+
+pub fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to execute `{program}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "`{program} {}` exited with {}: {}",
+            args.join(" "),
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Managed Plumbd daemon process (`plumbd run --policy <wasm>` or `xtask tun-fixture`)
+/// with structured JSON stderr event reader and `SIGKILL` cleanup on drop.
+pub struct PlumbdDaemon {
+    child: Child,
+    events: mpsc::Receiver<String>,
+    _reader: Option<thread::JoinHandle<()>>,
+    captured: Vec<String>,
+}
+
+impl PlumbdDaemon {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "daemon launcher forwards explicit TUN and runner options"
+    )]
+    pub fn spawn_tun(
+        artifacts: &TunArtifacts,
+        runner: RunnerMode,
+        dev: &str,
+        mtu: u16,
+        via_socks5: Option<SocketAddr>,
+        shutdown_timeout: u64,
+        rust_log: &str,
+        cpu_list: Option<&str>,
+    ) -> Result<Self> {
+        let mut cmd = match runner {
+            RunnerMode::Wasi => {
+                let mut c = command_with_cpu_pin(&artifacts.plumbd_bin, cpu_list);
+                c.args([
+                    "--log-format",
+                    "json",
+                    "run",
+                    "--policy",
+                    &artifacts.e2e_policy_wasm.to_string_lossy(),
+                    "--no-subprocess",
+                    "--shutdown-timeout",
+                    &shutdown_timeout.to_string(),
+                    "--env",
+                    "INBOUND_KIND=tun",
+                    "--env",
+                    &format!("TUN_NAME={dev}"),
+                    "--env",
+                    &format!("TUN_MTU={mtu}"),
+                    "--env",
+                    &format!("TUN_ADDRESSES={TUN_V4_CIDR},{TUN_V6_CIDR}"),
+                ]);
+                if let Some(socks) = via_socks5 {
+                    c.args([
+                        "--env",
+                        "OUTBOUND_KIND=socks5",
+                        "--env",
+                        &format!("OUTBOUND_SERVER={socks}"),
+                    ]);
+                } else {
+                    c.args(["--env", "OUTBOUND_KIND=system"]);
+                }
+                c
+            }
+            RunnerMode::Native => {
+                let mut c = command_with_cpu_pin(&artifacts.xtask_bin, cpu_list);
+                c.args([
+                    "tun-fixture",
+                    "--name",
+                    dev,
+                    "--address",
+                    TUN_V4_CIDR,
+                    "--address",
+                    TUN_V6_CIDR,
+                    "--mtu",
+                    &mtu.to_string(),
+                    "--shutdown-timeout",
+                    &shutdown_timeout.to_string(),
+                ]);
+                if let Some(socks) = via_socks5 {
+                    c.args(["--via-socks5", &socks.to_string()]);
+                }
+                c
+            }
+        };
+        Self::spawn_with_cmd(cmd.env("RUST_LOG", rust_log))
+    }
+
+    /// Spawn `plumbd --log-format json run --policy <wasm>` with explicit `--env` pairs.
+    pub fn spawn_policy(
+        plumbd_bin: &Path,
+        policy_wasm: &Path,
+        envs: &[(&str, String)],
+        shutdown_timeout: u64,
+        rust_log: &str,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(plumbd_bin);
+        cmd.args([
+            "--log-format",
+            "json",
+            "run",
+            "--policy",
+            &policy_wasm.to_string_lossy(),
+            "--no-subprocess",
+            "--shutdown-timeout",
+            &shutdown_timeout.to_string(),
+        ]);
+        for (k, v) in envs {
+            cmd.args(["--env", &format!("{k}={v}")]);
+        }
+        cmd.env("RUST_LOG", rust_log);
+        Self::spawn_with_cmd(&mut cmd)
+    }
+
+    fn spawn_with_cmd(cmd: &mut Command) -> Result<Self> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("spawn plumbd daemon")?;
+        let stderr = child.stderr.take().context("daemon stderr not piped")?;
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let buf = BufReader::new(stderr);
+            for line in buf.lines().map_while(std::result::Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            events: rx,
+            _reader: Some(reader),
+            captured: Vec::new(),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn wait_event(&mut self, target: &str, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!(
+                    "timed out waiting for event `{target}`; logs:\n{}",
+                    self.captured.join("\n")
+                );
+            };
+            match self.events.recv_timeout(remaining) {
+                Ok(line) => {
+                    self.captured.push(line.clone());
+                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                        let ev = val
+                            .get("fields")
+                            .and_then(|f| f.get("event"))
+                            .and_then(Value::as_str);
+                        if ev == Some(target) {
+                            return Ok(val);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    bail!(
+                        "timed out waiting for event `{target}`; logs:\n{}",
+                        self.captured.join("\n")
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let status = self.child.wait().ok();
+                    bail!(
+                        "plumbd exited ({status:?}) before event `{target}`; logs:\n{}",
+                        self.captured.join("\n")
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn send_sigterm(&self) -> Result<()> {
+        let pid = libc::pid_t::try_from(self.child.id()).context("pid overflow")?;
+        // SAFETY: `pid` is a positive child PID owned by this process.
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("send SIGTERM to plumbd");
+        }
+        Ok(())
+    }
+
+    pub fn wait_exit(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        bail!(
+            "plumbd did not exit within {timeout:?}; logs:\n{}",
+            self.captured.join("\n")
+        );
+    }
+
+    pub fn stop_graceful(&mut self, timeout: Duration) -> Result<()> {
+        self.send_sigterm()?;
+        self.wait_event("engine_stopped", timeout)?;
+        let status = self.wait_exit(timeout)?;
+        ensure!(
+            status.success(),
+            "plumbd exited with {status} (signal={:?}); logs:\n{}",
+            status.signal(),
+            self.captured.join("\n")
+        );
+        Ok(())
+    }
+
+    pub fn logs(&self) -> String {
+        self.captured.join("\n")
+    }
+}
+
+impl Drop for PlumbdDaemon {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub fn command_with_cpu_pin(program: &Path, cpu_list: Option<&str>) -> Command {
+    if let Some(cpus) = cpu_list {
+        let mut c = Command::new("taskset");
+        c.args(["--cpu-list", cpus]).arg(program);
+        c
+    } else {
+        Command::new(program)
+    }
+}
+
+pub fn built_binary_path(root: &Path, name: &str, release: bool) -> PathBuf {
+    root.join("target")
+        .join(if release { "release" } else { "debug" })
+        .join(name)
+}
+
+pub fn e2e_policy_wasm_path(root: &Path, release: bool) -> PathBuf {
+    root.join("guests/target/wasm32-wasip3")
+        .join(if release { "release" } else { "debug" })
+        .join("plumbd_e2e_policy.wasm")
+}
+
+/// Build the host binaries (`plumbd`, `plumbd-tun-traffic`) and guest WASI
+/// component (`plumbd-e2e-policy`) before entering the isolated netns.
+pub fn build_e2e_artifacts(root: &Path, release: bool) -> Result<TunArtifacts> {
+    let mut host_args = vec![
+        "build",
+        "--locked",
+        "-p",
+        "plumbd-cli",
+        "-p",
+        "plumbd-tun-traffic",
+    ];
+    if release {
+        host_args.push("--release");
+    }
+    eprintln!("+ cargo {}", host_args.join(" "));
+    let status = Command::new("cargo")
+        .args(&host_args)
+        .current_dir(root)
+        .status()
+        .context("build plumbd and plumbd-tun-traffic")?;
+    ensure!(
+        status.success(),
+        "cargo {} failed with {status}",
+        host_args.join(" ")
+    );
+
+    let mut guest_args = vec![
+        "build",
+        "--manifest-path",
+        "guests/Cargo.toml",
+        "--target",
+        "wasm32-wasip3",
+        "--locked",
+        "-p",
+        "plumbd-e2e-policy",
+    ];
+    if release {
+        guest_args.push("--release");
+    }
+    eprintln!("+ cargo {}", guest_args.join(" "));
+    let status = Command::new("cargo")
+        .args(&guest_args)
+        .current_dir(root)
+        .status()
+        .context("build plumbd-e2e-policy wasm")?;
+    ensure!(
+        status.success(),
+        "cargo {} failed with {status}",
+        guest_args.join(" ")
+    );
+
+    let xtask_bin = if release {
+        let status = Command::new("cargo")
+            .args(["build", "--locked", "--release", "-p", "xtask"])
+            .current_dir(root)
+            .status()
+            .context("build release xtask for native fixture")?;
+        ensure!(status.success(), "release xtask build failed with {status}");
+        built_binary_path(root, "xtask", true)
+    } else {
+        env::current_exe().context("resolve current xtask binary")?
+    };
+
+    Ok(TunArtifacts {
+        plumbd_bin: built_binary_path(root, "plumbd", release),
+        traffic_bin: built_binary_path(root, "plumbd-tun-traffic", release),
+        e2e_policy_wasm: e2e_policy_wasm_path(root, release),
+        xtask_bin,
+    })
+}

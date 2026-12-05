@@ -62,6 +62,27 @@ pub fn domain_endpoint(host: impl Into<String>, port: u16) -> types::Endpoint {
     }
 }
 
+/// Build [`types::Credentials`].
+pub fn credentials(username: impl Into<String>, password: impl Into<String>) -> types::Credentials {
+    types::Credentials {
+        username: username.into(),
+        password: password.into(),
+    }
+}
+
+/// Build a [`types::RouteDecision::Forward`] keeping the session's original destination.
+pub fn forward(outbound: types::OutboundTarget) -> types::RouteDecision {
+    types::RouteDecision::Forward(types::ForwardTarget {
+        outbound,
+        destination: None,
+    })
+}
+
+/// Build a [`types::RouteDecision::Reject`].
+pub fn reject() -> types::RouteDecision {
+    types::RouteDecision::Reject
+}
+
 /// Atomically replace `slot_id` with `next_outbound` and gracefully drain the
 /// previously active outbound. Returns `(previous_outbound_id, drained_cleanly)`.
 pub async fn replace_and_drain_slot(

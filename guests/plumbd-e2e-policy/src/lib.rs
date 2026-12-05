@@ -1,0 +1,288 @@
+//! WASI 0.3 policy component used by end-to-end TUN, benchmark, and protocol
+//! interoperability suites via `plumbd run --policy`.
+
+use plumbd_policy_sdk::{
+    PolicyHandler, credentials, default_system_outbound, domain_endpoint, engine, export_policy,
+    forward, ip_endpoint, reject, types,
+};
+use std::{
+    env,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static OUTBOUND_ID: AtomicU64 = AtomicU64::new(0);
+
+struct E2ePolicy;
+
+fn env_var(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn require_env(key: &str) -> Result<String, types::EngineError> {
+    env_var(key).ok_or_else(|| {
+        types::EngineError::InvalidConfig(format!("missing required env var `{key}`"))
+    })
+}
+
+fn parse_endpoint(raw: &str) -> Result<types::Endpoint, types::EngineError> {
+    let (host, port_str) = if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, after) = rest.split_once("]:").ok_or_else(|| {
+            types::EngineError::InvalidConfig(format!("invalid bracketed endpoint `{raw}`"))
+        })?;
+        return Ok(ip_endpoint(ip, parse_port(port_str_or(after, raw)?)?));
+    } else {
+        raw.rsplit_once(':')
+            .ok_or_else(|| types::EngineError::InvalidConfig(format!("invalid endpoint `{raw}`")))?
+    };
+    let port = parse_port(port_str)?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        Ok(ip_endpoint(host, port))
+    } else {
+        Ok(domain_endpoint(host, port))
+    }
+}
+
+fn port_str_or<'a>(s: &'a str, raw: &str) -> Result<&'a str, types::EngineError> {
+    if s.is_empty() {
+        return Err(types::EngineError::InvalidConfig(format!(
+            "missing port in endpoint `{raw}`"
+        )));
+    }
+    Ok(s)
+}
+
+fn parse_port(raw: &str) -> Result<u16, types::EngineError> {
+    raw.parse::<u16>()
+        .map_err(|e| types::EngineError::InvalidConfig(format!("invalid port `{raw}`: {e}")))
+}
+
+fn parse_ss2022_method(raw: &str) -> Result<types::Ss2022Method, types::EngineError> {
+    match raw {
+        "2022-blake3-aes-128-gcm" | "aes128-gcm" => Ok(types::Ss2022Method::Aes128Gcm),
+        "2022-blake3-aes-256-gcm" | "aes256-gcm" => Ok(types::Ss2022Method::Aes256Gcm),
+        "2022-blake3-chacha20-poly1305" | "chacha20-poly1305" => {
+            Ok(types::Ss2022Method::Chacha20Poly1305)
+        }
+        other => Err(types::EngineError::InvalidConfig(format!(
+            "unsupported ss2022 method `{other}`"
+        ))),
+    }
+}
+
+fn parse_credentials(user_key: &str, pass_key: &str) -> Option<types::Credentials> {
+    let user = env_var(user_key)?;
+    let pass = env_var(pass_key).unwrap_or_default();
+    Some(credentials(user, pass))
+}
+
+fn parse_tun_addresses(raw: &str) -> Result<Vec<types::TunAddress>, types::EngineError> {
+    let mut out = Vec::new();
+    for item in raw.split(',').filter(|s| !s.is_empty()) {
+        let (addr, prefix_str) = item.split_once('/').ok_or_else(|| {
+            types::EngineError::InvalidConfig(format!("invalid TUN address `{item}`"))
+        })?;
+        let prefix: u8 = prefix_str.parse().map_err(|e| {
+            types::EngineError::InvalidConfig(format!("invalid TUN prefix `{prefix_str}`: {e}"))
+        })?;
+        out.push(types::TunAddress {
+            address: addr.to_owned(),
+            prefix,
+        });
+    }
+    if out.is_empty() {
+        return Err(types::EngineError::InvalidConfig(
+            "TUN_ADDRESSES must contain at least one IP/PREFIX entry".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_ss2022_users(raw: &str) -> Result<Vec<types::Ss2022User>, types::EngineError> {
+    let mut users = Vec::new();
+    for entry in raw.split(',').filter(|s| !s.is_empty()) {
+        let (name, password) = entry.split_once('=').ok_or_else(|| {
+            types::EngineError::InvalidConfig(format!("invalid SS2022 user entry `{entry}`"))
+        })?;
+        users.push(types::Ss2022User {
+            name: name.to_owned(),
+            password: password.to_owned(),
+        });
+    }
+    Ok(users)
+}
+
+fn setup_outbound() -> Result<u64, types::EngineError> {
+    let system_id =
+        engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
+    let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
+    match kind.as_str() {
+        "system" => Ok(system_id),
+        "http" => {
+            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            engine::create_outbound(&types::OutboundConfig::Http(types::HttpOutboundConfig {
+                server,
+                credentials: parse_credentials("OUTBOUND_USER", "OUTBOUND_PASS"),
+                carrier_id: system_id,
+            }))
+        }
+        "socks5" => {
+            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            engine::create_outbound(&types::OutboundConfig::Socks5(
+                types::Socks5OutboundConfig {
+                    server,
+                    credentials: parse_credentials("OUTBOUND_USER", "OUTBOUND_PASS"),
+                    carrier_id: system_id,
+                },
+            ))
+        }
+        "ss2022" => {
+            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let method = parse_ss2022_method(&require_env("OUTBOUND_METHOD")?)?;
+            let password = require_env("OUTBOUND_PASSWORD")?;
+            engine::create_outbound(&types::OutboundConfig::Ss2022(
+                types::Ss2022OutboundConfig {
+                    server,
+                    method,
+                    password,
+                    carrier_id: system_id,
+                },
+            ))
+        }
+        "anytls" => {
+            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let password = require_env("OUTBOUND_PASSWORD")?;
+            engine::create_outbound(&types::OutboundConfig::Anytls(
+                types::AnytlsOutboundConfig {
+                    server,
+                    password,
+                    server_name: env_var("OUTBOUND_SNI"),
+                    ca_pem: env_var("OUTBOUND_CA_PEM").map(String::into_bytes),
+                    idle_session_timeout_ms: env_var("OUTBOUND_IDLE_TIMEOUT_MS")
+                        .and_then(|v| v.parse().ok()),
+                    carrier_id: system_id,
+                },
+            ))
+        }
+        "hysteria2" => {
+            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let password = require_env("OUTBOUND_PASSWORD")?;
+            engine::create_outbound(&types::OutboundConfig::Hysteria2(
+                types::Hysteria2OutboundConfig {
+                    server,
+                    password,
+                    server_name: env_var("OUTBOUND_SNI"),
+                    ca_pem: env_var("OUTBOUND_CA_PEM").map(String::into_bytes),
+                    obfs_password: env_var("OUTBOUND_OBFS_PASSWORD"),
+                    idle_session_timeout_ms: env_var("OUTBOUND_IDLE_TIMEOUT_MS")
+                        .and_then(|v| v.parse().ok()),
+                    carrier_id: system_id,
+                },
+            ))
+        }
+        other => Err(types::EngineError::InvalidConfig(format!(
+            "unsupported OUTBOUND_KIND `{other}`"
+        ))),
+    }
+}
+
+async fn setup_inbound() -> Result<(), types::EngineError> {
+    let kind = require_env("INBOUND_KIND")?;
+    let cfg = match kind.as_str() {
+        "tun" => {
+            let name = env_var("TUN_NAME").unwrap_or_else(|| "ktest0".to_owned());
+            let mtu: u16 = env_var("TUN_MTU")
+                .unwrap_or_else(|| "1500".to_owned())
+                .parse()
+                .map_err(|e| types::EngineError::InvalidConfig(format!("invalid TUN_MTU: {e}")))?;
+            let addresses = parse_tun_addresses(&require_env("TUN_ADDRESSES")?)?;
+            let udp_idle_timeout_ms =
+                env_var("TUN_UDP_IDLE_TIMEOUT_MS").and_then(|v| v.parse().ok());
+            types::InboundConfig::Tun(types::TunInboundConfig {
+                name,
+                mtu,
+                addresses,
+                udp_idle_timeout_ms,
+                sniff: None,
+            })
+        }
+        "direct" => {
+            let listen = require_env("INBOUND_LISTEN")?;
+            let destination = parse_endpoint(&require_env("INBOUND_TARGET")?)?;
+            let udp = env_var("INBOUND_UDP").is_some_and(|v| v == "1" || v == "true");
+            types::InboundConfig::Direct(types::DirectInboundConfig {
+                listen,
+                destination,
+                udp,
+                udp_idle_timeout_ms: None,
+                sniff: None,
+            })
+        }
+        "http" => types::InboundConfig::Http(types::HttpInboundConfig {
+            listen: require_env("INBOUND_LISTEN")?,
+            credentials: parse_credentials("INBOUND_USER", "INBOUND_PASS"),
+            sniff: None,
+        }),
+        "socks5" => types::InboundConfig::Socks5(types::Socks5InboundConfig {
+            listen: require_env("INBOUND_LISTEN")?,
+            credentials: parse_credentials("INBOUND_USER", "INBOUND_PASS"),
+            udp_idle_timeout_ms: None,
+            sniff: None,
+        }),
+        "ss2022" => {
+            let users = match env_var("INBOUND_USERS") {
+                Some(raw) => parse_ss2022_users(&raw)?,
+                None => Vec::new(),
+            };
+            types::InboundConfig::Ss2022(types::Ss2022InboundConfig {
+                listen: require_env("INBOUND_LISTEN")?,
+                method: parse_ss2022_method(&require_env("INBOUND_METHOD")?)?,
+                password: require_env("INBOUND_PASSWORD")?,
+                users,
+                udp_idle_timeout_ms: None,
+                sniff: None,
+            })
+        }
+        "anytls" => types::InboundConfig::Anytls(types::AnytlsInboundConfig {
+            listen: require_env("INBOUND_LISTEN")?,
+            password: require_env("INBOUND_PASSWORD")?,
+            cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),
+            key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
+            padding_scheme: env_var("INBOUND_PADDING_SCHEME"),
+            sniff: None,
+        }),
+        "hysteria2" => types::InboundConfig::Hysteria2(types::Hysteria2InboundConfig {
+            listen: require_env("INBOUND_LISTEN")?,
+            password: require_env("INBOUND_PASSWORD")?,
+            cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),
+            key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
+            obfs_password: env_var("INBOUND_OBFS_PASSWORD"),
+            udp_idle_timeout_ms: None,
+            sniff: None,
+        }),
+        other => {
+            return Err(types::EngineError::InvalidConfig(format!(
+                "unsupported INBOUND_KIND `{other}`"
+            )));
+        }
+    };
+    let _ = engine::create_inbound(cfg).await?;
+    Ok(())
+}
+
+impl PolicyHandler for E2ePolicy {
+    async fn init() -> Result<(), types::EngineError> {
+        let outbound = setup_outbound()?;
+        OUTBOUND_ID.store(outbound, Ordering::Release);
+        setup_inbound().await
+    }
+
+    async fn route(_info: types::SessionInfo) -> Result<types::RouteDecision, types::EngineError> {
+        let outbound = OUTBOUND_ID.load(Ordering::Acquire);
+        if outbound == 0 {
+            return Ok(reject());
+        }
+        Ok(forward(types::OutboundTarget::Direct(outbound)))
+    }
+}
+
+export_policy!(E2ePolicy);

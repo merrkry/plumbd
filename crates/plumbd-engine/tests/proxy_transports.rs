@@ -282,10 +282,11 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         .await
         .unwrap();
     tcp.write_all(http_req).await.unwrap();
-    tcp.shutdown().await.unwrap();
-    let mut out = Vec::new();
-    tcp.read_to_end(&mut out).await.unwrap();
+    let mut out = vec![0u8; http_req.len()];
+    tcp.read_exact(&mut out).await.unwrap();
     assert_eq!(out, http_req);
+    tcp.shutdown().await.unwrap();
+    assert_eq!(tcp.read(&mut out).await.unwrap(), 0);
     drop(tcp);
 
     // UoT v2 UDP flow reusing the pooled AnyTLS session.

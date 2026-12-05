@@ -162,6 +162,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "plumbd-e2e-policy"
+version = "0.1.0"
+dependencies = [
+ "plumbd-policy-sdk",
+]
+
+[[package]]
 name = "plumbd-policy-sdk"
 version = "0.1.0"
 dependencies = [

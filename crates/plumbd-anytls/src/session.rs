@@ -73,13 +73,18 @@ type ReserveFuture =
 
 struct StreamEntry {
     tx: mpsc::UnboundedSender<StreamEvent>,
-    fin_received: bool,
+    remote_closed: Arc<AtomicBool>,
+    local_closed: bool,
+}
+
+struct SessionTables {
+    streams: HashMap<u32, StreamEntry>,
+    unacked: HashMap<u32, Instant>,
 }
 
 struct SessionShared {
     closed: AtomicBool,
-    streams: Mutex<HashMap<u32, StreamEntry>>,
-    unacked: Mutex<HashMap<u32, Instant>>,
+    tables: Mutex<SessionTables>,
     writes_tx: mpsc::Sender<WriteItem>,
     fin_tx: mpsc::UnboundedSender<u32>,
     state_notify: Arc<Notify>,
@@ -97,9 +102,13 @@ impl SessionShared {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let entries: Vec<_> = self.streams.lock().drain().map(|(_, e)| e).collect();
-        self.unacked.lock().clear();
+        let entries: Vec<_> = {
+            let mut tables = self.tables.lock();
+            tables.unacked.clear();
+            tables.streams.drain().map(|(_, e)| e).collect()
+        };
         for entry in entries {
+            entry.remote_closed.store(true, Ordering::Release);
             let ev = match err_msg {
                 Some(msg) => StreamEvent::Error(msg.to_owned()),
                 None => StreamEvent::Eof,
@@ -114,8 +123,26 @@ impl SessionShared {
         }
     }
 
+    fn on_local_stream_shutdown(&self, sid: u32) {
+        // Keep `sid` in `streams` until `LogicalStream::drop` so `streams.len()`
+        // accurately tracks live handles (preserving `SERVER_MAX_STREAMS` and
+        // single-fire client idle notifications), and leave `sid` in `unacked`
+        // until the peer replies or the 15s watchdog retires a silent server.
+        if let Some(entry) = self.tables.lock().streams.get_mut(&sid) {
+            entry.local_closed = true;
+            let _ = entry.tx.send(StreamEvent::Eof);
+        }
+    }
+
     fn on_local_stream_drop(&self, sid: u32, send_fin: bool) {
-        let removed = self.streams.lock().remove(&sid).is_some();
+        let (removed, became_idle) = {
+            let mut tables = self.tables.lock();
+            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+            let removed = tables.streams.remove(&sid).is_some();
+            let became_idle =
+                removed && was_busy && tables.streams.is_empty() && tables.unacked.is_empty();
+            (removed, became_idle)
+        };
         if removed && send_fin && !self.is_closed() {
             // Prefer the main write channel so drop-FIN stays in FIFO order behind
             // earlier opening batches and PUSH frames; fall back to the unbounded
@@ -132,19 +159,90 @@ impl SessionShared {
         if removed {
             self.state_notify.notify_waiters();
         }
-        self.maybe_notify_idle();
+        if became_idle {
+            self.fire_idle();
+        }
     }
 
-    fn maybe_notify_idle(&self) {
+    fn on_remote_fin(&self, sid: u32) {
+        let (unacked_removed, became_idle) = {
+            let mut tables = self.tables.lock();
+            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+            let unacked_removed = tables.unacked.remove(&sid).is_some();
+            if let Some(entry) = tables.streams.get(&sid) {
+                entry.remote_closed.store(true, Ordering::Release);
+                let _ = entry.tx.send(StreamEvent::Eof);
+            }
+            let became_idle = unacked_removed
+                && was_busy
+                && tables.streams.is_empty()
+                && tables.unacked.is_empty();
+            (unacked_removed, became_idle)
+        };
+        if unacked_removed {
+            self.state_notify.notify_waiters();
+        }
+        if became_idle {
+            self.fire_idle();
+        }
+    }
+
+    fn on_client_synack(&self, sid: u32, error: Option<String>) {
+        let (unacked_removed, became_idle) = {
+            let mut tables = self.tables.lock();
+            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+            let unacked_removed = tables.unacked.remove(&sid).is_some();
+            if let Some(err_msg) = error
+                && let Some(entry) = tables.streams.get(&sid)
+            {
+                // Keep stream entry until `LogicalStream::drop` removes it so the
+                // session cannot return to the pool while the stream handle lives.
+                let _ = entry.tx.send(StreamEvent::Error(err_msg));
+            }
+            let became_idle = unacked_removed
+                && was_busy
+                && tables.streams.is_empty()
+                && tables.unacked.is_empty();
+            (unacked_removed, became_idle)
+        };
+        if unacked_removed {
+            self.state_notify.notify_waiters();
+        }
+        if became_idle {
+            self.fire_idle();
+        }
+    }
+
+    fn on_client_push(&self, sid: u32, data: Bytes, permit: OwnedSemaphorePermit) {
+        let (unacked_removed, became_idle) = {
+            let mut tables = self.tables.lock();
+            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+            let unacked_removed = tables.unacked.remove(&sid).is_some();
+            if let Some(entry) = tables.streams.get(&sid)
+                && !entry.local_closed
+                && !entry.remote_closed.load(Ordering::Acquire)
+            {
+                let _ = entry.tx.send(StreamEvent::Data(data, permit));
+            }
+            let became_idle = unacked_removed
+                && was_busy
+                && tables.streams.is_empty()
+                && tables.unacked.is_empty();
+            (unacked_removed, became_idle)
+        };
+        if unacked_removed {
+            self.state_notify.notify_waiters();
+        }
+        if became_idle {
+            self.fire_idle();
+        }
+    }
+
+    fn fire_idle(&self) {
         if self.is_closed() {
             return;
         }
-        let is_idle = {
-            let streams = self.streams.lock();
-            let unacked = self.unacked.lock();
-            streams.is_empty() && unacked.is_empty()
-        };
-        if is_idle && let Some(cb) = self.on_became_idle.lock().as_ref() {
+        if let Some(cb) = self.on_became_idle.lock().as_ref() {
             cb();
         }
     }
@@ -154,6 +252,7 @@ impl SessionShared {
 pub(crate) struct LogicalStream {
     sid: u32,
     shared: Arc<SessionShared>,
+    remote_closed: Arc<AtomicBool>,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     read_buf: Option<(Bytes, usize, OwnedSemaphorePermit)>,
     read_eof: bool,
@@ -165,7 +264,8 @@ pub(crate) struct LogicalStream {
 
 impl Drop for LogicalStream {
     fn drop(&mut self) {
-        self.shared.on_local_stream_drop(self.sid, !self.fin_sent);
+        let send_fin = !self.fin_sent && !self.remote_closed.load(Ordering::Acquire);
+        self.shared.on_local_stream_drop(self.sid, send_fin);
     }
 }
 
@@ -225,7 +325,7 @@ impl AsyncWrite for LogicalStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.fin_sent || self.shared.is_closed() {
+        if self.fin_sent || self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "AnyTLS stream closed",
@@ -289,6 +389,11 @@ impl AsyncWrite for LogicalStream {
         Poll::Ready(Ok(()))
     }
 
+    /// AnyTLS has no half-close: `CMD_FIN` terminates both directions (matching
+    /// `anytls-go` and `sing-box`). Once `FIN` and all earlier writes are flushed
+    /// to the transport, mark the stream locally closed and signal EOF to any local
+    /// reader without waiting for a peer `FIN`; the entry stays registered until
+    /// the handle drops.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if self.fin_sent {
             if let Some(rx) = self.pending_flush.as_mut() {
@@ -296,6 +401,7 @@ impl AsyncWrite for LogicalStream {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(_) => {
                         self.pending_flush = None;
+                        self.shared.on_local_stream_shutdown(self.sid);
                         Poll::Ready(Ok(()))
                     }
                 };
@@ -303,8 +409,9 @@ impl AsyncWrite for LogicalStream {
             return Poll::Ready(Ok(()));
         }
 
-        if self.shared.is_closed() {
+        if self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
             self.fin_sent = true;
+            self.shared.on_local_stream_shutdown(self.sid);
             return Poll::Ready(Ok(()));
         }
 
@@ -317,6 +424,7 @@ impl AsyncWrite for LogicalStream {
                 Poll::Ready(Ok(p)) => p,
                 Poll::Ready(Err(())) => {
                     self.fin_sent = true;
+                    self.shared.on_local_stream_shutdown(self.sid);
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -325,6 +433,7 @@ impl AsyncWrite for LogicalStream {
                 Ok(p) => p,
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.fin_sent = true;
+                    self.shared.on_local_stream_shutdown(self.sid);
                     return Poll::Ready(Ok(()));
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -339,6 +448,7 @@ impl AsyncWrite for LogicalStream {
                         Poll::Ready(Ok(p)) => p,
                         Poll::Ready(Err(())) => {
                             self.fin_sent = true;
+                            self.shared.on_local_stream_shutdown(self.sid);
                             return Poll::Ready(Ok(()));
                         }
                     }
@@ -399,8 +509,10 @@ impl ClientSession {
 
         let shared = Arc::new(SessionShared {
             closed: AtomicBool::new(false),
-            streams: Mutex::new(HashMap::new()),
-            unacked: Mutex::new(HashMap::new()),
+            tables: Mutex::new(SessionTables {
+                streams: HashMap::new(),
+                unacked: HashMap::new(),
+            }),
             writes_tx,
             fin_tx,
             state_notify: Arc::new(Notify::new()),
@@ -475,21 +587,22 @@ impl ClientSession {
         socks5_addr::encode(target, &mut addr_bytes)?;
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let remote_closed = Arc::new(AtomicBool::new(false));
         {
-            let mut streams = self.shared.streams.lock();
+            let mut tables = self.shared.tables.lock();
             if self.is_closed() {
                 return Err(AnyTlsError::Core(CoreError::Closed));
             }
-            streams.insert(
+            tables.streams.insert(
                 sid,
                 StreamEntry {
                     tx,
-                    fin_received: false,
+                    remote_closed: remote_closed.clone(),
+                    local_closed: false,
                 },
             );
-            self.shared
+            tables
                 .unacked
-                .lock()
                 .insert(sid, Instant::now() + HANDSHAKE_TIMEOUT);
         }
         // Wake the client reader immediately so the 15s SYNACK watchdog arms.
@@ -515,8 +628,11 @@ impl ClientSession {
             .await
             .is_err()
         {
-            self.shared.streams.lock().remove(&sid);
-            self.shared.unacked.lock().remove(&sid);
+            {
+                let mut tables = self.shared.tables.lock();
+                tables.streams.remove(&sid);
+                tables.unacked.remove(&sid);
+            }
             self.shared.state_notify.notify_waiters();
             return Err(AnyTlsError::Core(CoreError::Closed));
         }
@@ -524,6 +640,7 @@ impl ClientSession {
         Ok(LogicalStream {
             sid,
             shared: self.shared.clone(),
+            remote_closed,
             rx,
             read_buf: None,
             read_eof: false,
@@ -549,7 +666,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
         tokio::pin!(state_notified);
         state_notified.as_mut().enable();
 
-        let next_ack_deadline = shared.unacked.lock().values().copied().min();
+        let next_ack_deadline = shared.tables.lock().unacked.values().copied().min();
         let sleep_ack = async {
             match next_ack_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -596,15 +713,7 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 return Some(msg);
             }
             Frame::SynAck { sid, error } => {
-                shared.unacked.lock().remove(&sid);
-                if let Some(err_msg) = error
-                    && let Some(entry) = shared.streams.lock().get(&sid)
-                {
-                    // Keep stream entry until `LogicalStream::drop` removes it so the
-                    // session cannot return to the pool while the stream handle lives.
-                    let _ = entry.tx.send(StreamEvent::Error(err_msg));
-                }
-                shared.maybe_notify_idle();
+                shared.on_client_synack(sid, error);
             }
             Frame::Push { sid, data } => {
                 let cost = (data.len() + FRAME_OVERHEAD_PERMIT).min(RECEIVE_BUDGET_BYTES) as u32;
@@ -612,18 +721,10 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 else {
                     return Some("AnyTLS session cancelled".into());
                 };
-                let streams = shared.streams.lock();
-                if let Some(entry) = streams.get(&sid)
-                    && !entry.fin_received
-                {
-                    let _ = entry.tx.send(StreamEvent::Data(data, permit));
-                }
+                shared.on_client_push(sid, data, permit);
             }
             Frame::Fin { sid } => {
-                if let Some(entry) = shared.streams.lock().get_mut(&sid) {
-                    entry.fin_received = true;
-                    let _ = entry.tx.send(StreamEvent::Eof);
-                }
+                shared.on_remote_fin(sid);
             }
             Frame::Syn { .. } | Frame::Settings(_) => {
                 return Some("unexpected frame from AnyTLS server".into());
@@ -837,8 +938,10 @@ pub(crate) async fn run_server_session<S>(
 
     let shared = Arc::new(SessionShared {
         closed: AtomicBool::new(false),
-        streams: Mutex::new(HashMap::new()),
-        unacked: Mutex::new(HashMap::new()),
+        tables: Mutex::new(SessionTables {
+            streams: HashMap::new(),
+            unacked: HashMap::new(),
+        }),
         writes_tx,
         fin_tx,
         state_notify: Arc::new(Notify::new()),
@@ -937,7 +1040,7 @@ pub(crate) async fn run_server_session<S>(
         tokio::pin!(state_notified);
         state_notified.as_mut().enable();
 
-        let is_idle = shared.streams.lock().is_empty();
+        let is_idle = shared.tables.lock().streams.is_empty();
         if is_idle {
             if admission.is_cancelled() {
                 break Some("AnyTLS server draining".into());
@@ -1013,7 +1116,7 @@ pub(crate) async fn run_server_session<S>(
                     continue;
                 }
 
-                let over_limit = shared.streams.lock().len() >= SERVER_MAX_STREAMS;
+                let over_limit = shared.tables.lock().streams.len() >= SERVER_MAX_STREAMS;
                 if over_limit {
                     let _ = ctrl_tx
                         .send(CtrlItem::Frame(Frame::SynAck {
@@ -1026,11 +1129,13 @@ pub(crate) async fn run_server_session<S>(
                 }
 
                 let (tx, rx) = mpsc::unbounded_channel();
-                shared.streams.lock().insert(
+                let remote_closed = Arc::new(AtomicBool::new(false));
+                shared.tables.lock().streams.insert(
                     sid,
                     StreamEntry {
                         tx,
-                        fin_received: false,
+                        remote_closed: remote_closed.clone(),
+                        local_closed: false,
                     },
                 );
                 // Per docs/conformance/anytls.md: ACK SYN on stream admission before reading target.
@@ -1039,13 +1144,14 @@ pub(crate) async fn run_server_session<S>(
                     .await
                     .is_err()
                 {
-                    shared.streams.lock().remove(&sid);
+                    shared.tables.lock().streams.remove(&sid);
                     break Some("AnyTLS control channel closed".into());
                 }
 
                 let mut stream = LogicalStream {
                     sid,
                     shared: shared.clone(),
+                    remote_closed,
                     rx,
                     read_buf: None,
                     read_eof: false,
@@ -1089,18 +1195,16 @@ pub(crate) async fn run_server_session<S>(
                 else {
                     break Some("AnyTLS session cancelled".into());
                 };
-                let streams = shared.streams.lock();
-                if let Some(entry) = streams.get(&sid)
-                    && !entry.fin_received
+                let tables = shared.tables.lock();
+                if let Some(entry) = tables.streams.get(&sid)
+                    && !entry.local_closed
+                    && !entry.remote_closed.load(Ordering::Acquire)
                 {
                     let _ = entry.tx.send(StreamEvent::Data(data, permit));
                 }
             }
             Frame::Fin { sid } => {
-                if let Some(entry) = shared.streams.lock().get_mut(&sid) {
-                    entry.fin_received = true;
-                    let _ = entry.tx.send(StreamEvent::Eof);
-                }
+                shared.on_remote_fin(sid);
             }
             Frame::SynAck { .. } | Frame::UpdatePaddingScheme(_) | Frame::ServerSettings(_) => {
                 break Some("unexpected frame from AnyTLS client".into());
@@ -1326,5 +1430,249 @@ mod tests {
             pushed.ends_with(b"payload-before-drop"),
             "payload truncated before Fin: {pushed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_fin_does_not_fire_idle_until_handle_drops() {
+        let (ctx, _cancel) = Context::root();
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+        let idle_count = Arc::new(AtomicU32::new(0));
+        let idle_counter = idle_count.clone();
+
+        let sess = ClientSession::connect(
+            &ctx,
+            client_io,
+            &[0u8; 32],
+            scheme_tx,
+            scheme_rx,
+            move || {
+                idle_counter.fetch_add(1, Ordering::AcqRel);
+            },
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let mut s1 = sess
+            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .await
+            .unwrap();
+
+        // Drain client auth preamble and reply with SynAck + Push + Fin.
+        let mut header = [0u8; 34];
+        server_io.read_exact(&mut header).await.unwrap();
+        let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
+        let mut pad = vec![0u8; pad_len];
+        server_io.read_exact(&mut pad).await.unwrap();
+
+        let mut reply = BytesMut::new();
+        encode_frame(
+            &Frame::SynAck {
+                sid: 1,
+                error: None,
+            },
+            &mut reply,
+        );
+        encode_frame(
+            &Frame::Push {
+                sid: 1,
+                data: Bytes::from_static(b"hi"),
+            },
+            &mut reply,
+        );
+        encode_frame(&Frame::Fin { sid: 1 }, &mut reply);
+        server_io.write_all(&reply).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let mut data = Vec::new();
+        s1.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"hi");
+        // Stream handle is still alive, so the session must not report idle yet.
+        assert_eq!(idle_count.load(Ordering::Acquire), 0);
+
+        // Calling shutdown on a remotely closed handle must also not fire idle early.
+        s1.shutdown().await.unwrap();
+        assert_eq!(idle_count.load(Ordering::Acquire), 0);
+
+        drop(s1);
+        assert_eq!(idle_count.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_drop_and_synack_fires_idle_once() {
+        for _ in 0..200 {
+            let (ctx, _cancel) = Context::root();
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+            let idle_count = Arc::new(AtomicU32::new(0));
+            let idle_counter = idle_count.clone();
+            let idle_notify = Arc::new(Notify::new());
+            let idle_wake = idle_notify.clone();
+
+            let sess = ClientSession::connect(
+                &ctx,
+                client_io,
+                &[0u8; 32],
+                scheme_tx,
+                scheme_rx,
+                move || {
+                    idle_counter.fetch_add(1, Ordering::AcqRel);
+                    idle_wake.notify_waiters();
+                },
+                || {},
+            )
+            .await
+            .unwrap();
+
+            let s1 = sess
+                .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+                .await
+                .unwrap();
+
+            let mut header = [0u8; 34];
+            server_io.read_exact(&mut header).await.unwrap();
+            let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
+            let mut pad = vec![0u8; pad_len];
+            server_io.read_exact(&mut pad).await.unwrap();
+
+            let mut reply = BytesMut::new();
+            encode_frame(
+                &Frame::SynAck {
+                    sid: 1,
+                    error: None,
+                },
+                &mut reply,
+            );
+
+            let drop_task = tokio::spawn(async move {
+                drop(s1);
+            });
+            server_io.write_all(&reply).await.unwrap();
+            server_io.flush().await.unwrap();
+            drop_task.await.unwrap();
+
+            let notified = idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if idle_count.load(Ordering::Acquire) == 0 {
+                tokio::time::timeout(Duration::from_secs(2), notified)
+                    .await
+                    .unwrap();
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(idle_count.load(Ordering::Acquire), 1);
+            sess.close();
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn server_enforces_max_streams_after_client_fin() {
+        use plumbd_core::{BoxFuture, BoxStream, UdpFlow};
+        use std::sync::atomic::AtomicUsize;
+
+        struct HoldHandler {
+            alive: Arc<AtomicUsize>,
+            release: Arc<Notify>,
+        }
+
+        impl plumbd_proto::InboundHandler for HoldHandler {
+            fn handle_tcp(
+                &self,
+                _ctx: &Context,
+                _source: std::net::SocketAddr,
+                _destination: Endpoint,
+                stream: BoxStream,
+            ) -> BoxFuture<'static, ()> {
+                let alive = self.alive.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    alive.fetch_add(1, Ordering::AcqRel);
+                    release.notified().await;
+                    drop(stream);
+                })
+            }
+
+            fn handle_udp(
+                &self,
+                _ctx: &Context,
+                _source: std::net::SocketAddr,
+                _destination: Endpoint,
+                _flow: UdpFlow,
+            ) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let (root, cancel) = Context::root();
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let alive = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let handler = Arc::new(HoldHandler {
+            alive: alive.clone(),
+            release: release.clone(),
+        });
+
+        let srv_ctx = root.clone();
+        let adm_ctx = root.clone();
+        let srv_task = tokio::spawn(async move {
+            run_server_session(
+                &adm_ctx,
+                &srv_ctx,
+                "127.0.0.1:12345".parse().unwrap(),
+                server_io,
+                Arc::new(PaddingScheme::default()),
+                handler,
+            )
+            .await;
+        });
+
+        let mut addr_bytes = Vec::new();
+        socks5_addr::encode(
+            &Endpoint::Ip("127.0.0.1:80".parse().unwrap()),
+            &mut addr_bytes,
+        )
+        .unwrap();
+        let mut wire = BytesMut::new();
+        encode_frame(&Frame::Settings(encode_settings(&[("v", "2")])), &mut wire);
+        for sid in 1..=(SERVER_MAX_STREAMS as u32 + 32) {
+            encode_frame(&Frame::Syn { sid }, &mut wire);
+            encode_frame(
+                &Frame::Push {
+                    sid,
+                    data: Bytes::copy_from_slice(&addr_bytes),
+                },
+                &mut wire,
+            );
+            encode_frame(&Frame::Fin { sid }, &mut wire);
+        }
+        client_io.write_all(&wire).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut reader = FrameReader::new(client_io);
+        let mut rejected = 0usize;
+        let mut accepted = 0usize;
+        while accepted + rejected < SERVER_MAX_STREAMS + 32 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), reader.read_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Frame::SynAck { error, .. } = frame {
+                if error.is_some() {
+                    rejected += 1;
+                } else {
+                    accepted += 1;
+                }
+            }
+        }
+        assert_eq!(accepted, SERVER_MAX_STREAMS);
+        assert_eq!(rejected, 32);
+        assert!(alive.load(Ordering::Acquire) <= SERVER_MAX_STREAMS);
+
+        release.notify_waiters();
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv_task).await;
     }
 }
