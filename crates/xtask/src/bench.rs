@@ -50,7 +50,8 @@ pub struct BenchArgs {
     /// Run the dedicated 64-port ephemeral UDP churn regression check instead of standard benchmarks.
     #[arg(long, default_value_t = false)]
     pub udp_churn_check: bool,
-    /// Build release binaries (recommended for real benchmarks; smoke defaults to debug unless set).
+    /// Build release binaries (enabled automatically for `quick`/`full` profiles; `smoke` and
+    /// `--udp-churn-check` default to debug unless `--release` is passed).
     #[arg(long, default_value_t = false)]
     pub release: bool,
     /// Optional path to `sing-box` binary for interleaved A/B comparison.
@@ -472,16 +473,18 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
 }
 
 pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
+    let use_release =
+        args.release || (args.profile != BenchProfile::Smoke && !args.udp_churn_check);
     if !in_isolated_netns()? {
-        let _ = build_e2e_artifacts(root, args.release)?;
+        let _ = build_e2e_artifacts(root, use_release)?;
         return reexec_in_isolated_netns(&[]);
     }
 
     let artifacts = TunArtifacts {
-        plumbd_bin: crate::netns::built_binary_path(root, "plumbd", args.release),
-        traffic_bin: crate::netns::built_binary_path(root, "plumbd-tun-traffic", args.release),
-        e2e_policy_wasm: crate::netns::e2e_policy_wasm_path(root, args.release),
-        xtask_bin: if args.release {
+        plumbd_bin: crate::netns::built_binary_path(root, "plumbd", use_release),
+        traffic_bin: crate::netns::built_binary_path(root, "plumbd-tun-traffic", use_release),
+        e2e_policy_wasm: crate::netns::e2e_policy_wasm_path(root, use_release),
+        xtask_bin: if use_release {
             crate::netns::built_binary_path(root, "xtask", true)
         } else {
             std::env::current_exe().context("resolve xtask binary")?
@@ -609,11 +612,16 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         }
     }
 
-    let comparisons = compute_comparisons(&samples, args.runner.label());
+    // Only emit candidate-vs-reference ratios when Plumbd and the generator were built in release mode.
+    let comparisons = if use_release {
+        compute_comparisons(&samples, args.runner.label())
+    } else {
+        Vec::new()
+    };
     let report = json!({
         "schema_version": 2,
         "runner": args.runner.label(),
-        "release": args.release,
+        "release": use_release,
         "warmup_ms": warmup_ms,
         "duration_ms": duration_ms,
         "repetitions": repetitions,

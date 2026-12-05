@@ -310,17 +310,21 @@ fn nightly_all(root: &Path) -> Result<()> {
         let xtask_exe = std::env::current_exe().context("resolve current xtask binary")?;
         let xtask_str = xtask_exe.to_string_lossy().into_owned();
         exec(root, &xtask_str, &["tun-test", "--profile", "quick"])?;
+        let mut bench_args: Vec<String> = vec!["bench".into(), "--profile".into(), "smoke".into()];
         if let Ok(sb) = std::env::var("SING_BOX_BIN")
             && !sb.is_empty()
         {
-            exec(
-                root,
-                &xtask_str,
-                &["bench", "--profile", "smoke", "--sing-box", &sb],
-            )?;
-        } else {
-            exec(root, &xtask_str, &["bench", "--profile", "smoke"])?;
+            bench_args.push("--sing-box".into());
+            bench_args.push(sb);
         }
+        if let Ok(out_dir) = std::env::var("PLUMBD_BENCH_OUTPUT_DIR")
+            && !out_dir.is_empty()
+        {
+            bench_args.push("--output-dir".into());
+            bench_args.push(out_dir);
+        }
+        let bench_arg_refs: Vec<&str> = bench_args.iter().map(String::as_str).collect();
+        exec(root, &xtask_str, &bench_arg_refs)?;
         exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
     }
 

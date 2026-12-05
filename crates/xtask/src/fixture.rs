@@ -16,7 +16,10 @@ use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, ShutdownHook};
 use std::{
     future::Future,
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -62,17 +65,23 @@ fn parse_tun_address(raw: &str) -> std::result::Result<TunAddress, String> {
 /// Minimal static forwarding policy for non-WASI Rust datapath fixtures.
 pub struct StaticForwardPolicy {
     outbound: OnceLock<OutboundTarget>,
+    routed_count: AtomicU64,
 }
 
 impl StaticForwardPolicy {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             outbound: OnceLock::new(),
+            routed_count: AtomicU64::new(0),
         })
     }
 
     pub fn set_outbound(&self, target: OutboundTarget) {
         let _ = self.outbound.set(target);
+    }
+
+    pub fn routed_count(&self) -> u64 {
+        self.routed_count.load(Ordering::Acquire)
     }
 }
 
@@ -82,6 +91,7 @@ impl Policy for StaticForwardPolicy {
         _ctx: &'a Context,
         _info: SessionInfo,
     ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+        self.routed_count.fetch_add(1, Ordering::AcqRel);
         let decision = match self.outbound.get().copied() {
             Some(outbound) => RouteDecision::Forward {
                 outbound,
@@ -95,7 +105,9 @@ impl Policy for StaticForwardPolicy {
 
 /// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
 /// forwarded directly via `OutboundSpec::System` (zero WASI overhead).
-pub async fn start_in_process_socks5(listen: SocketAddr) -> Result<(Arc<Engine>, SocketAddr)> {
+pub async fn start_in_process_socks5(
+    listen: SocketAddr,
+) -> Result<(Arc<Engine>, SocketAddr, Arc<StaticForwardPolicy>)> {
     let policy = StaticForwardPolicy::new();
     let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
     let system = engine.create_outbound(OutboundSpec::System {
@@ -114,7 +126,7 @@ pub async fn start_in_process_socks5(listen: SocketAddr) -> Result<(Arc<Engine>,
     let InboundAddress::Socket(bound) = addr else {
         bail!("unexpected non-socket SOCKS5 inbound address");
     };
-    Ok((engine, bound))
+    Ok((engine, bound, policy))
 }
 
 struct NativeTunLauncher {

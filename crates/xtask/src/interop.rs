@@ -203,7 +203,6 @@ async fn wait_tcp_ready(
     bail!("timed out waiting for {} on {addr}", child.label);
 }
 
-#[cfg(target_os = "linux")]
 async fn wait_udp_bound(port: u16, child: &mut ManagedChild, timeout: Duration) -> Result<()> {
     let needle = format!(":{port:04X} ");
     let deadline = Instant::now() + timeout;
@@ -222,12 +221,6 @@ async fn wait_udp_bound(port: u16, child: &mut ManagedChild, timeout: Duration) 
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     bail!("timed out waiting for {} UDP port {port}", child.label);
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn wait_udp_bound(_port: u16, child: &mut ManagedChild, _timeout: Duration) -> Result<()> {
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    child.ensure_running()
 }
 
 /// Start dual TCP + UDP loopback echo servers.

@@ -78,17 +78,6 @@ pub fn forward(outbound: types::OutboundTarget) -> types::RouteDecision {
     })
 }
 
-/// Build a [`types::RouteDecision::Forward`] overriding the session's destination.
-pub fn forward_to(
-    outbound: types::OutboundTarget,
-    destination: types::Endpoint,
-) -> types::RouteDecision {
-    types::RouteDecision::Forward(types::ForwardTarget {
-        outbound,
-        destination: Some(destination),
-    })
-}
-
 /// Build a [`types::RouteDecision::Reject`].
 pub fn reject() -> types::RouteDecision {
     types::RouteDecision::Reject

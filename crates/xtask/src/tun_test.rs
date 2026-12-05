@@ -436,7 +436,7 @@ fn run_generic_relay_test(
         .enable_all()
         .build()?;
 
-    let (socks_engine, socks_addr) =
+    let (socks_engine, socks_addr, socks_policy) =
         rt.block_on(fixture::start_in_process_socks5("127.0.0.1:0".parse()?))?;
 
     let mut daemon = PlumbdDaemon::spawn_tun(
@@ -505,7 +505,31 @@ fn run_generic_relay_test(
         outcome == plumbd_core::ShutdownOutcome::Drained,
         "in-process SOCKS5 backend did not drain cleanly: {outcome:?}"
     );
+    let routed = socks_policy.routed_count();
+    ensure!(
+        routed >= 6,
+        "expected traffic to traverse the SOCKS5 hop (>= 6 sessions), observed {routed}"
+    );
     Ok(())
+}
+
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `pfd` points to one initialized `pollfd` for a live listener FD.
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error()).context("poll listener");
+    }
+    if rc == 0 {
+        bail!("timed out waiting {timeout:?} for incoming TCP connection");
+    }
+    let (stream, _) = listener.accept().context("accept TCP connection")?;
+    Ok(stream)
 }
 
 /// Bind a blocking TCP client socket to `src:0` and connect to `dst:port` so it
@@ -593,8 +617,8 @@ fn run_lifecycle_tests(
     )?;
     let dup_status = dup.wait_exit(Duration::from_secs(10))?;
     ensure!(
-        !dup_status.success(),
-        "duplicate TUN daemon unexpectedly succeeded"
+        dup_status.code() == Some(1),
+        "duplicate TUN daemon must exit cleanly with status 1, got {dup_status}"
     );
 
     // 1b. SO_LINGER(1, 0) RST abort on IPv4 & IPv6.
@@ -602,15 +626,34 @@ fn run_lifecycle_tests(
         let port = *next_port;
         *next_port += 1;
         let listener = TcpListener::bind(SocketAddr::new(dst, port))?;
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
         let srv = thread::spawn(move || -> Result<()> {
-            let (mut s, _) = listener.accept()?;
+            let mut s = accept_with_timeout(&listener, Duration::from_secs(5))?;
             s.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut buf = [0u8; 16];
-            let _ = s.read(&mut buf);
+            let mut buf = [0u8; 9];
+            s.read_exact(&mut buf)?;
+            ensure!(&buf == b"rst-check", "unexpected pre-RST payload: {buf:?}");
+            let _ = ack_tx.send(());
+            let mut tail = [0u8; 16];
+            match s.read(&mut tail) {
+                Ok(0) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Ok(n) => bail!("unexpected extra {n} bytes after client RST"),
+                Err(err) => bail!("unexpected error waiting for RST propagation: {err}"),
+            }
             Ok(())
         });
         let mut client = connect_bound(src, dst, port)?;
         client.write_all(b"rst-check")?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("server did not receive pre-RST payload")?;
         set_so_linger_rst(&client)?;
         drop(client);
         srv.join()
@@ -625,7 +668,7 @@ fn run_lifecycle_tests(
         *next_port += 1;
         let listener = TcpListener::bind(SocketAddr::new(dst, port))?;
         let srv = thread::spawn(move || -> Result<()> {
-            let (mut s, _) = listener.accept()?;
+            let mut s = accept_with_timeout(&listener, Duration::from_secs(5))?;
             s.set_read_timeout(Some(Duration::from_secs(10)))?;
             s.set_write_timeout(Some(Duration::from_secs(10)))?;
             s.write_all(b"ready")?;
@@ -691,7 +734,7 @@ fn run_lifecycle_tests(
     let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let hold_srv = Arc::clone(&hold);
     let srv = thread::spawn(move || {
-        if let Ok((mut s, _)) = listener.accept() {
+        if let Ok(mut s) = accept_with_timeout(&listener, Duration::from_secs(5)) {
             let _ = s.write_all(b"ok");
             let mut buf = [0u8; 64];
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
@@ -714,9 +757,10 @@ fn run_lifecycle_tests(
     hold.store(false, std::sync::atomic::Ordering::Relaxed);
     drop(stalled_client);
     let _ = srv.join();
-    if exit_status.success() {
-        bail!("forced shutdown with stalled stream unexpectedly exited 0");
-    }
+    ensure!(
+        exit_status.code() == Some(1),
+        "forced shutdown with stalled stream must exit cleanly with status 1, got {exit_status}"
+    );
     wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
 
     Ok(())

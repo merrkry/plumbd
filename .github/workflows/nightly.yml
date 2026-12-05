@@ -60,11 +60,12 @@ jobs:
           PLUMBD_REQUIRE_INTEROP: "1"
           SING_BOX_BIN: ${{ runner.temp }}/interop-bins/sing-box
           HYSTERIA_BIN: ${{ runner.temp }}/interop-bins/hysteria
+          PLUMBD_BENCH_OUTPUT_DIR: ${{ runner.temp }}/nightly-benchmarks
         run: mise exec -- cargo xtask nightly
       - name: Upload benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nightly-benchmarks
-          path: target/benchmarks
+          path: ${{ runner.temp }}/nightly-benchmarks
           if-no-files-found: ignore
