@@ -73,14 +73,11 @@ type ReserveFuture =
 
 struct StreamEntry {
     tx: mpsc::UnboundedSender<StreamEvent>,
-    fin_received: bool,
+    remote_closed: Arc<AtomicBool>,
 }
 
 struct SessionShared {
     closed: AtomicBool,
-    /// Set when a logical stream drops before any server reply (`SynAck`/`Push`/`Fin`)
-    /// arrived for it, so the session is closed once idle instead of pooled.
-    tainted: AtomicBool,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     unacked: Mutex<HashMap<u32, Instant>>,
     writes_tx: mpsc::Sender<WriteItem>,
@@ -103,6 +100,7 @@ impl SessionShared {
         let entries: Vec<_> = self.streams.lock().drain().map(|(_, e)| e).collect();
         self.unacked.lock().clear();
         for entry in entries {
+            entry.remote_closed.store(true, Ordering::Release);
             let ev = match err_msg {
                 Some(msg) => StreamEvent::Error(msg.to_owned()),
                 None => StreamEvent::Eof,
@@ -118,10 +116,10 @@ impl SessionShared {
     }
 
     fn on_local_stream_shutdown(&self, sid: u32) {
+        // Leave `sid` in `unacked` until the server sends SynAck/Push/Fin (or the
+        // 15s watchdog retires a silent server), so an in-flight short request is
+        // never aborted and the session is not pooled prematurely.
         let entry = self.streams.lock().remove(&sid);
-        if self.unacked.lock().remove(&sid).is_some() {
-            self.tainted.store(true, Ordering::Release);
-        }
         if let Some(entry) = entry {
             let _ = entry.tx.send(StreamEvent::Eof);
             self.state_notify.notify_waiters();
@@ -131,9 +129,6 @@ impl SessionShared {
 
     fn on_local_stream_drop(&self, sid: u32, send_fin: bool) {
         let removed = self.streams.lock().remove(&sid).is_some();
-        if self.unacked.lock().remove(&sid).is_some() {
-            self.tainted.store(true, Ordering::Release);
-        }
         if removed && send_fin && !self.is_closed() {
             // Prefer the main write channel so drop-FIN stays in FIFO order behind
             // earlier opening batches and PUSH frames; fall back to the unbounded
@@ -148,6 +143,19 @@ impl SessionShared {
             }
         }
         if removed {
+            self.state_notify.notify_waiters();
+        }
+        self.maybe_notify_idle();
+    }
+
+    fn on_remote_fin(&self, sid: u32) {
+        let unacked_removed = self.unacked.lock().remove(&sid).is_some();
+        let entry = self.streams.lock().remove(&sid);
+        if let Some(entry) = entry {
+            entry.remote_closed.store(true, Ordering::Release);
+            let _ = entry.tx.send(StreamEvent::Eof);
+            self.state_notify.notify_waiters();
+        } else if unacked_removed {
             self.state_notify.notify_waiters();
         }
         self.maybe_notify_idle();
@@ -172,6 +180,7 @@ impl SessionShared {
 pub(crate) struct LogicalStream {
     sid: u32,
     shared: Arc<SessionShared>,
+    remote_closed: Arc<AtomicBool>,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     read_buf: Option<(Bytes, usize, OwnedSemaphorePermit)>,
     read_eof: bool,
@@ -183,7 +192,8 @@ pub(crate) struct LogicalStream {
 
 impl Drop for LogicalStream {
     fn drop(&mut self) {
-        self.shared.on_local_stream_drop(self.sid, !self.fin_sent);
+        let send_fin = !self.fin_sent && !self.remote_closed.load(Ordering::Acquire);
+        self.shared.on_local_stream_drop(self.sid, send_fin);
     }
 }
 
@@ -243,7 +253,7 @@ impl AsyncWrite for LogicalStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.fin_sent || self.shared.is_closed() {
+        if self.fin_sent || self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "AnyTLS stream closed",
@@ -326,7 +336,7 @@ impl AsyncWrite for LogicalStream {
             return Poll::Ready(Ok(()));
         }
 
-        if self.shared.is_closed() {
+        if self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
             self.fin_sent = true;
             self.shared.on_local_stream_shutdown(self.sid);
             return Poll::Ready(Ok(()));
@@ -426,7 +436,6 @@ impl ClientSession {
 
         let shared = Arc::new(SessionShared {
             closed: AtomicBool::new(false),
-            tainted: AtomicBool::new(false),
             streams: Mutex::new(HashMap::new()),
             unacked: Mutex::new(HashMap::new()),
             writes_tx,
@@ -483,10 +492,6 @@ impl ClientSession {
         self.shared.is_closed()
     }
 
-    pub(crate) fn is_tainted(&self) -> bool {
-        self.shared.tainted.load(Ordering::Acquire)
-    }
-
     pub(crate) fn close(&self) {
         self.shared.close_all(Some("AnyTLS session closed"));
     }
@@ -507,6 +512,7 @@ impl ClientSession {
         socks5_addr::encode(target, &mut addr_bytes)?;
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let remote_closed = Arc::new(AtomicBool::new(false));
         {
             let mut streams = self.shared.streams.lock();
             if self.is_closed() {
@@ -516,7 +522,7 @@ impl ClientSession {
                 sid,
                 StreamEntry {
                     tx,
-                    fin_received: false,
+                    remote_closed: remote_closed.clone(),
                 },
             );
             self.shared
@@ -556,6 +562,7 @@ impl ClientSession {
         Ok(LogicalStream {
             sid,
             shared: self.shared.clone(),
+            remote_closed,
             rx,
             read_buf: None,
             read_eof: false,
@@ -628,7 +635,9 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 return Some(msg);
             }
             Frame::SynAck { sid, error } => {
-                shared.unacked.lock().remove(&sid);
+                if shared.unacked.lock().remove(&sid).is_some() {
+                    shared.state_notify.notify_waiters();
+                }
                 if let Some(err_msg) = error
                     && let Some(entry) = shared.streams.lock().get(&sid)
                 {
@@ -639,25 +648,25 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
                 shared.maybe_notify_idle();
             }
             Frame::Push { sid, data } => {
-                shared.unacked.lock().remove(&sid);
+                let unacked_cleared = shared.unacked.lock().remove(&sid).is_some();
                 let cost = (data.len() + FRAME_OVERHEAD_PERMIT).min(RECEIVE_BUDGET_BYTES) as u32;
                 let Ok(Ok(permit)) = ctx.run(recv_budget.clone().acquire_many_owned(cost)).await
                 else {
                     return Some("AnyTLS session cancelled".into());
                 };
-                let streams = shared.streams.lock();
-                if let Some(entry) = streams.get(&sid)
-                    && !entry.fin_received
                 {
-                    let _ = entry.tx.send(StreamEvent::Data(data, permit));
+                    let streams = shared.streams.lock();
+                    if let Some(entry) = streams.get(&sid) {
+                        let _ = entry.tx.send(StreamEvent::Data(data, permit));
+                    }
+                }
+                if unacked_cleared {
+                    shared.state_notify.notify_waiters();
+                    shared.maybe_notify_idle();
                 }
             }
             Frame::Fin { sid } => {
-                shared.unacked.lock().remove(&sid);
-                if let Some(entry) = shared.streams.lock().get_mut(&sid) {
-                    entry.fin_received = true;
-                    let _ = entry.tx.send(StreamEvent::Eof);
-                }
+                shared.on_remote_fin(sid);
             }
             Frame::Syn { .. } | Frame::Settings(_) => {
                 return Some("unexpected frame from AnyTLS server".into());
@@ -871,7 +880,6 @@ pub(crate) async fn run_server_session<S>(
 
     let shared = Arc::new(SessionShared {
         closed: AtomicBool::new(false),
-        tainted: AtomicBool::new(false),
         streams: Mutex::new(HashMap::new()),
         unacked: Mutex::new(HashMap::new()),
         writes_tx,
@@ -1061,11 +1069,12 @@ pub(crate) async fn run_server_session<S>(
                 }
 
                 let (tx, rx) = mpsc::unbounded_channel();
+                let remote_closed = Arc::new(AtomicBool::new(false));
                 shared.streams.lock().insert(
                     sid,
                     StreamEntry {
                         tx,
-                        fin_received: false,
+                        remote_closed: remote_closed.clone(),
                     },
                 );
                 // Per docs/conformance/anytls.md: ACK SYN on stream admission before reading target.
@@ -1081,6 +1090,7 @@ pub(crate) async fn run_server_session<S>(
                 let mut stream = LogicalStream {
                     sid,
                     shared: shared.clone(),
+                    remote_closed,
                     rx,
                     read_buf: None,
                     read_eof: false,
@@ -1125,17 +1135,12 @@ pub(crate) async fn run_server_session<S>(
                     break Some("AnyTLS session cancelled".into());
                 };
                 let streams = shared.streams.lock();
-                if let Some(entry) = streams.get(&sid)
-                    && !entry.fin_received
-                {
+                if let Some(entry) = streams.get(&sid) {
                     let _ = entry.tx.send(StreamEvent::Data(data, permit));
                 }
             }
             Frame::Fin { sid } => {
-                if let Some(entry) = shared.streams.lock().get_mut(&sid) {
-                    entry.fin_received = true;
-                    let _ = entry.tx.send(StreamEvent::Eof);
-                }
+                shared.on_remote_fin(sid);
             }
             Frame::SynAck { .. } | Frame::UpdatePaddingScheme(_) | Frame::ServerSettings(_) => {
                 break Some("unexpected frame from AnyTLS client".into());

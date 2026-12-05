@@ -262,7 +262,7 @@ impl AnyTlsConnector {
                     let Some(sess) = state.active.remove(&id) else {
                         return;
                     };
-                    if state.draining || sess.is_closed() || sess.is_tainted() {
+                    if state.draining || sess.is_closed() {
                         Some(sess)
                     } else {
                         state.idle.insert(

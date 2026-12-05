@@ -299,4 +299,101 @@ mod tests {
             ShutdownOutcome::Drained
         );
     }
+
+    #[tokio::test]
+    async fn shutdown_before_synack_delivers_request_and_enforces_bidirectional_fin() {
+        type ReceivedTx =
+            Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<(Vec<u8>, bool)>>>>;
+
+        struct OneWayHandler {
+            received_tx: ReceivedTx,
+        }
+
+        impl InboundHandler for OneWayHandler {
+            fn handle_tcp(
+                &self,
+                _ctx: &Context,
+                _peer: SocketAddr,
+                _dest: Endpoint,
+                mut stream: BoxStream,
+            ) -> BoxFuture<'static, ()> {
+                let received_tx = self.received_tx.clone();
+                Box::pin(async move {
+                    let mut req = Vec::new();
+                    let _ = stream.read_to_end(&mut req).await;
+                    let write_after_fin_err = stream.write_all(b"late-reply").await.is_err();
+                    if let Some(tx) = received_tx.lock().await.take() {
+                        let _ = tx.send((req, write_after_fin_err));
+                    }
+                })
+            }
+
+            fn handle_udp(
+                &self,
+                _ctx: &Context,
+                _peer: SocketAddr,
+                _dest: Endpoint,
+                _flow: UdpFlow,
+            ) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let (root, _cancel) = Context::root();
+        let (cert_pem, key_pem) = test_cert_pair();
+        let srv_graceful = Graceful::new(&root);
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let handler = Arc::new(OneWayHandler {
+            received_tx: Arc::new(tokio::sync::Mutex::new(Some(received_tx))),
+        });
+
+        let addr = spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            AnyTlsServerConfig::new("top-secret", cert_pem.clone(), key_pem),
+            srv_graceful.clone(),
+            handler,
+        )
+        .await
+        .unwrap();
+
+        let client_graceful = Graceful::new(&root);
+        let mut client_cfg = AnyTlsClientConfig::new(Endpoint::Ip(addr), "top-secret");
+        client_cfg.server_name = Some("anytls.test".into());
+        client_cfg.ca_pem = Some(cert_pem);
+        let client = AnyTlsConnector::new(
+            client_cfg,
+            Arc::new(DirectCarrier),
+            client_graceful.work().clone(),
+        )
+        .unwrap();
+
+        // Write and shut down immediately before SYNACK can arrive.
+        let mut s = client
+            .connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .await
+            .unwrap();
+        s.write_all(b"request").await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+
+        let (req, write_after_fin_err) = tokio::time::timeout(Duration::from_secs(5), received_rx)
+            .await
+            .expect("server must receive request even when client shuts down before SYNACK")
+            .unwrap();
+        assert_eq!(req, b"request");
+        assert!(
+            write_after_fin_err,
+            "server write after client CMD_FIN must fail with bidirectional close"
+        );
+
+        assert_eq!(
+            srv_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
+        client.begin_drain();
+        assert_eq!(
+            client_graceful.drain(Some(Duration::from_secs(2))).await,
+            ShutdownOutcome::Drained
+        );
+    }
 }
