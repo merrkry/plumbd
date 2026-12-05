@@ -233,6 +233,7 @@ fn check_all(root: &Path) -> Result<()> {
             "pulley",
         ],
     )?;
+    verify_mobile_pulley_has_no_server_features(root)?;
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
     for server_crate in [
         "plumbd-proto",
@@ -328,6 +329,47 @@ fn nightly_all(root: &Path) -> Result<()> {
         exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
     }
 
+    Ok(())
+}
+
+fn verify_mobile_pulley_has_no_server_features(root: &Path) -> Result<()> {
+    let args = [
+        "tree",
+        "--locked",
+        "-p",
+        "plumbd-policy",
+        "--no-default-features",
+        "--features",
+        "pulley",
+        "-f",
+        "{p} [{f}]",
+    ];
+    eprintln!("+ cargo {}", args.join(" "));
+    let output = Command::new("cargo")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .context("failed to run `cargo tree`")?;
+    if !output.status.success() {
+        bail!(
+            "`cargo tree` failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if line.contains("plumbd-")
+            && let Some(bracket_start) = line.rfind('[')
+            && let Some(features) = line[bracket_start + 1..].strip_suffix(']')
+            && features.split(',').any(|f| f.trim() == "server")
+        {
+            bail!(
+                "mobile Pulley build unexpectedly enabled `server` feature: {}",
+                line.trim()
+            );
+        }
+    }
     Ok(())
 }
 
