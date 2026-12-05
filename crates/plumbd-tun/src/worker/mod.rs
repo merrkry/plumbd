@@ -1,5 +1,6 @@
 mod tcp;
 mod udp;
+mod udp_direct;
 
 use crate::{
     PacketReceive, Result,
@@ -168,6 +169,7 @@ struct Worker {
     tcp: HashMap<FlowKey, TcpEntry>,
     half_open_tcp: usize,
     udp: HashMap<FlowKey, UdpEntry>,
+    udp_transfers: mpsc::UnboundedSender<udp_direct::Transfer>,
     done: mpsc::UnboundedSender<(FlowKey, u64)>,
     output: queue::Sender<Transmit>,
     ready: mpsc::UnboundedSender<FlowId>,
@@ -212,6 +214,15 @@ impl Worker {
                     entry.blocked = None;
                 }
             }
+            FlowId::Udp(flow, generation) => {
+                if let Some(entry) = self
+                    .udp
+                    .get_mut(&flow)
+                    .filter(|e| e.generation == generation)
+                {
+                    entry.blocked = None;
+                }
+            }
         }
         Some(id)
     }
@@ -219,7 +230,7 @@ impl Worker {
     fn begin_stopping(&mut self) {
         self.stopping = true;
         // Connectionless UDP flows close promptly on graceful drain.
-        self.udp.clear();
+        self.clear_udp();
         for entry in self.tcp.values() {
             entry.connection.wake();
         }
@@ -227,7 +238,7 @@ impl Worker {
     }
 
     fn abort_all_tcp(&mut self, now: Instant) {
-        self.udp.clear();
+        self.clear_udp();
         for (_, mut entry) in self.tcp.drain() {
             entry
                 .connection
@@ -237,9 +248,13 @@ impl Worker {
         self.timers.clear();
     }
 
-    fn drive(&mut self, id: FlowId, now: Instant) {
+    fn drive(&mut self, id: FlowId, now: Instant, from_runnable: bool) -> bool {
         match id {
-            FlowId::Tcp(flow, generation) => self.drive_tcp(flow, generation, now),
+            FlowId::Tcp(flow, generation) => {
+                self.drive_tcp(flow, generation, now);
+                false
+            }
+            FlowId::Udp(flow, generation) => self.drive_udp(flow, generation, now, from_runnable),
         }
     }
 
@@ -391,7 +406,7 @@ impl Worker {
         let processed = match packet.transport() {
             Some(TransportProtocol::Tcp) => self.handle_tcp(packet, frame, verified, now)?,
             Some(TransportProtocol::Udp) if !self.stopping => {
-                self.handle_udp(packet, frame, verified)?
+                self.handle_udp(packet, frame, verified, now)?
             }
             _ => true,
         };
@@ -417,6 +432,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     output: queue::Sender<Transmit>,
 ) -> Result<()> {
     let (done, mut completed) = mpsc::unbounded_channel();
+    let (udp_transfers, mut transfer_events) = mpsc::unbounded_channel();
     let mut pressure = shared.reassembly.pressure();
     let (ready, mut runnable) = mpsc::unbounded_channel();
     let pool = Pool::shared();
@@ -430,6 +446,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         tcp: HashMap::new(),
         half_open_tcp: 0,
         udp: HashMap::new(),
+        udp_transfers,
         done,
         output,
         ready,
@@ -517,15 +534,34 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 decoder.expire(Instant::now());
                 continue;
             },
-            Some(id) = runnable.recv() => {
-                let now = Instant::now();
-                worker.drive(id, now);
+            Some(transfer) = transfer_events.recv() => {
+                worker.install_udp_transfer(transfer);
                 for _ in 0..31 {
-                    let Ok(next) = runnable.try_recv() else {
+                    let Ok(next) = transfer_events.try_recv() else {
                         break;
                     };
-                    turns += 1;
-                    worker.drive(next, now);
+                    worker.install_udp_transfer(next);
+                }
+                continue;
+            },
+            Some(id) = runnable.recv() => {
+                let now = Instant::now();
+                // One UDP receive batch can fill the output queue; yield only
+                // when UDP actually pushed output so outbound-only wakeups stay
+                // batched alongside TCP readiness.
+                if worker.drive(id, now, true) {
+                    tokio::task::yield_now().await;
+                } else {
+                    for _ in 0..31 {
+                        let Ok(next) = runnable.try_recv() else {
+                            break;
+                        };
+                        turns += 1;
+                        if worker.drive(next, now, true) {
+                            tokio::task::yield_now().await;
+                            break;
+                        }
+                    }
                 }
                 continue;
             },
@@ -547,7 +583,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                         .timers
                         .pop_first()
                         .expect("expired TCP timer disappeared");
-                    worker.drive(FlowId::Tcp(flow, generation), now);
+                    worker.drive(FlowId::Tcp(flow, generation), now, false);
                     turns += 1;
                 }
                 continue;
@@ -556,7 +592,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 drop(permit.map_err(|e| crate::TunError::Io(e.into()))?);
                 let now = Instant::now();
                 if let Some(id) = worker.pop_blocked() {
-                    worker.drive(id, now);
+                    worker.drive(id, now, false);
                     for _ in 0..31 {
                         let Some(min_bytes) = worker.blocked.min_bytes() else {
                             break;
@@ -568,7 +604,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                         let Some(next) = worker.pop_blocked() else {
                             break;
                         };
-                        worker.drive(next, now);
+                        worker.drive(next, now, false);
                         turns += 1;
                     }
                 }

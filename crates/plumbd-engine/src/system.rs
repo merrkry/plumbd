@@ -1,19 +1,172 @@
 use crate::{DnsResolverId, EngineInner};
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, BoxStream, Connector, Context, CoreError, Endpoint, PlatformHost, Result,
-    ScopedStream, SocketHints, UdpFlow, queue,
+    BoxFuture, BoxStream, Connector, Context, CoreError, Endpoint, PacketIo, PlatformHost, Result,
+    ScopedStream, SocketHints, UdpFlow,
+    pool::{Lease, Pool},
 };
 use plumbd_proto::happy_eyeballs::{DEFAULT_ATTEMPT_DELAY, dial_happy_eyeballs, order_addresses};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
+    cell::RefCell,
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
+    task::{Context as TaskContext, Poll, ready},
 };
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
-const UDP_RECV_BUF_SIZE: usize = 65_535;
+thread_local! {
+    // Synchronous UDP receive scratch shared by sockets on one executor thread.
+    // Bounded to at most 32 maximum datagrams regardless of idle flow count.
+    static UDP_RECEIVE_SCRATCH: RefCell<Vec<Lease>> = const { RefCell::new(Vec::new()) };
+}
+
+struct NativeUdp {
+    socket: UdpSocket,
+    pool: Pool,
+    batch: usize,
+    #[cfg(target_os = "linux")]
+    sender: crate::udp_batch::Sender,
+}
+
+impl NativeUdp {
+    fn new(socket: UdpSocket, is_ipv4: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = crate::udp_batch::enable_gro(&socket) {
+            tracing::debug!(%error, "UDP GRO unavailable");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = is_ipv4;
+        Self {
+            socket,
+            pool: Pool::shared(),
+            batch: 1,
+            #[cfg(target_os = "linux")]
+            sender: crate::udp_batch::Sender::new(is_ipv4),
+        }
+    }
+
+    fn receive(
+        &self,
+        buffers: &mut Vec<Lease>,
+        out: &mut Vec<Bytes>,
+    ) -> io::Result<(usize, usize)> {
+        debug_assert!((1..=32).contains(&self.batch));
+        while buffers.len() < self.batch {
+            buffers.push(self.pool.acquire(65536));
+        }
+        let buffers = &mut buffers[..self.batch];
+        let mut lengths = [0usize; 32];
+        #[cfg(target_os = "linux")]
+        let mut segments = [0u16; 32];
+        #[cfg(not(target_os = "linux"))]
+        let segments = [0u16; 32];
+
+        #[cfg(target_os = "linux")]
+        let count = self.socket.try_io(Interest::READABLE, || {
+            crate::udp_batch::receive(&self.socket, buffers, &mut lengths, &mut segments)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let count = self.socket.try_recv(buffers[0].as_mut()).map(|n| {
+            lengths[0] = n;
+            1
+        })?;
+
+        let before = out.len();
+        for (i, buffer) in buffers.iter_mut().enumerate().take(count) {
+            let length = lengths[i];
+            if length == usize::MAX {
+                continue;
+            }
+            // Compact-copy datagrams using at most half of a 64 KiB receive lease
+            // so queued replies never pin disproportionately large scratch slabs.
+            let payload = if length > 32768 {
+                std::mem::replace(buffer, self.pool.acquire(65536)).freeze(length)
+            } else {
+                self.pool.copy(&buffer.as_ref()[..length])
+            };
+            let size = if segments[i] == 0 {
+                length.max(1)
+            } else {
+                usize::from(segments[i])
+            };
+            let mut offset = 0;
+            loop {
+                let end = (offset + size).min(length);
+                out.push(if offset == 0 && end == length {
+                    payload.clone()
+                } else {
+                    payload.slice(offset..end)
+                });
+                if end == length {
+                    break;
+                }
+                offset = end;
+            }
+        }
+        Ok((count, out.len() - before))
+    }
+}
+
+impl PacketIo for NativeUdp {
+    fn poll_send(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        packets: &[Bytes],
+    ) -> Poll<io::Result<usize>> {
+        if packets.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        #[cfg(target_os = "linux")]
+        let packets = &packets[..packets.len().min(crate::udp_batch::MAX_BATCH)];
+        #[cfg(not(target_os = "linux"))]
+        let packets = &packets[..1];
+        loop {
+            ready!(self.socket.poll_send_ready(cx))?;
+            #[cfg(target_os = "linux")]
+            let result = self.socket.try_io(Interest::WRITABLE, || {
+                self.sender.send(&self.socket, packets)
+            });
+            #[cfg(not(target_os = "linux"))]
+            let result = self.socket.try_send(&packets[0]).map(|_| 1);
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        out: &mut Vec<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(self.socket.poll_recv_ready(cx))?;
+            let result = UDP_RECEIVE_SCRATCH.with_borrow_mut(|buffers| self.receive(buffers, out));
+            let (count, datagrams) = match result {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => result?,
+            };
+            let messages = if count == self.batch {
+                (count * 2).min(32)
+            } else {
+                count.max(1)
+            };
+            self.batch = if cfg!(target_os = "linux") {
+                messages.min((32 * count / datagrams.max(1)).max(1))
+            } else {
+                1
+            };
+            if datagrams != 0 {
+                return Poll::Ready(Ok(datagrams));
+            }
+        }
+    }
+}
 
 /// Direct host network outbound with cross-platform socket protection hooks,
 /// optional custom DNS resolution, and RFC 8305 Happy Eyeballs TCP dialing.
@@ -131,8 +284,8 @@ impl Connector for SystemOutbound {
         target: &'a Endpoint,
     ) -> BoxFuture<'a, Result<UdpFlow>> {
         Box::pin(async move {
-            let socket = match target {
-                Endpoint::Ip(addr) => Arc::new(self.open_udp_socket(*addr).await?),
+            let (socket, is_ipv4) = match target {
+                Endpoint::Ip(addr) => (self.open_udp_socket(*addr).await?, addr.is_ipv4()),
                 Endpoint::Domain { host, port } => {
                     let ips = self.resolve_domain(ctx, host, *port).await?;
                     let mut last_err = None;
@@ -140,7 +293,7 @@ impl Connector for SystemOutbound {
                     for ip in ips {
                         match self.open_udp_socket(SocketAddr::new(ip, *port)).await {
                             Ok(sock) => {
-                                connected = Some(sock);
+                                connected = Some((sock, ip.is_ipv4()));
                                 break;
                             }
                             Err(err) => {
@@ -148,52 +301,17 @@ impl Connector for SystemOutbound {
                             }
                         }
                     }
-                    Arc::new(connected.ok_or_else(|| {
+                    connected.ok_or_else(|| {
                         last_err.unwrap_or_else(|| {
                             CoreError::Io(io::Error::new(
                                 io::ErrorKind::AddrNotAvailable,
                                 "no reachable UDP address",
                             ))
                         })
-                    })?)
+                    })?
                 }
             };
-            let (caller_flow, driver_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
-            let (driver_tx, mut driver_rx) = driver_flow.split();
-
-            let send_sock = socket.clone();
-            let recv_sock = socket;
-
-            ctx.spawn(async move {
-                let send_loop = async {
-                    while let Some(payload) = driver_rx.recv().await {
-                        if send_sock.send(&payload).await.is_err() {
-                            break;
-                        }
-                    }
-                };
-                let recv_loop = async {
-                    let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
-                    loop {
-                        let Ok(n) = recv_sock.recv(&mut buf).await else {
-                            break;
-                        };
-                        if driver_tx
-                            .send(Bytes::copy_from_slice(&buf[..n]))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                };
-                tokio::select! {
-                    () = send_loop => {}
-                    () = recv_loop => {}
-                }
-            })?;
-
-            Ok(caller_flow)
+            UdpFlow::from_packet_io(ctx, NativeUdp::new(socket, is_ipv4))
         })
     }
 }

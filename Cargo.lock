@@ -2030,6 +2030,7 @@ dependencies = [
  "base64",
  "bytes",
  "hickory-proto",
+ "libc",
  "parking_lot 0.13.0",
  "plumbd-anytls",
  "plumbd-core",

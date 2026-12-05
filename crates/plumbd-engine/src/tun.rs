@@ -1,6 +1,6 @@
 use crate::{EngineError, EngineInner, InboundAddress, InboundId, Result};
 use plumbd_core::{
-    BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, TunConfig, UdpFlow,
+    BoxFuture, BoxStream, CancelHandle, Context, CoreError, Endpoint, Graceful, TunConfig, UdpFlow,
 };
 use plumbd_proto::sniff::SniffConfig;
 use plumbd_tun::{CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, TunContext, TunError, TunHandler};
@@ -16,6 +16,7 @@ impl TunHandler for EngineTunHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
+        cancel: CancelHandle,
         source: SocketAddr,
         destination: Endpoint,
         stream: BoxStream,
@@ -26,7 +27,15 @@ impl TunHandler for EngineTunHandler {
         let ctx = ctx.clone();
         Box::pin(async move {
             engine
-                .handle_tcp_session(inbound_id, &ctx, source, destination, sniff, stream)
+                .handle_tcp_session_scoped(
+                    inbound_id,
+                    ctx,
+                    cancel,
+                    source,
+                    destination,
+                    sniff,
+                    stream,
+                )
                 .await;
         })
     }
@@ -34,6 +43,7 @@ impl TunHandler for EngineTunHandler {
     fn handle_udp(
         &self,
         ctx: &Context,
+        cancel: CancelHandle,
         source: SocketAddr,
         destination: Endpoint,
         flow: UdpFlow,
@@ -44,7 +54,15 @@ impl TunHandler for EngineTunHandler {
         let ctx = ctx.clone();
         Box::pin(async move {
             engine
-                .handle_udp_flow_session(inbound_id, &ctx, source, destination, sniff, flow)
+                .handle_udp_flow_session_scoped(
+                    inbound_id,
+                    ctx,
+                    cancel,
+                    source,
+                    destination,
+                    sniff,
+                    flow,
+                )
                 .await;
         })
     }
