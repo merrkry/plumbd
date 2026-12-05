@@ -535,6 +535,173 @@ pub fn command_with_cpu_pin(program: &Path, cpu_list: Option<&str>) -> Command {
     }
 }
 
+/// Return the sorted list of CPU indices currently allowed by this process's
+/// Linux scheduler affinity mask.
+pub fn available_cpus() -> Vec<usize> {
+    // SAFETY: `cpu_set_t` is plain old data; `CPU_ZERO` initializes it before
+    // `sched_getaffinity` writes the current thread's affinity mask.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        let mut cpus = Vec::new();
+        for cpu in 0..(libc::CPU_SETSIZE as usize) {
+            if libc::CPU_ISSET(cpu, &set) {
+                cpus.push(cpu);
+            }
+        }
+        cpus
+    }
+}
+
+/// Format a sorted slice of CPU indices into a compact `taskset --cpu-list` string.
+pub fn format_cpu_list(cpus: &[usize]) -> Option<String> {
+    if cpus.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut start = cpus[0];
+    let mut prev = cpus[0];
+    for &cpu in &cpus[1..] {
+        if cpu == prev + 1 {
+            prev = cpu;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{prev}"));
+            }
+            start = cpu;
+            prev = cpu;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{prev}"));
+    }
+    Some(parts.join(","))
+}
+
+/// Parse a Linux CPU list string (e.g. `"0,8"`, `"2-7,10-15"`, or strided
+/// `"0-4:2"` as accepted by `taskset --cpu-list`) into sorted deduplicated CPU
+/// indices.
+pub fn parse_cpu_list(spec: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (range_part, step) = match part.split_once(':') {
+            Some((r, s)) => match s.trim().parse::<usize>() {
+                Ok(step) if step > 0 => (r.trim(), step),
+                _ => continue,
+            },
+            None => (part, 1),
+        };
+        if let Some((start, end)) = range_part.split_once('-') {
+            if let (Ok(s), Ok(e)) = (start.trim().parse::<usize>(), end.trim().parse::<usize>())
+                && s <= e
+            {
+                out.extend((s..=e).step_by(step));
+            }
+        } else if step == 1
+            && let Ok(cpu) = range_part.parse::<usize>()
+        {
+            out.push(cpu);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Read SMT thread siblings for `cpu` from sysfs, falling back to `[cpu]`.
+pub fn thread_siblings(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let parsed = fs::read_to_string(path)
+        .ok()
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default();
+    if parsed.is_empty() { vec![cpu] } else { parsed }
+}
+
+/// Resolve effective `(daemon_cpus, generator_cpus)` masks.
+///
+/// Unless overridden (`"all"`/`"none"` disables pinning), the daemon defaults to
+/// 2 CPUs on distinct physical cores when available, and the generator defaults
+/// to the remaining available CPUs excluding all SMT thread siblings of the
+/// resolved daemon mask whenever at least 1 isolated CPU remains.
+pub fn resolve_cpu_partitions(
+    available: &[usize],
+    daemon_override: Option<&str>,
+    generator_override: Option<&str>,
+    siblings: impl Fn(usize) -> Vec<usize>,
+) -> (Option<String>, Option<String>) {
+    let parse_override = |arg: Option<&str>| -> Option<Option<String>> {
+        match arg {
+            Some(raw) if raw.eq_ignore_ascii_case("all") || raw.eq_ignore_ascii_case("none") => {
+                Some(None)
+            }
+            Some(raw) if !raw.trim().is_empty() => Some(Some(raw.trim().to_owned())),
+            _ => None,
+        }
+    };
+
+    let daemon_cpus = match parse_override(daemon_override) {
+        Some(explicit) => explicit,
+        None if available.len() >= 2 => {
+            let mut chosen = Vec::with_capacity(2);
+            let mut used_siblings = Vec::new();
+            for &cpu in available {
+                if !used_siblings.contains(&cpu) {
+                    chosen.push(cpu);
+                    used_siblings.extend(siblings(cpu));
+                    if chosen.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if chosen.len() < 2 {
+                for &cpu in available {
+                    if !chosen.contains(&cpu) {
+                        chosen.push(cpu);
+                        if chosen.len() == 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            chosen.sort_unstable();
+            format_cpu_list(&chosen)
+        }
+        None => None,
+    };
+
+    let generator_cpus = match parse_override(generator_override) {
+        Some(explicit) => explicit,
+        None => match daemon_cpus.as_deref() {
+            Some(daemon_spec) => {
+                let mut excluded = Vec::new();
+                for cpu in parse_cpu_list(daemon_spec) {
+                    excluded.push(cpu);
+                    excluded.extend(siblings(cpu));
+                }
+                excluded.sort_unstable();
+                excluded.dedup();
+                let remaining: Vec<usize> = available
+                    .iter()
+                    .copied()
+                    .filter(|cpu| !excluded.contains(cpu))
+                    .collect();
+                format_cpu_list(&remaining)
+            }
+            None => None,
+        },
+    };
+
+    (daemon_cpus, generator_cpus)
+}
+
 pub fn built_binary_path(root: &Path, name: &str, release: bool) -> PathBuf {
     root.join("target")
         .join(if release { "release" } else { "debug" })

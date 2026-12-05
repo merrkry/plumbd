@@ -303,7 +303,7 @@ mod tests {
     async fn udp_sniffs_quic_v1_and_v2_initial_sni_and_replays_packets_in_order() {
         for version in [rustls::quic::Version::V1, rustls::quic::Version::V2] {
             let (ctx, _cancel) = Context::root();
-            let (sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
+            let (mut sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
 
             // Capture a real TLS ClientHello handshake payload from rustls.
             let cfg = Arc::new(proto_tls::client_config(None, vec![b"h3".to_vec()]).unwrap());

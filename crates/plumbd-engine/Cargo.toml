@@ -41,6 +41,9 @@ rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-rustls.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["net"] }
 

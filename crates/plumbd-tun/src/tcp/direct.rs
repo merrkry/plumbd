@@ -43,6 +43,7 @@ struct State {
     buffer: ChunkBuffer,
     upload: VecDeque<Bytes>,
     download: Bytes,
+    needs_consume: bool,
     peer_eof: bool,
     upload_done: bool,
 }
@@ -59,6 +60,7 @@ impl Direct {
         if !head.is_empty() {
             upload.push_back(head);
         }
+        let needs_consume = attachment.peer.needs_consume_chunk();
         Self {
             waker,
             state: State {
@@ -66,6 +68,7 @@ impl Direct {
                 buffer: ChunkBuffer::default(),
                 upload,
                 download: Bytes::new(),
+                needs_consume,
                 peer_eof: false,
                 upload_done: false,
             },
@@ -158,7 +161,7 @@ impl State {
                 }
             }
             Self::release_upload_credit(shared, count);
-            self.attachment.counters.add_tx(count as u64, 0);
+            self.attachment.counters.add_tx_bytes(count as u64);
         }
 
         if !self.upload.is_empty() || socket.can_recv() || !shared.incoming.is_empty() {
@@ -184,8 +187,10 @@ impl State {
                 .send_buffer(|storage| (storage.as_tx_mut().push(bytes), ()))
                 .map_err(io::Error::other)?;
         }
+        let mut rx_bytes = 0u64;
         for _ in 0..32 {
             if self.peer_eof && self.download.is_empty() {
+                self.attachment.counters.add_rx_bytes(rx_bytes);
                 return Poll::Ready(Ok(()));
             }
             let available = shared
@@ -194,30 +199,49 @@ impl State {
                 .load(Ordering::Relaxed)
                 .saturating_sub(shared.tx.outstanding.load(Ordering::Relaxed));
             if available == 0 {
+                self.attachment.counters.add_rx_bytes(rx_bytes);
                 return Poll::Pending;
             }
             if self.download.is_empty() {
-                self.download = ready!(
-                    self.attachment
-                        .peer
-                        .as_mut()
-                        .poll_read_chunk(cx, &mut self.buffer)
-                )?;
+                match self
+                    .attachment
+                    .peer
+                    .as_mut()
+                    .poll_read_chunk(cx, &mut self.buffer)
+                {
+                    Poll::Ready(Ok(chunk)) => self.download = chunk,
+                    Poll::Ready(Err(err)) => {
+                        self.attachment.counters.add_rx_bytes(rx_bytes);
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Pending => {
+                        self.attachment.counters.add_rx_bytes(rx_bytes);
+                        return Poll::Pending;
+                    }
+                }
                 if self.download.is_empty() {
                     self.peer_eof = true;
                     socket.close();
+                    self.attachment.counters.add_rx_bytes(rx_bytes);
                     return Poll::Ready(Ok(()));
                 }
             }
             let count = available.min(self.download.len());
             let bytes = self.download.split_to(count);
             shared.tx.outstanding.fetch_add(count, Ordering::Relaxed);
-            socket
+            if let Err(err) = socket
                 .send_buffer(|storage| (storage.as_tx_mut().push(bytes), ()))
-                .map_err(io::Error::other)?;
-            self.attachment.peer.as_mut().consume_chunk(count);
-            self.attachment.counters.add_rx(count as u64, 0);
+                .map_err(io::Error::other)
+            {
+                self.attachment.counters.add_rx_bytes(rx_bytes);
+                return Poll::Ready(Err(err));
+            }
+            if self.needs_consume {
+                self.attachment.peer.as_mut().consume_chunk(count);
+            }
+            rx_bytes += count as u64;
         }
+        self.attachment.counters.add_rx_bytes(rx_bytes);
         shared.wake();
         Poll::Pending
     }

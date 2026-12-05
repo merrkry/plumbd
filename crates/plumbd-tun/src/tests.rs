@@ -162,6 +162,7 @@ impl TunHandler for EchoHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
+        _cancel: plumbd_core::CancelHandle,
         _source: SocketAddr,
         _destination: Endpoint,
         mut stream: BoxStream,
@@ -191,6 +192,7 @@ impl TunHandler for EchoHandler {
     fn handle_udp(
         &self,
         ctx: &Context,
+        _cancel: plumbd_core::CancelHandle,
         _source: SocketAddr,
         _destination: Endpoint,
         mut flow: UdpFlow,
@@ -354,6 +356,7 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         fn handle_tcp(
             &self,
             _ctx: &Context,
+            _cancel: plumbd_core::CancelHandle,
             _source: SocketAddr,
             _destination: Endpoint,
             mut stream: BoxStream,
@@ -373,6 +376,7 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         fn handle_udp(
             &self,
             _ctx: &Context,
+            _cancel: plumbd_core::CancelHandle,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,
@@ -821,6 +825,99 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
         ))
         .await
         .unwrap();
+    graceful
+        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
+        .await;
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_handler_scope_cancels_when_handler_returns() {
+    struct CaptureScopeHandler {
+        captured: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Context>>>,
+    }
+    impl TunHandler for CaptureScopeHandler {
+        fn handle_tcp(
+            &self,
+            ctx: &Context,
+            _cancel: plumbd_core::CancelHandle,
+            _source: SocketAddr,
+            _destination: Endpoint,
+            _stream: BoxStream,
+        ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
+            let tx = self.captured.try_lock().ok().and_then(|mut g| g.take());
+            Box::pin(async move {
+                if let Some(tx) = tx {
+                    let _ = tx.send(ctx);
+                }
+            })
+        }
+
+        fn handle_udp(
+            &self,
+            _ctx: &Context,
+            _cancel: plumbd_core::CancelHandle,
+            _source: SocketAddr,
+            _destination: Endpoint,
+            _flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let (root, _root_cancel) = Context::root();
+    let graceful = Graceful::new(&root);
+    let (in_txs, mut out_rx, queues) = memory_queues(1);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let runner = tokio::spawn(run(
+        queues,
+        1500,
+        TunContext {
+            admission: graceful.admission().clone(),
+            work: graceful.work().clone(),
+            handler: Arc::new(CaptureScopeHandler {
+                captured: tokio::sync::Mutex::new(Some(tx)),
+            }),
+            udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
+        },
+    ));
+
+    let flow = FlowKey {
+        source: "192.0.2.2:41000".parse().unwrap(),
+        destination: "198.51.100.1:8080".parse().unwrap(),
+    };
+    let client_isn = 9000;
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn,
+            None,
+            TcpControl::Syn,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let (_, synack) = recv_tcp(&mut out_rx).await;
+    let server_seq = synack.seq_number.0 + 1;
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn + 1,
+            Some(server_seq),
+            TcpControl::None,
+            &[],
+        ))
+        .await
+        .unwrap();
+
+    let handler_ctx = rx.await.unwrap();
+    let cause = tokio::time::timeout(Duration::from_secs(2), handler_ctx.cancelled())
+        .await
+        .expect("handler scope must cancel when handle_tcp returns");
+    assert_eq!(cause, plumbd_core::CancelCause::Cancelled);
+    assert!(!graceful.work().is_cancelled());
+
     graceful
         .drain_with(Some(Duration::from_secs(2)), true, |_| {})
         .await;

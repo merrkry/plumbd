@@ -6,14 +6,15 @@
 use crate::{
     netns::{
         CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME,
-        TunArtifacts, build_e2e_artifacts, command_with_cpu_pin, configure_isolated_network,
-        configure_tun_routes, in_isolated_netns, reexec_in_isolated_netns, wait_tun_removed,
+        TunArtifacts, available_cpus, build_e2e_artifacts, command_with_cpu_pin,
+        configure_isolated_network, configure_tun_routes, in_isolated_netns,
+        reexec_in_isolated_netns, resolve_cpu_partitions, thread_siblings, wait_tun_removed,
         wait_tun_up,
     },
     packets::PacketInjector,
     procfs::{PeakSampler, ResourceSummary, sample_pid},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -60,9 +61,17 @@ pub struct BenchArgs {
     /// Output directory for `results.json` and `samples.csv`.
     #[arg(long)]
     pub output_dir: Option<PathBuf>,
-    /// Optional CPU list passed to `taskset --cpu-list` for the daemon process.
+    /// CPU list for `taskset --cpu-list` on the daemon (default: 2 CPUs on distinct physical cores; pass `all` for unpinned).
     #[arg(long)]
     pub daemon_cpus: Option<String>,
+    /// CPU list for `taskset --cpu-list` on the traffic generator (default: remaining available CPUs excluding daemon SMT siblings; pass `all` for unpinned).
+    #[arg(long)]
+    pub generator_cpus: Option<String>,
+    /// Base PRNG seed passed to `plumbd-tun-traffic` (`seed + repetition`) for deterministic payload
+    /// and pacing generation. OS ephemeral ports and daemon per-endpoint worker hashes remain
+    /// randomized as in production; use multiple repetitions and median/range summaries accordingly.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
     /// Override warmup duration in milliseconds.
     #[arg(long)]
     pub warmup_ms: Option<u64>,
@@ -89,6 +98,12 @@ struct BenchCase {
     rate: u64,
     allow_loss: bool,
     malformed: bool,
+}
+
+impl BenchCase {
+    fn uses_tcp(&self) -> bool {
+        self.protocol == "tcp" || self.workload == "mixed"
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -122,9 +137,44 @@ struct SampleRecord {
     mtu: u16,
     implementation: String,
     repetition: usize,
-    metrics: SampleMetrics,
-    daemon: ResourceSummary,
-    generator: ResourceSummary,
+    seed: u64,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<SampleMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon: Option<ResourceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generator: Option<ResourceSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MetricStats {
+    min: f64,
+    median: f64,
+    max: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct GroupSummary {
+    case: String,
+    mtu: u16,
+    implementation: String,
+    ok_samples: usize,
+    failed_samples: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_per_second: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operations_per_second: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_cpu_cores: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_cpu_ns_per_byte: Option<MetricStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_peak_rss_bytes: Option<MetricStats>,
+    udp_lost_total: u64,
+    median_p99_us_by_kind: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -180,19 +230,20 @@ impl SingBoxDaemon {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawn sing-box ({})", sing_box.display()))?;
+        let mut daemon = Self {
+            child,
+            _cfg_dir: cfg_dir,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = daemon.child.try_wait()? {
                 anyhow::bail!("sing-box exited during startup with {status}");
             }
             if crate::netns::tun_is_up(dev) {
-                return Ok(Self {
-                    child,
-                    _cfg_dir: cfg_dir,
-                });
+                return Ok(daemon);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -270,6 +321,10 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                     allow_loss: true,
                     malformed: false,
                 },
+                // Duration-bounded throughput benchmark with paced UDP + malformed injection;
+                // `allow_loss: true` matches `udp-paced` (saturated mixed throughput reports
+                // `udp_lost` in results rather than aborting; strict zero-loss verification of
+                // unpaced `udp-boundaries` + malformed traffic lives in `xtask tun-test`).
                 BenchCase {
                     name: "mixed-malformed",
                     family: "ipv4",
@@ -281,8 +336,8 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                     connections: 8,
                     bytes: 65_536,
                     datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
+                    rate: 1000,
+                    allow_loss: true,
                     malformed: true,
                 },
             ],
@@ -377,20 +432,35 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                     workload: "mixed",
                     direction: "duplex",
                     connections: 16,
-                    bytes: 262_144,
+                    bytes: 1_048_577,
                     datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
+                    rate: 10_000,
+                    allow_loss: true,
                     malformed: true,
                 },
             ],
             1000,
             3000,
-            3,
+            5,
         ),
         BenchProfile::Full => {
             let (_, mut cases, warmup, dur, reps) = cases_for(BenchProfile::Quick);
             cases.extend([
+                BenchCase {
+                    name: "mixed-clean",
+                    family: "ipv4",
+                    src: CLIENT_V4,
+                    dst: REMOTE_V4,
+                    protocol: "tcp",
+                    workload: "mixed",
+                    direction: "duplex",
+                    connections: 16,
+                    bytes: 1_048_577,
+                    datagram_bytes: 1200,
+                    rate: 10_000,
+                    allow_loss: true,
+                    malformed: false,
+                },
                 BenchCase {
                     name: "tcp-upload-1",
                     family: "ipv4",
@@ -488,10 +558,26 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
 
     configure_isolated_network(EPHEMERAL_PORT_RANGE)?;
 
+    let (daemon_cpus, generator_cpus) = resolve_cpu_partitions(
+        &available_cpus(),
+        args.daemon_cpus.as_deref(),
+        args.generator_cpus.as_deref(),
+        thread_siblings,
+    );
+
     let (mtus, cases, def_warmup, def_dur, def_reps) = cases_for(args.profile);
     let warmup_ms = args.warmup_ms.unwrap_or(def_warmup);
     let duration_ms = args.duration_ms.unwrap_or(def_dur);
     let repetitions = args.repetitions.unwrap_or(def_reps);
+
+    eprintln!(
+        "bench config: profile={:?}, runner={}, release={use_release}, daemon_cpus={}, generator_cpus={}, warmup_ms={warmup_ms}, duration_ms={duration_ms}, reps={repetitions}, seed={}",
+        args.profile,
+        args.runner.label(),
+        daemon_cpus.as_deref().unwrap_or("all"),
+        generator_cpus.as_deref().unwrap_or("all"),
+        args.seed,
+    );
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -505,6 +591,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
 
     let mut samples: Vec<SampleRecord> = Vec::new();
     let mut next_port = START_PORT;
+    let mut failed_count = 0usize;
 
     for mtu in mtus {
         for case in &cases {
@@ -516,106 +603,100 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
                         order.reverse();
                     }
                 }
+                let seed = args.seed.wrapping_add(rep as u64);
 
                 for impl_name in order {
-                    let port = next_port;
-                    next_port += 1;
+                    let warmup_port = next_port;
+                    next_port = next_port.wrapping_add(1);
+                    let measure_port = if case.uses_tcp() {
+                        let p = next_port;
+                        next_port = next_port.wrapping_add(1);
+                        p
+                    } else {
+                        warmup_port
+                    };
+
                     eprintln!(
-                        "bench [mtu={mtu} {} rep={}/{} impl={impl_name}] {}",
+                        "bench [mtu={mtu} {} rep={}/{} seed={seed} impl={impl_name}] {}",
                         case.family,
                         rep + 1,
                         repetitions,
                         case.name
                     );
-                    let sample = if impl_name == "sing-box" {
-                        let sb_path = args.sing_box.as_ref().context("missing sing-box path")?;
-                        let sb = SingBoxDaemon::spawn(
-                            sb_path,
-                            TUN_NAME,
-                            mtu,
-                            args.daemon_cpus.as_deref(),
-                        )?;
-                        configure_tun_routes(TUN_NAME)?;
-                        let res = measure_sample(
-                            &artifacts.traffic_bin,
-                            sb.pid(),
-                            TUN_NAME,
-                            mtu,
-                            case,
-                            port,
-                            warmup_ms,
-                            duration_ms,
-                            impl_name,
-                            rep,
-                        );
-                        sb.stop();
-                        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
-                        res?
-                    } else {
-                        let mut daemon = PlumbdDaemon::spawn_tun(
-                            &artifacts,
-                            args.runner,
-                            TUN_NAME,
-                            mtu,
-                            None,
-                            10,
-                            "warn,plumbd=info,xtask=info",
-                            args.daemon_cpus.as_deref(),
-                        )?;
-                        daemon.wait_event("engine_ready", Duration::from_secs(15))?;
-                        wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-                        configure_tun_routes(TUN_NAME)?;
-                        let res = measure_sample(
-                            &artifacts.traffic_bin,
-                            daemon.pid(),
-                            TUN_NAME,
-                            mtu,
-                            case,
-                            port,
-                            warmup_ms,
-                            duration_ms,
-                            impl_name,
-                            rep,
-                        );
-                        daemon.stop_graceful(Duration::from_secs(15))?;
-                        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
-                        res?
-                    };
-
-                    if case.malformed {
-                        ensure!(
-                            sample.metrics.positive_controls > 0,
-                            "mixed-malformed observed zero positive controls"
-                        );
-                    }
-                    eprintln!(
-                        "  -> {:.2} MiB/s, {:.1} ops/s, daemon_cpu={:.2} cores, gen_cpu={:.2} cores, daemon_peak_rss={:.1} MiB, udp_lost={}",
-                        sample.metrics.bytes_per_second / (1024.0 * 1024.0),
-                        sample.metrics.operations_per_second,
-                        sample.daemon.cpu_cores,
-                        sample.generator.cpu_cores,
-                        sample.daemon.observed_peak_rss_bytes as f64 / (1024.0 * 1024.0),
-                        sample.metrics.udp_lost,
+                    let sample_res = run_single_sample(
+                        &artifacts,
+                        &args,
+                        impl_name,
+                        mtu,
+                        case,
+                        warmup_port,
+                        measure_port,
+                        warmup_ms,
+                        duration_ms,
+                        rep,
+                        seed,
+                        daemon_cpus.as_deref(),
+                        generator_cpus.as_deref(),
                     );
-                    samples.push(sample);
+
+                    match sample_res {
+                        Ok(sample) => {
+                            if let (Some(m), Some(d), Some(g)) =
+                                (&sample.metrics, &sample.daemon, &sample.generator)
+                            {
+                                eprintln!(
+                                    "  -> {:.2} MiB/s, {:.1} ops/s, daemon_cpu={:.2} cores ({:.2} ns/B), gen_cpu={:.2} cores, daemon_peak_rss={:.1} MiB, udp_lost={}",
+                                    m.bytes_per_second / (1024.0 * 1024.0),
+                                    m.operations_per_second,
+                                    d.cpu_cores,
+                                    d.cpu_ns_per_confirmed_byte.unwrap_or(0.0),
+                                    g.cpu_cores,
+                                    d.observed_peak_rss_bytes as f64 / (1024.0 * 1024.0),
+                                    m.udp_lost,
+                                );
+                            }
+                            samples.push(sample);
+                        }
+                        Err(err) => {
+                            failed_count += 1;
+                            eprintln!("  -> ERROR: {err:#}");
+                            samples.push(SampleRecord {
+                                case: case.name.to_owned(),
+                                mtu,
+                                implementation: impl_name.to_owned(),
+                                repetition: rep,
+                                seed,
+                                status: "error".to_owned(),
+                                error: Some(format!("{err:#}")),
+                                metrics: None,
+                                daemon: None,
+                                generator: None,
+                            });
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Only emit candidate-vs-reference ratios when Plumbd and the generator were built in release mode.
+    let summaries = summarize_samples(&samples);
     let comparisons = if use_release {
         compute_comparisons(&samples, args.runner.label())
     } else {
         Vec::new()
     };
     let report = json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "runner": args.runner.label(),
         "release": use_release,
+        "daemon_cpus": daemon_cpus,
+        "generator_cpus": generator_cpus,
+        "seed": args.seed,
         "warmup_ms": warmup_ms,
         "duration_ms": duration_ms,
         "repetitions": repetitions,
+        "failed_samples": failed_count,
+        "summaries": summaries,
         "samples": samples,
         "comparisons": comparisons,
     });
@@ -629,7 +710,107 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         json_path.display(),
         csv_path.display()
     );
+    if failed_count > 0 {
+        bail!(
+            "{failed_count} benchmark sample(s) failed; see {}",
+            json_path.display()
+        );
+    }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single sample orchestrates daemon lifecycle, CPU pinning, and traffic generation"
+)]
+fn run_single_sample(
+    artifacts: &TunArtifacts,
+    args: &BenchArgs,
+    impl_name: &str,
+    mtu: u16,
+    case: &BenchCase,
+    warmup_port: u16,
+    measure_port: u16,
+    warmup_ms: u64,
+    duration_ms: u64,
+    rep: usize,
+    seed: u64,
+    daemon_cpus: Option<&str>,
+    generator_cpus: Option<&str>,
+) -> Result<SampleRecord> {
+    let sample = if impl_name == "sing-box" {
+        let sb_path = args.sing_box.as_ref().context("missing sing-box path")?;
+        let sb = match SingBoxDaemon::spawn(sb_path, TUN_NAME, mtu, daemon_cpus) {
+            Ok(sb) => sb,
+            Err(err) => {
+                let _ = wait_tun_removed(TUN_NAME, Duration::from_secs(5));
+                return Err(err);
+            }
+        };
+        configure_tun_routes(TUN_NAME)?;
+        let res = measure_sample(
+            &artifacts.traffic_bin,
+            sb.pid(),
+            TUN_NAME,
+            mtu,
+            case,
+            warmup_port,
+            measure_port,
+            warmup_ms,
+            duration_ms,
+            impl_name,
+            rep,
+            seed,
+            generator_cpus,
+        );
+        sb.stop();
+        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+        res?
+    } else {
+        let mut daemon = PlumbdDaemon::spawn_tun(
+            artifacts,
+            args.runner,
+            TUN_NAME,
+            mtu,
+            None,
+            10,
+            "warn,plumbd=info,xtask=info",
+            daemon_cpus,
+        )?;
+        daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+        wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
+        configure_tun_routes(TUN_NAME)?;
+        let res = measure_sample(
+            &artifacts.traffic_bin,
+            daemon.pid(),
+            TUN_NAME,
+            mtu,
+            case,
+            warmup_port,
+            measure_port,
+            warmup_ms,
+            duration_ms,
+            impl_name,
+            rep,
+            seed,
+            generator_cpus,
+        );
+        let stop_res = daemon.stop_graceful(Duration::from_secs(15));
+        let remove_res = wait_tun_removed(TUN_NAME, Duration::from_secs(5));
+        let sample = res?;
+        stop_res?;
+        remove_res?;
+        sample
+    };
+
+    if case.malformed {
+        let positive_controls = sample.metrics.as_ref().map_or(0, |m| m.positive_controls);
+        ensure!(
+            positive_controls > 0,
+            "mixed-malformed observed zero positive controls"
+        );
+    }
+    Ok(sample)
 }
 
 /// 64-port ephemeral UDP churn regression check: constrains ephemeral ports to
@@ -738,22 +919,28 @@ fn measure_sample(
     dev: &str,
     mtu: u16,
     case: &BenchCase,
-    port: u16,
+    warmup_port: u16,
+    measure_port: u16,
     warmup_ms: u64,
     duration_ms: u64,
     implementation: &str,
     repetition: usize,
+    seed: u64,
+    generator_cpus: Option<&str>,
 ) -> Result<SampleRecord> {
     if warmup_ms > 0 {
+        let warmup_seed = seed.wrapping_add(1_000_000);
         let _ = run_controlled_traffic(
             traffic_bin,
             daemon_pid,
             dev,
             mtu,
             case,
-            port,
+            warmup_port,
             warmup_ms,
+            warmup_seed,
             false,
+            generator_cpus,
         )?;
     }
     let (complete, wall_seconds, daemon_res, gen_res) = run_controlled_traffic(
@@ -762,9 +949,11 @@ fn measure_sample(
         dev,
         mtu,
         case,
-        port,
+        measure_port,
         duration_ms,
+        seed,
         case.malformed,
+        generator_cpus,
     )?;
     let metrics = compute_metrics(&complete, wall_seconds)?;
     Ok(SampleRecord {
@@ -772,9 +961,12 @@ fn measure_sample(
         mtu,
         implementation: implementation.to_owned(),
         repetition,
-        metrics,
-        daemon: daemon_res,
-        generator: gen_res,
+        seed,
+        status: "ok".to_owned(),
+        error: None,
+        metrics: Some(metrics),
+        daemon: Some(daemon_res),
+        generator: Some(gen_res),
     })
 }
 
@@ -790,9 +982,11 @@ fn run_controlled_traffic(
     case: &BenchCase,
     port: u16,
     duration_ms: u64,
+    seed: u64,
     inject_malformed: bool,
+    generator_cpus: Option<&str>,
 ) -> Result<(Value, f64, ResourceSummary, ResourceSummary)> {
-    let mut cmd = Command::new(traffic_bin);
+    let mut cmd = command_with_cpu_pin(traffic_bin, generator_cpus);
     cmd.args([
         "--source",
         &case.src.to_string(),
@@ -820,6 +1014,8 @@ fn run_controlled_traffic(
         &mtu.to_string(),
         "--rate",
         &case.rate.to_string(),
+        "--seed",
+        &seed.to_string(),
         "--timeout",
         "30",
         "--controlled",
@@ -993,27 +1189,107 @@ fn merge_buckets(buckets: &BTreeMap<u64, u64>) -> MergedHistogram {
     }
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
+fn stats(mut values: Vec<f64>) -> Option<MetricStats> {
     if values.is_empty() {
-        return 0.0;
+        return None;
     }
     values.sort_by(f64::total_cmp);
+    let min = values[0];
+    let max = values[values.len() - 1];
     let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
+    let median = if values.len() % 2 == 1 {
         values[mid]
     } else {
         (values[mid - 1] + values[mid]) / 2.0
+    };
+    Some(MetricStats { min, median, max })
+}
+
+fn median(values: Vec<f64>) -> f64 {
+    stats(values).map_or(0.0, |s| s.median)
+}
+
+fn summarize_samples(samples: &[SampleRecord]) -> Vec<GroupSummary> {
+    let mut grouped: BTreeMap<(String, u16, String), Vec<&SampleRecord>> = BTreeMap::new();
+    for s in samples {
+        grouped
+            .entry((s.case.clone(), s.mtu, s.implementation.clone()))
+            .or_default()
+            .push(s);
     }
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((case, mtu, implementation), records) in grouped {
+        let mut ok_samples = 0usize;
+        let mut failed_samples = 0usize;
+        let mut bps = Vec::new();
+        let mut ops = Vec::new();
+        let mut cpu_cores = Vec::new();
+        let mut cpu_ns = Vec::new();
+        let mut peak_rss = Vec::new();
+        let mut udp_lost_total = 0u64;
+        let mut p99_by_kind: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+
+        for r in records {
+            if r.status != "ok" {
+                failed_samples += 1;
+                continue;
+            }
+            let (Some(m), Some(d)) = (&r.metrics, &r.daemon) else {
+                failed_samples += 1;
+                continue;
+            };
+            ok_samples += 1;
+            bps.push(m.bytes_per_second);
+            ops.push(m.operations_per_second);
+            cpu_cores.push(d.cpu_cores);
+            if let Some(ns) = d.cpu_ns_per_confirmed_byte {
+                cpu_ns.push(ns);
+            }
+            peak_rss.push(d.observed_peak_rss_bytes as f64);
+            udp_lost_total = udp_lost_total.saturating_add(m.udp_lost);
+            for (kind, hist) in &m.latency_us_by_kind {
+                if hist.count > 0 {
+                    p99_by_kind
+                        .entry(kind.clone())
+                        .or_default()
+                        .push(hist.p99 as f64);
+                }
+            }
+        }
+        let median_p99_us_by_kind = p99_by_kind
+            .into_iter()
+            .map(|(k, vals)| (k, median(vals)))
+            .collect();
+
+        out.push(GroupSummary {
+            case,
+            mtu,
+            implementation,
+            ok_samples,
+            failed_samples,
+            bytes_per_second: stats(bps),
+            operations_per_second: stats(ops),
+            daemon_cpu_cores: stats(cpu_cores),
+            daemon_cpu_ns_per_byte: stats(cpu_ns),
+            daemon_peak_rss_bytes: stats(peak_rss),
+            udp_lost_total,
+            median_p99_us_by_kind,
+        });
+    }
+    out
 }
 
 fn compute_comparisons(samples: &[SampleRecord], candidate_label: &str) -> Vec<ComparisonSummary> {
     let mut grouped: BTreeMap<(String, u16), (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     for s in samples {
+        let Some(m) = &s.metrics else {
+            continue;
+        };
         let entry = grouped.entry((s.case.clone(), s.mtu)).or_default();
         if s.implementation == candidate_label {
-            entry.0.push(s.metrics.bytes_per_second);
+            entry.0.push(m.bytes_per_second);
         } else {
-            entry.1.push(s.metrics.bytes_per_second);
+            entry.1.push(m.bytes_per_second);
         }
     }
     let mut out = Vec::new();
@@ -1035,32 +1311,54 @@ fn compute_comparisons(samples: &[SampleRecord], candidate_label: &str) -> Vec<C
     out
 }
 
+fn format_quantiles(
+    map: &BTreeMap<String, MergedHistogram>,
+    extract: impl Fn(&MergedHistogram) -> u64,
+) -> String {
+    map.iter()
+        .map(|(k, h)| format!("{k}={}", extract(h)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn write_csv(path: &Path, samples: &[SampleRecord]) -> Result<()> {
     let mut out = String::from(
-        "case,mtu,implementation,repetition,bytes_per_second,operations_per_second,daemon_cpu_cores,generator_cpu_cores,daemon_peak_rss_bytes,udp_lost,p99_us_by_kind\n",
+        "case,mtu,implementation,repetition,seed,status,bytes_per_second,operations_per_second,daemon_cpu_cores,daemon_cpu_ns_per_byte,generator_cpu_cores,daemon_peak_rss_bytes,udp_lost,p50_us_by_kind,p95_us_by_kind,p99_us_by_kind\n",
     );
     for s in samples {
-        let p99s = s
-            .metrics
-            .latency_us_by_kind
-            .iter()
-            .map(|(k, h)| format!("{k}={}", h.p99))
-            .collect::<Vec<_>>()
-            .join(";");
-        out.push_str(&format!(
-            "{},{},{},{},{:.2},{:.2},{:.4},{:.4},{},{},{}\n",
-            s.case,
-            s.mtu,
-            s.implementation,
-            s.repetition,
-            s.metrics.bytes_per_second,
-            s.metrics.operations_per_second,
-            s.daemon.cpu_cores,
-            s.generator.cpu_cores,
-            s.daemon.observed_peak_rss_bytes,
-            s.metrics.udp_lost,
-            p99s
-        ));
+        if let (Some(m), Some(d), Some(g)) = (&s.metrics, &s.daemon, &s.generator) {
+            let p50s = format_quantiles(&m.latency_us_by_kind, |h| h.p50);
+            let p95s = format_quantiles(&m.latency_us_by_kind, |h| h.p95);
+            let p99s = format_quantiles(&m.latency_us_by_kind, |h| h.p99);
+            let ns_per_byte = d
+                .cpu_ns_per_confirmed_byte
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{:.2},{:.2},{:.4},{},{:.4},{},{},{},{},{}\n",
+                s.case,
+                s.mtu,
+                s.implementation,
+                s.repetition,
+                s.seed,
+                s.status,
+                m.bytes_per_second,
+                m.operations_per_second,
+                d.cpu_cores,
+                ns_per_byte,
+                g.cpu_cores,
+                d.observed_peak_rss_bytes,
+                m.udp_lost,
+                p50s,
+                p95s,
+                p99s
+            ));
+        } else {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},,,,,,,,,,\n",
+                s.case, s.mtu, s.implementation, s.repetition, s.seed, s.status
+            ));
+        }
     }
     fs::write(path, out)?;
     Ok(())
@@ -1082,5 +1380,65 @@ mod tests {
         assert_eq!(merged.p95, 100);
         assert_eq!(merged.p99, 1000);
         assert_eq!(merged.max, 1000);
+    }
+
+    #[test]
+    fn cpu_partition_and_override_exclude_smt_siblings() {
+        let cpus: Vec<usize> = (0..16).collect();
+        // Split-half SMT topology: (0,8), (1,9), ..., (7,15).
+        let split_smt = |cpu: usize| vec![cpu % 8, (cpu % 8) + 8];
+        let (daemon, generator) = resolve_cpu_partitions(&cpus, None, None, split_smt);
+        assert_eq!(daemon.as_deref(), Some("0-1"));
+        assert_eq!(generator.as_deref(), Some("2-7,10-15"));
+
+        // Custom daemon override still excludes its SMT siblings from generator default.
+        let (daemon_custom, gen_custom) =
+            resolve_cpu_partitions(&cpus, Some("0,2"), None, split_smt);
+        assert_eq!(daemon_custom.as_deref(), Some("0,2"));
+        assert_eq!(gen_custom.as_deref(), Some("1,3-7,9,11-15"));
+
+        // Adjacent-pair SMT topology: (0,1), (2,3), (4,5), (6,7).
+        let adj_smt = |cpu: usize| vec![cpu & !1, (cpu & !1) + 1];
+        let (daemon_adj, gen_adj) =
+            resolve_cpu_partitions(&[0, 1, 2, 3, 4, 5, 6, 7], None, None, adj_smt);
+        assert_eq!(daemon_adj.as_deref(), Some("0,2"));
+        assert_eq!(gen_adj.as_deref(), Some("4-7"));
+
+        // Strided `taskset` daemon mask (`0-4:2` => CPUs 0, 2, 4) excludes those CPUs.
+        let (daemon_stride, gen_stride) =
+            resolve_cpu_partitions(&[0, 1, 2, 3, 4, 5], Some("0-4:2"), None, |c| vec![c]);
+        assert_eq!(daemon_stride.as_deref(), Some("0-4:2"));
+        assert_eq!(gen_stride.as_deref(), Some("1,3,5"));
+
+        // Three physical cores still isolate the single remaining core for the generator.
+        let (daemon_three, gen_three) = resolve_cpu_partitions(&[0, 1, 2], None, None, |c| vec![c]);
+        assert_eq!(daemon_three.as_deref(), Some("0-1"));
+        assert_eq!(gen_three.as_deref(), Some("2"));
+
+        // `all` disables pinning.
+        assert_eq!(
+            resolve_cpu_partitions(&cpus, Some("all"), None, split_smt),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_cpu_partitions(&[0], None, None, |c| vec![c]),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn mixed_malformed_cases_are_paced_with_loss_allowed() {
+        for profile in [BenchProfile::Smoke, BenchProfile::Quick, BenchProfile::Full] {
+            let (_, cases, _, _, reps) = cases_for(profile);
+            if profile != BenchProfile::Smoke {
+                assert_eq!(reps, 5);
+            }
+            let mixed = cases
+                .iter()
+                .find(|c| c.name == "mixed-malformed")
+                .expect("mixed-malformed case");
+            assert!(mixed.rate > 0, "mixed-malformed must pace UDP flows");
+            assert!(mixed.allow_loss, "mixed-malformed must tolerate UDP loss");
+        }
     }
 }

@@ -9,7 +9,12 @@ use plumbd_engine::{
 use plumbd_engine::{
     AnyTlsServerConfig, Hysteria2ServerConfig, PaddingScheme, Ss2022ServerConfig, Ss2022User,
 };
-use std::{net::IpAddr, num::NonZeroU64, time::Duration};
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
+    time::Duration,
+};
 
 mod generated {
     wasmtime::component::bindgen!({
@@ -66,10 +71,22 @@ pub(crate) fn protocol_to_wit(protocol: TransportProtocol) -> types::TransportPr
     }
 }
 
+fn format_ip(ip: IpAddr) -> String {
+    let mut out = String::with_capacity(if ip.is_ipv4() { 15 } else { 39 });
+    let _ = write!(out, "{ip}");
+    out
+}
+
+fn format_socket_addr(addr: SocketAddr) -> String {
+    let mut out = String::with_capacity(if addr.is_ipv4() { 21 } else { 48 });
+    let _ = write!(out, "{addr}");
+    out
+}
+
 pub(crate) fn endpoint_to_wit(endpoint: &Endpoint) -> types::Endpoint {
     match endpoint {
         Endpoint::Ip(addr) => types::Endpoint {
-            host: types::HostAddr::Ip(addr.ip().to_string()),
+            host: types::HostAddr::Ip(format_ip(addr.ip())),
             port: addr.port(),
         },
         Endpoint::Domain { host, port } => types::Endpoint {
@@ -447,7 +464,7 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
         id: info.id.get(),
         inbound_id: info.inbound.get(),
         protocol: protocol_to_wit(info.protocol),
-        source: info.source.to_string(),
+        source: format_socket_addr(info.source),
         destination: endpoint_to_wit(&info.destination),
         sniffed: info.sniffed.as_ref().map(sniff_info_to_wit),
     }
@@ -459,7 +476,7 @@ pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::Sess
         inbound_id: snapshot.inbound.get(),
         outbound_id: snapshot.outbound.map(OutboundId::get),
         protocol: protocol_to_wit(snapshot.protocol),
-        source: snapshot.source.to_string(),
+        source: format_socket_addr(snapshot.source),
         destination: endpoint_to_wit(&snapshot.destination),
         tx_bytes: snapshot.traffic.tx_bytes,
         rx_bytes: snapshot.traffic.rx_bytes,

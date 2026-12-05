@@ -220,6 +220,10 @@ impl ProxyStream for Stream {
         }
     }
 
+    fn needs_consume_chunk(&self) -> bool {
+        true
+    }
+
     fn consume_chunk(self: Pin<&mut Self>, n: usize) {
         let old = self.shared.rx.outstanding.fetch_sub(n, Ordering::AcqRel);
         debug_assert!(old >= n);

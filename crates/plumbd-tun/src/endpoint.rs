@@ -7,7 +7,7 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, Context as CoreContext, Endpoint, UdpFlow,
+    BoxFuture, BoxStream, CancelCause, CancelHandle, Context as CoreContext, Endpoint, UdpFlow,
     pool::{Lease, Pool},
     queue,
 };
@@ -27,11 +27,14 @@ use tracing::Instrument;
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Session handler invoked by a TUN inbound when a TCP handshake completes or a
-/// new UDP 4-tuple flow arrives.
+/// new UDP 4-tuple flow arrives. Each invocation receives a per-flow child
+/// [`CoreContext`] and its [`CancelHandle`], which cancels when the handler
+/// returns.
 pub trait TunHandler: Send + Sync + 'static {
     fn handle_tcp(
         &self,
         ctx: &CoreContext,
+        cancel: CancelHandle,
         source: SocketAddr,
         destination: Endpoint,
         stream: BoxStream,
@@ -40,6 +43,7 @@ pub trait TunHandler: Send + Sync + 'static {
     fn handle_udp(
         &self,
         ctx: &CoreContext,
+        cancel: CancelHandle,
         source: SocketAddr,
         destination: Endpoint,
         flow: UdpFlow,
@@ -320,6 +324,7 @@ where
     let reassembly = crate::packet::ReassemblyLimits::default();
     let shared = Arc::new(Shared {
         drained,
+        // Per-endpoint randomized hash resists flow-pinning HashDoS onto a single worker.
         hash: RandomState::new(),
         inboxes,
         fragments: crate::fragments::Routes::new(queues.len(), reassembly.clone()),

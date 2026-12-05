@@ -9,6 +9,8 @@ mod resources;
 mod sessions;
 mod system;
 mod tun;
+#[cfg(target_os = "linux")]
+mod udp_batch;
 
 #[cfg(feature = "server")]
 pub use plumbd_anytls::server::AnyTlsServerConfig;
@@ -472,6 +474,10 @@ impl ProxyStream for OwnedBoundStream {
         std::pin::Pin::new(&mut self.stream).poll_write_chunk(cx, bytes)
     }
 
+    fn needs_consume_chunk(&self) -> bool {
+        self.stream.needs_consume_chunk()
+    }
+
     fn consume_chunk(mut self: std::pin::Pin<&mut Self>, bytes: usize) {
         std::pin::Pin::new(&mut self.stream).consume_chunk(bytes);
     }
@@ -840,8 +846,35 @@ impl EngineInner {
         sniff_config: Option<SniffConfig>,
         inbound_stream: BoxStream,
     ) {
+        let (session_ctx, session_cancel) = inbound_work.child();
+        self.handle_tcp_session_scoped(
+            inbound_id,
+            session_ctx,
+            session_cancel,
+            source,
+            destination,
+            sniff_config,
+            inbound_stream,
+        )
+        .await;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuses a per-connection child scope supplied by TUN workers"
+    )]
+    pub(crate) async fn handle_tcp_session_scoped(
+        self: &Arc<Self>,
+        inbound_id: InboundId,
+        session_ctx: Context,
+        session_cancel: CancelHandle,
+        source: SocketAddr,
+        destination: Endpoint,
+        sniff_config: Option<SniffConfig>,
+        inbound_stream: BoxStream,
+    ) {
         let session_id = self.sessions.next_id();
-        let span = tracing::info_span!(
+        let span = tracing::debug_span!(
             "session",
             session_id = session_id.get(),
             inbound_id = inbound_id.get(),
@@ -851,7 +884,6 @@ impl EngineInner {
         );
 
         async move {
-            let (session_ctx, session_cancel) = inbound_work.child();
             let _cancel_on_drop = session_cancel
                 .clone()
                 .cancel_on_drop(CancelCause::Cancelled);
@@ -960,8 +992,35 @@ impl EngineInner {
         sniff_config: Option<SniffConfig>,
         inbound_flow: UdpFlow,
     ) {
+        let (session_ctx, session_cancel) = inbound_work.child();
+        self.handle_udp_flow_session_scoped(
+            inbound_id,
+            session_ctx,
+            session_cancel,
+            source,
+            destination,
+            sniff_config,
+            inbound_flow,
+        )
+        .await;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuses a per-flow child scope supplied by TUN workers"
+    )]
+    pub(crate) async fn handle_udp_flow_session_scoped(
+        self: &Arc<Self>,
+        inbound_id: InboundId,
+        session_ctx: Context,
+        session_cancel: CancelHandle,
+        source: SocketAddr,
+        destination: Endpoint,
+        sniff_config: Option<SniffConfig>,
+        inbound_flow: UdpFlow,
+    ) {
         let session_id = self.sessions.next_id();
-        let span = tracing::info_span!(
+        let span = tracing::debug_span!(
             "session",
             session_id = session_id.get(),
             inbound_id = inbound_id.get(),
@@ -971,7 +1030,6 @@ impl EngineInner {
         );
 
         async move {
-            let (session_ctx, session_cancel) = inbound_work.child();
             let _cancel_on_drop = session_cancel
                 .clone()
                 .cancel_on_drop(CancelCause::Cancelled);

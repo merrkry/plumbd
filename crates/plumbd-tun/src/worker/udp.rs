@@ -1,16 +1,26 @@
-use super::Worker;
+use super::{BlockedToken, Worker, udp_direct};
 use crate::{
     Result,
-    packet::{FlowKey, Packet, RouteKey},
+    packet::{FlowId, FlowKey, Packet, RouteKey},
     transmit::Transmit,
     udp,
 };
 use bytes::Bytes;
 use plumbd_core::{Activity, CancelCause, CancelHandle, Context, Endpoint, UdpFlow, queue};
-use tokio::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::{sync::mpsc, time::Instant};
+
+pub(super) enum UdpState {
+    Pending(queue::Sender<Bytes>),
+    Direct(Box<udp_direct::Direct>),
+}
 
 pub(super) struct UdpEntry {
-    pub packets: queue::Sender<Bytes>,
+    pub state: UdpState,
+    pub blocked: Option<BlockedToken>,
     pub activity: Activity,
     pub ctx: Context,
     pub cancel: CancelHandle,
@@ -37,7 +47,67 @@ impl Drop for Completion {
 
 impl Worker {
     pub(super) fn remove_udp(&mut self, flow: &FlowKey) -> Option<UdpEntry> {
-        self.udp.remove(flow)
+        let entry = self.udp.remove(flow)?;
+        self.blocked.remove(entry.blocked);
+        Some(entry)
+    }
+
+    pub(super) fn clear_udp(&mut self) {
+        for (_, entry) in self.udp.drain() {
+            self.blocked.remove(entry.blocked);
+        }
+    }
+
+    pub(super) fn install_udp_transfer(&mut self, transfer: udp_direct::Transfer) {
+        if let Some(entry) = self
+            .udp
+            .get_mut(&transfer.flow)
+            .filter(|entry| entry.generation == transfer.generation && !entry.ctx.is_cancelled())
+        {
+            entry.state = UdpState::Direct(Box::new(udp_direct::Direct::new(
+                transfer,
+                self.ready.clone(),
+            )));
+        }
+    }
+
+    pub(super) fn drive_udp(
+        &mut self,
+        flow: FlowKey,
+        generation: u64,
+        now: Instant,
+        from_runnable: bool,
+    ) -> bool {
+        let Some(entry) = self
+            .udp
+            .get_mut(&flow)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return false;
+        };
+        let UdpState::Direct(direct) = &mut entry.state else {
+            return false;
+        };
+        if from_runnable {
+            direct.clear_queued();
+        }
+        self.blocked.remove(entry.blocked.take());
+        let progress = if entry.ctx.is_cancelled() {
+            udp_direct::Progress::Closed
+        } else {
+            direct.poll(&self.output, now)
+        };
+        match progress {
+            udp_direct::Progress::Idle { produced } => produced,
+            udp_direct::Progress::Blocked(bytes) => {
+                entry.blocked = Some(self.blocked.insert(FlowId::Udp(flow, generation), bytes));
+                true
+            }
+            udp_direct::Progress::Closed => {
+                self.remove_udp(&flow);
+                false
+            }
+        }
     }
 
     pub(super) fn handle_udp(
@@ -45,6 +115,7 @@ impl Worker {
         packet: Packet<'_>,
         frame: Option<&crate::Received>,
         verified: bool,
+        now: Instant,
     ) -> Result<bool> {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
             return Ok(false);
@@ -72,7 +143,16 @@ impl Worker {
             let activity = Activity::default();
             let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
             let (reply_tx, reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-            let inbound_flow = UdpFlow::new(reply_tx, in_rx);
+            let handed_off = Arc::new(AtomicBool::new(false));
+            let inbound_flow =
+                UdpFlow::new(reply_tx, in_rx).with_direct_handoff(Box::new(udp_direct::Handoff {
+                    flow,
+                    generation,
+                    sender: self.udp_transfers.clone(),
+                    activity: activity.clone(),
+                    cancel: flow_cancel.clone(),
+                    handed_off: handed_off.clone(),
+                }));
 
             let handler = self.context.handler.clone();
             let output = self.output.clone();
@@ -91,6 +171,7 @@ impl Worker {
             let flow_ctx_watch = flow_ctx.clone();
             let handler_fut = handler.handle_udp(
                 &flow_ctx,
+                flow_cancel.clone(),
                 flow.source,
                 Endpoint::Ip(flow.destination),
                 inbound_flow,
@@ -100,7 +181,12 @@ impl Worker {
                     let _completion = completion;
                     let _cancel_on_drop = task_cancel.cancel_on_drop(CancelCause::Cancelled);
                     let reply_activity = task_activity.clone();
-                    let replies = udp_replies(flow, reply_rx, output, reply_activity);
+                    let replies = async {
+                        udp_replies(flow, reply_rx, output, reply_activity).await;
+                        if handed_off.load(Ordering::Acquire) {
+                            std::future::pending::<()>().await;
+                        }
+                    };
                     let driver = async {
                         tokio::select! {
                             biased;
@@ -130,7 +216,8 @@ impl Worker {
             self.udp.insert(
                 flow,
                 UdpEntry {
-                    packets: in_tx,
+                    state: UdpState::Pending(in_tx),
+                    blocked: None,
                     activity,
                     ctx: flow_ctx,
                     cancel: flow_cancel,
@@ -151,18 +238,39 @@ impl Worker {
             .unwrap_or(payload.len().max(1));
         let mut parts = payload.chunks(segment).peekable();
         let mut first = true;
+        let mut accepted_any = false;
         while first || parts.peek().is_some() {
             first = false;
             let payload = parts.next().unwrap_or(&[]);
-            let Ok(permit) = entry.packets.try_reserve(payload.len()) else {
-                self.stats.capacity_drops += 1;
-                return Ok(false);
-            };
-            let payload = backing
-                .and_then(|source| crate::storage::view(source, payload))
-                .unwrap_or_else(|| self.pool.copy(payload));
-            permit.send(payload);
-            entry.activity.record();
+            match &mut entry.state {
+                UdpState::Direct(direct) => {
+                    let payload = backing
+                        .and_then(|source| crate::storage::view(source, payload))
+                        .unwrap_or_else(|| self.pool.copy(payload));
+                    if direct.enqueue(payload, now) {
+                        accepted_any = true;
+                    } else {
+                        self.stats.capacity_drops += 1;
+                    }
+                }
+                UdpState::Pending(packets) => {
+                    let Ok(permit) = packets.try_reserve(payload.len()) else {
+                        self.stats.capacity_drops += 1;
+                        if accepted_any {
+                            entry.activity.record_at(now);
+                        }
+                        return Ok(false);
+                    };
+                    let payload = backing
+                        .and_then(|source| crate::storage::view(source, payload))
+                        .unwrap_or_else(|| self.pool.copy(payload));
+                    permit.send(payload);
+                    accepted_any = true;
+                }
+            }
+        }
+        if accepted_any {
+            entry.activity.record_at(now);
         }
         Ok(true)
     }

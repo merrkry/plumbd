@@ -13,14 +13,15 @@ pub mod util;
 
 pub use activity::Activity;
 pub use context::{
-    CancelCause, CancelGuard, CancelHandle, Context, Graceful, ScopedStream, ShutdownController,
-    ShutdownOutcome, WorkGuard,
+    CancelCause, CancelGuard, CancelHandle, Context, Graceful, ScopedPacketIo, ScopedStream,
+    ShutdownController, ShutdownOutcome, WorkGuard,
 };
 pub use endpoint::{Endpoint, TransportProtocol};
 pub use error::{CoreError, Result};
 pub use io::{
-    BoxFuture, BoxStream, ChunkBuffer, Connector, ProxyStream, TrafficCounters, TrafficSnapshot,
-    UdpFlow, UdpFlowReceiver, UdpFlowSender, prefix_stream, relay_tcp_boxed, relay_udp_flow,
+    BoxFuture, BoxPacketIo, BoxStream, ChunkBuffer, Connector, PacketIo, ProxyStream,
+    TrafficCounters, TrafficSnapshot, UdpDirectHandoff, UdpFlow, UdpFlowReceiver, UdpFlowSender,
+    is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
 };
 pub use platform::{DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig};
 pub use util::ExpiringTable;
