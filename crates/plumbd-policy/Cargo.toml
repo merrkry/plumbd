@@ -21,6 +21,7 @@ parking_lot.workspace = true
 plumbd-core.workspace = true
 plumbd-engine = { workspace = true, default-features = false }
 plumbd-host.workspace = true
+plumbd-proto = { workspace = true, default-features = false }
 rustls.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
@@ -29,7 +30,6 @@ tracing.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 wasmtime-wasi-http.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 hickory-proto.workspace = true

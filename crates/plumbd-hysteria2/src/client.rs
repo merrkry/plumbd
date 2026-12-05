@@ -728,14 +728,7 @@ impl Hysteria2Connector {
                 "Hysteria 2 idle_session_timeout must be positive".into(),
             ));
         }
-        let sni = match &config.server_name {
-            Some(name) => name.clone(),
-            None => match &config.server {
-                Endpoint::Domain { host, .. } => host.clone(),
-                Endpoint::Ip(addr) => addr.ip().to_string(),
-            },
-        };
-        let _ = tls::server_name(Some(&sni), &config.server)?;
+        let sni = tls::server_name_str(config.server_name.as_deref(), &config.server)?;
 
         let tls_cfg = tls13_client_config(config.ca_pem.as_deref())?;
         let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
@@ -940,8 +933,7 @@ impl Connector for Hysteria2Connector {
                 .map_err(CoreError::Cancelled)?;
 
             let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-            let caller_link = ctx.after_cancel(|_| {});
-            Ok(app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, caller_link))
+            Ok(app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
         })
     }
 }

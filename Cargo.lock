@@ -2106,6 +2106,7 @@ dependencies = [
  "plumbd-core",
  "plumbd-engine",
  "plumbd-host",
+ "plumbd-proto",
  "rustls",
  "thiserror",
  "tokio",
@@ -2114,7 +2115,6 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",
- "webpki-roots",
 ]
 
 [[package]]

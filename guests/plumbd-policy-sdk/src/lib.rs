@@ -17,12 +17,13 @@ pub use bindings::wasi::http::{client as http_client, types as http_types};
 pub use bindings::{wit_future, wit_stream};
 pub use wit_bindgen::{self, spawn_local};
 
-/// Build a `types::SocketHints` with all options unset (`protect: false`).
+/// Build a `types::SocketHints` matching `plumbd_core::SocketHints::default()`
+/// (`protect: true` to prevent Android VPN routing loops; a no-op elsewhere).
 pub fn default_socket_hints() -> types::SocketHints {
     types::SocketHints {
         bind_interface: None,
         mark: None,
-        protect: false,
+        protect: true,
     }
 }
 

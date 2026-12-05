@@ -445,8 +445,7 @@ mod tests {
                     })
                     .map_err(CoreError::Cancelled)?;
                 let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                let caller_link = ctx.after_cancel(|_| {});
-                Ok(app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, caller_link))
+                Ok(app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
             })
         }
     }

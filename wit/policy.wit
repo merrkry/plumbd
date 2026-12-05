@@ -16,6 +16,9 @@ interface types {
         port: u16,
     }
 
+    // Socket options applied to outbound OS sockets. Policies should default
+    // `protect` to true (matching `plumbd_core::SocketHints::default()`) so
+    // Android VPN hosts exempt proxy egress sockets from routing loops.
     record socket-hints {
         bind-interface: option<string>,
         mark: option<u32>,

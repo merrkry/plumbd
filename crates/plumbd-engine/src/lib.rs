@@ -326,22 +326,7 @@ impl Engine {
         target: OutboundTarget,
         destination: &Endpoint,
     ) -> Result<BoxStream> {
-        let acquired = self.inner.graph.acquire_outbound(target, ctx)?;
-        let caller_link = link_cancel(ctx, acquired.cancel.clone());
-        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-
-        let stream = acquired
-            .ctx
-            .run(acquired.connector.connect_tcp(&acquired.ctx, destination))
-            .await
-            .map_err(CoreError::Cancelled)??;
-
-        let scoped = ScopedStream::new(&acquired.ctx, stream).map_err(CoreError::Cancelled)?;
-        Ok(Box::pin(OwnedBoundStream {
-            stream: scoped,
-            _cancel_on_drop: cancel_on_drop,
-            _caller_link: caller_link,
-        }) as BoxStream)
+        self.inner.connect_tcp_via(ctx, target, destination).await
     }
 }
 
@@ -366,25 +351,13 @@ impl Connector for BoundConnector {
     ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
-            let acquired = engine
-                .graph
-                .acquire_outbound(OutboundTarget::Direct(self.id), ctx)
-                .map_err(|_| CoreError::Closed)?;
-            let caller_link = link_cancel(ctx, acquired.cancel.clone());
-            let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-
-            let stream = acquired
-                .ctx
-                .run(acquired.connector.connect_tcp(&acquired.ctx, target))
+            engine
+                .connect_tcp_via(ctx, OutboundTarget::Direct(self.id), target)
                 .await
-                .map_err(CoreError::Cancelled)??;
-
-            let scoped = ScopedStream::new(&acquired.ctx, stream)?;
-            Ok(Box::pin(OwnedBoundStream {
-                stream: scoped,
-                _cancel_on_drop: cancel_on_drop,
-                _caller_link: caller_link,
-            }) as BoxStream)
+                .map_err(|err| match err {
+                    EngineError::Core(c) => c,
+                    _ => CoreError::Closed,
+                })
         })
     }
 
@@ -407,7 +380,12 @@ impl Connector for BoundConnector {
                 .run(acquired.connector.connect_udp_flow(&acquired.ctx, target))
                 .await
                 .map_err(CoreError::Cancelled)??;
-            Ok(flow.push_lifetime(&acquired.ctx, acquired.work, cancel_on_drop, caller_link))
+            Ok(flow.push_lifetime(
+                &acquired.ctx,
+                acquired.work,
+                cancel_on_drop,
+                Some(caller_link),
+            ))
         })
     }
 }
@@ -513,43 +491,52 @@ impl Connector for UnsupportedCarrier {
     }
 }
 
-fn map_dns_error(error: DnsError) -> EngineError {
-    match error {
-        DnsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-        DnsError::Core(c) => EngineError::Core(c),
-        DnsError::Io(io) => EngineError::Core(CoreError::Io(io)),
-        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-    }
+macro_rules! impl_protocol_error_map {
+    ($fn_name:ident, $err_ty:path) => {
+        pub(crate) fn $fn_name(error: $err_ty) -> EngineError {
+            type E = $err_ty;
+            match error {
+                E::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+                E::Core(c) => EngineError::Core(c),
+                E::Io(io) => EngineError::Core(CoreError::Io(io)),
+                other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+            }
+        }
+    };
 }
 
-pub(crate) fn map_ss2022_error(error: Ss2022Error) -> EngineError {
-    match error {
-        Ss2022Error::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-        Ss2022Error::Core(c) => EngineError::Core(c),
-        Ss2022Error::Io(io) => EngineError::Core(CoreError::Io(io)),
-        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-    }
-}
-
-pub(crate) fn map_anytls_error(error: AnyTlsError) -> EngineError {
-    match error {
-        AnyTlsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-        AnyTlsError::Core(c) => EngineError::Core(c),
-        AnyTlsError::Io(io) => EngineError::Core(CoreError::Io(io)),
-        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-    }
-}
-
-pub(crate) fn map_hysteria2_error(error: Hysteria2Error) -> EngineError {
-    match error {
-        Hysteria2Error::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-        Hysteria2Error::Core(c) => EngineError::Core(c),
-        Hysteria2Error::Io(io) => EngineError::Core(CoreError::Io(io)),
-        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-    }
-}
+#[cfg(feature = "server")]
+impl_protocol_error_map!(map_proto_error, plumbd_proto::ProtoError);
+impl_protocol_error_map!(map_dns_error, DnsError);
+impl_protocol_error_map!(map_ss2022_error, Ss2022Error);
+impl_protocol_error_map!(map_anytls_error, AnyTlsError);
+impl_protocol_error_map!(map_hysteria2_error, Hysteria2Error);
 
 impl EngineInner {
+    async fn connect_tcp_via(
+        &self,
+        ctx: &Context,
+        target: OutboundTarget,
+        destination: &Endpoint,
+    ) -> Result<BoxStream> {
+        let acquired = self.graph.acquire_outbound(target, ctx)?;
+        let caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
+
+        let stream = acquired
+            .ctx
+            .run(acquired.connector.connect_tcp(&acquired.ctx, destination))
+            .await
+            .map_err(CoreError::Cancelled)??;
+
+        let scoped = ScopedStream::new(&acquired.ctx, stream).map_err(CoreError::Cancelled)?;
+        Ok(Box::pin(OwnedBoundStream {
+            stream: scoped,
+            _cancel_on_drop: cancel_on_drop,
+            _caller_link: caller_link,
+        }) as BoxStream)
+    }
+
     fn bound_connector(self: &Arc<Self>, id: OutboundId) -> Result<Arc<dyn Connector>> {
         let _ = self
             .graph
@@ -560,6 +547,63 @@ impl EngineInner {
         }))
     }
 
+    fn register_pooled_outbound<C>(
+        self: &Arc<Self>,
+        carrier: OutboundId,
+        build: impl FnOnce(Arc<dyn Connector>, Context) -> Result<C>,
+        begin_drain: fn(&C),
+        reset_pools: fn(&C),
+    ) -> Result<OutboundId>
+    where
+        C: Connector + 'static,
+    {
+        let carrier_conn = self.bound_connector(carrier)?;
+        let graceful = Graceful::new(&self.root);
+        let connector = Arc::new(build(carrier_conn, graceful.work().clone())?);
+        let drain_ref = connector.clone();
+        let on_drain = graceful
+            .admission()
+            .after_cancel(move |_| begin_drain(&drain_ref));
+        let reset_ref = connector.clone();
+        let on_reset: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            reset_pools(&reset_ref);
+        });
+        let res = self.graph.register_outbound_with_graceful(
+            graceful,
+            connector.clone(),
+            vec![ResourceId::from(carrier)],
+            Some(on_drain),
+            Some(on_reset),
+        );
+        if res.is_err() {
+            begin_drain(&connector);
+        }
+        res
+    }
+
+    async fn with_resolver<T, F, Fut>(
+        &self,
+        ctx: &Context,
+        resolver: DnsResolverId,
+        op: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Arc<DnsClient>, Context) -> Fut,
+        Fut: std::future::Future<Output = plumbd_dns::Result<T>>,
+    {
+        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
+        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
+        let _work = acquired.work;
+
+        acquired
+            .ctx
+            .run(op(acquired.client, acquired.ctx.clone()))
+            .await
+            .map_err(CoreError::Cancelled)?
+            .map_err(map_dns_error)
+    }
+
     fn create_dns_resolver(self: &Arc<Self>, spec: DnsResolverSpec) -> Result<DnsResolverId> {
         let is_doq = matches!(spec.config.upstream, DnsUpstream::Doq { .. });
         let (carrier_conn, uses): (Arc<dyn Connector>, Vec<ResourceId>) =
@@ -567,9 +611,9 @@ impl EngineInner {
                 (true, None) => (Arc::new(UnsupportedCarrier), Vec::new()),
                 (true, Some(_)) => {
                     return Err(EngineError::InvalidConfig(
-                    "DoQ DNS upstream connects directly and must not specify a carrier outbound"
-                        .into(),
-                ));
+                        "DoQ DNS upstream connects directly and must not specify a carrier outbound"
+                            .into(),
+                    ));
                 }
                 (false, None) => {
                     return Err(EngineError::InvalidConfig(
@@ -601,17 +645,10 @@ impl EngineInner {
         resolver: DnsResolverId,
         host: &str,
     ) -> Result<Vec<IpAddr>> {
-        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
-        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
-        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-        let _work = acquired.work;
-
-        acquired
-            .ctx
-            .run(acquired.client.resolve_ips(&acquired.ctx, host))
-            .await
-            .map_err(CoreError::Cancelled)?
-            .map_err(map_dns_error)
+        self.with_resolver(ctx, resolver, |client, rctx| async move {
+            client.resolve_ips(&rctx, host).await
+        })
+        .await
     }
 
     async fn exchange_dns_wire(
@@ -620,17 +657,10 @@ impl EngineInner {
         resolver: DnsResolverId,
         wire: &[u8],
     ) -> Result<Vec<u8>> {
-        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
-        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
-        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-        let _work = acquired.work;
-
-        acquired
-            .ctx
-            .run(acquired.client.exchange_wire(&acquired.ctx, wire))
-            .await
-            .map_err(CoreError::Cancelled)?
-            .map_err(map_dns_error)
+        self.with_resolver(ctx, resolver, |client, rctx| async move {
+            client.exchange_wire(&rctx, wire).await
+        })
+        .await
     }
 
     #[cfg(feature = "server")]
@@ -640,17 +670,10 @@ impl EngineInner {
         resolver: DnsResolverId,
         query: plumbd_dns::Message,
     ) -> Result<plumbd_dns::Message> {
-        let acquired = self.graph.acquire_resolver(resolver, ctx)?;
-        let _caller_link = link_cancel(ctx, acquired.cancel.clone());
-        let _cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-        let _work = acquired.work;
-
-        acquired
-            .ctx
-            .run(acquired.client.exchange_message(&acquired.ctx, query))
-            .await
-            .map_err(CoreError::Cancelled)?
-            .map_err(map_dns_error)
+        self.with_resolver(ctx, resolver, |client, rctx| async move {
+            client.exchange_message(&rctx, query).await
+        })
+        .await
     }
 
     fn create_outbound(self: &Arc<Self>, spec: OutboundSpec) -> Result<OutboundId> {
@@ -707,60 +730,23 @@ impl EngineInner {
                 self.graph
                     .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
             }
-            OutboundSpec::AnyTls { config, carrier } => {
-                let carrier_conn = self.bound_connector(carrier)?;
-                let graceful = Graceful::new(&self.root);
-                let anytls = Arc::new(
-                    AnyTlsConnector::new(config, carrier_conn, graceful.work().clone())
-                        .map_err(map_anytls_error)?,
-                );
-                let drain_ref = anytls.clone();
-                let on_drain = graceful
-                    .admission()
-                    .after_cancel(move |_| drain_ref.begin_drain());
-                let reset_ref = anytls.clone();
-                let on_reset: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    reset_ref.reset_pools();
-                });
-                let res = self.graph.register_outbound_with_graceful(
-                    graceful,
-                    anytls.clone(),
-                    vec![ResourceId::from(carrier)],
-                    Some(on_drain),
-                    Some(on_reset),
-                );
-                if res.is_err() {
-                    anytls.begin_drain();
-                }
-                res
-            }
-            OutboundSpec::Hysteria2 { config, carrier } => {
-                let carrier_conn = self.bound_connector(carrier)?;
-                let graceful = Graceful::new(&self.root);
-                let hy2 = Arc::new(
-                    Hysteria2Connector::new(config, carrier_conn, graceful.work().clone())
-                        .map_err(map_hysteria2_error)?,
-                );
-                let drain_ref = hy2.clone();
-                let on_drain = graceful
-                    .admission()
-                    .after_cancel(move |_| drain_ref.begin_drain());
-                let reset_ref = hy2.clone();
-                let on_reset: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    reset_ref.reset_pools();
-                });
-                let res = self.graph.register_outbound_with_graceful(
-                    graceful,
-                    hy2.clone(),
-                    vec![ResourceId::from(carrier)],
-                    Some(on_drain),
-                    Some(on_reset),
-                );
-                if res.is_err() {
-                    hy2.begin_drain();
-                }
-                res
-            }
+            OutboundSpec::AnyTls { config, carrier } => self.register_pooled_outbound(
+                carrier,
+                |carrier_conn, work_ctx| {
+                    AnyTlsConnector::new(config, carrier_conn, work_ctx).map_err(map_anytls_error)
+                },
+                AnyTlsConnector::begin_drain,
+                AnyTlsConnector::reset_pools,
+            ),
+            OutboundSpec::Hysteria2 { config, carrier } => self.register_pooled_outbound(
+                carrier,
+                |carrier_conn, work_ctx| {
+                    Hysteria2Connector::new(config, carrier_conn, work_ctx)
+                        .map_err(map_hysteria2_error)
+                },
+                Hysteria2Connector::begin_drain,
+                Hysteria2Connector::reset_pools,
+            ),
             OutboundSpec::Custom { connector, uses } => {
                 let dep_rids = uses.into_iter().map(ResourceId::from).collect();
                 self.graph

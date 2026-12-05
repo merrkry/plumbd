@@ -36,12 +36,8 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-            };
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config = plumbd_proto::tls::client_config(None, Vec::new())
+                .unwrap_or_else(|err| unreachable!("static root TLS config must be valid: {err}"));
             Arc::new(config)
         })
         .clone()

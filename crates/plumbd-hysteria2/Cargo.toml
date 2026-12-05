@@ -6,12 +6,12 @@ version.workspace = true
 
 [features]
 default = []
-server = ["plumbd-proto/server"]
+server = ["dep:futures-util", "dep:subtle", "plumbd-proto/server"]
 
 [dependencies]
 blake2.workspace = true
 bytes.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, optional = true }
 h3.workspace = true
 h3-quinn.workspace = true
 http.workspace = true
@@ -21,7 +21,7 @@ plumbd-proto = { workspace = true, default-features = false }
 quinn.workspace = true
 rand.workspace = true
 rustls.workspace = true
-subtle.workspace = true
+subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
 
