@@ -621,7 +621,7 @@ fn run_lifecycle_tests(
         "duplicate TUN daemon must exit cleanly with status 1, got {dup_status}"
     );
 
-    // 1b. SO_LINGER(1, 0) RST abort on IPv4 & IPv6.
+    // 1b. Client SO_LINGER(1, 0) abort cleanly closes upstream on IPv4 & IPv6.
     for &(src, dst) in &[(CLIENT_V4, REMOTE_V4), (CLIENT_V6, REMOTE_V6)] {
         let port = *next_port;
         *next_port += 1;
@@ -632,7 +632,10 @@ fn run_lifecycle_tests(
             s.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut buf = [0u8; 9];
             s.read_exact(&mut buf)?;
-            ensure!(&buf == b"rst-check", "unexpected pre-RST payload: {buf:?}");
+            ensure!(
+                &buf == b"rst-check",
+                "unexpected pre-abort payload: {buf:?}"
+            );
             let _ = ack_tx.send(());
             let mut tail = [0u8; 16];
             match s.read(&mut tail) {
@@ -644,8 +647,8 @@ fn run_lifecycle_tests(
                             | std::io::ErrorKind::BrokenPipe
                             | std::io::ErrorKind::ConnectionAborted
                     ) => {}
-                Ok(n) => bail!("unexpected extra {n} bytes after client RST"),
-                Err(err) => bail!("unexpected error waiting for RST propagation: {err}"),
+                Ok(n) => bail!("unexpected extra {n} bytes after client abort"),
+                Err(err) => bail!("unexpected error waiting for upstream close after abort: {err}"),
             }
             Ok(())
         });
