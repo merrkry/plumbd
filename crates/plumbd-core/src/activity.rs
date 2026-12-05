@@ -29,7 +29,14 @@ impl Default for Activity {
 
 impl Activity {
     pub fn record(&self) {
-        let elapsed = self.0.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.record_at(Instant::now());
+    }
+
+    pub fn record_at(&self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.0.epoch)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
         self.0.last.fetch_max(elapsed, Ordering::Relaxed);
     }
 
