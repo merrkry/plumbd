@@ -140,18 +140,23 @@ pub fn bind_external_fd(
     fd: Arc<OwnedFd>,
     context: TunContext,
 ) -> Result<BoundTun> {
+    crate::validate_runtime_params(mtu, context.udp_idle_timeout, 1)?;
     let flags = fcntl_getfl(&*fd).map_err(io::Error::from)?;
     if !flags.contains(OFlags::NONBLOCK) {
         fcntl_setfl(&*fd, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
     }
 
+    // Register with the caller's Tokio I/O driver before returning so descriptors
+    // that pass `fcntl` but cannot be monitored (e.g. regular files on Linux epoll)
+    // fail creation immediately rather than after the inbound is committed.
+    //
+    // SAFETY: `SharedFd` holds an `Arc<OwnedFd>`, so the underlying file
+    // descriptor is valid, stays open and refers to the same open file
+    // description for the entire lifetime of the `AsyncFd`, and `as_raw_fd`
+    // always returns the same descriptor.
+    let async_fd = Arc::new(unsafe { AsyncFd::register(SharedFd(fd)) }.map_err(io::Error::from)?);
+
     let open = move || {
-        // SAFETY: `SharedFd` holds an `Arc<OwnedFd>`, so the underlying file
-        // descriptor is valid, stays open and refers to the same open file
-        // description for the entire lifetime of the `AsyncFd`, and `as_raw_fd`
-        // always returns the same descriptor.
-        let async_fd =
-            Arc::new(unsafe { AsyncFd::register(SharedFd(fd)) }.map_err(io::Error::from)?);
         Ok((
             ExternalReceiver {
                 fd: async_fd.clone(),

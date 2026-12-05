@@ -75,9 +75,12 @@ impl SessionRegistry {
     }
 
     pub(crate) fn next_id(&self) -> SessionId {
-        let raw = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let nz = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN);
-        SessionId(nz)
+        loop {
+            let raw = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if let Some(nz) = NonZeroU64::new(raw) {
+                return SessionId(nz);
+            }
+        }
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -156,5 +159,19 @@ impl Drop for SessionGuard {
             let snapshot = session.snapshot(self.id);
             let _ = self.events.send(EngineEvent::SessionClosed(snapshot));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_id_skips_zero_without_repeating_one_on_wrap() {
+        let registry = SessionRegistry::new();
+        registry.next.store(u64::MAX - 1, Ordering::Relaxed);
+        assert_eq!(registry.next_id().get(), u64::MAX);
+        assert_eq!(registry.next_id().get(), 1);
+        assert_eq!(registry.next_id().get(), 2);
     }
 }

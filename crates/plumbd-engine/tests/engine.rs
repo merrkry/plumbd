@@ -722,3 +722,65 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     assert_eq!(bounded_outcome, ShutdownOutcome::Aborted);
     assert_eq!(unbounded.await.unwrap(), ShutdownOutcome::Aborted);
 }
+
+#[tokio::test]
+async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout() {
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+        echo.send_to(&buf[..n], peer).await.unwrap();
+    });
+
+    let policy = FixedPolicy::new(None);
+    let engine = Engine::new(policy.clone(), Arc::new(DefaultPlatformHost));
+    let out_id = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+            dns: None,
+        })
+        .unwrap();
+    policy.set(RouteDecision::Forward {
+        outbound: OutboundTarget::Direct(out_id),
+        destination: None,
+    });
+
+    let zero_err = engine
+        .create_inbound(InboundSpec::Direct {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            destination: Endpoint::Ip(echo_addr),
+            udp: true,
+            udp_idle_timeout: Some(Duration::ZERO),
+            sniff: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(zero_err, EngineError::InvalidConfig(_)));
+
+    let (_in_id, InboundAddress::Socket(listen_addr)) = engine
+        .create_inbound(InboundSpec::Direct {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            destination: Endpoint::Ip(echo_addr),
+            udp: true,
+            udp_idle_timeout: Some(Duration::MAX),
+            sniff: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected socket inbound address");
+    };
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"ping", listen_addr).await.unwrap();
+    let mut buf = [0u8; 32];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"ping");
+
+    echo_task.await.unwrap();
+    engine.abort().await;
+}
