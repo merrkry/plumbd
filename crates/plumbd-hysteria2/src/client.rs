@@ -155,6 +155,7 @@ enum SessionSlot {
 
 struct StateInner {
     next_gen: u64,
+    reset_epoch: u64,
     draining: bool,
     slot: SessionSlot,
 }
@@ -303,6 +304,7 @@ impl ConnectorInner {
                     }
                     guard.next_gen = guard.next_gen.wrapping_add(1);
                     let generation = guard.next_gen;
+                    let dial_epoch = guard.reset_epoch;
                     let (tx, rx) = watch::channel(DialState::Pending);
                     guard.slot = SessionSlot::Connecting {
                         generation,
@@ -319,7 +321,10 @@ impl ConnectorInner {
                                         &guard.slot,
                                         SessionSlot::Connecting { generation: g, .. } if *g == generation
                                     );
-                                    if !installed || guard.draining {
+                                    if !installed
+                                        || guard.draining
+                                        || dial_epoch != guard.reset_epoch
+                                    {
                                         if installed {
                                             guard.slot = SessionSlot::Empty;
                                         }
@@ -676,6 +681,7 @@ impl Hysteria2Connector {
                 owner_ctx,
                 state: Mutex::new(StateInner {
                     next_gen: 0,
+                    reset_epoch: 0,
                     draining: false,
                     slot: SessionSlot::Empty,
                 }),
@@ -716,13 +722,14 @@ impl Hysteria2Connector {
         }
     }
 
-    /// Evict any cached QUIC session without disabling future reuse (used on
-    /// Detach any cached QUIC session without disabling future pooling (used on
-    /// mobile network changes). Idle sessions close immediately; sessions with
-    /// active leases close once their remaining leases drop.
+    /// Detach any cached QUIC session and prevent in-flight dials from caching
+    /// without disabling future pooling (used on mobile network changes). Idle
+    /// sessions close immediately; sessions with active leases close once their
+    /// remaining leases drop.
     pub fn reset_pools(&self) {
         let to_close = {
             let mut guard = self.inner.state.lock();
+            guard.reset_epoch = guard.reset_epoch.wrapping_add(1);
             if matches!(&guard.slot, SessionSlot::Ready { .. }) {
                 let SessionSlot::Ready {
                     session,

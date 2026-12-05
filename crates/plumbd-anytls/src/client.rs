@@ -52,6 +52,7 @@ struct IdleEntry {
 
 struct PoolState {
     draining: bool,
+    reset_epoch: u64,
     active: HashMap<u64, Arc<ClientSession>>,
     idle: BTreeMap<u64, IdleEntry>,
 }
@@ -94,6 +95,7 @@ impl AnyTlsConnector {
 
         let pool = Arc::new(Mutex::new(PoolState {
             draining: false,
+            reset_epoch: 0,
             active: HashMap::new(),
             idle: BTreeMap::new(),
         }));
@@ -179,11 +181,12 @@ impl AnyTlsConnector {
         }
     }
 
-    /// Evict all cached idle sessions without disabling future pooling (used on mobile
-    /// network changes).
+    /// Evict all cached idle sessions and mark in-flight sessions non-poolable
+    /// without disabling future pooling (used on mobile network changes).
     pub fn reset_pools(&self) {
         let evicted: Vec<Arc<ClientSession>> = {
             let mut state = self.pool.lock();
+            state.reset_epoch = state.reset_epoch.wrapping_add(1);
             std::mem::take(&mut state.idle)
                 .into_values()
                 .map(|e| e.session)
@@ -221,6 +224,7 @@ impl AnyTlsConnector {
     }
 
     async fn dial_session(&self, ctx: &Context) -> Result<Arc<ClientSession>> {
+        let dial_epoch = self.pool.lock().reset_epoch;
         // Dial the underlying carrier stream under `owner_ctx` (bounded by caller `ctx`
         // during handshake) so the pooled TLS session outlives its first logical stream.
         let (dial_ctx, dial_cancel) = self.owner_ctx.child();
@@ -262,7 +266,7 @@ impl AnyTlsConnector {
                     let Some(sess) = state.active.remove(&id) else {
                         return;
                     };
-                    if state.draining || sess.is_closed() {
+                    if state.draining || sess.is_closed() || dial_epoch != state.reset_epoch {
                         Some(sess)
                     } else {
                         state.idle.insert(

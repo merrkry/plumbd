@@ -108,6 +108,8 @@ jobs:
     name: Windows x86_64 check and unit tests
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      MISE_EXEC_AUTO_INSTALL: "false"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -130,5 +132,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mise exec -- cargo check --workspace --exclude plumbd-tun-traffic --locked
-          mise exec -- cargo test --locked -p plumbd-core -p plumbd-netstack -p plumbd-tun -p plumbd-proto -p plumbd-ss2022 -p plumbd-anytls -p plumbd-hysteria2
+          mise exec rust -- cargo check --workspace --exclude plumbd-tun-traffic --locked
+          mise exec rust -- cargo test --locked -p plumbd-core -p plumbd-netstack -p plumbd-tun -p plumbd-proto -p plumbd-ss2022 -p plumbd-anytls -p plumbd-hysteria2

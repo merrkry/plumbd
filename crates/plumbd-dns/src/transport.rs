@@ -120,6 +120,7 @@ impl Transport {
                     owner_ctx,
                     state: Mutex::new(DohPoolInner {
                         next_gen: 0,
+                        reset_epoch: 0,
                         draining: false,
                         slot: DohPoolSlot::Empty,
                     }),
@@ -156,6 +157,7 @@ impl Transport {
                     socket_hints,
                     owner_ctx,
                     state: Mutex::new(DoqState {
+                        reset_epoch: 0,
                         draining: false,
                         slot: DoqSlot::Empty,
                     }),
@@ -331,6 +333,7 @@ enum PoolSlot {
 
 struct PoolInner {
     next_gen: u64,
+    reset_epoch: u64,
     draining: bool,
     slot: PoolSlot,
 }
@@ -357,6 +360,7 @@ impl StreamPool {
             owner_ctx,
             state: Mutex::new(PoolInner {
                 next_gen: 0,
+                reset_epoch: 0,
                 draining: false,
                 slot: PoolSlot::Empty,
             }),
@@ -427,6 +431,7 @@ impl StreamPool {
 
     fn reset_pools(&self) {
         let mut guard = self.state.lock();
+        guard.reset_epoch = guard.reset_epoch.wrapping_add(1);
         if matches!(guard.slot, PoolSlot::Ready(_)) {
             guard.slot = PoolSlot::Empty;
         }
@@ -457,6 +462,7 @@ impl StreamPool {
                 PoolSlot::Empty | PoolSlot::Ready(_) => {
                     guard.next_gen = guard.next_gen.wrapping_add(1);
                     let generation = guard.next_gen;
+                    let dial_epoch = guard.reset_epoch;
                     let (tx, rx) = watch::channel(DialState::Pending);
                     guard.slot = PoolSlot::Connecting {
                         generation,
@@ -495,11 +501,12 @@ impl StreamPool {
                                     &guard.slot,
                                     PoolSlot::Connecting { generation: g, .. } if *g == generation
                                 ) {
-                                    guard.slot = if guard.draining {
-                                        PoolSlot::Empty
-                                    } else {
-                                        PoolSlot::Ready(conn.clone())
-                                    };
+                                    guard.slot =
+                                        if guard.draining || dial_epoch != guard.reset_epoch {
+                                            PoolSlot::Empty
+                                        } else {
+                                            PoolSlot::Ready(conn.clone())
+                                        };
                                 }
                                 let _ = tx.send(DialState::Ready(conn));
                             }
@@ -724,6 +731,7 @@ enum DohPoolSlot {
 
 struct DohPoolInner {
     next_gen: u64,
+    reset_epoch: u64,
     draining: bool,
     slot: DohPoolSlot,
 }
@@ -750,6 +758,7 @@ impl DohTransport {
 
     fn reset_pools(&self) {
         let mut guard = self.state.lock();
+        guard.reset_epoch = guard.reset_epoch.wrapping_add(1);
         if matches!(guard.slot, DohPoolSlot::Ready(_)) {
             guard.slot = DohPoolSlot::Empty;
         }
@@ -782,6 +791,7 @@ impl DohTransport {
                 DohPoolSlot::Empty | DohPoolSlot::Ready(_) => {
                     guard.next_gen = guard.next_gen.wrapping_add(1);
                     let generation = guard.next_gen;
+                    let dial_epoch = guard.reset_epoch;
                     let (tx, rx) = watch::channel(DohDialState::Pending);
                     guard.slot = DohPoolSlot::Connecting {
                         generation,
@@ -844,7 +854,7 @@ impl DohTransport {
                                     &guard.slot,
                                     DohPoolSlot::Connecting { generation: g, .. } if *g == generation
                                 ) {
-                                    guard.slot = if guard.draining {
+                                    guard.slot = if guard.draining || dial_epoch != guard.reset_epoch {
                                         DohPoolSlot::Empty
                                     } else {
                                         DohPoolSlot::Ready(pooled.clone())
@@ -1034,6 +1044,7 @@ enum DoqSlot {
 }
 
 struct DoqState {
+    reset_epoch: u64,
     draining: bool,
     slot: DoqSlot,
 }
@@ -1076,6 +1087,7 @@ impl DoqTransport {
     fn reset_pools(&self) {
         let detached = {
             let mut guard = self.state.lock();
+            guard.reset_epoch = guard.reset_epoch.wrapping_add(1);
             std::mem::replace(&mut guard.slot, DoqSlot::Empty)
         };
         drop(detached);
@@ -1101,11 +1113,15 @@ impl DoqTransport {
         let _dial_guard =
             run_with_deadline(ctx, deadline, async { Ok(self.dial_lock.lock().await) }).await?;
 
-        if let DoqSlot::Ready { connection, .. } = &self.state.lock().slot
-            && connection.close_reason().is_none()
-        {
-            return Ok((connection.clone(), true));
-        }
+        let dial_epoch = {
+            let guard = self.state.lock();
+            if let DoqSlot::Ready { connection, .. } = &guard.slot
+                && connection.close_reason().is_none()
+            {
+                return Ok((connection.clone(), true));
+            }
+            guard.reset_epoch
+        };
 
         let target_addr = run_with_deadline(ctx, deadline, async {
             match &self.server {
@@ -1166,7 +1182,7 @@ impl DoqTransport {
 
         let prev = {
             let mut guard = self.state.lock();
-            if guard.draining {
+            if guard.draining || dial_epoch != guard.reset_epoch {
                 None
             } else {
                 Some(std::mem::replace(

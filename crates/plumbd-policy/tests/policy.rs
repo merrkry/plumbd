@@ -976,7 +976,7 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
     assert_eq!(
         a_queries.load(Ordering::Acquire),
         2,
-        "expected 1 cached hit and 1 post-reset_pools upstream A query"
+        "expected 2 upstream A queries (first lookup and post-reset_pools lookup); cached lookup must not reach upstream"
     );
 
     // Connect through HTTP CONNECT inbound and send an HTTP/1.1 request with matching Host.
