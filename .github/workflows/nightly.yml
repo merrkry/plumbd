@@ -101,8 +101,16 @@ jobs:
           export AR_aarch64_linux_android="${TOOLCHAIN_BIN}/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_ANDROID"
           mise exec -- cargo check --locked --target aarch64-linux-android -p plumbd-engine --lib --no-default-features
-          mise exec -- cargo check --locked --target aarch64-linux-android -p plumbd-host --lib
+          mise exec -- cargo check --locked --target aarch64-linux-android -p plumbd-host --lib --no-default-features
           mise exec -- cargo check --locked --target aarch64-linux-android -p plumbd-policy --lib --no-default-features --features pulley
+          if mise exec -- cargo tree --locked --target aarch64-linux-android -p plumbd-host -f '{p} [{f}]' | grep -E 'plumbd-.*\[(.*,)?server(,.*)?\]'; then
+            echo "Android plumbd-host unexpectedly enabled server feature" >&2
+            exit 1
+          fi
+          if mise exec -- cargo tree --locked --target aarch64-linux-android -p plumbd-policy --no-default-features --features pulley -f '{p} [{f}]' | grep -E 'plumbd-.*\[(.*,)?server(,.*)?\]|(wasmtime|plumbd-policy) .*\[(.*,)?cranelift(,.*)?\]|wasmtime-cranelift '; then
+            echo "Android plumbd-policy Pulley build unexpectedly enabled server or cranelift" >&2
+            exit 1
+          fi
 
   windows-check:
     name: Windows x86_64 check and unit tests
