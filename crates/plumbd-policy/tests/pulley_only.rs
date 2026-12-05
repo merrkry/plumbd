@@ -1,8 +1,7 @@
 #![cfg(all(feature = "pulley", not(feature = "cranelift")))]
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "integration test asserts expected results with unwrap/expect"
+    reason = "integration test helpers assert expected results with unwrap"
 )]
 
 mod common;

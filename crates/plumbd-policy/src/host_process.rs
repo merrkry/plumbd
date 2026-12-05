@@ -183,7 +183,7 @@ impl wit_process::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             if let Some(mut stdin) = stdin {
                 let _ = stdin.close_with(accessor);
             }
-            return Err(wit_process::ProcessError::Unsupported);
+            Err(wit_process::ProcessError::Unsupported)
         }
 
         #[cfg(feature = "process")]
