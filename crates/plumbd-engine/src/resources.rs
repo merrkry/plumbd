@@ -771,13 +771,24 @@ impl ResourceGraph {
                 let notified = self.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let has_ready = {
+                let (any_remaining, has_ready) = {
                     let state = self.state.lock();
-                    state
-                        .entries
-                        .values()
-                        .any(|e| e.tier == tier && e.users == 0)
+                    let mut remaining = false;
+                    let mut ready_now = false;
+                    for entry in state.entries.values() {
+                        if entry.tier == tier {
+                            remaining = true;
+                            if entry.users == 0 {
+                                ready_now = true;
+                                break;
+                            }
+                        }
+                    }
+                    (remaining, ready_now)
                 };
+                if !any_remaining {
+                    return;
+                }
                 if !has_ready {
                     notified.await;
                 }
@@ -916,4 +927,63 @@ pub(crate) fn link_cancel(from: &Context, to: CancelHandle) -> plumbd_core::Canc
 
 pub(crate) fn cancel_on_drop_guard(handle: CancelHandle) -> plumbd_core::context::CancelOnDrop {
     handle.cancel_on_drop(CancelCause::Cancelled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::{BoxFuture, BoxStream, Endpoint, UdpFlow};
+    use std::time::Duration;
+
+    struct NoopConnector;
+    impl Connector for NoopConnector {
+        fn connect_tcp<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            _target: &'a Endpoint,
+        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+            Box::pin(async { Err(plumbd_core::CoreError::Closed) })
+        }
+
+        fn connect_udp_flow<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            _target: &'a Endpoint,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+            Box::pin(async { Err(plumbd_core::CoreError::Closed) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_tier_in_dependency_order_finishes_when_last_resource_is_closed_concurrently() {
+        for _ in 0..64 {
+            let (root, _cancel) = Context::root();
+            let graph = ResourceGraph::new();
+            let out = graph
+                .register_outbound(&root, Arc::new(NoopConnector), Vec::new())
+                .unwrap();
+            let slot = graph.create_slot(out).unwrap();
+
+            let drain_graph = graph.clone();
+            let drain = tokio::spawn(async move {
+                drain_graph
+                    .drain_tier_in_dependency_order(Tier::Service)
+                    .await
+            });
+            let closer_graph = graph.clone();
+            let closer = tokio::spawn(async move {
+                let _ = closer_graph.delete_slot(slot);
+                let _ = closer_graph
+                    .close_resource(ResourceId::from(out), None, false)
+                    .await;
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                drain.await.unwrap();
+                closer.await.unwrap();
+            })
+            .await
+            .expect("drain_tier_in_dependency_order must not stall when tier becomes empty");
+        }
+    }
 }

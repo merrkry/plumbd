@@ -36,7 +36,7 @@ use tokio::{
     sync::watch,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Hysteria2ClientConfig {
     pub server: Endpoint,
     pub password: String,
@@ -44,6 +44,22 @@ pub struct Hysteria2ClientConfig {
     pub obfs_password: Option<String>,
     pub ca_pem: Option<Vec<u8>>,
     pub idle_session_timeout: Duration,
+}
+
+impl std::fmt::Debug for Hysteria2ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hysteria2ClientConfig")
+            .field("server", &self.server)
+            .field("password", &"<redacted>")
+            .field("server_name", &self.server_name)
+            .field(
+                "obfs_password",
+                &self.obfs_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ca_pem_len", &self.ca_pem.as_ref().map(Vec::len))
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .finish()
+    }
 }
 
 impl Hysteria2ClientConfig {

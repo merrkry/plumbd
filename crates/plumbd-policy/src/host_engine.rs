@@ -7,7 +7,7 @@ use crate::{
     },
     http_transport::{http_error_to_code, send_http_via_outbound},
 };
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
@@ -35,11 +35,16 @@ use wasmtime_wasi_http::{
 const MAX_TCP_READ_CHUNK: usize = 256 * 1024;
 const SESSION_EVENT_BUFFER: usize = 256;
 
+struct TcpReader {
+    half: ReadHalf<BoxStream>,
+    scratch: Vec<u8>,
+}
+
 /// Split TCP connection resource stored in Wasmtime's `ResourceTable` so guest
 /// tasks can read and write concurrently while staying bound to the outbound's
 /// lifetime.
 pub struct HostTcpConnection {
-    reader: Arc<Mutex<ReadHalf<BoxStream>>>,
+    reader: Arc<Mutex<TcpReader>>,
     writer: Arc<Mutex<WriteHalf<BoxStream>>>,
 }
 
@@ -47,7 +52,10 @@ impl HostTcpConnection {
     pub(crate) fn new(stream: BoxStream) -> Self {
         let (read_half, write_half) = tokio::io::split(stream);
         Self {
-            reader: Arc::new(Mutex::new(read_half)),
+            reader: Arc::new(Mutex::new(TcpReader {
+                half: read_half,
+                scratch: Vec::new(),
+            })),
             writer: Arc::new(Mutex::new(write_half)),
         }
     }
@@ -159,14 +167,22 @@ impl wit_engine::HostTcpConnectionWithStore<PolicyState> for HasSelf<PolicyState
                 .map_err(|_| types::EngineError::Closed("tcp connection closed".into()))
         })?;
         let cap = (max_bytes as usize).clamp(1, MAX_TCP_READ_CHUNK);
-        let mut buf = vec![0u8; cap];
         let mut guard = reader.lock().await;
-        let n = guard
-            .read(&mut buf)
+        let TcpReader { half, scratch } = &mut *guard;
+        scratch.clear();
+        if scratch.capacity() < cap {
+            scratch.reserve(cap);
+        }
+        let mut limited = (&mut *scratch).limit(cap);
+        let n = half
+            .read_buf(&mut limited)
             .await
             .map_err(|err| types::EngineError::Io(err.to_string()))?;
-        buf.truncate(n);
-        Ok(buf)
+        if n == 0 {
+            *scratch = Vec::new();
+            return Ok(Vec::new());
+        }
+        Ok(scratch.to_vec())
     }
 
     async fn write(
@@ -488,7 +504,12 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             Poll::Pending => {
                 let io_ctx = driver_ctx.clone();
                 let (done_tx, done_rx) = oneshot::channel::<()>();
+                let Ok(work_guard) = driver_ctx.track() else {
+                    let _ = io_result_tx.send(Err(HttpError::ConnectionTerminated));
+                    return Err(ErrorCode::ConnectionTerminated);
+                };
                 let handle = tokio::spawn(async move {
+                    let _work_guard = work_guard;
                     let _done_tx = done_tx;
                     let res = io_ctx
                         .run(io)

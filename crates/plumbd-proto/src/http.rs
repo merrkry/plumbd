@@ -1,4 +1,8 @@
 //! HTTP/1.1 CONNECT outbound (`Connector`) and inbound (`server` feature) proxy.
+//!
+//! Follows `docs/conformance/http.md`: the server sends `200 Connection Established`
+//! once the `CONNECT` request is parsed and authenticated so admission remains
+//! decoupled from routing and outbound dialing.
 
 use crate::{
     Credentials, HANDSHAKE_TIMEOUT, ProtoError, Result, authority, with_handshake_timeout,

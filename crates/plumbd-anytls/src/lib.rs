@@ -60,3 +60,35 @@ impl From<AnyTlsError> for CoreError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::Endpoint;
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let client = AnyTlsClientConfig::new(
+            Endpoint::Domain {
+                host: "example.com".into(),
+                port: 443,
+            },
+            "client-secret-pw",
+        );
+        let client_dbg = format!("{client:?}");
+        assert!(client_dbg.contains("example.com"));
+        assert!(!client_dbg.contains("client-secret-pw"));
+
+        #[cfg(feature = "server")]
+        {
+            let server = server::AnyTlsServerConfig::new(
+                "server-secret-pw",
+                b"cert-data".to_vec(),
+                b"private-key-secret".to_vec(),
+            );
+            let server_dbg = format!("{server:?}");
+            assert!(!server_dbg.contains("server-secret-pw"));
+            assert!(!server_dbg.contains("private-key-secret"));
+        }
+    }
+}

@@ -753,3 +753,53 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
         "expected CoreError::Io(PermissionDenied), got {err:?}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_resource() {
+    use plumbd_core::CoreError;
+    use plumbd_engine::EngineError;
+    use std::os::fd::OwnedFd;
+
+    struct UnpollableFdPlatform;
+    impl PlatformHost for UnpollableFdPlatform {
+        fn configure_socket(
+            &self,
+            socket: &socket2::Socket,
+            hints: &SocketHints,
+        ) -> plumbd_core::Result<()> {
+            DefaultPlatformHost.configure_socket(socket, hints)
+        }
+
+        fn external_tun_fd(
+            &self,
+            _config: &TunConfig,
+        ) -> plumbd_core::Result<Option<Arc<OwnedFd>>> {
+            // `/dev/null` accepts `fcntl(O_NONBLOCK)` on Linux but rejects `epoll_ctl`.
+            let file = std::fs::File::open("/dev/null").map_err(CoreError::Io)?;
+            Ok(Some(Arc::new(OwnedFd::from(file))))
+        }
+    }
+
+    let engine = Engine::new(FixedPolicy::new(None), Arc::new(UnpollableFdPlatform));
+    let err = engine
+        .create_inbound(InboundSpec::Tun {
+            config: TunConfig {
+                name: "bad-fd-tun".into(),
+                mtu: 1500,
+                addresses: vec![TunAddress {
+                    address: "198.18.0.1".parse().unwrap(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout: None,
+            },
+            sniff: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::Core(CoreError::Io(_))),
+        "expected CoreError::Io from eager AsyncFd registration, got {err:?}"
+    );
+    assert_eq!(engine.resource_count(), 0);
+}

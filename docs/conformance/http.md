@@ -1,0 +1,3 @@
+# HTTP CONNECT
+
+On the server inbound, Plumbd sends `HTTP/1.1 200 Connection Established` immediately after parsing and authenticating the `CONNECT` request, before policy routing and outbound dialing complete (matching Plumbd's SOCKS5 and Hysteria 2 inbounds). [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6) specifies sending `2xx` only after a tunnel to the origin is established, which is not yet known when Plumbd admits connections independently of routing. If policy rejects the session or the outbound dial fails, the connection closes after admission instead of returning a `4xx`/`5xx` response.

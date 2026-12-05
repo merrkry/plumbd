@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const TUN_NAME: &str = "ktest0";
+pub const TUN_NAME: &str = "ptest0";
 pub const TUN_V4_CIDR: &str = "192.0.2.1/30";
 pub const TUN_V6_CIDR: &str = "fd00::1/126";
 pub const CLIENT_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));

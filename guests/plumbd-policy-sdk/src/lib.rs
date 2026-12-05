@@ -92,12 +92,21 @@ pub fn reset_pools() {
 
 /// Atomically replace `slot_id` with `next_outbound` and gracefully drain the
 /// previously active outbound. Returns `(previous_outbound_id, drained_cleanly)`.
+///
+/// If `slot_id` already points to `next_outbound`, this is a no-op returning
+/// `Ok((next_outbound, true))` without draining the active outbound. If slot
+/// replacement succeeds and draining the previous outbound subsequently fails
+/// (for example because another slot or outbound still depends on it), `slot_id`
+/// remains switched to `next_outbound` when the error is returned.
 pub async fn replace_and_drain_slot(
     slot_id: u64,
     next_outbound: u64,
     drain_timeout_ms: Option<u64>,
 ) -> Result<(u64, bool), types::EngineError> {
     let prev = engine::replace_slot(slot_id, next_outbound)?;
+    if prev == next_outbound {
+        return Ok((prev, true));
+    }
     let drained = engine::drain_resource(prev, drain_timeout_ms).await?;
     Ok((prev, drained))
 }

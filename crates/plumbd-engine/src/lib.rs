@@ -108,7 +108,8 @@ pub trait Policy: Send + Sync + 'static {
 }
 
 /// Owns one datapath instance and all of its active network resources.
-/// Holds no process-global state.
+/// Holds no behavior-affecting process-global state (thread-local buffer pools
+/// and idempotent read-only caches are internal optimizations only).
 pub struct Engine {
     inner: Arc<EngineInner>,
 }
@@ -288,6 +289,11 @@ impl Engine {
     /// Gracefully drain entry points, then service resources in reverse
     /// dependency order. Falls back to abort if `timeout` elapses. Calling
     /// `drain` with an earlier timeout tightens any in-progress drain.
+    ///
+    /// Outbound slots are cleared once entry points finish draining, so direct
+    /// embedders not using `HostRuntime` should stop their policy before calling
+    /// `drain` (or run [`Self::drain_entry_points`], stop the policy, then call
+    /// `drain`) to avoid concurrent slot operations failing with `NotFound`.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
         self.inner.shutdown(timeout, false).await
     }

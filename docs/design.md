@@ -12,7 +12,7 @@ Plumbd avoids a configuration DSL by splitting the proxy along one boundary: pol
 
 Ordinary Rust code should be able to drive and exercise the full native datapath directly, without going through the policy runtime, to keep development and testing straightforward. The datapath therefore has no dependency on the policy runtime.
 
-A running **engine** pairs the datapath with one policy instance, holds no process-global state, and is the single owner of its active network resources. A platform-specific **host shell** wraps the engine, owning process lifecycle, restarts, and OS resources that outlive an engine instance.
+A running **engine** pairs the datapath with one policy instance, holds no behavior-affecting process-global state, and is the single owner of its active network resources. A platform-specific **host shell** wraps the engine, owning process lifecycle, restarts, and OS resources that outlive an engine instance.
 
 ## Core concepts and semantics
 

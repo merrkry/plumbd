@@ -233,14 +233,17 @@ fn check_all(root: &Path) -> Result<()> {
             "pulley",
         ],
     )?;
-    verify_mobile_pulley_has_no_server_features(root)?;
+    verify_mobile_feature_invariants(root)?;
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
-    for server_crate in [
+    // `--workspace` unifies features (enabling `server` on all protocol crates via
+    // `plumbd-engine`), so also run unit tests with default features disabled.
+    for no_server_crate in [
         "plumbd-proto",
         "plumbd-dns",
         "plumbd-ss2022",
         "plumbd-anytls",
         "plumbd-hysteria2",
+        "plumbd-engine",
     ] {
         exec(
             root,
@@ -249,9 +252,9 @@ fn check_all(root: &Path) -> Result<()> {
                 "test",
                 "--locked",
                 "-p",
-                server_crate,
-                "--features",
-                "server",
+                no_server_crate,
+                "--lib",
+                "--no-default-features",
             ],
         )?;
     }
@@ -332,18 +335,7 @@ fn nightly_all(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_mobile_pulley_has_no_server_features(root: &Path) -> Result<()> {
-    let args = [
-        "tree",
-        "--locked",
-        "-p",
-        "plumbd-policy",
-        "--no-default-features",
-        "--features",
-        "pulley",
-        "-f",
-        "{p} [{f}]",
-    ];
+fn cargo_tree_features(root: &Path, args: &[&str]) -> Result<String> {
     eprintln!("+ cargo {}", args.join(" "));
     let output = Command::new("cargo")
         .args(args)
@@ -357,15 +349,65 @@ fn verify_mobile_pulley_has_no_server_features(root: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if line.contains("plumbd-")
-            && let Some(bracket_start) = line.rfind('[')
-            && let Some(features) = line[bracket_start + 1..].strip_suffix(']')
-            && features.split(',').any(|f| f.trim() == "server")
-        {
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn line_has_feature(line: &str, feature: &str) -> bool {
+    let Some(bracket_start) = line.rfind('[') else {
+        return false;
+    };
+    let Some((features, _)) = line[bracket_start + 1..].split_once(']') else {
+        return false;
+    };
+    features.split(',').any(|f| f.trim() == feature)
+}
+
+fn verify_mobile_feature_invariants(root: &Path) -> Result<()> {
+    let pulley_tree = cargo_tree_features(
+        root,
+        &[
+            "tree",
+            "--locked",
+            "-p",
+            "plumbd-policy",
+            "--no-default-features",
+            "--features",
+            "pulley",
+            "-f",
+            "{p} [{f}]",
+        ],
+    )?;
+    for line in pulley_tree.lines() {
+        if line.contains("plumbd-") && line_has_feature(line, "server") {
             bail!(
                 "mobile Pulley build unexpectedly enabled `server` feature: {}",
+                line.trim()
+            );
+        }
+        if (line.contains("wasmtime ") || line.contains("plumbd-policy "))
+            && line_has_feature(line, "cranelift")
+        {
+            bail!(
+                "mobile Pulley build unexpectedly enabled `cranelift` feature: {}",
+                line.trim()
+            );
+        }
+        if line.contains("wasmtime-cranelift ") {
+            bail!(
+                "mobile Pulley build unexpectedly depends on `wasmtime-cranelift`: {}",
+                line.trim()
+            );
+        }
+    }
+
+    let host_tree = cargo_tree_features(
+        root,
+        &["tree", "--locked", "-p", "plumbd-host", "-f", "{p} [{f}]"],
+    )?;
+    for line in host_tree.lines() {
+        if line.contains("plumbd-") && line_has_feature(line, "server") {
+            bail!(
+                "plumbd-host unexpectedly enabled `server` feature: {}",
                 line.trim()
             );
         }

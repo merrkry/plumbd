@@ -34,14 +34,23 @@ const MIN_REPLAY_RETENTION: Duration = Duration::from_secs(60);
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Named user PSK entry for SIP023 multi-user EIH mode.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UserPsk {
     pub name: String,
     pub password: String,
 }
 
+impl std::fmt::Debug for UserPsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserPsk")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Configuration for a Shadowsocks 2022 server listener.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub method: CipherMethod,
     /// Server PSK (or `iPSK` when `users` is non-empty for SIP023 multi-user EIH).
@@ -49,6 +58,17 @@ pub struct ServerConfig {
     /// Optional SIP023 multi-user `uPSK` list (only valid for AES-128-GCM / AES-256-GCM).
     pub users: Vec<UserPsk>,
     pub udp_idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("method", &self.method)
+            .field("password", &"<redacted>")
+            .field("users", &self.users)
+            .field("udp_idle_timeout", &self.udp_idle_timeout)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -808,5 +828,18 @@ mod tests {
             graceful.drain(Some(Duration::from_secs(2))).await,
             ShutdownOutcome::Drained
         );
+    }
+
+    #[test]
+    fn server_config_debug_redacts_passwords() {
+        let mut cfg = ServerConfig::single_user(CipherMethod::Aes128Gcm, "server-ipsk-secret");
+        cfg.users.push(UserPsk {
+            name: "alice".into(),
+            password: "user-upsk-secret".into(),
+        });
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("alice"));
+        assert!(!dbg.contains("server-ipsk-secret"));
+        assert!(!dbg.contains("user-upsk-secret"));
     }
 }

@@ -189,7 +189,7 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
     let kind = require_env("INBOUND_KIND")?;
     let cfg = match kind.as_str() {
         "tun" => {
-            let name = env_var("TUN_NAME").unwrap_or_else(|| "ktest0".to_owned());
+            let name = env_var("TUN_NAME").unwrap_or_else(|| "ptest0".to_owned());
             let mtu: u16 = env_var("TUN_MTU")
                 .unwrap_or_else(|| "1500".to_owned())
                 .parse()

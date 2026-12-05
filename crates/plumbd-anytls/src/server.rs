@@ -14,12 +14,23 @@ use tokio_rustls::TlsAcceptor;
 const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
 const MAX_HANDSHAKES_PER_IP: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnyTlsServerConfig {
     pub password: String,
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
     pub padding_scheme: PaddingScheme,
+}
+
+impl std::fmt::Debug for AnyTlsServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyTlsServerConfig")
+            .field("password", &"<redacted>")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .field("padding_scheme", &self.padding_scheme)
+            .finish()
+    }
 }
 
 impl AnyTlsServerConfig {

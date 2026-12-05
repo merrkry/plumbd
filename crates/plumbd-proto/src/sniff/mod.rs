@@ -71,7 +71,7 @@ pub async fn tcp(
     let mut scratch = [0u8; 4096];
     let mut acceptor = Acceptor::default();
     let mut fed = 0usize;
-    let deadline = tokio::time::Instant::now() + config.timeout;
+    let deadline = tokio::time::Instant::now().checked_add(config.timeout);
 
     let info = loop {
         let remaining = MAX_BYTES.saturating_sub(bytes.len());
@@ -79,15 +79,21 @@ pub async fn tcp(
             break None;
         }
         let to_read = remaining.min(scratch.len());
+        let read_fut = async {
+            match deadline {
+                Some(at) => tokio::time::timeout_at(at, stream.read(&mut scratch[..to_read]))
+                    .await
+                    .ok(),
+                None => Some(stream.read(&mut scratch[..to_read]).await),
+            }
+        };
         let read_res = tokio::select! {
             biased;
             _ = ctx.cancelled() => break None,
-            res = tokio::time::timeout_at(deadline, stream.read(&mut scratch[..to_read])) => {
-                match res {
-                    Ok(io_res) => io_res?,
-                    Err(_) => break None,
-                }
-            }
+            res = read_fut => match res {
+                Some(io_res) => io_res?,
+                None => break None,
+            },
         };
         if read_res == 0 {
             break None;
@@ -126,21 +132,25 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
     let mut packets: Vec<Bytes> = Vec::new();
     let mut total_bytes = 0usize;
     let mut inspector = quic::Inspector::new();
-    let deadline = tokio::time::Instant::now() + config.timeout;
+    let deadline = tokio::time::Instant::now().checked_add(config.timeout);
 
     let info = loop {
         if packets.len() >= MAX_PACKETS || total_bytes >= MAX_BYTES {
             break None;
         }
+        let recv_fut = async {
+            match deadline {
+                Some(at) => tokio::time::timeout_at(at, flow.recv()).await.ok(),
+                None => Some(flow.recv().await),
+            }
+        };
         let next = tokio::select! {
             biased;
             _ = ctx.cancelled() => break None,
-            res = tokio::time::timeout_at(deadline, flow.recv()) => {
-                match res {
-                    Ok(Some(pkt)) => pkt,
-                    Ok(None) | Err(_) => break None,
-                }
-            }
+            res = recv_fut => match res {
+                Some(Some(pkt)) => pkt,
+                Some(None) | None => break None,
+            },
         };
         total_bytes = total_bytes.saturating_add(next.len());
         let outcome = inspector.feed(&next);
@@ -406,5 +416,34 @@ mod tests {
         } else {
             out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_and_udp_sniff_handle_overflowing_timeout_without_panicking() {
+        let (ctx, _cancel) = Context::root();
+        let cfg = SniffConfig {
+            timeout: Duration::MAX,
+            ..SniffConfig::default()
+        };
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = b"GET / HTTP/1.1\r\nHost: max-timeout.example\r\n\r\n";
+        client.write_all(req).await.unwrap();
+        let (info, _replayed) = tcp(&ctx, &cfg, Box::pin(server)).await.unwrap();
+        assert_eq!(
+            info,
+            Some(SniffInfo {
+                protocol: SniffProtocol::Http,
+                domain: Some("max-timeout.example".into()),
+            })
+        );
+
+        let (tx_out, _rx_out) = plumbd_core::queue::channel(65536, Bytes::len);
+        let (tx_in, rx_in) = plumbd_core::queue::channel(65536, Bytes::len);
+        let (udp_ctx, udp_cancel) = Context::root();
+        udp_cancel.cancel();
+        let mut flow = UdpFlow::new(tx_out, rx_in);
+        let _keep = tx_in;
+        assert_eq!(udp(&udp_ctx, &cfg, &mut flow).await, None);
     }
 }

@@ -26,7 +26,7 @@ use std::{
 #[derive(Debug, Args)]
 pub struct TunFixtureArgs {
     /// TUN interface name.
-    #[arg(long, default_value = "ktest0")]
+    #[arg(long, default_value = "ptest0")]
     pub name: String,
     /// TUN interface IP address and prefix length (`IP/PREFIX`, repeatable).
     #[arg(long = "address", required = true, value_parser = parse_tun_address)]
