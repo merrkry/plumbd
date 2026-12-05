@@ -12,6 +12,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  SING_BOX_VERSION: 1.15.0-alpha.16
+  SING_BOX_SHA256: 7ffb5ed47ced8f7bf8f082539f4743690bb73985b81d393842dc03cd4f7cf72c
+  HYSTERIA_VERSION: v2.14.0
+  HYSTERIA_SHA256: fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2
+
 jobs:
   nightly:
     name: Full verification suite
@@ -24,4 +30,41 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-scope: nightly
-      - run: mise exec -- cargo xtask nightly
+      - name: Cache external interop peer binaries
+        id: interop-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/interop-bins
+          key: interop-bins-linux-amd64-sb-${{ env.SING_BOX_VERSION }}-hy-${{ env.HYSTERIA_VERSION }}
+      - name: Install pinned sing-box and hysteria binaries
+        if: steps.interop-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/interop-bins"
+          mkdir -p "$BIN_DIR"
+          curl -fsSL -o "${BIN_DIR}/sing-box.tar.gz" \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          echo "${SING_BOX_SHA256}  ${BIN_DIR}/sing-box.tar.gz" | sha256sum -c -
+          tar -xzf "${BIN_DIR}/sing-box.tar.gz" -C "$BIN_DIR" --strip-components=1 \
+            "sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box"
+          rm -f "${BIN_DIR}/sing-box.tar.gz"
+          chmod +x "${BIN_DIR}/sing-box"
+
+          curl -fsSL -o "${BIN_DIR}/hysteria" \
+            "https://github.com/HyNetworks/hysteria/releases/download/app/${HYSTERIA_VERSION}/hysteria-linux-amd64"
+          echo "${HYSTERIA_SHA256}  ${BIN_DIR}/hysteria" | sha256sum -c -
+          chmod +x "${BIN_DIR}/hysteria"
+      - name: Run full nightly suite
+        env:
+          PLUMBD_REQUIRE_INTEROP: "1"
+          SING_BOX_BIN: ${{ runner.temp }}/interop-bins/sing-box
+          HYSTERIA_BIN: ${{ runner.temp }}/interop-bins/hysteria
+        run: mise exec -- cargo xtask nightly
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-benchmarks
+          path: target/benchmarks
+          if-no-files-found: ignore

@@ -1,51 +1,92 @@
+#[cfg(target_os = "linux")]
+mod bench;
+mod fixture;
+#[cfg(target_os = "linux")]
+mod interop;
+#[cfg(target_os = "linux")]
+mod netns;
+#[cfg(target_os = "linux")]
+mod packets;
+#[cfg(target_os = "linux")]
+mod procfs;
+#[cfg(target_os = "linux")]
+mod tun_test;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 use std::{
-    env,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
 
+#[derive(Parser)]
+#[command(
+    name = "xtask",
+    about = "Plumbd build, verification, interop, and benchmark tasks"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Task,
+}
+
+#[derive(Subcommand)]
+enum Task {
+    /// Format Rust, guest WASI crates, and repo files.
+    Fmt,
+    /// Run PR verification checks (format, lint, deps, feature builds, tests).
+    Check,
+    /// Run full Nightly verification suite (check, pulley, Linux TUN E2E, smoke bench, UDP churn, interop).
+    Nightly,
+    /// Run dual-side protocol interop tests against external `sing-box` and `hysteria` binaries.
+    #[cfg(target_os = "linux")]
+    Interop(interop::InteropArgs),
+    /// Run isolated Linux netns real `/dev/net/tun` E2E tests.
+    #[cfg(target_os = "linux")]
+    TunTest(tun_test::TunTestArgs),
+    /// Run isolated Linux TUN benchmarks or 64-port UDP churn regression.
+    #[cfg(target_os = "linux")]
+    Bench(bench::BenchArgs),
+    /// Native Rust TUN fixture (bypasses WASI) for fast non-E2E workflows and overhead comparison.
+    TunFixture(fixture::TunFixtureArgs),
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("xtask: {message}");
+        Err(error) => {
+            eprintln!("xtask: {error:#}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<(), String> {
+fn run(cli: Cli) -> Result<()> {
     let root = workspace_root()?;
-    let mut args = env::args().skip(1);
-    let Some(command) = args.next() else {
-        return Err(usage());
-    };
-    if args.next().is_some() {
-        return Err(usage());
-    }
-
-    match command.as_str() {
-        "fmt" => format_all(&root),
-        "check" => check_all(&root),
-        "nightly" => nightly_all(&root),
-        _ => Err(usage()),
+    match cli.command {
+        Task::Fmt => format_all(&root),
+        Task::Check => check_all(&root),
+        Task::Nightly => nightly_all(&root),
+        #[cfg(target_os = "linux")]
+        Task::Interop(args) => interop::run(&root, args),
+        #[cfg(target_os = "linux")]
+        Task::TunTest(args) => tun_test::run(&root, args),
+        #[cfg(target_os = "linux")]
+        Task::Bench(args) => bench::run(&root, args),
+        Task::TunFixture(args) => fixture::run_tun_fixture(args),
     }
 }
 
-fn usage() -> String {
-    "usage: cargo xtask <fmt|check|nightly>".into()
-}
-
-fn workspace_root() -> Result<PathBuf, String> {
+fn workspace_root() -> Result<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     manifest_dir
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .ok_or_else(|| "unable to locate workspace root".into())
+        .context("unable to locate workspace root")
 }
 
-fn format_all(root: &Path) -> Result<(), String> {
+fn format_all(root: &Path) -> Result<()> {
     exec(root, "cargo", &["fmt", "--all"])?;
     exec(
         root,
@@ -56,7 +97,7 @@ fn format_all(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn check_all(root: &Path) -> Result<(), String> {
+fn check_all(root: &Path) -> Result<()> {
     exec(root, "cargo", &["fmt", "--all", "--", "--check"])?;
     exec(
         root,
@@ -121,6 +162,8 @@ fn check_all(root: &Path) -> Result<(), String> {
             "--locked",
             "-p",
             "plumbd-test-policy",
+            "-p",
+            "plumbd-e2e-policy",
         ],
     )?;
     exec(
@@ -214,12 +257,10 @@ fn check_all(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn nightly_all(root: &Path) -> Result<(), String> {
+fn nightly_all(root: &Path) -> Result<()> {
     check_all(root)?;
     let pulley_cwasm = root.join("target/test-pulley.cwasm");
-    let pulley_cwasm_str = pulley_cwasm
-        .to_str()
-        .ok_or_else(|| "non-UTF-8 target path".to_owned())?;
+    let pulley_cwasm_str = pulley_cwasm.to_str().context("non-UTF-8 target path")?;
     exec_with_env(
         root,
         "cargo",
@@ -251,19 +292,46 @@ fn nightly_all(root: &Path) -> Result<(), String> {
         ],
         &[("PLUMBD_PULLEY_CWASM", pulley_cwasm_str)],
     )?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let require_interop = std::env::var("PLUMBD_REQUIRE_INTEROP").is_ok_and(|v| v == "1");
+        interop::run(
+            root,
+            interop::InteropArgs {
+                sing_box: None,
+                hysteria: None,
+                suite: interop::InteropSuite::All,
+                require_all: require_interop,
+                release: false,
+            },
+        )?;
+
+        let xtask_exe = std::env::current_exe().context("resolve current xtask binary")?;
+        let xtask_str = xtask_exe.to_string_lossy().into_owned();
+        exec(root, &xtask_str, &["tun-test", "--profile", "quick"])?;
+        if let Ok(sb) = std::env::var("SING_BOX_BIN")
+            && !sb.is_empty()
+        {
+            exec(
+                root,
+                &xtask_str,
+                &["bench", "--profile", "smoke", "--sing-box", &sb],
+            )?;
+        } else {
+            exec(root, &xtask_str, &["bench", "--profile", "smoke"])?;
+        }
+        exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
+    }
+
     Ok(())
 }
 
-fn exec(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
+fn exec(root: &Path, program: &str, args: &[&str]) -> Result<()> {
     exec_with_env(root, program, args, &[])
 }
 
-fn exec_with_env(
-    root: &Path,
-    program: &str,
-    args: &[&str],
-    envs: &[(&str, &str)],
-) -> Result<(), String> {
+fn exec_with_env(root: &Path, program: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<()> {
     eprintln!("+ {program} {}", args.join(" "));
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(root);
@@ -272,12 +340,9 @@ fn exec_with_env(
     }
     let status = cmd
         .status()
-        .map_err(|error| format!("failed to start `{program}`: {error}"))?;
+        .with_context(|| format!("failed to start `{program}`"))?;
     if !status.success() {
-        return Err(format!(
-            "`{program} {}` exited with {status}",
-            args.join(" ")
-        ));
+        bail!("`{program} {}` exited with {status}", args.join(" "));
     }
     Ok(())
 }
