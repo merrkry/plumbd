@@ -14,9 +14,9 @@ use crate::{
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
-    UdpFlow, queue,
+    InboundHandler, UdpFlow, queue,
 };
-use plumbd_proto::{HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, with_handshake_timeout};
+use plumbd_proto::{HandshakeLimiter, MAX_IDLE_TIMEOUT, with_handshake_timeout};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -334,8 +334,14 @@ async fn serve_connection(
                 if stream.write_all(&resp).await.is_err() || stream.flush().await.is_err() {
                     return;
                 }
-                h.handle_tcp(&s_ctx, peer, destination, Box::pin(stream) as BoxStream)
-                    .await;
+                h.handle_tcp(
+                    &s_ctx,
+                    None,
+                    peer,
+                    destination,
+                    Box::pin(stream) as BoxStream,
+                )
+                .await;
             });
         }
     });
@@ -662,7 +668,7 @@ async fn serve_udp_datagrams(
                 let _ = flow_ctx.spawn(async move {
                     let _cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                     handler
-                        .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
+                        .handle_udp(&session_parent, None, peer, dest.clone(), udp_flow)
                         .await;
                     let _ = finish_events
                         .send(UdpServerEvent::Finished {
@@ -678,6 +684,7 @@ async fn serve_udp_datagrams(
 }
 
 #[cfg(test)]
+#[cfg(feature = "outbound")]
 mod tests {
     use super::*;
     use crate::{Hysteria2ClientConfig, Hysteria2Connector};
@@ -735,6 +742,7 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
+            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -759,6 +767,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
+            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,

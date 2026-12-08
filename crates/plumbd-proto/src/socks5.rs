@@ -7,9 +7,9 @@ use crate::{
     Credentials, HANDSHAKE_TIMEOUT, ProtoError, Result, socks5_addr, with_handshake_timeout,
 };
 use bytes::Bytes;
-use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, Connector, Context, CoreError, Endpoint, UdpFlow, queue,
-};
+#[cfg(feature = "socks5-outbound")]
+use plumbd_core::{BoxFuture, Connector, Context};
+use plumbd_core::{BoxStream, CancelCause, CoreError, Endpoint, UdpFlow, queue};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -24,9 +24,9 @@ const USERPASS_VERSION: u8 = 0x01;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const REP_SUCCEEDED: u8 = 0x00;
-#[cfg(feature = "server")]
+#[cfg(feature = "socks5-inbound")]
 const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
-#[cfg(feature = "server")]
+#[cfg(feature = "socks5-inbound")]
 const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 const MAX_UDP_WIRE: usize = 65507;
 
@@ -63,12 +63,14 @@ pub fn decode_udp_packet(wire: &Bytes) -> Result<(Endpoint, Bytes)> {
 }
 
 /// SOCKS5 outbound client chaining over an underlying [`Connector`].
+#[cfg(feature = "socks5-outbound")]
 pub struct Socks5Connector {
     server: Endpoint,
     credentials: Option<Credentials>,
     carrier: Arc<dyn Connector>,
 }
 
+#[cfg(feature = "socks5-outbound")]
 impl Socks5Connector {
     pub fn new(
         server: Endpoint,
@@ -170,6 +172,7 @@ impl Socks5Connector {
     }
 }
 
+#[cfg(feature = "socks5-outbound")]
 impl Connector for Socks5Connector {
     fn connect_tcp<'a>(
         &'a self,
@@ -278,12 +281,12 @@ impl Connector for Socks5Connector {
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "socks5-inbound")]
 pub mod server {
     use super::*;
-    use crate::{InboundHandler, is_transient_udp_recv_error};
+    use crate::is_transient_udp_recv_error;
     use ahash::AHashMap;
-    use plumbd_core::{Activity, Graceful};
+    use plumbd_core::{Activity, Context, Graceful, InboundHandler};
     use std::time::Duration;
     use tokio::{
         net::{TcpListener, UdpSocket},
@@ -364,7 +367,7 @@ pub mod server {
                         match cmd {
                             Command::Connect(destination) => {
                                 handler
-                                    .handle_tcp(&task_ctx, peer, destination, stream)
+                                    .handle_tcp(&task_ctx, None, peer, destination, stream)
                                     .await;
                             }
                             Command::UdpAssociate(advertised) => {
@@ -597,6 +600,7 @@ pub mod server {
                     let (flow_ctx, flow_cancel) = session_ctx.child();
                     let handler_fut = handler.handle_udp(
                         &flow_ctx,
+                        None,
                         raw_from,
                         destination.clone(),
                         UdpFlow::new(out_tx, in_rx),
@@ -639,11 +643,11 @@ pub mod server {
     }
 }
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(test)]
+#[cfg(all(feature = "socks5-inbound", feature = "socks5-outbound"))]
 mod tests {
     use super::*;
-    use crate::InboundHandler;
-    use plumbd_core::Graceful;
+    use plumbd_core::{CancelHandle, Graceful, InboundHandler};
     use tokio::net::{TcpStream, UdpSocket};
 
     struct DirectCarrier;
@@ -716,6 +720,7 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
+            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -737,6 +742,7 @@ mod tests {
         fn handle_udp(
             &self,
             ctx: &Context,
+            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,

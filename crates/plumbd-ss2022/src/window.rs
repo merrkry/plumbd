@@ -70,7 +70,7 @@ impl PacketWindowFilter {
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) mod salt {
     use ahash::AHashSet;
     use parking_lot::Mutex;

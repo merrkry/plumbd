@@ -5,8 +5,8 @@ use crate::{
     frame::{password_hash, verify_auth_preamble},
     session::run_server_session,
 };
-use plumbd_core::{CancelCause, CoreError, Graceful, ScopedStream};
-use plumbd_proto::{HandshakeLimiter, InboundHandler, tls, with_handshake_timeout};
+use plumbd_core::{CancelCause, CoreError, Graceful, InboundHandler, ScopedStream};
+use plumbd_proto::{HandshakeLimiter, tls, with_handshake_timeout};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -131,6 +131,7 @@ pub async fn spawn(
 }
 
 #[cfg(test)]
+#[cfg(feature = "outbound")]
 mod tests {
     use super::*;
     use crate::{AnyTlsClientConfig, AnyTlsConnector};
@@ -170,6 +171,7 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
+            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -194,6 +196,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
+            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,
@@ -324,6 +327,7 @@ mod tests {
             fn handle_tcp(
                 &self,
                 _ctx: &Context,
+                _cancel: Option<plumbd_core::CancelHandle>,
                 _peer: SocketAddr,
                 _dest: Endpoint,
                 mut stream: BoxStream,
@@ -342,6 +346,7 @@ mod tests {
             fn handle_udp(
                 &self,
                 _ctx: &Context,
+                _cancel: Option<plumbd_core::CancelHandle>,
                 _peer: SocketAddr,
                 _dest: Endpoint,
                 _flow: UdpFlow,

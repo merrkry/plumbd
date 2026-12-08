@@ -10,18 +10,18 @@ use hickory_proto::{
 use http_body_util::{BodyExt, Full};
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelGuard, CancelHandle, Connector, Context, CoreError, Endpoint,
-    PlatformHost, SocketHints, context::CancelOnDrop,
+    BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
+    context::CancelOnDrop,
 };
 use plumbd_proto::{
-    happy_eyeballs::{DEFAULT_ATTEMPT_DELAY, dial_happy_eyeballs},
+    quic::{CarrierUdpSocket, ClosedSignal},
     tls,
 };
 use std::{
     collections::HashMap,
     future::Future,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -55,8 +55,6 @@ impl Transport {
     pub(crate) fn new(
         upstream: DnsUpstream,
         carrier: Arc<dyn Connector>,
-        platform: Arc<dyn PlatformHost>,
-        socket_hints: SocketHints,
         owner_ctx: Context,
     ) -> Result<Self> {
         match upstream {
@@ -142,8 +140,7 @@ impl Transport {
                     server,
                     sni,
                     client_cfg,
-                    platform,
-                    socket_hints,
+                    carrier,
                     pool: Arc::new(SingleFlight::new(owner_ctx)),
                 })))
             }
@@ -1031,7 +1028,7 @@ async fn read_doh_response(resp: http::Response<hyper::body::Incoming>) -> Resul
 struct DoqKeepalive {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
-    _cancel_guard: CancelGuard,
+    _conn_cancel: CancelOnDrop,
 }
 
 impl Drop for DoqKeepalive {
@@ -1044,8 +1041,9 @@ impl Drop for DoqKeepalive {
 #[derive(Clone)]
 struct PooledDoq {
     connection: quinn::Connection,
-    /// Closes the QUIC connection and endpoint once both the pool slot and
-    /// every active query drop their handle (or when `owner_ctx` cancels).
+    /// Closes the QUIC connection, endpoint, and underlying carrier UDP flow once
+    /// both the pool slot and every active query drop their handle (or when
+    /// `owner_ctx` cancels).
     _keepalive: Arc<DoqKeepalive>,
 }
 
@@ -1053,8 +1051,7 @@ pub(crate) struct DoqTransport {
     server: Endpoint,
     sni: String,
     client_cfg: quinn::ClientConfig,
-    platform: Arc<dyn PlatformHost>,
-    socket_hints: SocketHints,
+    carrier: Arc<dyn Connector>,
     pool: Arc<SingleFlight<PooledDoq>>,
 }
 
@@ -1067,30 +1064,34 @@ impl DoqTransport {
         self.pool.reset_pools();
     }
 
-    async fn dial_addr(
+    async fn dial(
         self: &Arc<Self>,
         dial_ctx: &Context,
-        target_addr: SocketAddr,
-    ) -> plumbd_core::Result<(quinn::Endpoint, quinn::Connection)> {
-        let domain = match target_addr {
-            SocketAddr::V4(_) => socket2::Domain::IPV4,
-            SocketAddr::V6(_) => socket2::Domain::IPV6,
-        };
-        let sock =
-            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-        self.platform.configure_socket(&sock, &self.socket_hints)?;
-        let bind_addr = match target_addr {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        sock.bind(&bind_addr.into())?;
-        sock.set_nonblocking(true)?;
-        let std_udp: std::net::UdpSocket = sock.into();
+    ) -> Result<(quinn::Endpoint, quinn::Connection, CancelOnDrop)> {
+        let (conn_ctx, conn_cancel) = self.pool.owner_ctx().child();
+        let conn_drop = conn_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+        let dial_link = dial_ctx.after_cancel({
+            let cancel = conn_cancel.clone();
+            move |cause| cancel.cancel_with(cause)
+        });
 
-        let mut endpoint = quinn::Endpoint::new(
+        let flow = self
+            .carrier
+            .connect_udp_flow(&conn_ctx, &self.server)
+            .await?;
+
+        let remote_addr = match &self.server {
+            Endpoint::Ip(addr) => *addr,
+            Endpoint::Domain { port, .. } => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port)
+            }
+        };
+        let on_closed = Arc::new(ClosedSignal::default());
+        let socket = CarrierUdpSocket::new(flow, remote_addr, on_closed.clone());
+        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,
-            std_udp,
+            Arc::new(socket),
             Arc::new(quinn::TokioRuntime),
         )?;
         endpoint.set_default_client_config(self.client_cfg.clone());
@@ -1105,8 +1106,8 @@ impl DoqTransport {
         }
         let mut cleanup = CloseOnDrop(Some(endpoint.clone()));
 
-        let connecting = endpoint.connect(target_addr, &self.sni).map_err(|err| {
-            CoreError::Io(io::Error::new(
+        let connecting = endpoint.connect(remote_addr, &self.sni).map_err(|err| {
+            DnsError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("DoQ connect: {err}"),
             ))
@@ -1115,30 +1116,32 @@ impl DoqTransport {
             .run(connecting)
             .await
             .map_err(CoreError::Cancelled)?
-            .map_err(|err| CoreError::Io(io::Error::other(err)))?;
-        cleanup.0 = None;
-        Ok((endpoint, connection))
-    }
+            .map_err(|err| DnsError::Io(io::Error::other(err)))?;
 
-    async fn dial_addrs(
-        self: &Arc<Self>,
-        dial_ctx: &Context,
-        ips: Vec<IpAddr>,
-        port: u16,
-    ) -> Result<(quinn::Endpoint, quinn::Connection)> {
-        let transport = Arc::clone(self);
-        dial_happy_eyeballs(
-            dial_ctx,
-            ips,
-            port,
-            DEFAULT_ATTEMPT_DELAY,
-            move |attempt_ctx, addr| {
-                let transport = Arc::clone(&transport);
-                Box::pin(async move { transport.dial_addr(&attempt_ctx, addr).await })
-            },
-        )
-        .await
-        .map_err(DnsError::from)
+        dial_link.unregister();
+        cleanup.0 = None;
+
+        // Close the QUIC connection promptly if the underlying carrier UdpFlow
+        // closes or the owning DNS client cancels.
+        let watch_conn = connection.clone();
+        let watch_ep = endpoint.clone();
+        let watch_ctx = conn_ctx.clone();
+        let _ = conn_ctx.spawn_unaborted(async move {
+            tokio::select! {
+                biased;
+                _ = watch_ctx.cancelled() => {
+                    watch_conn.close(0u32.into(), b"cancelled");
+                    watch_ep.close(0u32.into(), b"cancelled");
+                }
+                () = on_closed.wait() => {
+                    watch_conn.close(0u32.into(), b"carrier closed");
+                    watch_ep.close(0u32.into(), b"carrier closed");
+                }
+                _ = watch_conn.closed() => {}
+            }
+        });
+
+        Ok((endpoint, connection, conn_drop))
     }
 
     async fn exchange(
@@ -1158,38 +1161,14 @@ impl DoqTransport {
                     |dial_ctx| {
                         let transport = Arc::clone(self);
                         async move {
-                            let (endpoint, connection) = match &transport.server {
-                                Endpoint::Ip(addr) => transport.dial_addr(&dial_ctx, *addr).await?,
-                                Endpoint::Domain { host, port } => {
-                                    let addrs = dial_ctx
-                                        .run(tokio::net::lookup_host((host.as_str(), *port)))
-                                        .await
-                                        .map_err(CoreError::Cancelled)??;
-                                    let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-                                    if ips.is_empty() {
-                                        return Err(DnsError::Io(io::Error::new(
-                                            io::ErrorKind::AddrNotAvailable,
-                                            format!("failed to resolve DoQ server '{host}'"),
-                                        )));
-                                    }
-                                    transport.dial_addrs(&dial_ctx, ips, *port).await?
-                                }
-                            };
-
-                            // Close endpoint automatically if the owning DNS client is cancelled.
-                            let conn_for_cancel = connection.clone();
-                            let ep_for_cancel = endpoint.clone();
-                            let cancel_guard = transport.pool.owner_ctx().after_cancel(move |_| {
-                                conn_for_cancel.close(0u32.into(), b"cancelled");
-                                ep_for_cancel.close(0u32.into(), b"cancelled");
-                            });
-
+                            let (endpoint, connection, conn_drop) =
+                                transport.dial(&dial_ctx).await?;
                             Ok(PooledDoq {
                                 connection: connection.clone(),
                                 _keepalive: Arc::new(DoqKeepalive {
                                     endpoint,
                                     connection,
-                                    _cancel_guard: cancel_guard,
+                                    _conn_cancel: conn_drop,
                                 }),
                             })
                         }
@@ -1354,10 +1333,10 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for HyperIo<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::DefaultPlatformHost;
+    use plumbd_core::{BoxFuture, UdpFlow, queue};
 
     #[tokio::test]
-    async fn doq_dial_addrs_falls_back_past_unreachable_first_address() {
+    async fn doq_dials_domain_server_through_udp_carrier() {
         let cert = rcgen::generate_simple_self_signed(vec!["dns.test".to_owned()]).unwrap();
         let cert_pem = cert.cert.pem().into_bytes();
         let key_pem = cert.signing_key.serialize_pem().into_bytes();
@@ -1377,7 +1356,60 @@ mod tests {
             }
         });
 
-        let (root, _cancel) = Context::root();
+        struct MappedUdpCarrier {
+            target_addr: SocketAddr,
+        }
+        impl Connector for MappedUdpCarrier {
+            fn connect_tcp<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+                Box::pin(async { Err(CoreError::Unsupported("tcp")) })
+            }
+
+            fn connect_udp_flow<'a>(
+                &'a self,
+                ctx: &'a Context,
+                target: &'a Endpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+                let expected = self.target_addr;
+                let target = target.clone();
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    assert!(
+                        matches!(target, Endpoint::Domain { ref host, .. } if host == "dns.test")
+                    );
+                    let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                    sock.connect(expected).await?;
+                    let (app_tx, mut sock_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                    let (sock_tx, app_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                    let send_sock = sock.clone();
+                    let _ = ctx.spawn(async move {
+                        while let Some(pkt) = sock_rx.recv().await {
+                            if send_sock.send(&pkt).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let _ = ctx.spawn(async move {
+                        let mut buf = vec![0u8; 65535];
+                        while let Ok(n) = sock.recv(&mut buf).await {
+                            if sock_tx
+                                .send(Bytes::copy_from_slice(&buf[..n]))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    Ok(UdpFlow::new(app_tx, app_rx))
+                })
+            }
+        }
+
+        let (root, cancel) = Context::root();
         let tls_cfg = tls::client_config_tls13(Some(&cert_pem), vec![b"doq".to_vec()]).unwrap();
         let quic_cfg =
             quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg)).unwrap();
@@ -1388,28 +1420,23 @@ mod tests {
             },
             sni: "dns.test".into(),
             client_cfg: quinn::ClientConfig::new(Arc::new(quic_cfg)),
-            platform: Arc::new(DefaultPlatformHost),
-            socket_hints: SocketHints::default(),
+            carrier: Arc::new(MappedUdpCarrier {
+                target_addr: server_addr,
+            }),
             pool: Arc::new(SingleFlight::new(root.clone())),
         });
 
-        // `order_addresses` prioritizes IPv6 (`::1`, no listener on `server_addr.port()`),
-        // so dialing must fall back via Happy Eyeballs to IPv4 `127.0.0.1`.
-        let (client_ep, conn) = tokio::time::timeout(
-            Duration::from_secs(5),
-            transport.dial_addrs(
-                &root,
-                vec![IpAddr::V6(Ipv6Addr::LOCALHOST), server_addr.ip()],
-                server_addr.port(),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(conn.remote_address(), server_addr);
+        let (client_ep, conn, _drop) =
+            tokio::time::timeout(Duration::from_secs(5), transport.dial(&root))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(conn.close_reason(), None);
 
         conn.close(0u32.into(), b"done");
         client_ep.close(0u32.into(), b"done");
+        cancel.cancel();
+        root.wait().await;
         accept_task.abort();
     }
 }

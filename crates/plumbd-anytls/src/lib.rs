@@ -1,20 +1,28 @@
 //! AnyTLS v2 multiplexed TLS proxy client (`AnyTlsConnector`) and optional
 //! server (`server` feature), following `docs/conformance/anytls.md`.
 
+#[cfg(feature = "outbound")]
 mod client;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod frame;
 pub mod padding;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub mod server;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod session;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod uot;
 
+#[cfg(feature = "outbound")]
 pub use client::{AnyTlsClientConfig, AnyTlsConnector};
 pub use padding::PaddingScheme;
 
 use plumbd_core::CoreError;
 use plumbd_proto::ProtoError;
 use std::{io, time::Duration};
+
+#[cfg(any(feature = "inbound", feature = "outbound"))]
+pub(crate) const FRAME_HEADER_LEN: usize = 7;
 
 pub const HANDSHAKE_TIMEOUT: Duration = plumbd_proto::HANDSHAKE_TIMEOUT;
 pub const DEFAULT_IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -62,24 +70,29 @@ impl From<AnyTlsError> for CoreError {
 }
 
 #[cfg(test)]
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "outbound")]
     use plumbd_core::Endpoint;
 
     #[test]
     fn config_debug_redacts_secrets() {
-        let client = AnyTlsClientConfig::new(
-            Endpoint::Domain {
-                host: "example.com".into(),
-                port: 443,
-            },
-            "client-secret-pw",
-        );
-        let client_dbg = format!("{client:?}");
-        assert!(client_dbg.contains("example.com"));
-        assert!(!client_dbg.contains("client-secret-pw"));
+        #[cfg(feature = "outbound")]
+        {
+            let client = AnyTlsClientConfig::new(
+                Endpoint::Domain {
+                    host: "example.com".into(),
+                    port: 443,
+                },
+                "client-secret-pw",
+            );
+            let client_dbg = format!("{client:?}");
+            assert!(client_dbg.contains("example.com"));
+            assert!(!client_dbg.contains("client-secret-pw"));
+        }
 
-        #[cfg(feature = "server")]
+        #[cfg(feature = "inbound")]
         {
             let server = server::AnyTlsServerConfig::new(
                 "server-secret-pw",

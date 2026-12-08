@@ -6,16 +6,22 @@ version.workspace = true
 
 [features]
 default = []
-server = ["dep:ahash"]
+http-inbound = ["dep:base64"]
+http-outbound = ["dep:base64"]
+socks5-inbound = []
+socks5-outbound = []
+quinn = ["dep:quinn", "dep:parking_lot"]
 
 [dependencies]
-ahash = { workspace = true, optional = true }
-base64.workspace = true
+ahash.workspace = true
+base64 = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
 httparse.workspace = true
+parking_lot = { workspace = true, optional = true }
 plumbd-core.workspace = true
+quinn = { workspace = true, optional = true }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 subtle.workspace = true

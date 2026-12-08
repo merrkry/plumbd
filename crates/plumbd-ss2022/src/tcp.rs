@@ -2,11 +2,16 @@
 //! `AsyncWrite`, and `ProxyStream` with zero partial-write corruption.
 
 use crate::{
-    AEAD_TAG_LEN, CipherMethod, KeyChain, MAX_PADDING_LEN, RawKey, Result, Ss2022Error,
+    AEAD_TAG_LEN, CipherMethod, MAX_PADDING_LEN, RawKey, Result, Ss2022Error,
     crypto::{
-        CounterNonce, StreamAead, aes_ecb_encrypt_block, derive_identity_subkey,
-        derive_session_subkey, unix_timestamp_secs, user_key_hash, validate_timestamp,
+        CounterNonce, StreamAead, derive_identity_subkey, derive_session_subkey,
+        unix_timestamp_secs, validate_timestamp,
     },
+};
+#[cfg(feature = "outbound")]
+use crate::{
+    KeyChain,
+    crypto::{aes_ecb_encrypt_block, user_key_hash},
 };
 use plumbd_core::{BoxStream, Endpoint, ProxyStream};
 use plumbd_proto::socks5_addr;
@@ -16,17 +21,20 @@ use std::{
     pin::Pin,
     task::{Context as TaskContext, Poll},
 };
+#[cfg(feature = "outbound")]
 use subtle::ConstantTimeEq;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use tokio::io::AsyncReadExt;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(feature = "outbound")]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const HEADER_TYPE_CLIENT_STREAM: u8 = 0;
 const HEADER_TYPE_SERVER_STREAM: u8 = 1;
 const CLIENT_FIXED_HDR_PLAIN_LEN: usize = 1 + 8 + 2; // type + ts + var_len
 const MAX_TCP_CHUNK: usize = 16 * 1024;
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) struct ServerHandshakeResult {
     pub(crate) destination: Endpoint,
     pub(crate) stream: Ss2022TcpStream,
@@ -34,6 +42,7 @@ pub(crate) struct ServerHandshakeResult {
 
 enum ReadPhase {
     /// Client waiting for `resp_salt || AEAD(server_fixed_header)`.
+    #[cfg(feature = "outbound")]
     ClientRespHeader {
         method: CipherMethod,
         session_key: RawKey,
@@ -52,7 +61,7 @@ enum ReadPhase {
 
 enum WriteHeaderState {
     Sent,
-    #[cfg(feature = "server")]
+    #[cfg(feature = "inbound")]
     ServerPending {
         method: CipherMethod,
         session_key: RawKey,
@@ -82,6 +91,7 @@ pub(crate) struct Ss2022TcpStream {
 impl Ss2022TcpStream {
     /// Perform the SIP022/SIP023 client TCP request header write and return an
     /// active encrypted stream.
+    #[cfg(feature = "outbound")]
     pub(crate) async fn connect_client(
         mut inner: BoxStream,
         method: CipherMethod,
@@ -162,7 +172,7 @@ impl Ss2022TcpStream {
     }
 
     /// Authenticate an incoming SIP022/SIP023 TCP request on the server side.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "inbound")]
     pub(crate) async fn accept_server(
         mut inner: BoxStream,
         method: CipherMethod,
@@ -306,7 +316,7 @@ impl Ss2022TcpStream {
     fn encrypt_chunk(&mut self, data: &[u8]) -> Result<()> {
         debug_assert!(!data.is_empty() && data.len() <= u16::MAX as usize);
         match &self.write_header {
-            #[cfg(feature = "server")]
+            #[cfg(feature = "inbound")]
             WriteHeaderState::ServerPending {
                 method,
                 session_key,
@@ -435,6 +445,7 @@ impl AsyncRead for Ss2022TcpStream {
                         "Shadowsocks 2022 stream authentication failed",
                     )));
                 }
+                #[cfg(feature = "outbound")]
                 ReadPhase::ClientRespHeader { salt_len, .. } => {
                     let salt_len = *salt_len;
                     let target_len = salt_len + 1 + 8 + salt_len + 2 + AEAD_TAG_LEN;

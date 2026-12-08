@@ -2,19 +2,27 @@
 //! (`server` feature), following `docs/conformance/hysteria2.md` (BBR congestion
 //! control on both sides, `ring`-backed TLS 1.3, optional Salamander UDP obfs).
 
+#[cfg(feature = "outbound")]
 mod client;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 mod http3;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod salamander;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub mod server;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod wire;
 
+#[cfg(feature = "outbound")]
 pub use client::{Hysteria2ClientConfig, Hysteria2Connector};
 
 use plumbd_core::CoreError;
-use plumbd_proto::{ProtoError, tls};
-use std::{io, sync::Arc, time::Duration};
+use plumbd_proto::ProtoError;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
+use plumbd_proto::tls;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
+use std::sync::Arc;
+use std::{io, time::Duration};
 
 pub const HANDSHAKE_TIMEOUT: Duration = plumbd_proto::HANDSHAKE_TIMEOUT;
 pub const DEFAULT_IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -65,6 +73,7 @@ impl From<Hysteria2Error> for CoreError {
 /// Shared Quinn client transport config per `docs/conformance/hysteria2.md`:
 /// BBR congestion control, baseline MTU (PMTUD off for carrier chaining),
 /// 10s keepalive, 30s idle timeout, and 1 MiB datagram buffers.
+#[cfg(feature = "outbound")]
 pub(crate) fn quinn_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -85,7 +94,7 @@ pub(crate) fn quinn_transport_config() -> Arc<quinn::TransportConfig> {
 /// Server Quinn transport config starting with conservative pre-auth limits
 /// raised via `Connection::set_receive_window` / `set_max_concurrent_bi_streams`
 /// after Hysteria 2 authentication succeeds.
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn quinn_server_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -107,18 +116,20 @@ pub(crate) fn quinn_server_transport_config() -> Arc<quinn::TransportConfig> {
 }
 
 /// Build a TLS 1.3-only `ring`-backed client config with ALPN `"h3"`.
+#[cfg(feature = "outbound")]
 pub(crate) fn tls13_client_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig> {
     Ok(tls::client_config_tls13(ca_pem, vec![b"h3".to_vec()])?)
 }
 
 /// Build a TLS 1.3-only `ring`-backed server config with ALPN `"h3"`.
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn tls13_server_config(cert_pem: &[u8], key_pem: &[u8]) -> Result<rustls::ServerConfig> {
     let mut cfg = tls::server_config_tls13(cert_pem, key_pem, vec![b"h3".to_vec()])?;
     cfg.max_early_data_size = 0;
     Ok(cfg)
 }
 
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 pub(crate) fn validate_password(password: &str) -> Result<()> {
     if password.is_empty() {
         return Err(Hysteria2Error::InvalidConfig(
@@ -133,6 +144,7 @@ pub(crate) fn validate_password(password: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 pub(crate) fn validate_obfs_password(obfs: Option<&str>) -> Result<()> {
     if let Some(pwd) = obfs
         && pwd.is_empty()
@@ -145,26 +157,31 @@ pub(crate) fn validate_obfs_password(obfs: Option<&str>) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "outbound")]
     use plumbd_core::Endpoint;
 
     #[test]
     fn config_debug_redacts_secrets() {
-        let mut client = Hysteria2ClientConfig::new(
-            Endpoint::Domain {
-                host: "hy2.example".into(),
-                port: 443,
-            },
-            "hy2-client-secret",
-        );
-        client.obfs_password = Some("hy2-obfs-secret".into());
-        let client_dbg = format!("{client:?}");
-        assert!(client_dbg.contains("hy2.example"));
-        assert!(!client_dbg.contains("hy2-client-secret"));
-        assert!(!client_dbg.contains("hy2-obfs-secret"));
+        #[cfg(feature = "outbound")]
+        {
+            let mut client = Hysteria2ClientConfig::new(
+                Endpoint::Domain {
+                    host: "hy2.example".into(),
+                    port: 443,
+                },
+                "hy2-client-secret",
+            );
+            client.obfs_password = Some("hy2-obfs-secret".into());
+            let client_dbg = format!("{client:?}");
+            assert!(client_dbg.contains("hy2.example"));
+            assert!(!client_dbg.contains("hy2-client-secret"));
+            assert!(!client_dbg.contains("hy2-obfs-secret"));
+        }
 
-        #[cfg(feature = "server")]
+        #[cfg(feature = "inbound")]
         {
             let mut server = server::Hysteria2ServerConfig::new(
                 "hy2-server-secret",

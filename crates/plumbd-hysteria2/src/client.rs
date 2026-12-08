@@ -5,7 +5,7 @@
 use crate::{
     DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, Hysteria2Error, Result,
     quinn_transport_config,
-    salamander::{CarrierUdpSocket, ClosedSignal, SalamanderSocket},
+    salamander::SalamanderSocket,
     tls13_client_config, validate_obfs_password, validate_password,
     wire::{
         UdpReassembler, decode_udp_fragment, encode_tcp_request, fragment_udp_datagram,
@@ -18,7 +18,11 @@ use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
     ProxyStream, UdpFlow, UdpFlowSender, queue,
 };
-use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
+use plumbd_proto::{
+    MAX_IDLE_TIMEOUT,
+    quic::{CarrierUdpSocket, ClosedSignal},
+    tls, with_handshake_timeout,
+};
 use std::{
     collections::HashMap,
     io,

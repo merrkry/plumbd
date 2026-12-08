@@ -11,11 +11,10 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, Graceful,
-    ScopedStream, UdpFlow, queue,
+    InboundHandler, ScopedStream, UdpFlow, queue,
 };
 use plumbd_proto::{
-    HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error,
-    with_handshake_timeout,
+    HandshakeLimiter, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error, with_handshake_timeout,
 };
 use rand::RngExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -232,6 +231,7 @@ pub async fn spawn(
                         handler
                             .handle_tcp(
                                 &task_ctx,
+                                None,
                                 peer,
                                 accepted.destination,
                                 Box::pin(accepted.stream) as BoxStream,
@@ -480,7 +480,7 @@ pub async fn spawn(
                                 let _cancel_on_drop =
                                     flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                                 handler
-                                    .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
+                                    .handle_udp(&session_parent, None, peer, dest.clone(), udp_flow)
                                     .await;
                                 let _ = finish_events
                                     .send(UdpEvent::FlowFinished {
@@ -501,6 +501,7 @@ pub async fn spawn(
 }
 
 #[cfg(test)]
+#[cfg(feature = "outbound")]
 mod tests {
     use super::*;
     use crate::Ss2022Connector;
@@ -565,6 +566,7 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
+            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -589,6 +591,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
+            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,

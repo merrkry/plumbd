@@ -6,7 +6,7 @@ use hickory_proto::{
     rr::{Name, RData, RecordType},
     serialize::binary::{BinDecodable, BinEncodable},
 };
-use plumbd_core::{Connector, Context, Endpoint, PlatformHost, SocketHints};
+use plumbd_core::{Connector, Context, Endpoint};
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -44,7 +44,6 @@ pub struct DnsConfig {
     pub upstream: DnsUpstream,
     pub timeout: Duration,
     pub cache_capacity: u64,
-    pub socket_hints: SocketHints,
 }
 
 impl DnsConfig {
@@ -53,7 +52,6 @@ impl DnsConfig {
             upstream,
             timeout: DEFAULT_DNS_TIMEOUT,
             cache_capacity: DEFAULT_CACHE_CAPACITY,
-            socket_hints: SocketHints::default(),
         }
     }
 }
@@ -65,12 +63,7 @@ pub struct DnsClient {
 }
 
 impl DnsClient {
-    pub fn new(
-        config: DnsConfig,
-        carrier: Arc<dyn Connector>,
-        platform: Arc<dyn PlatformHost>,
-        owner_ctx: Context,
-    ) -> Result<Self> {
+    pub fn new(config: DnsConfig, carrier: Arc<dyn Connector>, owner_ctx: Context) -> Result<Self> {
         if config.timeout.is_zero() {
             return Err(DnsError::InvalidConfig(
                 "DNS timeout must be positive".into(),
@@ -81,13 +74,7 @@ impl DnsClient {
                 "DNS timeout overflows clock".into(),
             ));
         }
-        let transport = Transport::new(
-            config.upstream,
-            carrier,
-            platform,
-            config.socket_hints,
-            owner_ctx,
-        )?;
+        let transport = Transport::new(config.upstream, carrier, owner_ctx)?;
         Ok(Self {
             timeout: config.timeout,
             cache: ResponseCache::new(config.cache_capacity),
