@@ -10,7 +10,6 @@ use plumbd_policy::{
     DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
 };
 use std::{
-    future::Future,
     io::IsTerminal,
     net::SocketAddr,
     path::PathBuf,
@@ -190,28 +189,44 @@ fn init_logging(format: LogFormat) -> Result<(), String> {
     .map_err(|error| format!("initialize logging: {error}"))
 }
 
-/// Install OS signal handlers immediately, returning a future that resolves on
-/// the first SIGINT/SIGTERM (Unix) or Ctrl-C (non-Unix).
-fn install_shutdown_signal() -> Result<impl Future<Output = ()>, String> {
+/// Reusable OS shutdown signal listener supporting first-signal graceful
+/// drain and second-signal immediate abort escalation.
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint =
-            signal(SignalKind::interrupt()).map_err(|e| format!("listen for SIGINT: {e}"))?;
-        let mut sigterm =
-            signal(SignalKind::terminate()).map_err(|e| format!("listen for SIGTERM: {e}"))?;
-        Ok(async move {
-            tokio::select! {
-                _ = sigint.recv() => {}
-                _ = sigterm.recv() => {}
-            }
-        })
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigint =
+                signal(SignalKind::interrupt()).map_err(|e| format!("listen for SIGINT: {e}"))?;
+            let sigterm =
+                signal(SignalKind::terminate()).map_err(|e| format!("listen for SIGTERM: {e}"))?;
+            Ok(Self { sigint, sigterm })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
     }
-    #[cfg(not(unix))]
-    {
-        Ok(async move {
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => {}
+                _ = self.sigterm.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
             let _ = tokio::signal::ctrl_c().await;
-        })
+        }
     }
 }
 
@@ -219,8 +234,7 @@ async fn serve_launcher(
     launcher: Arc<dyn EngineLauncher>,
     shutdown_timeout: u64,
 ) -> Result<(), String> {
-    let shutdown_signal = install_shutdown_signal()?;
-    tokio::pin!(shutdown_signal);
+    let mut signals = ShutdownSignals::install()?;
 
     let host = HostRuntime::new(
         Arc::new(DefaultPlatformHost),
@@ -230,7 +244,7 @@ async fn serve_launcher(
     );
     let engine = tokio::select! {
         biased;
-        () = &mut shutdown_signal => {
+        () = signals.next() => {
             tracing::info!(event = "engine_stopping", "engine stopping during startup");
             host.wait_idle().await;
             if host.active_engine().is_some() {
@@ -256,7 +270,7 @@ async fn serve_launcher(
 
     tokio::select! {
         biased;
-        () = &mut shutdown_signal => {
+        () = signals.next() => {
             tracing::info!(event = "engine_stopping", "engine stopping");
         }
         () = engine_stopped => {
@@ -264,9 +278,21 @@ async fn serve_launcher(
         }
     }
 
-    let outcome = host.stop().await.map_err(|e| e.to_string())?;
+    let stop_fut = host.stop();
+    tokio::pin!(stop_fut);
+    let outcome = tokio::select! {
+        biased;
+        result = &mut stop_fut => result.map_err(|e| e.to_string())?,
+        () = signals.next() => {
+            tracing::warn!(
+                event = "engine_aborting",
+                "received second shutdown signal; escalating to abort"
+            );
+            host.abort().await.map_err(|e| e.to_string())?
+        }
+    };
     if outcome == ShutdownOutcome::Aborted {
-        return Err("shutdown deadline exceeded; remaining work was aborted".into());
+        return Err("shutdown aborted; remaining work was cancelled".into());
     }
     tracing::info!(event = "engine_stopped", "engine stopped");
     Ok(())
@@ -313,18 +339,31 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(error) = init_logging(cli.log_format) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
 
-    if let Err(error) = run(cli).await {
-        tracing::error!(event = "engine_failed", %error, "engine failed");
-        return ExitCode::FAILURE;
-    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            tracing::error!(event = "engine_failed", %error, "failed to start tokio runtime");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    ExitCode::SUCCESS
+    let exit = match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(event = "engine_failed", %error, "engine failed");
+            ExitCode::FAILURE
+        }
+    };
+    runtime.shutdown_background();
+    exit
 }

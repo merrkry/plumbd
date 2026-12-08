@@ -601,4 +601,65 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
         bg_joined.load(Ordering::SeqCst),
         "cooperative hook must finish tearing down background work before Idle"
     );
+
+    // 4. Calling `HostRuntime::abort` while a graceful `stop()` is blocked in a
+    //    shutdown hook escalates immediately without waiting for `shutdown_timeout`.
+    let long_host = Arc::new(HostRuntime::new(
+        Arc::new(DefaultPlatformHost),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(30),
+        },
+    ));
+    let (hook_started_tx, hook_started_rx) = oneshot::channel();
+    let escalated = Arc::new(AtomicBool::new(false));
+    struct EscalateLauncher {
+        started: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+        escalated: Arc<AtomicBool>,
+    }
+    impl EngineLauncher for EscalateLauncher {
+        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+            let started = self.started.lock().unwrap().take();
+            let escalated = self.escalated.clone();
+            Ok(PreparedLaunch {
+                policy: Arc::new(DirectPolicy {
+                    outbound: OnceLock::new(),
+                }),
+                setup: Box::new(move |_ctx, _engine| {
+                    Box::pin(async move {
+                        let hook: ShutdownHook = Box::new(move |hook_ctx| {
+                            Box::pin(async move {
+                                if let Some(tx) = started {
+                                    let _ = tx.send(());
+                                }
+                                hook_ctx.cancelled().await;
+                                escalated.store(true, Ordering::SeqCst);
+                                Ok(())
+                            })
+                        });
+                        Ok(Some(hook))
+                    })
+                }),
+            })
+        }
+    }
+
+    let _engine = long_host
+        .start(Arc::new(EscalateLauncher {
+            started: std::sync::Mutex::new(Some(hook_started_tx)),
+            escalated: escalated.clone(),
+        }))
+        .await
+        .unwrap();
+    let stop_task = tokio::spawn({
+        let host = long_host.clone();
+        async move { host.stop().await }
+    });
+    hook_started_rx.await.unwrap();
+    let abort_outcome = tokio::time::timeout(Duration::from_secs(2), long_host.abort())
+        .await
+        .expect("host.abort() must escalate immediately without waiting for 30s timeout")
+        .unwrap();
+    assert_eq!(abort_outcome, ShutdownOutcome::Aborted);
+    assert_eq!(stop_task.await.unwrap().unwrap(), ShutdownOutcome::Aborted);
+    assert!(escalated.load(Ordering::SeqCst));
 }
