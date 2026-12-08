@@ -539,7 +539,7 @@ impl HostRuntime {
                                 hook,
                                 hook_deadline,
                                 hook_abort_grace(timeout),
-                                None,
+                                Some(&stop_ctx),
                             )
                             .await
                             {

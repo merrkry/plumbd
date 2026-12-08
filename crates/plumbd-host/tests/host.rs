@@ -662,4 +662,30 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
     assert_eq!(abort_outcome, ShutdownOutcome::Aborted);
     assert_eq!(stop_task.await.unwrap().unwrap(), ShutdownOutcome::Aborted);
     assert!(escalated.load(Ordering::SeqCst));
+
+    // 5. Calling `HostRuntime::abort` while `stop()` is running a shutdown hook
+    //    in the already-aborted / drain-timed-out branch must also escalate immediately.
+    let (post_abort_started_tx, post_abort_started_rx) = oneshot::channel();
+    let post_abort_escalated = Arc::new(AtomicBool::new(false));
+    let engine = long_host
+        .start(Arc::new(EscalateLauncher {
+            started: std::sync::Mutex::new(Some(post_abort_started_tx)),
+            escalated: post_abort_escalated.clone(),
+        }))
+        .await
+        .unwrap();
+    // Pre-abort the engine so `stop()` takes the non-drained (`else`) hook path.
+    engine.abort().await;
+    let stop_task2 = tokio::spawn({
+        let host = long_host.clone();
+        async move { host.stop().await }
+    });
+    post_abort_started_rx.await.unwrap();
+    let abort_outcome2 = tokio::time::timeout(Duration::from_secs(2), long_host.abort())
+        .await
+        .expect("host.abort() must escalate post-abort shutdown hook immediately")
+        .unwrap();
+    assert_eq!(abort_outcome2, ShutdownOutcome::Aborted);
+    assert_eq!(stop_task2.await.unwrap().unwrap(), ShutdownOutcome::Aborted);
+    assert!(post_abort_escalated.load(Ordering::SeqCst));
 }

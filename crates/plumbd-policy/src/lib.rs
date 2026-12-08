@@ -13,11 +13,14 @@ use plumbd_engine::{Engine, EngineError, OutboundTarget, Policy, RouteDecision, 
 #[cfg(feature = "host")]
 use plumbd_host::{EngineLauncher, HostError, PreparedLaunch, ShutdownHook};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Condvar, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -32,6 +35,9 @@ const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_MAX_IN_FLIGHT_ROUTES: usize = 4096;
 const DEFAULT_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_MAX_TABLE_ELEMENTS: usize = 100_000;
+const DEFAULT_MAX_MEMORIES: usize = 16;
+const DEFAULT_MAX_TABLES: usize = 32;
+const DEFAULT_MAX_INSTANCES: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
@@ -161,10 +167,16 @@ pub struct PolicyInstanceConfig {
     pub allow_subprocess: Option<bool>,
     /// Maximum number of queued + in-flight guest `handler.route` calls.
     pub max_in_flight_routes: usize,
-    /// Upper bound on linear WebAssembly memory allocated by the store, in bytes.
+    /// Upper bound on each linear WebAssembly memory instance, in bytes.
     pub max_memory_bytes: usize,
-    /// Upper bound on table elements allocated by the store.
+    /// Upper bound on elements in each WebAssembly table instance.
     pub max_table_elements: usize,
+    /// Maximum number of linear WebAssembly memory instances in the store.
+    pub max_memories: usize,
+    /// Maximum number of WebAssembly table instances in the store.
+    pub max_tables: usize,
+    /// Maximum number of core WebAssembly module instances in the store.
+    pub max_instances: usize,
 }
 
 impl Default for PolicyInstanceConfig {
@@ -178,76 +190,107 @@ impl Default for PolicyInstanceConfig {
             max_in_flight_routes: DEFAULT_MAX_IN_FLIGHT_ROUTES,
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
+            max_memories: DEFAULT_MAX_MEMORIES,
+            max_tables: DEFAULT_MAX_TABLES,
+            max_instances: DEFAULT_MAX_INSTANCES,
         }
     }
 }
 
-struct TickerState {
-    stopped: bool,
-    active_guests: usize,
+struct TickerShared {
+    active_polls: AtomicUsize,
+    sleeping: AtomicBool,
+    stopped: std::sync::Mutex<bool>,
+    cvar: Condvar,
 }
 
-/// Background OS thread that advances the Wasmtime epoch clock on demand while
-/// at least one policy store is active, sleeping without timer wakeups when
-/// idle.
+/// Background OS thread that advances the Wasmtime epoch clock only while at
+/// least one guest future poll is actively executing, sleeping on a condvar
+/// with zero timer wakeups whenever all loaded policy stores are idle.
 struct EpochTicker {
-    state: Arc<(std::sync::Mutex<TickerState>, Condvar)>,
+    shared: Arc<TickerShared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-struct EpochGuard {
-    ticker: Arc<EpochTicker>,
+struct EpochPollGuard<'a> {
+    shared: &'a TickerShared,
 }
 
-impl Drop for EpochGuard {
+impl Drop for EpochPollGuard<'_> {
     fn drop(&mut self) {
-        let (lock, _) = &*self.ticker.state;
-        let mut state = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let prev = self.shared.active_polls.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0, "EpochPollGuard underflow");
+    }
+}
+
+/// Activates [`EpochTicker`] strictly around each [`Future::poll`] of a
+/// Wasmtime store future so idle loaded policies cause zero background ticks,
+/// while a CPU-bound guest loop keeps `active_polls > 0` and gets interrupted.
+struct EpochTrackedFuture<F> {
+    ticker: Arc<EpochTicker>,
+    future: F,
+}
+
+impl<F: Future> Future for EpochTrackedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `future` is structurally pinned: `EpochTrackedFuture` never moves
+        // `future` after pinning and implements no custom `Drop`.
+        let (ticker, future) = unsafe {
+            let this = self.get_unchecked_mut();
+            (&this.ticker, Pin::new_unchecked(&mut this.future))
         };
-        debug_assert!(state.active_guests > 0);
-        state.active_guests = state.active_guests.saturating_sub(1);
+        let _guard = ticker.enter_poll();
+        future.poll(cx)
     }
 }
 
 impl EpochTicker {
     fn start(engine: &Arc<wasmtime::Engine>) -> Result<Self> {
         let weak_engine = Arc::downgrade(engine);
-        let state = Arc::new((
-            std::sync::Mutex::new(TickerState {
-                stopped: false,
-                active_guests: 0,
-            }),
-            Condvar::new(),
-        ));
-        let state_thread = state.clone();
+        let shared = Arc::new(TickerShared {
+            active_polls: AtomicUsize::new(0),
+            sleeping: AtomicBool::new(false),
+            stopped: std::sync::Mutex::new(false),
+            cvar: Condvar::new(),
+        });
+        let shared_thread = shared.clone();
 
         let thread = std::thread::Builder::new()
             .name("plumbd-wasm-epoch".into())
             .spawn(move || {
-                let (lock, cvar) = &*state_thread;
-                let mut guard = match lock.lock() {
+                let mut stopped = match shared_thread.stopped.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                while !guard.stopped {
-                    if guard.active_guests == 0 {
-                        guard = match cvar.wait(guard) {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        continue;
+                while !*stopped {
+                    if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
+                        shared_thread.sleeping.store(true, Ordering::SeqCst);
+                        // Re-check after publishing `sleeping = true` while holding
+                        // `stopped` so an `enter_poll` transition cannot miss a wakeup.
+                        if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
+                            stopped = match shared_thread.cvar.wait(stopped) {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            shared_thread.sleeping.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                        shared_thread.sleeping.store(false, Ordering::SeqCst);
                     }
-                    let (next, _) = match cvar.wait_timeout(guard, EPOCH_TICK_INTERVAL) {
+                    let (next, _) = match shared_thread
+                        .cvar
+                        .wait_timeout(stopped, EPOCH_TICK_INTERVAL)
+                    {
                         Ok(res) => res,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    guard = next;
-                    if guard.stopped {
+                    stopped = next;
+                    if *stopped {
                         break;
                     }
-                    if guard.active_guests == 0 {
+                    if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
                         continue;
                     }
                     let Some(engine) = weak_engine.upgrade() else {
@@ -259,33 +302,31 @@ impl EpochTicker {
             .map_err(PolicyError::Io)?;
 
         Ok(Self {
-            state,
+            shared,
             thread: Some(thread),
         })
     }
 
-    fn acquire(self: &Arc<Self>) -> EpochGuard {
-        let (lock, cvar) = &*self.state;
-        let mut state = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.active_guests += 1;
-        if state.active_guests == 1 {
-            cvar.notify_one();
+    fn enter_poll(&self) -> EpochPollGuard<'_> {
+        let prev = self.shared.active_polls.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 && self.shared.sleeping.load(Ordering::SeqCst) {
+            let _guard = match self.shared.stopped.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            self.shared.cvar.notify_one();
         }
-        EpochGuard {
-            ticker: self.clone(),
+        EpochPollGuard {
+            shared: &self.shared,
         }
     }
 }
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut state) = lock.lock() {
-            state.stopped = true;
-            cvar.notify_all();
+        if let Ok(mut stopped) = self.shared.stopped.lock() {
+            *stopped = true;
+            self.shared.cvar.notify_all();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -389,7 +430,7 @@ impl PolicyRuntime {
         instance: PolicyInstanceConfig,
     ) -> PreparedPolicy {
         let max_in_flight = instance.max_in_flight_routes.max(1);
-        let (tx, route_rx) = mpsc::channel(max_in_flight);
+        let (tx, route_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(Semaphore::new(max_in_flight));
         PreparedPolicy {
             policy: Arc::new(WasiPolicy { tx, permits }),
@@ -513,7 +554,7 @@ pub struct PreparedPolicy {
     runtime: PolicyRuntime,
     source: PolicySource,
     instance: PolicyInstanceConfig,
-    route_rx: mpsc::Receiver<RouteRequest>,
+    route_rx: mpsc::UnboundedReceiver<RouteRequest>,
 }
 
 impl PreparedPolicy {
@@ -595,6 +636,9 @@ impl PreparedPolicy {
         let limits = StoreLimitsBuilder::new()
             .memory_size(instance.max_memory_bytes)
             .table_elements(instance.max_table_elements)
+            .memories(instance.max_memories)
+            .tables(instance.max_tables)
+            .instances(instance.max_instances)
             .build();
 
         let state = PolicyState {
@@ -631,11 +675,11 @@ impl PreparedPolicy {
             });
         }
 
-        let epoch_guard = runtime.epoch_ticker.acquire();
         let bindings = startup_ctx
-            .run(PolicyBindings::instantiate_async(
-                &mut store, &component, &linker,
-            ))
+            .run(EpochTrackedFuture {
+                ticker: runtime.epoch_ticker.clone(),
+                future: PolicyBindings::instantiate_async(&mut store, &component, &linker),
+            })
             .await
             .map_err(|_| PolicyError::Startup("startup cancelled during instantiation".into()))?
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
@@ -656,7 +700,7 @@ impl PreparedPolicy {
             store_terminating.clone(),
             fatal_error.clone(),
             Arc::downgrade(&engine),
-            epoch_guard,
+            runtime.epoch_ticker.clone(),
         ));
 
         // If startup is cancelled while `handler::init` is running (including
@@ -763,7 +807,7 @@ struct RouteRequest {
 
 /// [`Policy`] handle forwarding routing queries to the WASI 0.3 store driver.
 pub struct WasiPolicy {
-    tx: mpsc::Sender<RouteRequest>,
+    tx: mpsc::UnboundedSender<RouteRequest>,
     permits: Arc<Semaphore>,
 }
 
@@ -790,10 +834,8 @@ impl Policy for WasiPolicy {
                 reply_tx,
                 _permit: permit,
             };
-            match ctx.run(self.tx.send(req)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return Err(EngineError::Policy("policy runtime is stopped".into())),
-                Err(cause) => return Err(EngineError::Core(CoreError::Cancelled(cause))),
+            if self.tx.send(req).is_err() {
+                return Err(EngineError::Policy("policy runtime is stopped".into()));
             }
 
             // If `ctx` is cancelled while routing is in flight, stop waiting
@@ -849,7 +891,7 @@ impl WasiHttpView for PolicyState {
 async fn run_policy_driver(
     mut store: Store<PolicyState>,
     bindings: PolicyBindings,
-    mut route_rx: mpsc::Receiver<RouteRequest>,
+    mut route_rx: mpsc::UnboundedReceiver<RouteRequest>,
     init_tx: oneshot::Sender<std::result::Result<(), String>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     driver_ctx: Context,
@@ -857,12 +899,13 @@ async fn run_policy_driver(
     store_terminating: Arc<AtomicBool>,
     fatal_error: Arc<Mutex<Option<String>>>,
     engine: Weak<Engine>,
-    _epoch_guard: EpochGuard,
+    epoch_ticker: Arc<EpochTicker>,
 ) {
     let bindings = Arc::new(bindings);
     let fatal_for_loop = fatal_error.clone();
-    let run_result = store
-        .run_concurrent(async move |accessor| {
+    let run_result = EpochTrackedFuture {
+        ticker: epoch_ticker,
+        future: store.run_concurrent(async move |accessor| {
             let init_res = tokio::select! {
                 biased;
                 _ = &mut shutdown_rx => {
@@ -943,8 +986,9 @@ async fn run_policy_driver(
                     }
                 }
             }
-        })
-        .await;
+        }),
+    }
+    .await;
 
     if let Err(err) = run_result
         && !store_terminating.load(Ordering::Acquire)
@@ -970,5 +1014,41 @@ async fn run_policy_driver(
         && let Some(engine) = engine.upgrade()
     {
         engine.abort().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_for_sleeping(ticker: &EpochTicker, expected: bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ticker.shared.sleeping.load(Ordering::SeqCst) != expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for EpochTicker sleeping={expected}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn epoch_ticker_sleeps_when_idle_and_wakes_during_active_poll() {
+        let mut wt = Config::new();
+        wt.epoch_interruption(true);
+        let engine = Arc::new(wasmtime::Engine::new(&wt).unwrap());
+        let ticker = Arc::new(EpochTicker::start(&engine).unwrap());
+
+        // Parks on the condvar immediately when no poll guard is held.
+        wait_for_sleeping(&ticker, true);
+
+        // Entering a poll wakes the ticker thread out of sleep.
+        let guard = ticker.enter_poll();
+        wait_for_sleeping(&ticker, false);
+
+        // Dropping the poll guard lets the ticker return to sleep with zero idle wakeups.
+        drop(guard);
+        wait_for_sleeping(&ticker, true);
     }
 }
