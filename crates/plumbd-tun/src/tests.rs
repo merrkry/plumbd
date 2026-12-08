@@ -239,6 +239,7 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
                 work: graceful.work().clone(),
                 handler: handler.clone(),
                 udp_idle_timeout: Duration::from_secs(30),
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
         ));
 
@@ -396,6 +397,7 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
             work: graceful.work().clone(),
             handler: Arc::new(ImmediateCloseHandler),
             udp_idle_timeout: Duration::from_secs(30),
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         },
     ));
 
@@ -490,6 +492,7 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
                 work: graceful.work().clone(),
                 handler: handler.clone(),
                 udp_idle_timeout: Duration::from_secs(60),
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
         ));
 
@@ -548,6 +551,7 @@ async fn udp_flow_expires_on_idle_timeout_with_virtual_time() {
             work: graceful.work().clone(),
             handler: handler.clone(),
             udp_idle_timeout: Duration::from_secs(10),
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         },
     ));
 
@@ -750,6 +754,7 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
             work: graceful.work().clone(),
             handler: handler.clone(),
             udp_idle_timeout: Duration::from_secs(30),
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         },
     ));
 
@@ -880,6 +885,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
                 captured: tokio::sync::Mutex::new(Some(tx)),
             }),
             udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         },
     ));
 
@@ -1006,6 +1012,7 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
                 took_over: took_over.clone(),
             }),
             udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
+            congestion_control: plumbd_core::TunCongestionControl::None,
         },
     ));
 

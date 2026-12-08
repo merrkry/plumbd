@@ -212,6 +212,7 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
                 mtu: args.mtu,
                 addresses: args.addresses,
                 udp_idle_timeout: args.udp_idle_timeout.map(Duration::from_secs),
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
             via_socks5: args.via_socks5,
         });

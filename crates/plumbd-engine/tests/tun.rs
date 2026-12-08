@@ -479,6 +479,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                                         prefix: 24,
                                     }],
                                     udp_idle_timeout: Some(Duration::from_secs(30)),
+                                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
                                 },
                             })
                             .await?;
@@ -743,6 +744,7 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
                     prefix: 24,
                 }],
                 udp_idle_timeout: None,
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
         })
         .await
@@ -791,6 +793,7 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
                     prefix: 24,
                 }],
                 udp_idle_timeout: None,
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
         })
         .await

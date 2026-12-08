@@ -24,5 +24,7 @@ pub use io::{
     UdpFlowReceiver, UdpFlowSender, is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed,
     relay_udp_flow,
 };
-pub use platform::{DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig};
+pub use platform::{
+    DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig, TunCongestionControl,
+};
 pub use util::ExpiringTable;

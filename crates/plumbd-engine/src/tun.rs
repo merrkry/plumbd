@@ -1,7 +1,7 @@
 use crate::{
     EngineError, EngineInner, InboundAddress, InboundId, Result, proto::EngineInboundHandler,
 };
-use plumbd_core::{CoreError, Graceful, InboundHandler, TunConfig};
+use plumbd_core::{CoreError, Graceful, InboundHandler, TunConfig, TunCongestionControl};
 use plumbd_tun::{CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, TunContext, TunError};
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ fn map_tun_error(error: TunError) -> EngineError {
 fn prepare_tun_inbound(
     engine: &Arc<EngineInner>,
     udp_idle_timeout: std::time::Duration,
+    congestion_control: TunCongestionControl,
 ) -> Result<(InboundId, Graceful, TunContext)> {
     let inbound_id = engine.graph.alloc_inbound_id()?;
     let graceful = Graceful::new(&engine.root);
@@ -30,6 +31,7 @@ fn prepare_tun_inbound(
         work: graceful.work().clone(),
         handler,
         udp_idle_timeout,
+        congestion_control,
     };
     Ok((inbound_id, graceful, tun_ctx))
 }
@@ -61,7 +63,8 @@ pub(crate) async fn spawn_tun_inbound(
     config: TunConfig,
 ) -> Result<(InboundId, InboundAddress)> {
     let udp_idle_timeout = config.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-    let (inbound_id, graceful, tun_ctx) = prepare_tun_inbound(engine, udp_idle_timeout)?;
+    let (inbound_id, graceful, tun_ctx) =
+        prepare_tun_inbound(engine, udp_idle_timeout, config.congestion_control)?;
     let bound = plumbd_tun::bind(config, &*engine.platform, tun_ctx).map_err(map_tun_error)?;
     commit_and_spawn_tun(engine, inbound_id, graceful, bound.name, bound.run)
 }
@@ -73,7 +76,8 @@ pub(crate) async fn spawn_custom_tun_inbound(
     let udp_idle_timeout = custom
         .udp_idle_timeout()
         .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-    let (inbound_id, graceful, tun_ctx) = prepare_tun_inbound(engine, udp_idle_timeout)?;
+    let (inbound_id, graceful, tun_ctx) =
+        prepare_tun_inbound(engine, udp_idle_timeout, TunCongestionControl::default())?;
     let name = custom.name().to_owned();
     let run = custom.into_future(tun_ctx);
     commit_and_spawn_tun(engine, inbound_id, graceful, name, run)

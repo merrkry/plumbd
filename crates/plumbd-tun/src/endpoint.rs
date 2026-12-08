@@ -7,7 +7,7 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, CancelCause, Context as CoreContext, InboundHandler,
+    BoxFuture, CancelCause, Context as CoreContext, InboundHandler, TunCongestionControl,
     pool::{Lease, Pool},
     queue,
 };
@@ -35,6 +35,7 @@ pub struct TunContext {
     pub work: CoreContext,
     pub handler: Arc<dyn InboundHandler>,
     pub udp_idle_timeout: Duration,
+    pub congestion_control: TunCongestionControl,
 }
 
 /// A queue has one receive owner. Implementations preserve packet boundaries
@@ -240,8 +241,10 @@ impl CustomTun {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct WorkerRuntimes(Vec<tokio::runtime::Runtime>);
 
+#[cfg(target_os = "linux")]
 impl Drop for WorkerRuntimes {
     fn drop(&mut self) {
         for runtime in self.0.drain(..) {
@@ -289,6 +292,7 @@ where
         work: local_work.clone(),
         handler: context.handler.clone(),
         udp_idle_timeout: context.udp_idle_timeout,
+        congestion_control: context.congestion_control,
     };
 
     let (stop_ctx, stop_cancel) = CoreContext::root();
@@ -309,13 +313,17 @@ where
     });
     let encoder = udp::Encoder::new(mtu);
     let mut workers: JoinSet<Result<()>> = JoinSet::new();
+    #[cfg(target_os = "linux")]
     let mut runtimes = WorkerRuntimes(Vec::new());
+    #[cfg(not(target_os = "linux"))]
+    let _ = dedicated;
     let count = queues.len();
 
     for (id, (open, inbox)) in queues.into_iter().zip(receivers).enumerate() {
         let (output, packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
         let state = shared.clone();
         let worker_ctx = local_context.clone();
+        let congestion_control = local_context.congestion_control;
         let encoder = encoder.clone();
         let work = async move {
             let (read, write) = open().map_err(TunError::Io)?;
@@ -331,6 +339,7 @@ where
                         mtu,
                         gso,
                         checksum_offload,
+                        congestion_control,
                     },
                     worker_ctx,
                     output,
@@ -340,6 +349,7 @@ where
             Ok(())
         }
         .in_current_span();
+        #[cfg(target_os = "linux")]
         if dedicated {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -351,6 +361,8 @@ where
         } else {
             workers.spawn(work);
         }
+        #[cfg(not(target_os = "linux"))]
+        workers.spawn(work);
     }
 
     let result = async {

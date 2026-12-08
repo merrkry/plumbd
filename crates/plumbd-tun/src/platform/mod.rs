@@ -152,6 +152,7 @@ mod tests {
                 },
             ],
             udp_idle_timeout: None,
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         }
     }
 
@@ -164,6 +165,7 @@ mod tests {
             work: graceful.work().clone(),
             handler: Arc::new(NoopHandler),
             udp_idle_timeout: Duration::from_secs(60),
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         };
         assert!(validate_config(&valid_config(), &context).is_ok());
 

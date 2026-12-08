@@ -32,6 +32,19 @@ pub struct TunAddress {
     pub prefix: u8,
 }
 
+/// TCP congestion control algorithm for the TUN userspace stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TunCongestionControl {
+    /// Disable congestion control (still bounded by peer `rwnd` flow control
+    /// and local buffer limits). Suitable for host-local TUN interfaces where
+    /// traffic stays in-memory without a lossy physical hop.
+    None,
+    /// CUBIC congestion control. Safe default for transparent router or LAN
+    /// gateways where clients traverse a real network hop to reach TUN.
+    #[default]
+    Cubic,
+}
+
 /// Configuration for a TUN inbound interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
@@ -40,6 +53,8 @@ pub struct TunConfig {
     pub addresses: Vec<TunAddress>,
     /// Idle lifetime for UDP flows. Defaults to 60 seconds when `None`.
     pub udp_idle_timeout: Option<Duration>,
+    /// TCP congestion control algorithm used on the TUN side.
+    pub congestion_control: TunCongestionControl,
 }
 
 /// Platform-specific host capabilities injected into an engine instance.
