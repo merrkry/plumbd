@@ -5,11 +5,33 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-default = ["cranelift", "process", "server"]
+default = [
+  "cranelift",
+  "process",
+  "http-inbound",
+  "http-outbound",
+  "socks5-inbound",
+  "socks5-outbound",
+  "ss2022-inbound",
+  "ss2022-outbound",
+  "anytls-inbound",
+  "anytls-outbound",
+  "hysteria2-inbound",
+  "hysteria2-outbound",
+]
 cranelift = ["wasmtime/cranelift"]
 pulley = ["wasmtime/pulley"]
 process = ["tokio/process"]
-server = ["plumbd-engine/server"]
+http-inbound = ["plumbd-engine/http-inbound"]
+http-outbound = ["plumbd-engine/http-outbound"]
+socks5-inbound = ["plumbd-engine/socks5-inbound"]
+socks5-outbound = ["plumbd-engine/socks5-outbound"]
+ss2022-inbound = ["plumbd-engine/ss2022-inbound"]
+ss2022-outbound = ["plumbd-engine/ss2022-outbound"]
+anytls-inbound = ["plumbd-engine/anytls-inbound"]
+anytls-outbound = ["plumbd-engine/anytls-outbound"]
+hysteria2-inbound = ["plumbd-engine/hysteria2-inbound"]
+hysteria2-outbound = ["plumbd-engine/hysteria2-outbound"]
 
 [dependencies]
 bytes.workspace = true

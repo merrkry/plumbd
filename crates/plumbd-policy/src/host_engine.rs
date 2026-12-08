@@ -1,9 +1,12 @@
 use crate::{
     PolicyState,
     bindings::{
-        dns_resolver_config_from_wit, endpoint_from_wit, inbound_config_from_wit, map_engine_error,
-        nonzero_id, outbound_config_from_wit, outbound_target_from_wit, session_event_to_wit,
-        session_snapshot_to_wit, types, wit_engine,
+        dns_resolver_config_from_wit, dns_resolver_id_from_wit, dns_resolver_id_to_wit,
+        endpoint_from_wit, inbound_config_from_wit, inbound_id_to_wit, map_engine_error,
+        outbound_config_from_wit, outbound_id_from_wit, outbound_id_to_wit,
+        outbound_target_from_wit, resource_id_from_wit, session_event_to_wit, session_id_from_wit,
+        session_snapshot_to_wit, slot_id_from_wit, slot_id_to_wit, sniff_config_from_wit,
+        sniff_info_to_wit, types, wit_engine,
     },
     http_transport::{http_error_to_code, send_http_via_outbound},
 };
@@ -12,9 +15,7 @@ use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
 use plumbd_core::{BoxStream, ShutdownOutcome};
-use plumbd_engine::{
-    DnsResolverId, Engine, InboundAddress, OutboundId, ResourceId, SessionId, SlotId,
-};
+use plumbd_engine::{Engine, InboundAddress};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -235,53 +236,69 @@ impl wit_engine::Host for PolicyState {
     fn create_outbound(
         &mut self,
         config: types::OutboundConfig,
-    ) -> Result<u64, types::EngineError> {
+    ) -> Result<types::OutboundId, types::EngineError> {
         let engine = upgrade_engine(self)?;
         let spec = outbound_config_from_wit(config)?;
         let id = engine.create_outbound(spec).map_err(map_engine_error)?;
-        Ok(id.get())
+        Ok(outbound_id_to_wit(id))
     }
 
     fn create_dns_resolver(
         &mut self,
         config: types::DnsResolverConfig,
-    ) -> Result<u64, types::EngineError> {
+    ) -> Result<types::DnsResolverId, types::EngineError> {
         let engine = upgrade_engine(self)?;
         let spec = dns_resolver_config_from_wit(config)?;
         let id = engine.create_dns_resolver(spec).map_err(map_engine_error)?;
-        Ok(id.get())
+        Ok(dns_resolver_id_to_wit(id))
     }
 
-    fn create_slot(&mut self, initial: u64) -> Result<u64, types::EngineError> {
+    fn create_slot(
+        &mut self,
+        initial: types::OutboundId,
+    ) -> Result<types::SlotId, types::EngineError> {
         let engine = upgrade_engine(self)?;
-        let initial = OutboundId::from_raw(nonzero_id(initial, "outbound")?);
+        let initial = outbound_id_from_wit(initial)?;
         let slot = engine
             .create_outbound_slot(initial)
             .map_err(map_engine_error)?;
-        Ok(slot.get())
+        Ok(slot_id_to_wit(slot))
     }
 
     fn replace_slot(
         &mut self,
-        slot_id: u64,
-        next_outbound: u64,
-    ) -> Result<u64, types::EngineError> {
+        slot_id: types::SlotId,
+        next_outbound: types::OutboundId,
+    ) -> Result<types::OutboundId, types::EngineError> {
         let engine = upgrade_engine(self)?;
-        let slot = SlotId::from_raw(nonzero_id(slot_id, "slot")?);
-        let next = OutboundId::from_raw(nonzero_id(next_outbound, "outbound")?);
+        let slot = slot_id_from_wit(slot_id)?;
+        let next = outbound_id_from_wit(next_outbound)?;
         let prev = engine
             .replace_outbound_slot(slot, next)
             .map_err(map_engine_error)?;
-        Ok(prev.get())
+        Ok(outbound_id_to_wit(prev))
     }
 
-    fn delete_slot(&mut self, slot_id: u64) -> Result<u64, types::EngineError> {
+    fn delete_slot(
+        &mut self,
+        slot_id: types::SlotId,
+    ) -> Result<types::OutboundId, types::EngineError> {
         let engine = upgrade_engine(self)?;
-        let slot = SlotId::from_raw(nonzero_id(slot_id, "slot")?);
+        let slot = slot_id_from_wit(slot_id)?;
         let prev = engine
             .delete_outbound_slot(slot)
             .map_err(map_engine_error)?;
-        Ok(prev.get())
+        Ok(outbound_id_to_wit(prev))
+    }
+
+    fn log(&mut self, level: types::LogLevel, message: String) {
+        match level {
+            types::LogLevel::Trace => tracing::trace!(target: "plumbd::policy", "{message}"),
+            types::LogLevel::Debug => tracing::debug!(target: "plumbd::policy", "{message}"),
+            types::LogLevel::Info => tracing::info!(target: "plumbd::policy", "{message}"),
+            types::LogLevel::Warn => tracing::warn!(target: "plumbd::policy", "{message}"),
+            types::LogLevel::Error => tracing::error!(target: "plumbd::policy", "{message}"),
+        }
     }
 
     fn set_default_http_outbound(
@@ -310,14 +327,14 @@ impl wit_engine::Host for PolicyState {
             .collect()
     }
 
-    fn close_session(&mut self, session_id: u64) -> bool {
+    fn close_session(&mut self, session_id: types::SessionId) -> bool {
         let Ok(engine) = upgrade_engine(self) else {
             return false;
         };
-        let Some(raw) = std::num::NonZeroU64::new(session_id) else {
+        let Ok(id) = session_id_from_wit(session_id) else {
             return false;
         };
-        engine.close_session(SessionId::from_raw(raw))
+        engine.close_session(id)
     }
 
     fn reset_pools(&mut self) {
@@ -343,17 +360,17 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             InboundAddress::Tun(name) => types::InboundAddress::Tun(name),
         };
         Ok(types::InboundCreated {
-            id: id.get(),
+            id: inbound_id_to_wit(id),
             address,
         })
     }
 
     async fn resolve_host(
         accessor: &Accessor<PolicyState, Self>,
-        resolver_id: u64,
+        resolver_id: types::DnsResolverId,
         host: String,
     ) -> Result<Vec<String>, types::EngineError> {
-        let resolver = DnsResolverId::from_raw(nonzero_id(resolver_id, "dns resolver")?);
+        let resolver = dns_resolver_id_from_wit(resolver_id)?;
         let (engine, driver_ctx) = accessor.with(|mut store| {
             let state = store.get();
             Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
@@ -367,10 +384,10 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
     async fn exchange_dns(
         accessor: &Accessor<PolicyState, Self>,
-        resolver_id: u64,
+        resolver_id: types::DnsResolverId,
         query: Vec<u8>,
     ) -> Result<Vec<u8>, types::EngineError> {
-        let resolver = DnsResolverId::from_raw(nonzero_id(resolver_id, "dns resolver")?);
+        let resolver = dns_resolver_id_from_wit(resolver_id)?;
         let (engine, driver_ctx) = accessor.with(|mut store| {
             let state = store.get();
             Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
@@ -383,10 +400,10 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
     async fn drain_resource(
         accessor: &Accessor<PolicyState, Self>,
-        resource_id: u64,
+        resource_id: types::ResourceId,
         timeout_ms: Option<u64>,
     ) -> Result<bool, types::EngineError> {
-        let id = ResourceId::from_raw(nonzero_id(resource_id, "resource")?);
+        let id = resource_id_from_wit(resource_id)?;
         let engine = accessor.with(|mut store| upgrade_engine(store.get()))?;
         let outcome = engine
             .drain_resource(id, timeout_ms.map(Duration::from_millis))
@@ -397,11 +414,29 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
     async fn abort_resource(
         accessor: &Accessor<PolicyState, Self>,
-        resource_id: u64,
+        resource_id: types::ResourceId,
     ) -> Result<(), types::EngineError> {
-        let id = ResourceId::from_raw(nonzero_id(resource_id, "resource")?);
+        let id = resource_id_from_wit(resource_id)?;
         let engine = accessor.with(|mut store| upgrade_engine(store.get()))?;
         engine.abort_resource(id).await.map_err(map_engine_error)
+    }
+
+    async fn sniff_session(
+        accessor: &Accessor<PolicyState, Self>,
+        session_id: types::SessionId,
+        config: types::SniffConfig,
+    ) -> Result<Option<types::SniffInfo>, types::EngineError> {
+        let session = session_id_from_wit(session_id)?;
+        let cfg = sniff_config_from_wit(config);
+        let (engine, driver_ctx) = accessor.with(|mut store| {
+            let state = store.get();
+            Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
+        })?;
+        let sniffed = engine
+            .sniff_session(&driver_ctx, session, cfg)
+            .await
+            .map_err(map_engine_error)?;
+        Ok(sniffed.as_ref().map(sniff_info_to_wit))
     }
 
     async fn send_http(
@@ -453,8 +488,9 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
         let target = match outbound_target_from_wit(target) {
             Ok(target) => target,
-            Err(_) => {
-                let code = ErrorCode::ConfigurationError;
+            Err(err) => {
+                let code =
+                    ErrorCode::InternalError(Some(format!("invalid outbound target: {err:?}")));
                 let _ = io_result_tx.send(Err(HttpError::from(code.clone())));
                 return Err(code);
             }
@@ -591,7 +627,11 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            if tx.send(types::SessionEvent::Lagged(skipped)).await.is_err() {
+                                break;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }

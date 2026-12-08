@@ -1,9 +1,9 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, build_http_request, default_sniff_config, default_socket_hints,
-    default_system_outbound, engine, export_policy, http_client, http_types, ip_endpoint, process,
-    read_http_response, replace_and_drain_slot, spawn_local, types, wit_stream,
+    PolicyHandler, build_http_request, default_sniff_config, default_system_outbound, engine,
+    export_policy, http_client, http_types, ip_endpoint, process, read_http_response,
+    replace_and_drain_slot, spawn_local, types, wit_stream,
 };
 use std::sync::{
     OnceLock,
@@ -11,8 +11,8 @@ use std::sync::{
 };
 
 struct PolicyConfig {
-    slot_id: u64,
-    ss2022_loopback: Option<(u64, u64)>,
+    slot_id: types::SlotId,
+    ss2022_loopback: Option<(types::InboundId, types::OutboundId)>,
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
@@ -66,14 +66,41 @@ impl PolicyHandler for TestPolicy {
         let outbound_id =
             engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
         let slot_id = engine::create_slot(outbound_id)?;
+        engine::log(types::LogLevel::Info, "test policy init started");
+
+        // Verify `HasDependents` error variant when draining an outbound still held by a slot.
+        match engine::drain_resource(types::ResourceId::Outbound(outbound_id), Some(1_000)).await {
+            Err(types::EngineError::HasDependents(_)) => {}
+            other => {
+                return Err(types::EngineError::Other(format!(
+                    "expected HasDependents when draining active slot outbound, got {other:?}"
+                )));
+            }
+        }
+
+        // Optional check for read-only preopened directory enforcement.
+        if let Some(ro_path) = env_var("PLUMBD_EXPECT_RO_FILE") {
+            let content = std::fs::read_to_string(&ro_path).map_err(|err| {
+                types::EngineError::Other(format!("failed to read '{ro_path}': {err}"))
+            })?;
+            if content.trim() != "readonly-ok" {
+                return Err(types::EngineError::Other(format!(
+                    "unexpected ro file content: {content:?}"
+                )));
+            }
+            if std::fs::write(&ro_path, "mutated").is_ok() {
+                return Err(types::EngineError::Other(
+                    "write to read-only preopened directory unexpectedly succeeded".to_owned(),
+                ));
+            }
+        }
 
         // Exercise DNS resolver creation + async `resolve_host` from Wasm.
         if let Some(upstream_dns_raw) = env_var("PLUMBD_UPSTREAM_DNS") {
             let dns_ep = parse_ip_port(&upstream_dns_raw)?;
             let resolver_id = engine::create_dns_resolver(&types::DnsResolverConfig {
                 upstream: types::DnsUpstream::Udp(dns_ep),
-                carrier_id: Some(outbound_id),
-                socket_hints: default_socket_hints(),
+                carrier_id: outbound_id,
                 timeout_ms: Some(5_000),
                 cache_capacity: Some(64),
             })?;
@@ -183,21 +210,22 @@ impl PolicyHandler for TestPolicy {
             invalid_req
                 .set_path_with_query(Some("/invalid-target"))
                 .map_err(|()| types::EngineError::Other("set_path_with_query failed".to_owned()))?;
-            match engine::send_http(types::OutboundTarget::Direct(0), invalid_req).await {
-                Err(http_types::ErrorCode::ConfigurationError) => {}
+            match engine::send_http(
+                types::OutboundTarget::Direct(types::OutboundId { raw: 0 }),
+                invalid_req,
+            )
+            .await
+            {
+                Err(http_types::ErrorCode::InternalError(_)) => {}
                 other => {
                     return Err(types::EngineError::Other(format!(
-                        "expected ConfigurationError for outbound 0, got {other:?}"
+                        "expected InternalError for outbound 0, got {other:?}"
                     )));
                 }
             }
-            if !matches!(
-                req_done.await,
-                Err(http_types::ErrorCode::ConfigurationError)
-            ) {
+            if !matches!(req_done.await, Err(http_types::ErrorCode::InternalError(_))) {
                 return Err(types::EngineError::Other(
-                    "expected request completion future to resolve with ConfigurationError"
-                        .to_owned(),
+                    "expected request completion future to resolve with InternalError".to_owned(),
                 ));
             }
         } else if env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY").is_some()
@@ -350,7 +378,6 @@ impl PolicyHandler for TestPolicy {
                         prefix,
                     }],
                     udp_idle_timeout_ms: Some(30_000),
-                    sniff: None,
                 }))
                 .await;
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
@@ -382,7 +409,6 @@ impl PolicyHandler for TestPolicy {
             engine::create_inbound(types::InboundConfig::Http(types::HttpInboundConfig {
                 listen,
                 credentials: None,
-                sniff: require_sniff_host.as_ref().map(|_| default_sniff_config()),
             }))
             .await?
         } else if let Some(ss_psk) = env_var("PLUMBD_SS2022_LOOPBACK_PSK") {
@@ -393,7 +419,6 @@ impl PolicyHandler for TestPolicy {
                     password: ss_psk.clone(),
                     users: Vec::new(),
                     udp_idle_timeout_ms: None,
-                    sniff: None,
                 }))
                 .await?;
             let ss_addr = match ss_in.address {
@@ -418,7 +443,6 @@ impl PolicyHandler for TestPolicy {
                     destination: target,
                     udp: false,
                     udp_idle_timeout_ms: None,
-                    sniff: None,
                 }))
                 .await?;
             ss2022_loopback = Some((direct.id, ss_out));
@@ -429,7 +453,6 @@ impl PolicyHandler for TestPolicy {
                 destination: target,
                 udp: false,
                 udp_idle_timeout_ms: None,
-                sniff: require_sniff_host.as_ref().map(|_| default_sniff_config()),
             }))
             .await?
         };
@@ -476,10 +499,13 @@ impl PolicyHandler for TestPolicy {
                     while let Some(ev) = events.next().await {
                         let path = match ev {
                             types::SessionEvent::Opened(snap) => {
-                                format!("/event/opened/{}", snap.id)
+                                format!("/event/opened/{}", snap.id.raw)
                             }
                             types::SessionEvent::Closed(snap) => {
-                                format!("/event/closed/{}", snap.id)
+                                format!("/event/closed/{}", snap.id.raw)
+                            }
+                            types::SessionEvent::Lagged(skipped) => {
+                                format!("/event/lagged/{skipped}")
                             }
                         };
                         if let Ok(req) = build_http_request(
@@ -516,7 +542,7 @@ impl PolicyHandler for TestPolicy {
                 http_types::Method::Get,
                 http_types::Scheme::Http,
                 authority,
-                &format!("/route-barrier/{}", info.id),
+                &format!("/route-barrier/{}", info.id.raw),
                 None,
             )
             .map_err(|err| types::EngineError::Other(format!("build barrier req: {err:?}")))?;
@@ -527,8 +553,9 @@ impl PolicyHandler for TestPolicy {
         }
 
         if let Some(expected_host) = &cfg.require_sniff_host {
-            let matched = info.sniffed.as_ref().and_then(|s| s.domain.as_deref())
-                == Some(expected_host.as_str());
+            let sniffed = engine::sniff_session(info.id, default_sniff_config()).await?;
+            let matched =
+                sniffed.as_ref().and_then(|s| s.domain.as_deref()) == Some(expected_host.as_str());
             if !matched {
                 return Ok(types::RouteDecision::Reject);
             }
@@ -551,9 +578,10 @@ impl PolicyHandler for TestPolicy {
                 // Re-applying the same outbound must be a successful no-op.
                 let (same_prev, same_drained) =
                     replace_and_drain_slot(cfg.slot_id, next_out, Some(5_000)).await?;
-                if same_prev != next_out || !same_drained {
+                if same_prev.raw != next_out.raw || !same_drained {
                     return Err(types::EngineError::Other(format!(
-                        "idempotent slot replace returned ({same_prev}, {same_drained})"
+                        "idempotent slot replace returned ({:?}, {same_drained})",
+                        same_prev
                     )));
                 }
             }
@@ -561,17 +589,19 @@ impl PolicyHandler for TestPolicy {
         }
 
         if let Some((direct_in_id, ss_out_id)) = cfg.ss2022_loopback
-            && info.inbound_id == direct_in_id
+            && info.inbound_id.raw == direct_in_id.raw
         {
             return Ok(types::RouteDecision::Forward(types::ForwardTarget {
                 outbound: types::OutboundTarget::Direct(ss_out_id),
                 destination: None,
+                dns_resolver_id: None,
             }));
         }
 
         Ok(types::RouteDecision::Forward(types::ForwardTarget {
             outbound: types::OutboundTarget::Slot(cfg.slot_id),
             destination,
+            dns_resolver_id: None,
         }))
     }
 }

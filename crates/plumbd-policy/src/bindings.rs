@@ -1,14 +1,28 @@
 use plumbd_core::{Endpoint, SocketHints, TransportProtocol};
+#[cfg(feature = "anytls-outbound")]
+use plumbd_engine::AnyTlsClientConfig;
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "http-outbound",
+    feature = "socks5-inbound",
+    feature = "socks5-outbound"
+))]
+use plumbd_engine::Credentials;
+#[cfg(feature = "hysteria2-outbound")]
+use plumbd_engine::Hysteria2ClientConfig;
+#[cfg(feature = "hysteria2-inbound")]
+use plumbd_engine::Hysteria2ServerConfig;
+#[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
+use plumbd_engine::Ss2022Method;
+#[cfg(feature = "anytls-inbound")]
+use plumbd_engine::{AnyTlsServerConfig, PaddingScheme};
 use plumbd_engine::{
-    AnyTlsClientConfig, Credentials, DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream,
-    EngineError, EngineEvent, Hysteria2ClientConfig, InboundSpec, OutboundId, OutboundSpec,
-    OutboundTarget, RouteDecision, SessionInfo, SessionSnapshot, SlotId, SniffConfig, SniffInfo,
-    SniffProtocol, Ss2022Method,
+    DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream, EngineError, EngineEvent, InboundId,
+    InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId, RouteDecision, SessionId,
+    SessionInfo, SessionSnapshot, SlotId, SniffConfig, SniffInfo, SniffProtocol,
 };
-#[cfg(feature = "server")]
-use plumbd_engine::{
-    AnyTlsServerConfig, Hysteria2ServerConfig, PaddingScheme, Ss2022ServerConfig, Ss2022User,
-};
+#[cfg(feature = "ss2022-inbound")]
+use plumbd_engine::{Ss2022ServerConfig, Ss2022User};
 use std::{
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
@@ -26,6 +40,7 @@ mod generated {
             "plumbd:policy/engine.exchange-dns": store,
             "plumbd:policy/engine.drain-resource": store,
             "plumbd:policy/engine.abort-resource": store,
+            "plumbd:policy/engine.sniff-session": store,
             "plumbd:policy/engine.send-http": store,
             "plumbd:policy/engine.connect-tcp": store,
             "plumbd:policy/engine.session-events": store | trappable,
@@ -49,15 +64,68 @@ mod generated {
 pub(crate) use generated::Policy as PolicyBindings;
 pub(crate) use generated::plumbd::policy::{engine as wit_engine, process as wit_process, types};
 
-pub(crate) fn nonzero_id(raw: u64, kind: &str) -> Result<NonZeroU64, types::EngineError> {
+fn nonzero_id(raw: u64, kind: &str) -> Result<NonZeroU64, types::EngineError> {
     NonZeroU64::new(raw)
         .ok_or_else(|| types::EngineError::InvalidConfig(format!("{kind} id must be non-zero")))
+}
+
+pub(crate) fn inbound_id_to_wit(id: InboundId) -> types::InboundId {
+    types::InboundId { raw: id.get() }
+}
+
+pub(crate) fn outbound_id_to_wit(id: OutboundId) -> types::OutboundId {
+    types::OutboundId { raw: id.get() }
+}
+
+pub(crate) fn dns_resolver_id_to_wit(id: DnsResolverId) -> types::DnsResolverId {
+    types::DnsResolverId { raw: id.get() }
+}
+
+pub(crate) fn slot_id_to_wit(id: SlotId) -> types::SlotId {
+    types::SlotId { raw: id.get() }
+}
+
+pub(crate) fn session_id_to_wit(id: SessionId) -> types::SessionId {
+    types::SessionId { raw: id.get() }
+}
+
+pub(crate) fn outbound_id_from_wit(
+    id: types::OutboundId,
+) -> Result<OutboundId, types::EngineError> {
+    Ok(OutboundId::from_raw(nonzero_id(id.raw, "outbound")?))
+}
+
+pub(crate) fn dns_resolver_id_from_wit(
+    id: types::DnsResolverId,
+) -> Result<DnsResolverId, types::EngineError> {
+    Ok(DnsResolverId::from_raw(nonzero_id(id.raw, "dns resolver")?))
+}
+
+pub(crate) fn slot_id_from_wit(id: types::SlotId) -> Result<SlotId, types::EngineError> {
+    Ok(SlotId::from_raw(nonzero_id(id.raw, "slot")?))
+}
+
+pub(crate) fn session_id_from_wit(id: types::SessionId) -> Result<SessionId, types::EngineError> {
+    Ok(SessionId::from_raw(nonzero_id(id.raw, "session")?))
+}
+
+pub(crate) fn resource_id_from_wit(
+    id: types::ResourceId,
+) -> Result<ResourceId, types::EngineError> {
+    match id {
+        types::ResourceId::Inbound(id) => Ok(ResourceId::from(InboundId::from_raw(nonzero_id(
+            id.raw, "inbound",
+        )?))),
+        types::ResourceId::Outbound(id) => Ok(ResourceId::from(outbound_id_from_wit(id)?)),
+        types::ResourceId::DnsResolver(id) => Ok(ResourceId::from(dns_resolver_id_from_wit(id)?)),
+    }
 }
 
 pub(crate) fn map_engine_error(error: EngineError) -> types::EngineError {
     match error {
         EngineError::InvalidConfig(msg) => types::EngineError::InvalidConfig(msg),
         EngineError::NotFound(msg) => types::EngineError::NotFound(msg),
+        EngineError::HasDependents(_) => types::EngineError::HasDependents(error.to_string()),
         EngineError::Stopped | EngineError::Closed => types::EngineError::Closed(error.to_string()),
         EngineError::Core(plumbd_core::CoreError::Io(io)) => types::EngineError::Io(io.to_string()),
         other => types::EngineError::Other(other.to_string()),
@@ -125,12 +193,8 @@ pub(crate) fn outbound_target_from_wit(
     target: types::OutboundTarget,
 ) -> Result<OutboundTarget, types::EngineError> {
     match target {
-        types::OutboundTarget::Direct(raw) => Ok(OutboundTarget::Direct(OutboundId::from_raw(
-            nonzero_id(raw, "outbound")?,
-        ))),
-        types::OutboundTarget::Slot(raw) => Ok(OutboundTarget::Slot(SlotId::from_raw(nonzero_id(
-            raw, "slot",
-        )?))),
+        types::OutboundTarget::Direct(id) => Ok(OutboundTarget::Direct(outbound_id_from_wit(id)?)),
+        types::OutboundTarget::Slot(id) => Ok(OutboundTarget::Slot(slot_id_from_wit(id)?)),
     }
 }
 
@@ -142,6 +206,12 @@ fn socket_hints_from_wit(hints: types::SocketHints) -> SocketHints {
     }
 }
 
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "http-outbound",
+    feature = "socks5-inbound",
+    feature = "socks5-outbound"
+))]
 fn credentials_from_wit(creds: types::Credentials) -> Credentials {
     Credentials {
         username: creds.username,
@@ -149,7 +219,7 @@ fn credentials_from_wit(creds: types::Credentials) -> Credentials {
     }
 }
 
-fn sniff_config_from_wit(cfg: types::SniffConfig) -> SniffConfig {
+pub(crate) fn sniff_config_from_wit(cfg: types::SniffConfig) -> SniffConfig {
     let protocols = cfg
         .protocols
         .into_iter()
@@ -166,7 +236,7 @@ fn sniff_config_from_wit(cfg: types::SniffConfig) -> SniffConfig {
     SniffConfig { protocols, timeout }
 }
 
-fn sniff_info_to_wit(info: &SniffInfo) -> types::SniffInfo {
+pub(crate) fn sniff_info_to_wit(info: &SniffInfo) -> types::SniffInfo {
     let protocol = match info.protocol {
         SniffProtocol::Tls => types::SniffProtocol::Tls,
         SniffProtocol::Http => types::SniffProtocol::Http,
@@ -178,6 +248,7 @@ fn sniff_info_to_wit(info: &SniffInfo) -> types::SniffInfo {
     }
 }
 
+#[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
 fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
     match method {
         types::Ss2022Method::Aes128Gcm => Ss2022Method::Aes128Gcm,
@@ -203,7 +274,6 @@ pub(crate) fn inbound_config_from_wit(
                 destination,
                 udp: direct.udp,
                 udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
-                sniff: direct.sniff.map(sniff_config_from_wit),
             })
         }
         types::InboundConfig::Tun(tun) => {
@@ -227,10 +297,24 @@ pub(crate) fn inbound_config_from_wit(
                     addresses,
                     udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
                 },
-                sniff: tun.sniff.map(sniff_config_from_wit),
             })
         }
-        #[cfg(feature = "server")]
+        types::InboundConfig::Dns(dns) => {
+            let listen = dns.listen.parse().map_err(|err| {
+                types::EngineError::InvalidConfig(format!(
+                    "invalid DNS listen address '{}': {err}",
+                    dns.listen
+                ))
+            })?;
+            let resolver = dns_resolver_id_from_wit(dns.resolver_id)?;
+            Ok(InboundSpec::Dns {
+                listen,
+                udp: dns.udp,
+                tcp: dns.tcp,
+                resolver,
+            })
+        }
+        #[cfg(feature = "http-inbound")]
         types::InboundConfig::Http(http) => {
             let listen = http.listen.parse().map_err(|err| {
                 types::EngineError::InvalidConfig(format!(
@@ -241,10 +325,13 @@ pub(crate) fn inbound_config_from_wit(
             Ok(InboundSpec::Http {
                 listen,
                 credentials: http.credentials.map(credentials_from_wit),
-                sniff: http.sniff.map(sniff_config_from_wit),
             })
         }
-        #[cfg(feature = "server")]
+        #[cfg(not(feature = "http-inbound"))]
+        types::InboundConfig::Http(_) => Err(types::EngineError::Other(
+            "HTTP inbound requires the `http-inbound` feature".into(),
+        )),
+        #[cfg(feature = "socks5-inbound")]
         types::InboundConfig::Socks5(socks) => {
             let listen = socks.listen.parse().map_err(|err| {
                 types::EngineError::InvalidConfig(format!(
@@ -256,26 +343,13 @@ pub(crate) fn inbound_config_from_wit(
                 listen,
                 credentials: socks.credentials.map(credentials_from_wit),
                 udp_idle_timeout: socks.udp_idle_timeout_ms.map(Duration::from_millis),
-                sniff: socks.sniff.map(sniff_config_from_wit),
             })
         }
-        #[cfg(feature = "server")]
-        types::InboundConfig::Dns(dns) => {
-            let listen = dns.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid DNS listen address '{}': {err}",
-                    dns.listen
-                ))
-            })?;
-            let resolver = DnsResolverId::from_raw(nonzero_id(dns.resolver_id, "dns resolver")?);
-            Ok(InboundSpec::Dns {
-                listen,
-                udp: dns.udp,
-                tcp: dns.tcp,
-                resolver,
-            })
-        }
-        #[cfg(feature = "server")]
+        #[cfg(not(feature = "socks5-inbound"))]
+        types::InboundConfig::Socks5(_) => Err(types::EngineError::Other(
+            "SOCKS5 inbound requires the `socks5-inbound` feature".into(),
+        )),
+        #[cfg(feature = "ss2022-inbound")]
         types::InboundConfig::Ss2022(ss) => {
             let listen = ss.listen.parse().map_err(|err| {
                 types::EngineError::InvalidConfig(format!(
@@ -299,10 +373,13 @@ pub(crate) fn inbound_config_from_wit(
             Ok(InboundSpec::Shadowsocks2022 {
                 listen,
                 config: cfg,
-                sniff: ss.sniff.map(sniff_config_from_wit),
             })
         }
-        #[cfg(feature = "server")]
+        #[cfg(not(feature = "ss2022-inbound"))]
+        types::InboundConfig::Ss2022(_) => Err(types::EngineError::Other(
+            "Shadowsocks 2022 inbound requires the `ss2022-inbound` feature".into(),
+        )),
+        #[cfg(feature = "anytls-inbound")]
         types::InboundConfig::Anytls(any) => {
             let listen = any.listen.parse().map_err(|err| {
                 types::EngineError::InvalidConfig(format!(
@@ -322,10 +399,13 @@ pub(crate) fn inbound_config_from_wit(
             Ok(InboundSpec::AnyTls {
                 listen,
                 config: cfg,
-                sniff: any.sniff.map(sniff_config_from_wit),
             })
         }
-        #[cfg(feature = "server")]
+        #[cfg(not(feature = "anytls-inbound"))]
+        types::InboundConfig::Anytls(_) => Err(types::EngineError::Other(
+            "AnyTLS inbound requires the `anytls-inbound` feature".into(),
+        )),
+        #[cfg(feature = "hysteria2-inbound")]
         types::InboundConfig::Hysteria2(hy2) => {
             let listen = hy2.listen.parse().map_err(|err| {
                 types::EngineError::InvalidConfig(format!(
@@ -341,17 +421,11 @@ pub(crate) fn inbound_config_from_wit(
             Ok(InboundSpec::Hysteria2 {
                 listen,
                 config: cfg,
-                sniff: hy2.sniff.map(sniff_config_from_wit),
             })
         }
-        #[cfg(not(feature = "server"))]
-        types::InboundConfig::Http(_)
-        | types::InboundConfig::Socks5(_)
-        | types::InboundConfig::Dns(_)
-        | types::InboundConfig::Ss2022(_)
-        | types::InboundConfig::Anytls(_)
-        | types::InboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
-            "server inbounds require the `server` feature".into(),
+        #[cfg(not(feature = "hysteria2-inbound"))]
+        types::InboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
+            "Hysteria 2 inbound requires the `hysteria2-inbound` feature".into(),
         )),
     }
 }
@@ -363,29 +437,45 @@ pub(crate) fn outbound_config_from_wit(
         types::OutboundConfig::System(sys) => {
             let dns = sys
                 .dns_resolver_id
-                .map(|id| nonzero_id(id, "dns resolver").map(DnsResolverId::from_raw))
+                .map(dns_resolver_id_from_wit)
                 .transpose()?;
             Ok(OutboundSpec::System {
                 hints: socket_hints_from_wit(sys.hints),
                 dns,
             })
         }
+        #[cfg(feature = "http-outbound")]
         types::OutboundConfig::Http(http) => Ok(OutboundSpec::Http {
             server: endpoint_from_wit(http.server)?,
             credentials: http.credentials.map(credentials_from_wit),
-            carrier: OutboundId::from_raw(nonzero_id(http.carrier_id, "carrier outbound")?),
+            carrier: outbound_id_from_wit(http.carrier_id)?,
         }),
+        #[cfg(not(feature = "http-outbound"))]
+        types::OutboundConfig::Http(_) => Err(types::EngineError::Other(
+            "HTTP outbound requires the `http-outbound` feature".into(),
+        )),
+        #[cfg(feature = "socks5-outbound")]
         types::OutboundConfig::Socks5(socks) => Ok(OutboundSpec::Socks5 {
             server: endpoint_from_wit(socks.server)?,
             credentials: socks.credentials.map(credentials_from_wit),
-            carrier: OutboundId::from_raw(nonzero_id(socks.carrier_id, "carrier outbound")?),
+            carrier: outbound_id_from_wit(socks.carrier_id)?,
         }),
+        #[cfg(not(feature = "socks5-outbound"))]
+        types::OutboundConfig::Socks5(_) => Err(types::EngineError::Other(
+            "SOCKS5 outbound requires the `socks5-outbound` feature".into(),
+        )),
+        #[cfg(feature = "ss2022-outbound")]
         types::OutboundConfig::Ss2022(ss) => Ok(OutboundSpec::Shadowsocks2022 {
             server: endpoint_from_wit(ss.server)?,
             method: ss2022_method_from_wit(ss.method),
             password: ss.password,
-            carrier: OutboundId::from_raw(nonzero_id(ss.carrier_id, "carrier outbound")?),
+            carrier: outbound_id_from_wit(ss.carrier_id)?,
         }),
+        #[cfg(not(feature = "ss2022-outbound"))]
+        types::OutboundConfig::Ss2022(_) => Err(types::EngineError::Other(
+            "Shadowsocks 2022 outbound requires the `ss2022-outbound` feature".into(),
+        )),
+        #[cfg(feature = "anytls-outbound")]
         types::OutboundConfig::Anytls(any) => {
             let mut cfg = AnyTlsClientConfig::new(endpoint_from_wit(any.server)?, any.password);
             cfg.server_name = any.server_name;
@@ -395,9 +485,14 @@ pub(crate) fn outbound_config_from_wit(
             }
             Ok(OutboundSpec::AnyTls {
                 config: cfg,
-                carrier: OutboundId::from_raw(nonzero_id(any.carrier_id, "carrier outbound")?),
+                carrier: outbound_id_from_wit(any.carrier_id)?,
             })
         }
+        #[cfg(not(feature = "anytls-outbound"))]
+        types::OutboundConfig::Anytls(_) => Err(types::EngineError::Other(
+            "AnyTLS outbound requires the `anytls-outbound` feature".into(),
+        )),
+        #[cfg(feature = "hysteria2-outbound")]
         types::OutboundConfig::Hysteria2(hy2) => {
             let mut cfg = Hysteria2ClientConfig::new(endpoint_from_wit(hy2.server)?, hy2.password);
             cfg.server_name = hy2.server_name;
@@ -408,9 +503,13 @@ pub(crate) fn outbound_config_from_wit(
             }
             Ok(OutboundSpec::Hysteria2 {
                 config: cfg,
-                carrier: OutboundId::from_raw(nonzero_id(hy2.carrier_id, "carrier outbound")?),
+                carrier: outbound_id_from_wit(hy2.carrier_id)?,
             })
         }
+        #[cfg(not(feature = "hysteria2-outbound"))]
+        types::OutboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
+            "Hysteria 2 outbound requires the `hysteria2-outbound` feature".into(),
+        )),
     }
 }
 
@@ -442,17 +541,13 @@ pub(crate) fn dns_resolver_config_from_wit(
         },
     };
     let mut dns_cfg = DnsConfig::new(upstream);
-    dns_cfg.socket_hints = socket_hints_from_wit(config.socket_hints);
     if let Some(ms) = config.timeout_ms {
         dns_cfg.timeout = Duration::from_millis(ms);
     }
     if let Some(cap) = config.cache_capacity {
         dns_cfg.cache_capacity = cap;
     }
-    let carrier = config
-        .carrier_id
-        .map(|id| nonzero_id(id, "carrier outbound").map(OutboundId::from_raw))
-        .transpose()?;
+    let carrier = outbound_id_from_wit(config.carrier_id)?;
     Ok(DnsResolverSpec {
         config: dns_cfg,
         carrier,
@@ -461,20 +556,19 @@ pub(crate) fn dns_resolver_config_from_wit(
 
 pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
     types::SessionInfo {
-        id: info.id.get(),
-        inbound_id: info.inbound.get(),
+        id: session_id_to_wit(info.id),
+        inbound_id: inbound_id_to_wit(info.inbound),
         protocol: protocol_to_wit(info.protocol),
         source: format_socket_addr(info.source),
         destination: endpoint_to_wit(&info.destination),
-        sniffed: info.sniffed.as_ref().map(sniff_info_to_wit),
     }
 }
 
 pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::SessionSnapshot {
     types::SessionSnapshot {
-        id: snapshot.id.get(),
-        inbound_id: snapshot.inbound.get(),
-        outbound_id: snapshot.outbound.map(OutboundId::get),
+        id: session_id_to_wit(snapshot.id),
+        inbound_id: inbound_id_to_wit(snapshot.inbound),
+        outbound_id: snapshot.outbound.map(outbound_id_to_wit),
         protocol: protocol_to_wit(snapshot.protocol),
         source: format_socket_addr(snapshot.source),
         destination: endpoint_to_wit(&snapshot.destination),
@@ -507,9 +601,15 @@ pub(crate) fn route_decision_from_wit(
                 .map(endpoint_from_wit)
                 .transpose()
                 .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
+            let dns = target
+                .dns_resolver_id
+                .map(dns_resolver_id_from_wit)
+                .transpose()
+                .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
             Ok(RouteDecision::Forward {
                 outbound,
                 destination,
+                dns,
             })
         }
     }

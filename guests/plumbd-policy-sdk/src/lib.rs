@@ -27,7 +27,9 @@ pub fn default_socket_hints() -> types::SocketHints {
     }
 }
 
-/// Build a `types::SystemOutboundConfig` with default socket hints and OS DNS fallback.
+/// Build a `types::SystemOutboundConfig` with default socket hints and no
+/// default DNS resolver (domain targets require either a resolver on the
+/// outbound or a per-route `dns_resolver_id`).
 pub fn default_system_outbound() -> types::SystemOutboundConfig {
     types::SystemOutboundConfig {
         hints: default_socket_hints(),
@@ -76,6 +78,7 @@ pub fn forward(outbound: types::OutboundTarget) -> types::RouteDecision {
     types::RouteDecision::Forward(types::ForwardTarget {
         outbound,
         destination: None,
+        dns_resolver_id: None,
     })
 }
 
@@ -99,15 +102,16 @@ pub fn reset_pools() {
 /// (for example because another slot or outbound still depends on it), `slot_id`
 /// remains switched to `next_outbound` when the error is returned.
 pub async fn replace_and_drain_slot(
-    slot_id: u64,
-    next_outbound: u64,
+    slot_id: types::SlotId,
+    next_outbound: types::OutboundId,
     drain_timeout_ms: Option<u64>,
-) -> Result<(u64, bool), types::EngineError> {
+) -> Result<(types::OutboundId, bool), types::EngineError> {
     let prev = engine::replace_slot(slot_id, next_outbound)?;
-    if prev == next_outbound {
+    if prev.raw == next_outbound.raw {
         return Ok((prev, true));
     }
-    let drained = engine::drain_resource(prev, drain_timeout_ms).await?;
+    let drained =
+        engine::drain_resource(types::ResourceId::Outbound(prev), drain_timeout_ms).await?;
     Ok((prev, drained))
 }
 

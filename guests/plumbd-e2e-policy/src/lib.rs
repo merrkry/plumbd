@@ -111,7 +111,7 @@ fn parse_ss2022_users(raw: &str) -> Result<Vec<types::Ss2022User>, types::Engine
     Ok(users)
 }
 
-fn setup_outbound() -> Result<u64, types::EngineError> {
+fn setup_outbound() -> Result<types::OutboundId, types::EngineError> {
     let system_id =
         engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
     let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
@@ -202,7 +202,6 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
                 mtu,
                 addresses,
                 udp_idle_timeout_ms,
-                sniff: None,
             })
         }
         "direct" => {
@@ -214,19 +213,16 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
                 destination,
                 udp,
                 udp_idle_timeout_ms: None,
-                sniff: None,
             })
         }
         "http" => types::InboundConfig::Http(types::HttpInboundConfig {
             listen: require_env("INBOUND_LISTEN")?,
             credentials: parse_credentials("INBOUND_USER", "INBOUND_PASS"),
-            sniff: None,
         }),
         "socks5" => types::InboundConfig::Socks5(types::Socks5InboundConfig {
             listen: require_env("INBOUND_LISTEN")?,
             credentials: parse_credentials("INBOUND_USER", "INBOUND_PASS"),
             udp_idle_timeout_ms: None,
-            sniff: None,
         }),
         "ss2022" => {
             let users = match env_var("INBOUND_USERS") {
@@ -239,7 +235,6 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
                 password: require_env("INBOUND_PASSWORD")?,
                 users,
                 udp_idle_timeout_ms: None,
-                sniff: None,
             })
         }
         "anytls" => types::InboundConfig::Anytls(types::AnytlsInboundConfig {
@@ -248,7 +243,6 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
             cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),
             key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
             padding_scheme: env_var("INBOUND_PADDING_SCHEME"),
-            sniff: None,
         }),
         "hysteria2" => types::InboundConfig::Hysteria2(types::Hysteria2InboundConfig {
             listen: require_env("INBOUND_LISTEN")?,
@@ -257,7 +251,6 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
             key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
             obfs_password: env_var("INBOUND_OBFS_PASSWORD"),
             udp_idle_timeout_ms: None,
-            sniff: None,
         }),
         other => {
             return Err(types::EngineError::InvalidConfig(format!(
@@ -272,7 +265,7 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
 impl PolicyHandler for E2ePolicy {
     async fn init() -> Result<(), types::EngineError> {
         let outbound = setup_outbound()?;
-        OUTBOUND_ID.store(outbound, Ordering::Release);
+        OUTBOUND_ID.store(outbound.raw, Ordering::Release);
         setup_inbound().await
     }
 
@@ -281,7 +274,9 @@ impl PolicyHandler for E2ePolicy {
         if outbound == 0 {
             return Ok(reject());
         }
-        Ok(forward(types::OutboundTarget::Direct(outbound)))
+        Ok(forward(types::OutboundTarget::Direct(types::OutboundId {
+            raw: outbound,
+        })))
     }
 }
 

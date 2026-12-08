@@ -1,6 +1,40 @@
 package plumbd:policy@0.1.0;
 
 interface types {
+    record inbound-id {
+        raw: u64,
+    }
+
+    record outbound-id {
+        raw: u64,
+    }
+
+    record dns-resolver-id {
+        raw: u64,
+    }
+
+    record slot-id {
+        raw: u64,
+    }
+
+    record session-id {
+        raw: u64,
+    }
+
+    variant resource-id {
+        inbound(inbound-id),
+        outbound(outbound-id),
+        dns-resolver(dns-resolver-id),
+    }
+
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
     enum transport-protocol {
         tcp,
         udp,
@@ -51,7 +85,6 @@ interface types {
         destination: endpoint,
         udp: bool,
         udp-idle-timeout-ms: option<u64>,
-        sniff: option<sniff-config>,
     }
 
     record tun-address {
@@ -64,27 +97,24 @@ interface types {
         mtu: u16,
         addresses: list<tun-address>,
         udp-idle-timeout-ms: option<u64>,
-        sniff: option<sniff-config>,
     }
 
     record http-inbound-config {
         listen: string,
         credentials: option<credentials>,
-        sniff: option<sniff-config>,
     }
 
     record socks5-inbound-config {
         listen: string,
         credentials: option<credentials>,
         udp-idle-timeout-ms: option<u64>,
-        sniff: option<sniff-config>,
     }
 
     record dns-inbound-config {
         listen: string,
         udp: bool,
         tcp: bool,
-        resolver-id: u64,
+        resolver-id: dns-resolver-id,
     }
 
     enum ss2022-method {
@@ -104,7 +134,6 @@ interface types {
         password: string,
         users: list<ss2022-user>,
         udp-idle-timeout-ms: option<u64>,
-        sniff: option<sniff-config>,
     }
 
     record anytls-inbound-config {
@@ -113,7 +142,6 @@ interface types {
         cert-pem: list<u8>,
         key-pem: list<u8>,
         padding-scheme: option<string>,
-        sniff: option<sniff-config>,
     }
 
     record hysteria2-inbound-config {
@@ -123,7 +151,6 @@ interface types {
         key-pem: list<u8>,
         obfs-password: option<string>,
         udp-idle-timeout-ms: option<u64>,
-        sniff: option<sniff-config>,
     }
 
     variant inbound-config {
@@ -139,26 +166,26 @@ interface types {
 
     record system-outbound-config {
         hints: socket-hints,
-        dns-resolver-id: option<u64>,
+        dns-resolver-id: option<dns-resolver-id>,
     }
 
     record http-outbound-config {
         server: endpoint,
         credentials: option<credentials>,
-        carrier-id: u64,
+        carrier-id: outbound-id,
     }
 
     record socks5-outbound-config {
         server: endpoint,
         credentials: option<credentials>,
-        carrier-id: u64,
+        carrier-id: outbound-id,
     }
 
     record ss2022-outbound-config {
         server: endpoint,
         method: ss2022-method,
         password: string,
-        carrier-id: u64,
+        carrier-id: outbound-id,
     }
 
     record anytls-outbound-config {
@@ -167,7 +194,7 @@ interface types {
         server-name: option<string>,
         ca-pem: option<list<u8>>,
         idle-session-timeout-ms: option<u64>,
-        carrier-id: u64,
+        carrier-id: outbound-id,
     }
 
     record hysteria2-outbound-config {
@@ -177,7 +204,7 @@ interface types {
         ca-pem: option<list<u8>>,
         obfs-password: option<string>,
         idle-session-timeout-ms: option<u64>,
-        carrier-id: u64,
+        carrier-id: outbound-id,
     }
 
     variant outbound-config {
@@ -212,8 +239,7 @@ interface types {
 
     record dns-resolver-config {
         upstream: dns-upstream,
-        carrier-id: option<u64>,
-        socket-hints: socket-hints,
+        carrier-id: outbound-id,
         timeout-ms: option<u64>,
         cache-capacity: option<u64>,
     }
@@ -224,28 +250,27 @@ interface types {
     }
 
     record inbound-created {
-        id: u64,
+        id: inbound-id,
         address: inbound-address,
     }
 
     variant outbound-target {
-        direct(u64),
-        slot(u64),
+        direct(outbound-id),
+        slot(slot-id),
     }
 
     record session-info {
-        id: u64,
-        inbound-id: u64,
+        id: session-id,
+        inbound-id: inbound-id,
         protocol: transport-protocol,
         source: string,
         destination: endpoint,
-        sniffed: option<sniff-info>,
     }
 
     record session-snapshot {
-        id: u64,
-        inbound-id: u64,
-        outbound-id: option<u64>,
+        id: session-id,
+        inbound-id: inbound-id,
+        outbound-id: option<outbound-id>,
         protocol: transport-protocol,
         source: string,
         destination: endpoint,
@@ -256,6 +281,7 @@ interface types {
     record forward-target {
         outbound: outbound-target,
         destination: option<endpoint>,
+        dns-resolver-id: option<dns-resolver-id>,
     }
 
     variant route-decision {
@@ -266,11 +292,13 @@ interface types {
     variant session-event {
         opened(session-snapshot),
         closed(session-snapshot),
+        lagged(u64),
     }
 
     variant engine-error {
         invalid-config(string),
         not-found(string),
+        has-dependents(string),
         closed(string),
         io(string),
         other(string),
@@ -279,8 +307,9 @@ interface types {
 
 interface engine {
     use types.{
-        dns-resolver-config, endpoint, engine-error, inbound-config, inbound-created,
-        outbound-config, outbound-target, session-event, session-snapshot,
+        dns-resolver-config, dns-resolver-id, endpoint, engine-error, inbound-config,
+        inbound-created, log-level, outbound-config, outbound-id, outbound-target, resource-id,
+        session-event, session-id, session-snapshot, slot-id, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
         error-code as http-error-code, request as http-request, response as http-response,
@@ -293,18 +322,27 @@ interface engine {
     }
 
     create-inbound: async func(config: inbound-config) -> result<inbound-created, engine-error>;
-    create-outbound: func(config: outbound-config) -> result<u64, engine-error>;
-    create-dns-resolver: func(config: dns-resolver-config) -> result<u64, engine-error>;
-    resolve-host: async func(resolver-id: u64, host: string) -> result<list<string>, engine-error>;
-    exchange-dns: async func(resolver-id: u64, query: list<u8>) -> result<list<u8>, engine-error>;
-    create-slot: func(initial: u64) -> result<u64, engine-error>;
-    replace-slot: func(slot-id: u64, next-outbound: u64) -> result<u64, engine-error>;
-    delete-slot: func(slot-id: u64) -> result<u64, engine-error>;
-    /// Drain or abort a resource (inbound, outbound, or DNS resolver) by id.
-    /// Outbound slots are not resources and must be removed with `delete-slot`;
-    /// passing a slot id returns `engine-error::not-found`.
-    drain-resource: async func(resource-id: u64, timeout-ms: option<u64>) -> result<bool, engine-error>;
-    abort-resource: async func(resource-id: u64) -> result<_, engine-error>;
+    create-outbound: func(config: outbound-config) -> result<outbound-id, engine-error>;
+    create-dns-resolver: func(config: dns-resolver-config) -> result<dns-resolver-id, engine-error>;
+    resolve-host: async func(resolver-id: dns-resolver-id, host: string) -> result<list<string>, engine-error>;
+    exchange-dns: async func(resolver-id: dns-resolver-id, query: list<u8>) -> result<list<u8>, engine-error>;
+    create-slot: func(initial: outbound-id) -> result<slot-id, engine-error>;
+    replace-slot: func(slot-id: slot-id, next-outbound: outbound-id) -> result<outbound-id, engine-error>;
+    delete-slot: func(slot-id: slot-id) -> result<outbound-id, engine-error>;
+
+    /// Drain or abort an inbound, outbound, or DNS resolver resource.
+    /// Outbound slots are not resources and must be removed with `delete-slot`.
+    drain-resource: async func(resource-id: resource-id, timeout-ms: option<u64>) -> result<bool, engine-error>;
+    abort-resource: async func(resource-id: resource-id) -> result<_, engine-error>;
+
+    /// Peek initial payload bytes of a session currently being routed in
+    /// `handler.route` to detect protocol metadata (such as TLS/QUIC SNI or HTTP
+    /// Host) without losing bytes on replay. May only be called while the session's
+    /// `route` call is active.
+    sniff-session: async func(session-id: session-id, config: sniff-config) -> result<option<sniff-info>, engine-error>;
+
+    /// Emit a structured log record through the host tracing sink.
+    log: func(level: log-level, message: string);
 
     /// Configure the default outbound used by standard `wasi:http/client@0.3.0.send`.
     /// Passing `none` clears it so standard `wasi:http` calls fail with `configuration-error`
@@ -319,16 +357,16 @@ interface engine {
 
     /// Snapshot active sessions or actively cancel one by id.
     sessions: func() -> list<session-snapshot>;
-    close-session: func(session-id: u64) -> bool;
+    close-session: func(session-id: session-id) -> bool;
 
     /// Evict cached upstream connection pools and DNS caches without disabling
     /// future pooling (for example, on mobile network changes).
     reset-pools: func();
 
     /// Stream session lifecycle events while the engine is running.
-    /// Events are delivered over a bounded broadcast buffer; slow consumers may
-    /// miss events without an explicit lag marker and should reconcile against
-    /// `sessions()` when an exact view is required.
+    /// Events are delivered over a bounded broadcast buffer; if a slow consumer
+    /// falls behind, a `lagged(skipped)` event reports how many events were
+    /// dropped so the consumer can reconcile against `sessions()`.
     session-events: func() -> stream<session-event>;
 }
 
