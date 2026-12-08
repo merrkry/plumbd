@@ -7,7 +7,13 @@ use plumbd_core::{
     SocketHints, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
-use plumbd_proto::{Credentials, sniff::SniffConfig};
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "http-outbound",
+    feature = "socks5-inbound",
+    feature = "socks5-outbound"
+))]
+use plumbd_proto::Credentials;
 use std::{
     net::SocketAddr,
     num::NonZeroU64,
@@ -99,37 +105,26 @@ pub enum InboundSpec {
         /// Idle lifetime for UDP peer sessions during normal operation.
         /// Defaults to 60 seconds when `None`.
         udp_idle_timeout: Option<Duration>,
-        /// Optional lossless TLS/HTTP/QUIC protocol sniffing before policy routing.
-        sniff: Option<SniffConfig>,
     },
     /// L3 TUN inbound (uses `PlatformHost::external_tun_fd` when present,
     /// otherwise creates a platform-managed Linux multi-queue TUN device).
-    Tun {
-        config: plumbd_core::TunConfig,
-        sniff: Option<SniffConfig>,
-    },
+    Tun { config: plumbd_core::TunConfig },
     /// Custom packet-queue TUN inbound for embedded harnesses and rootless tests.
-    CustomTun {
-        tun: plumbd_tun::CustomTun,
-        sniff: Option<SniffConfig>,
-    },
+    CustomTun { tun: plumbd_tun::CustomTun },
     /// HTTP/1.1 CONNECT proxy inbound.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "http-inbound")]
     Http {
         listen: SocketAddr,
         credentials: Option<Credentials>,
-        sniff: Option<SniffConfig>,
     },
     /// SOCKS5 TCP CONNECT + UDP ASSOCIATE proxy inbound.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "socks5-inbound")]
     Socks5 {
         listen: SocketAddr,
         credentials: Option<Credentials>,
         udp_idle_timeout: Option<Duration>,
-        sniff: Option<SniffConfig>,
     },
     /// Standalone UDP/TCP DNS listener backed by a registered [`DnsResolverId`].
-    #[cfg(feature = "server")]
     Dns {
         listen: SocketAddr,
         udp: bool,
@@ -137,55 +132,58 @@ pub enum InboundSpec {
         resolver: DnsResolverId,
     },
     /// Shadowsocks 2022 (SIP022/SIP023) TCP + optional UDP inbound.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "ss2022-inbound")]
     Shadowsocks2022 {
         listen: SocketAddr,
         config: plumbd_ss2022::server::ServerConfig,
-        sniff: Option<SniffConfig>,
     },
     /// AnyTLS v2 TLS + UoT v2 proxy inbound.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "anytls-inbound")]
     AnyTls {
         listen: SocketAddr,
         config: plumbd_anytls::server::AnyTlsServerConfig,
-        sniff: Option<SniffConfig>,
     },
     /// Hysteria 2 QUIC/HTTP3 proxy inbound.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "hysteria2-inbound")]
     Hysteria2 {
         listen: SocketAddr,
         config: plumbd_hysteria2::server::Hysteria2ServerConfig,
-        sniff: Option<SniffConfig>,
     },
 }
 
 pub enum OutboundSpec {
     System {
         hints: SocketHints,
-        /// Optional DNS resolver used for domain targets (Happy Eyeballs).
-        /// Falls back to OS resolution (`lookup_host`) when `None`.
+        /// Optional default DNS resolver used for domain targets (Happy Eyeballs)
+        /// unless overridden by a narrower [`Context`] DNS resolver binding.
+        /// Domain targets fail with `InvalidConfig` when neither is configured.
         dns: Option<DnsResolverId>,
     },
+    #[cfg(feature = "http-outbound")]
     Http {
         server: plumbd_core::Endpoint,
         credentials: Option<Credentials>,
         carrier: OutboundId,
     },
+    #[cfg(feature = "socks5-outbound")]
     Socks5 {
         server: plumbd_core::Endpoint,
         credentials: Option<Credentials>,
         carrier: OutboundId,
     },
+    #[cfg(feature = "ss2022-outbound")]
     Shadowsocks2022 {
         server: plumbd_core::Endpoint,
         method: plumbd_ss2022::CipherMethod,
         password: String,
         carrier: OutboundId,
     },
+    #[cfg(feature = "anytls-outbound")]
     AnyTls {
         config: plumbd_anytls::AnyTlsClientConfig,
         carrier: OutboundId,
     },
+    #[cfg(feature = "hysteria2-outbound")]
     Hysteria2 {
         config: plumbd_hysteria2::Hysteria2ClientConfig,
         carrier: OutboundId,
@@ -200,9 +198,8 @@ pub enum OutboundSpec {
 #[derive(Debug, Clone)]
 pub struct DnsResolverSpec {
     pub config: DnsConfig,
-    /// Carrier outbound used by UDP/TCP/DoT/DoH transports. Must be `Some` for
-    /// those transports and `None` for DoQ (which opens a direct QUIC UDP socket).
-    pub carrier: Option<OutboundId>,
+    /// Carrier outbound used by every DNS upstream transport (UDP/TCP/DoT/DoH/DoQ).
+    pub carrier: OutboundId,
 }
 
 pub(crate) struct ResolverEntry {

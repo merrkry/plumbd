@@ -106,6 +106,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(out_id),
         destination: None,
+        dns: None,
     });
 
     let (_in_id, addr) = engine
@@ -114,7 +115,6 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
             destination: Endpoint::Ip(echo_addr),
             udp: false,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap();
@@ -177,6 +177,7 @@ async fn udp_forward_supports_target_override_and_prompt_drain() {
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(out_id),
         destination: Some(Endpoint::Ip(override_addr)),
+        dns: None,
     });
 
     let (_in_id, InboundAddress::Socket(listen_addr)) = engine
@@ -187,7 +188,6 @@ async fn udp_forward_supports_target_override_and_prompt_drain() {
             // Use default 60s idle timeout: connectionless UDP drain must close
             // active peer associations promptly instead of waiting out the timer.
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -284,6 +284,7 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Slot(slot),
         destination: None,
+        dns: None,
     });
 
     let (_in_id, InboundAddress::Socket(listen_addr)) = engine
@@ -292,7 +293,6 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
             destination: Endpoint::Ip(echo_addr),
             udp: false,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -372,12 +372,7 @@ impl Policy for BlockingRoutePolicy {
             if let Some(rx) = release {
                 let _ = ctx.run(rx).await;
             }
-            Ok(
-                outbound.map_or(RouteDecision::Reject, |outbound| RouteDecision::Forward {
-                    outbound,
-                    destination: None,
-                }),
-            )
+            Ok(outbound.map_or(RouteDecision::Reject, RouteDecision::forward))
         })
     }
 }
@@ -406,7 +401,6 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             udp: false,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -700,7 +694,6 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             udp: false,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -744,6 +737,7 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(out_id),
         destination: None,
+        dns: None,
     });
 
     let zero_err = engine
@@ -752,7 +746,6 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
             destination: Endpoint::Ip(echo_addr),
             udp: true,
             udp_idle_timeout: Some(Duration::ZERO),
-            sniff: None,
         })
         .await
         .unwrap_err();
@@ -764,7 +757,6 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
             destination: Endpoint::Ip(echo_addr),
             udp: true,
             udp_idle_timeout: Some(Duration::MAX),
-            sniff: None,
         })
         .await
         .unwrap()

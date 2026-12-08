@@ -1,4 +1,9 @@
-#![cfg(feature = "server")]
+#![cfg(all(
+    feature = "http-inbound",
+    feature = "http-outbound",
+    feature = "socks5-inbound",
+    feature = "socks5-outbound"
+))]
 #![expect(
     clippy::unwrap_used,
     reason = "integration tests assert expected results with unwrap"
@@ -92,10 +97,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
             let target = *self.0.lock();
             Box::pin(async move {
                 Ok(match target {
-                    Some(outbound) => RouteDecision::Forward {
-                        outbound,
-                        destination: None,
-                    },
+                    Some(outbound) => RouteDecision::forward(outbound),
                     None => RouteDecision::Reject,
                 })
             })
@@ -129,7 +131,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         .create_inbound(InboundSpec::Http {
             listen: "127.0.0.1:0".parse().unwrap(),
             credentials: Some(http_creds.clone()),
-            sniff: None,
         })
         .await
         .unwrap()
@@ -141,7 +142,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
             listen: "127.0.0.1:0".parse().unwrap(),
             credentials: Some(socks_creds.clone()),
             udp_idle_timeout: Some(Duration::from_secs(30)),
-            sniff: None,
         })
         .await
         .unwrap()
@@ -168,10 +168,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
             };
             Box::pin(async move {
                 Ok(match out {
-                    Some(outbound) => RouteDecision::Forward {
-                        outbound,
-                        destination: None,
-                    },
+                    Some(outbound) => RouteDecision::forward(outbound),
                     None => RouteDecision::Reject,
                 })
             })
@@ -227,7 +224,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         .create_inbound(InboundSpec::Http {
             listen: "127.0.0.1:0".parse().unwrap(),
             credentials: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -240,7 +236,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
             destination: Endpoint::Ip(udp_echo),
             udp: true,
             udp_idle_timeout: Some(Duration::from_secs(30)),
-            sniff: None,
         })
         .await
         .unwrap()
@@ -330,8 +325,10 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
         }
     });
 
-    // Policy inspects `info.sniffed` and rewrites dummy destination to the real TLS/QUIC backend!
+    // Policy awaits `engine.sniff_session` on demand and rewrites the dummy destination
+    // to the real TLS/QUIC backend!
     struct SniffRouter {
+        engine: parking_lot::Mutex<Option<std::sync::Weak<Engine>>>,
         outbound: parking_lot::Mutex<Option<OutboundTarget>>,
         tls_target: SocketAddr,
         quic_target: SocketAddr,
@@ -339,17 +336,21 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
     impl Policy for SniffRouter {
         fn route<'a>(
             &'a self,
-            _ctx: &'a Context,
+            ctx: &'a Context,
             info: SessionInfo,
         ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+            let engine = self.engine.lock().as_ref().and_then(|w| w.upgrade());
             let outbound = *self.outbound.lock();
             let tls_target = self.tls_target;
             let quic_target = self.quic_target;
             Box::pin(async move {
-                let Some(outbound) = outbound else {
+                let (Some(engine), Some(outbound)) = (engine, outbound) else {
                     return Ok(RouteDecision::Reject);
                 };
-                match info.sniffed {
+                let sniffed = engine
+                    .sniff_session(ctx, info.id, SniffConfig::default())
+                    .await?;
+                match sniffed {
                     Some(ref s)
                         if s.protocol == SniffProtocol::Tls
                             && s.domain.as_deref() == Some("sniff.internal") =>
@@ -357,6 +358,7 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
                         Ok(RouteDecision::Forward {
                             outbound,
                             destination: Some(Endpoint::Ip(tls_target)),
+                            dns: None,
                         })
                     }
                     Some(ref s)
@@ -366,6 +368,7 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
                         Ok(RouteDecision::Forward {
                             outbound,
                             destination: Some(Endpoint::Ip(quic_target)),
+                            dns: None,
                         })
                     }
                     _ => Ok(RouteDecision::Reject),
@@ -375,11 +378,13 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
     }
 
     let policy = Arc::new(SniffRouter {
+        engine: parking_lot::Mutex::new(None),
         outbound: parking_lot::Mutex::new(None),
         tls_target,
         quic_target,
     });
     let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    *policy.engine.lock() = Some(Arc::downgrade(&engine));
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
@@ -395,7 +400,6 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             udp: true,
             udp_idle_timeout: Some(Duration::from_secs(10)),
-            sniff: Some(SniffConfig::default()),
         })
         .await
         .unwrap()
@@ -494,10 +498,7 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
             let out = *self.0.lock();
             Box::pin(async move {
                 Ok(match out {
-                    Some(outbound) => RouteDecision::Forward {
-                        outbound,
-                        destination: None,
-                    },
+                    Some(outbound) => RouteDecision::forward(outbound),
                     None => RouteDecision::Reject,
                 })
             })
@@ -519,7 +520,7 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
             config: DnsConfig::new(DnsUpstream::Tcp {
                 server: Endpoint::Ip(upstream_dns_addr),
             }),
-            carrier: Some(bootstrap_sys),
+            carrier: bootstrap_sys,
         })
         .unwrap();
     let app_sys = engine
@@ -583,7 +584,6 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
             },
             udp: false,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -597,6 +597,43 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     let n = tcp.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"DNS:via-custom-dns");
     drop(tcp);
+
+    // 3b. `SystemOutbound` without a DNS resolver must reject domain targets
+    //     (no implicit OS lookup_host fallback), while attaching a scoped resolver
+    //     via `engine.context_with_dns` resolves and dials cleanly!
+    let err = engine
+        .connect_tcp_via(
+            &root,
+            OutboundTarget::Direct(bootstrap_sys),
+            &Endpoint::Domain {
+                host: "app.local".into(),
+                port: echo_addr.port(),
+            },
+        )
+        .await
+        .err()
+        .expect("SystemOutbound without DNS must reject domain target");
+    assert!(
+        err.to_string().contains("DNS resolver"),
+        "unexpected error: {err}"
+    );
+
+    let scoped_ctx = engine.context_with_dns(&root, resolver).unwrap();
+    let mut scoped_tcp = engine
+        .connect_tcp_via(
+            &scoped_ctx,
+            OutboundTarget::Direct(bootstrap_sys),
+            &Endpoint::Domain {
+                host: "app.local".into(),
+                port: echo_addr.port(),
+            },
+        )
+        .await
+        .unwrap();
+    scoped_tcp.write_all(b"via-ctx-dns").await.unwrap();
+    let n = scoped_tcp.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"DNS:via-ctx-dns");
+    drop(scoped_tcp);
 
     // 4. Full graceful drain tears down Dns inbound -> app_sys -> TCP-muxed DnsResolver -> bootstrap_sys cleanly!
     assert_eq!(

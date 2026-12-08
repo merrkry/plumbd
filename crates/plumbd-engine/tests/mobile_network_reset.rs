@@ -2,7 +2,12 @@
 //! across DNS TCP, AnyTLS, and Hysteria 2 pools, covering both idle pooled sessions
 //! and sessions actively in use when a reset occurs.
 
-#![cfg(feature = "server")]
+#![cfg(all(
+    feature = "anytls-inbound",
+    feature = "anytls-outbound",
+    feature = "hysteria2-inbound",
+    feature = "hysteria2-outbound"
+))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -225,12 +230,12 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     backend_policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(backend_sys),
         destination: None,
+        dns: None,
     });
     let (_, InboundAddress::Socket(anytls_addr)) = backend
         .create_inbound(InboundSpec::AnyTls {
             listen: "127.0.0.1:0".parse().unwrap(),
             config: AnyTlsServerConfig::new("reset-pass", anytls_cert.clone(), anytls_key),
-            sniff: None,
         })
         .await
         .unwrap()
@@ -241,7 +246,6 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         .create_inbound(InboundSpec::Hysteria2 {
             listen: "127.0.0.1:0".parse().unwrap(),
             config: Hysteria2ServerConfig::new("reset-pass", hy2_cert.clone(), hy2_key),
-            sniff: None,
         })
         .await
         .unwrap()
@@ -301,7 +305,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
                     config: DnsConfig::new(DnsUpstream::Tcp {
                         server: Endpoint::Ip(self.dns_addr),
                     }),
-                    carrier: Some(sys),
+                    carrier: sys,
                 })?;
 
                 let mut anytls_cfg =
@@ -617,12 +621,12 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     backend_policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(backend_sys),
         destination: None,
+        dns: None,
     });
     let (_, InboundAddress::Socket(hy2_addr)) = backend
         .create_inbound(InboundSpec::Hysteria2 {
             listen: "127.0.0.1:0".parse().unwrap(),
             config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
-            sniff: None,
         })
         .await
         .unwrap()
@@ -710,7 +714,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
                     config: DnsConfig::new(DnsUpstream::Tcp {
                         server: Endpoint::Ip(self.dns_addr),
                     }),
-                    carrier: Some(dns_carrier),
+                    carrier: dns_carrier,
                 })?;
 
                 let mut hy2_cfg =

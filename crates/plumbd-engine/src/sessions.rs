@@ -220,7 +220,6 @@ mod tests {
             protocol: TransportProtocol::Tcp,
             source: "127.0.0.1:1000".parse().unwrap(),
             destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
-            sniffed: None,
         };
         let guard = registry.register(&info, TrafficCounters::new(), cancel);
         assert!(registry.list().iter().any(|s| s.id == id));
@@ -251,7 +250,6 @@ mod tests {
                     protocol: TransportProtocol::Tcp,
                     source: "127.0.0.1:1000".parse().unwrap(),
                     destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
-                    sniffed: None,
                 };
                 let guard = writer_reg.register(&info, TrafficCounters::new(), cancel.clone());
                 drop(guard);

@@ -248,6 +248,7 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
                 Ok(RouteDecision::Forward {
                     outbound,
                     destination: Some(Endpoint::Ip(dest)),
+                    dns: None,
                 })
             })
         }
@@ -281,7 +282,6 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
                 vec![(MemRx(in_rx), MemTx(out_tx))],
             )
             .unwrap(),
-            sniff: None,
         })
         .await
         .unwrap();
@@ -469,6 +469,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                 self.policy.set(RouteDecision::Forward {
                     outbound: OutboundTarget::Direct(outbound),
                     destination: Some(Endpoint::Ip(self.target)),
+                    dns: None,
                 });
                 let (_id, addr) = engine
                     .create_inbound(InboundSpec::Tun {
@@ -481,7 +482,6 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                             }],
                             udp_idle_timeout: Some(Duration::from_secs(30)),
                         },
-                        sniff: None,
                     })
                     .await?;
                 assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
@@ -598,6 +598,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         policy.set(RouteDecision::Forward {
             outbound: OutboundTarget::Direct(out_id),
             destination: Some(Endpoint::Ip(target_addr)),
+            dns: None,
         });
 
         let (in_tx, in_rx) = mpsc::channel(64);
@@ -611,7 +612,6 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
                     vec![(MemRx(in_rx), MemTx(out_tx))],
                 )
                 .unwrap(),
-                sniff: None,
             })
             .await
             .unwrap();
@@ -744,7 +744,6 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
                 }],
                 udp_idle_timeout: None,
             },
-            sniff: None,
         })
         .await
         .unwrap_err();
@@ -793,7 +792,6 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
                 }],
                 udp_idle_timeout: None,
             },
-            sniff: None,
         })
         .await
         .unwrap_err();

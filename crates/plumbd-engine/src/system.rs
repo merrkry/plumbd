@@ -5,7 +5,7 @@ use plumbd_core::{
     ScopedStream, SocketHints, UdpFlow,
     pool::{Lease, Pool},
 };
-use plumbd_proto::happy_eyeballs::{DEFAULT_ATTEMPT_DELAY, dial_happy_eyeballs, order_addresses};
+use plumbd_proto::happy_eyeballs::{DEFAULT_ATTEMPT_DELAY, dial_happy_eyeballs};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     cell::RefCell,
@@ -189,8 +189,10 @@ impl SystemOutbound {
         }
     }
 
-    async fn resolve_domain(&self, ctx: &Context, host: &str, port: u16) -> Result<Vec<IpAddr>> {
-        let ips = if let Some((engine_weak, resolver_id)) = &self.dns {
+    async fn resolve_domain(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
+        let ips = if let Some(scoped_dns) = ctx.dns_resolver() {
+            scoped_dns.resolve_ips(ctx, host).await?
+        } else if let Some((engine_weak, resolver_id)) = &self.dns {
             let engine = engine_weak.upgrade().ok_or(CoreError::Closed)?;
             engine
                 .resolve_ips(ctx, *resolver_id, host)
@@ -200,11 +202,9 @@ impl SystemOutbound {
                     other => CoreError::Io(io::Error::other(other.to_string())),
                 })?
         } else {
-            let addrs = ctx
-                .run(tokio::net::lookup_host((host, port)))
-                .await
-                .map_err(CoreError::Cancelled)??;
-            order_addresses(addrs.map(|a| a.ip()))
+            return Err(CoreError::Unsupported(
+                "domain resolution requires a configured DNS resolver",
+            ));
         };
         if ips.is_empty() {
             return Err(CoreError::Io(io::Error::new(
@@ -249,7 +249,7 @@ impl Connector for SystemOutbound {
             let stream = match target {
                 Endpoint::Ip(addr) => self.dial_tcp_addr(ctx, *addr).await?,
                 Endpoint::Domain { host, port } => {
-                    let ips = self.resolve_domain(ctx, host, *port).await?;
+                    let ips = self.resolve_domain(ctx, host).await?;
                     if ips.len() == 1 {
                         self.dial_tcp_addr(ctx, SocketAddr::new(ips[0], *port))
                             .await?
@@ -287,7 +287,7 @@ impl Connector for SystemOutbound {
             let (socket, is_ipv4) = match target {
                 Endpoint::Ip(addr) => (self.open_udp_socket(*addr).await?, addr.is_ipv4()),
                 Endpoint::Domain { host, port } => {
-                    let ips = self.resolve_domain(ctx, host, *port).await?;
+                    let ips = self.resolve_domain(ctx, host).await?;
                     let mut last_err = None;
                     let mut connected = None;
                     for ip in ips {
