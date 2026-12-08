@@ -2421,7 +2421,10 @@ impl<B: Buffer> Socket<B> {
             return true;
         }
 
-        let ip_header_len = match self.tuple.unwrap().local.addr {
+        let Some(tuple) = self.tuple else {
+            return false;
+        };
+        let ip_header_len = match tuple.local.addr {
             IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
             IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
         };
@@ -2583,12 +2586,9 @@ impl<B: Buffer> Socket<B> {
             core::ops::Range<usize>,
         ) -> Result<(), E>,
     {
-        if self.tuple.is_none() {
+        let Some(tuple) = self.tuple else {
             return Ok(());
-        }
-
-        // SAFETY: The early return above excludes an absent tuple.
-        let tuple = self.tuple.unwrap();
+        };
 
         // Check if the interface still has our source IP address.
         // If not (e.g. the interface's IP changed), reset the socket.
@@ -2847,10 +2847,9 @@ impl<B: Buffer> Socket<B> {
                     payload = offset..offset + self.tx_buffer.segment_len(offset, size);
 
                     if (repr.payload.len() + payload.len()) > effective_mss {
-                        packet_meta.segmentation_offload_size =
-                            core::num::NonZeroU16::try_from(u16::try_from(effective_mss).unwrap())
-                                .unwrap()
-                                .into();
+                        packet_meta.segmentation_offload_size = u16::try_from(effective_mss)
+                            .ok()
+                            .and_then(core::num::NonZeroU16::new);
                     }
 
                     offset
@@ -3020,7 +3019,6 @@ impl<B: Buffer> Socket<B> {
         Ok(())
     }
 
-    #[allow(clippy::if_same_then_else)]
     pub fn poll_at(&self, cx: &mut impl TcpContext) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
         if self.tuple.is_none() {

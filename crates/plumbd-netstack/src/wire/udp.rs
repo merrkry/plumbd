@@ -13,7 +13,10 @@ pub struct Packet<T: AsRef<[u8]>> {
 }
 
 mod field {
-    #![allow(non_snake_case)]
+    #![allow(
+        non_snake_case,
+        reason = "wire field range helper functions use uppercase names"
+    )]
 
     use crate::wire::field::*;
 
@@ -29,7 +32,10 @@ mod field {
 
 pub const HEADER_LEN: usize = field::CHECKSUM.end;
 
-#[allow(clippy::len_without_is_empty)]
+#[expect(
+    clippy::len_without_is_empty,
+    reason = "Packet::len reads the UDP header length field"
+)]
 impl<T: AsRef<[u8]>> Packet<T> {
     /// Imbue a raw octet buffer with UDP packet structure.
     pub const fn new_unchecked(buffer: T) -> Packet<T> {

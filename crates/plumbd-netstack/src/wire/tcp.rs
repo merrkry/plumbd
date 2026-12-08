@@ -82,7 +82,10 @@ pub struct Packet<T: AsRef<[u8]>> {
 }
 
 mod field {
-    #![allow(non_snake_case)]
+    #![allow(
+        non_snake_case,
+        reason = "wire field range helper functions use uppercase names"
+    )]
 
     use crate::wire::field::*;
 
@@ -769,10 +772,9 @@ impl<'a> TcpOption<'a> {
                         buffer[0] = field::OPT_SACKRNG;
                         slice
                             .iter()
-                            .filter(|s| s.is_some())
+                            .flatten()
                             .enumerate()
-                            .for_each(|(i, s)| {
-                                let (first, second) = *s.as_ref().unwrap();
+                            .for_each(|(i, &(first, second))| {
                                 let pos = i * 8 + 2;
                                 NetworkEndian::write_u32(&mut buffer[pos..], first);
                                 NetworkEndian::write_u32(&mut buffer[pos + 4..], second);
@@ -807,7 +809,10 @@ pub enum Control {
     Rst,
 }
 
-#[allow(clippy::len_without_is_empty)]
+#[expect(
+    clippy::len_without_is_empty,
+    reason = "Control::len measures TCP sequence-space length (0 or 1)"
+)]
 impl Control {
     /// Return the length of a control flag, in terms of sequence space.
     pub const fn len(self) -> usize {

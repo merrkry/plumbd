@@ -8,7 +8,7 @@ pub(super) mod cubic;
 
 pub(super) mod reno;
 
-#[allow(unused_variables)]
+#[expect(unused_variables, reason = "default no-op controller hook methods")]
 pub(super) trait Controller {
     /// Returns the number of bytes that can be sent.
     fn window(&self) -> usize;
@@ -57,18 +57,9 @@ impl AnyController {
     ///
     /// Users can also select a congestion controller manually by [`super::Socket::set_congestion_control()`]
     /// method at run-time.
-    #[allow(unreachable_code)]
     #[inline]
     pub fn new() -> Self {
-        {
-            return AnyController::Cubic(cubic::Cubic::new());
-        }
-
-        {
-            return AnyController::Reno(reno::Reno::new());
-        }
-
-        AnyController::None(no_control::NoControl)
+        AnyController::Cubic(cubic::Cubic::new())
     }
 
     #[inline]

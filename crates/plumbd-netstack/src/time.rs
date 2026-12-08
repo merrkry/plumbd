@@ -112,6 +112,10 @@ impl From<::std::time::Instant> for Instant {
 }
 
 impl From<::std::time::SystemTime> for Instant {
+    #[expect(
+        clippy::expect_used,
+        reason = "infallible From conversion matches upstream smoltcp panic contract for pre-epoch SystemTime"
+    )]
     fn from(other: ::std::time::SystemTime) -> Instant {
         let n = other
             .duration_since(::std::time::UNIX_EPOCH)
@@ -246,6 +250,10 @@ impl ops::AddAssign<Duration> for Duration {
 impl ops::Sub<Duration> for Duration {
     type Output = Duration;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "Duration subtraction panics on underflow matching std::time::Duration"
+    )]
     fn sub(self, rhs: Duration) -> Duration {
         Duration::from_micros(
             self.micros
@@ -256,6 +264,10 @@ impl ops::Sub<Duration> for Duration {
 }
 
 impl ops::SubAssign<Duration> for Duration {
+    #[expect(
+        clippy::expect_used,
+        reason = "Duration subtraction panics on underflow matching std::time::Duration"
+    )]
     fn sub_assign(&mut self, rhs: Duration) {
         self.micros = self
             .micros

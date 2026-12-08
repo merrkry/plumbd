@@ -4,14 +4,6 @@
 //! pluggable zero-copy scattered TCP buffers, `TIME_WAIT` reuse, and both
 //! passive listen and active `connect`/`SynSent` transitions.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    reason = "upstream smoltcp-derived TCP/IP core retains internal invariants and helpers"
-)]
-
 #[macro_use]
 mod macros;
 
