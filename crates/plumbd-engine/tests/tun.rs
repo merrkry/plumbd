@@ -248,7 +248,6 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
                 Ok(RouteDecision::Forward {
                     outbound,
                     destination: Some(Endpoint::Ip(dest)),
-                    dns: None,
                 })
             })
         }
@@ -467,7 +466,6 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                         setup_policy.set(RouteDecision::Forward {
                             outbound: OutboundTarget::Direct(outbound),
                             destination: Some(Endpoint::Ip(target)),
-                            dns: None,
                         });
                         let (_id, addr) = engine
                             .create_inbound(InboundSpec::Tun {
@@ -599,7 +597,6 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         policy.set(RouteDecision::Forward {
             outbound: OutboundTarget::Direct(out_id),
             destination: Some(Endpoint::Ip(target_addr)),
-            dns: None,
         });
 
         let (in_tx, in_rx) = mpsc::channel(64);

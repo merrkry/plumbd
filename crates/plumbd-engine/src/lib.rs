@@ -44,7 +44,7 @@ use plumbd_anytls::AnyTlsConnector;
 use plumbd_anytls::AnyTlsError;
 use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, CancelHandle, ChunkBuffer, Connector, Context, CoreError,
-    DnsResolver, Endpoint, Graceful, PlatformHost, ProxyStream, ScopedStream, ShutdownController,
+    Endpoint, Graceful, PlatformHost, ProxyStream, ScopedStream, ShutdownController,
     ShutdownOutcome, TrafficCounters, TransportProtocol, UdpFlow, relay_tcp_boxed, relay_udp_flow,
 };
 use plumbd_dns::{DnsClient, DnsError};
@@ -114,20 +114,16 @@ pub enum RouteDecision {
         outbound: OutboundTarget,
         /// Optional target override (supported for both TCP and UDP).
         destination: Option<Endpoint>,
-        /// Optional per-session DNS resolver override attached to the dial
-        /// [`Context`] when forwarding through a `System` outbound.
-        dns: Option<DnsResolverId>,
     },
     Reject,
 }
 
 impl RouteDecision {
-    /// Forward a session through `outbound` without overriding destination or DNS.
+    /// Forward a session through `outbound` without overriding destination.
     pub fn forward(outbound: OutboundTarget) -> Self {
         Self::Forward {
             outbound,
             destination: None,
-            dns: None,
         }
     }
 }
@@ -387,28 +383,6 @@ impl Engine {
         }))
     }
 
-    /// Return a resource-bound [`DnsResolver`] for a registered resolver `id`.
-    pub fn dns_resolver(&self, id: DnsResolverId) -> Result<Arc<dyn DnsResolver>> {
-        let acquired = self.inner.graph.acquire_resolver(id, &self.inner.root)?;
-        drop(acquired);
-        Ok(Arc::new(BoundResolver {
-            engine: Arc::downgrade(&self.inner),
-            id,
-        }))
-    }
-
-    /// Derive a [`Context`] carrying a scoped DNS resolver override inherited
-    /// by descendant dials unless overridden or cleared.
-    pub fn context_with_dns(&self, ctx: &Context, id: DnsResolverId) -> Result<Context> {
-        Ok(ctx.with_dns_resolver(self.dns_resolver(id)?))
-    }
-
-    /// Derive a [`Context`] carrying a scoped outbound connector binding
-    /// inherited by descendant calls unless overridden or cleared.
-    pub fn context_with_outbound(&self, ctx: &Context, id: OutboundId) -> Result<Context> {
-        Ok(ctx.with_outbound(self.outbound_connector(id)?))
-    }
-
     /// Verify that `target` currently resolves to a live, accepting outbound.
     pub fn validate_outbound_target(&self, target: OutboundTarget) -> Result<()> {
         let acquired = self
@@ -438,37 +412,7 @@ impl Drop for Engine {
     }
 }
 
-/// Resource-bound [`DnsResolver`] returned by [`Engine::dns_resolver`].
-struct BoundResolver {
-    engine: Weak<EngineInner>,
-    id: DnsResolverId,
-}
-
-impl DnsResolver for BoundResolver {
-    fn resolve_ips<'a>(
-        &'a self,
-        ctx: &'a Context,
-        host: &'a str,
-    ) -> BoxFuture<'a, plumbd_core::Result<Vec<IpAddr>>> {
-        Box::pin(async move {
-            let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
-            engine
-                .resolve_ips(ctx, self.id, host)
-                .await
-                .map_err(|err| match err {
-                    EngineError::Core(c) => c,
-                    EngineError::Closed | EngineError::Stopped => CoreError::Closed,
-                    other => CoreError::Io(std::io::Error::other(other.to_string())),
-                })
-        })
-    }
-}
-
 /// Resource-bound [`Connector`] returned by [`Engine::outbound_connector`].
-///
-/// Clears any inner-session DNS override from `ctx` before dialing the carrier
-/// so chaining a proxy outbound over a `System` carrier resolves the proxy
-/// server using the carrier's own DNS resolver rather than the inner session's.
 struct BoundConnector {
     engine: Weak<EngineInner>,
     id: OutboundId,
@@ -482,9 +426,8 @@ impl Connector for BoundConnector {
     ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
-            let carrier_ctx = ctx.without_dns_resolver();
             engine
-                .connect_tcp_via(&carrier_ctx, OutboundTarget::Direct(self.id), target)
+                .connect_tcp_via(ctx, OutboundTarget::Direct(self.id), target)
                 .await
                 .map_err(|err| match err {
                     EngineError::Core(c) => c,
@@ -500,12 +443,11 @@ impl Connector for BoundConnector {
     ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
-            let carrier_ctx = ctx.without_dns_resolver();
             let acquired = engine
                 .graph
-                .acquire_outbound(OutboundTarget::Direct(self.id), &carrier_ctx)
+                .acquire_outbound(OutboundTarget::Direct(self.id), ctx)
                 .map_err(|_| CoreError::Closed)?;
-            let caller_link = link_cancel(&carrier_ctx, acquired.cancel.clone());
+            let caller_link = link_cancel(ctx, acquired.cancel.clone());
             let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
 
             let flow = acquired
@@ -536,8 +478,7 @@ struct OwnedBoundStream {
 /// `WorkGuard`.
 struct SessionOutboundLease {
     connector: Arc<dyn Connector>,
-    relay_ctx: Context,
-    dial_ctx: Context,
+    ctx: Context,
     _session_link: plumbd_core::CancelGuard,
     _cancel_on_drop: plumbd_core::context::CancelOnDrop,
     _work: plumbd_core::WorkGuard,
@@ -953,22 +894,43 @@ impl EngineInner {
             .run(slot.transport.lock())
             .await
             .map_err(CoreError::Cancelled)?;
-        let transport = guard.take().ok_or(EngineError::Closed)?;
 
-        match transport {
-            PendingTransport::Tcp(stream) => match sniff::tcp(&sniff_ctx, config, stream).await {
-                Ok((info, replayed)) => {
-                    *guard = Some(PendingTransport::Tcp(replayed));
-                    if let Some(cause) = sniff_ctx.cause() {
-                        return Err(EngineError::Core(CoreError::Cancelled(cause)));
-                    }
-                    Ok(info)
+        match guard.as_mut().ok_or(EngineError::Closed)? {
+            PendingTransport::Tcp(_) => {
+                // Keep restoration strictly synchronous via Drop so cancelling
+                // `sniff_session` mid-flight never drops the session's TCP stream.
+                struct RestoreTcp<'a> {
+                    transport: &'a mut Option<PendingTransport>,
+                    stream: Option<BoxStream>,
                 }
-                Err(error) => Err(EngineError::Core(CoreError::Io(error))),
-            },
-            PendingTransport::Udp(mut flow) => {
-                let info = sniff::udp(&sniff_ctx, config, &mut flow).await;
-                *guard = Some(PendingTransport::Udp(flow));
+                impl Drop for RestoreTcp<'_> {
+                    fn drop(&mut self) {
+                        if let Some(stream) = self.stream.take() {
+                            *self.transport = Some(PendingTransport::Tcp(stream));
+                        }
+                    }
+                }
+                let Some(PendingTransport::Tcp(stream)) = guard.take() else {
+                    unreachable!("matched PendingTransport::Tcp");
+                };
+                let mut restore = RestoreTcp {
+                    transport: &mut guard,
+                    stream: Some(stream),
+                };
+                let res = sniff::tcp_in_place(&sniff_ctx, config, &mut restore.stream).await;
+                drop(restore);
+                match res {
+                    Ok(info) => {
+                        if let Some(cause) = sniff_ctx.cause() {
+                            return Err(EngineError::Core(CoreError::Cancelled(cause)));
+                        }
+                        Ok(info)
+                    }
+                    Err(error) => Err(EngineError::Core(CoreError::Io(error))),
+                }
+            }
+            PendingTransport::Udp(flow) => {
+                let info = sniff::udp(&sniff_ctx, config, flow).await;
                 if let Some(cause) = sniff_ctx.cause() {
                     return Err(EngineError::Core(CoreError::Cancelled(cause)));
                 }
@@ -979,8 +941,8 @@ impl EngineInner {
 
     /// Admit, route, and acquire an outbound lease for a TCP or UDP session.
     /// Encapsulates session registration, sniff-slot lifetime, outbound cancel
-    /// linking, work-guard tracking, and per-route DNS resolver override in a
-    /// single drop-ordered [`RoutedSession`] value.
+    /// linking, and work-guard tracking in a single drop-ordered [`RoutedSession`]
+    /// value.
     async fn admit_and_route_session(
         self: &Arc<Self>,
         info: SessionInfo,
@@ -1020,7 +982,7 @@ impl EngineInner {
         };
         drop(sniff_guard);
 
-        let (outbound_target, target, dns_override) = match decision {
+        let (outbound_target, target) = match decision {
             RouteDecision::Reject => {
                 tracing::debug!("session rejected by policy");
                 return None;
@@ -1028,8 +990,7 @@ impl EngineInner {
             RouteDecision::Forward {
                 outbound,
                 destination: override_dest,
-                dns,
-            } => (outbound, override_dest.unwrap_or(original_destination), dns),
+            } => (outbound, override_dest.unwrap_or(original_destination)),
         };
 
         let transport = {
@@ -1050,14 +1011,6 @@ impl EngineInner {
 
         let session_link = link_cancel(&session_ctx, acquired.cancel.clone());
         let out_cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
-        let dial_ctx = if let Some(resolver_id) = dns_override {
-            acquired.ctx.with_dns_resolver(Arc::new(BoundResolver {
-                engine: Arc::downgrade(self),
-                id: resolver_id,
-            }))
-        } else {
-            acquired.ctx.clone()
-        };
 
         Some(RoutedSession {
             transport,
@@ -1065,8 +1018,7 @@ impl EngineInner {
             counters,
             outbound: SessionOutboundLease {
                 connector: acquired.connector,
-                relay_ctx: acquired.ctx,
-                dial_ctx,
+                ctx: acquired.ctx,
                 _session_link: session_link,
                 _cancel_on_drop: out_cancel_on_drop,
                 _work: acquired.work,
@@ -1141,12 +1093,12 @@ impl EngineInner {
 
             let outbound_stream = match routed
                 .outbound
-                .dial_ctx
+                .ctx
                 .run(
                     routed
                         .outbound
                         .connector
-                        .connect_tcp(&routed.outbound.dial_ctx, &routed.target),
+                        .connect_tcp(&routed.outbound.ctx, &routed.target),
                 )
                 .await
             {
@@ -1162,7 +1114,7 @@ impl EngineInner {
             };
 
             if let Err(error) = relay_tcp_boxed(
-                &routed.outbound.relay_ctx,
+                &routed.outbound.ctx,
                 inbound_stream,
                 outbound_stream,
                 &routed.counters,
@@ -1242,12 +1194,12 @@ impl EngineInner {
 
             let outbound_flow = match routed
                 .outbound
-                .dial_ctx
+                .ctx
                 .run(
                     routed
                         .outbound
                         .connector
-                        .connect_udp_flow(&routed.outbound.dial_ctx, &routed.target),
+                        .connect_udp_flow(&routed.outbound.ctx, &routed.target),
                 )
                 .await
             {
@@ -1263,7 +1215,7 @@ impl EngineInner {
             };
 
             if let Err(error) = relay_udp_flow(
-                &routed.outbound.relay_ctx,
+                &routed.outbound.ctx,
                 inbound_flow,
                 outbound_flow,
                 &routed.counters,

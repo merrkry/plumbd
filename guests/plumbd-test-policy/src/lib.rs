@@ -595,14 +595,12 @@ impl PolicyHandler for TestPolicy {
             return Ok(types::RouteDecision::Forward(types::ForwardTarget {
                 outbound: types::OutboundTarget::Direct(ss_out_id),
                 destination: None,
-                dns_resolver_id: None,
             }));
         }
 
         Ok(types::RouteDecision::Forward(types::ForwardTarget {
             outbound: types::OutboundTarget::Slot(cfg.slot_id),
             destination,
-            dns_resolver_id: None,
         }))
     }
 }

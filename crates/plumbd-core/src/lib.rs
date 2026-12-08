@@ -19,10 +19,9 @@ pub use context::{
 pub use endpoint::{Endpoint, TransportProtocol};
 pub use error::{CoreError, Result};
 pub use io::{
-    BoxFuture, BoxPacketIo, BoxStream, ChunkBuffer, Connector, DnsResolver, InboundHandler,
-    PacketIo, ProxyStream, TrafficCounters, TrafficSnapshot, UdpDirectHandoff, UdpFlow,
-    UdpFlowReceiver, UdpFlowSender, is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed,
-    relay_udp_flow,
+    BoxFuture, BoxPacketIo, BoxStream, ChunkBuffer, Connector, InboundHandler, PacketIo,
+    ProxyStream, TrafficCounters, TrafficSnapshot, UdpDirectHandoff, UdpFlow, UdpFlowReceiver,
+    UdpFlowSender, is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
 };
 pub use platform::{
     DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig, TunCongestionControl,

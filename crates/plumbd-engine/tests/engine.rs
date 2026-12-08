@@ -106,7 +106,6 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(out_id),
         destination: None,
-        dns: None,
     });
 
     let (_in_id, addr) = engine
@@ -177,7 +176,6 @@ async fn udp_forward_supports_target_override_and_prompt_drain() {
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(out_id),
         destination: Some(Endpoint::Ip(override_addr)),
-        dns: None,
     });
 
     let (_in_id, InboundAddress::Socket(listen_addr)) = engine
@@ -284,7 +282,6 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Slot(slot),
         destination: None,
-        dns: None,
     });
 
     let (_in_id, InboundAddress::Socket(listen_addr)) = engine
@@ -737,7 +734,6 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
     policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(out_id),
         destination: None,
-        dns: None,
     });
 
     let zero_err = engine

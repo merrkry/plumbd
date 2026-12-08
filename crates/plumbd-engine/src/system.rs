@@ -190,22 +190,19 @@ impl SystemOutbound {
     }
 
     async fn resolve_domain(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
-        let ips = if let Some(scoped_dns) = ctx.dns_resolver() {
-            scoped_dns.resolve_ips(ctx, host).await?
-        } else if let Some((engine_weak, resolver_id)) = &self.dns {
-            let engine = engine_weak.upgrade().ok_or(CoreError::Closed)?;
-            engine
-                .resolve_ips(ctx, *resolver_id, host)
-                .await
-                .map_err(|err| match err {
-                    crate::EngineError::Core(c) => c,
-                    other => CoreError::Io(io::Error::other(other.to_string())),
-                })?
-        } else {
+        let Some((engine_weak, resolver_id)) = &self.dns else {
             return Err(CoreError::Unsupported(
                 "domain resolution requires a configured DNS resolver",
             ));
         };
+        let engine = engine_weak.upgrade().ok_or(CoreError::Closed)?;
+        let ips = engine
+            .resolve_ips(ctx, *resolver_id, host)
+            .await
+            .map_err(|err| match err {
+                crate::EngineError::Core(c) => c,
+                other => CoreError::Io(io::Error::other(other.to_string())),
+            })?;
         if ips.is_empty() {
             return Err(CoreError::Io(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,

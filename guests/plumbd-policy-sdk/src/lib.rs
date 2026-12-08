@@ -28,8 +28,7 @@ pub fn default_socket_hints() -> types::SocketHints {
 }
 
 /// Build a `types::SystemOutboundConfig` with default socket hints and no
-/// default DNS resolver (domain targets require either a resolver on the
-/// outbound or a per-route `dns_resolver_id`).
+/// DNS resolver (domain targets require configuring `dns_resolver_id`).
 pub fn default_system_outbound() -> types::SystemOutboundConfig {
     types::SystemOutboundConfig {
         hints: default_socket_hints(),
@@ -78,7 +77,6 @@ pub fn forward(outbound: types::OutboundTarget) -> types::RouteDecision {
     types::RouteDecision::Forward(types::ForwardTarget {
         outbound,
         destination: None,
-        dns_resolver_id: None,
     })
 }
 

@@ -287,7 +287,6 @@ interface types {
     record forward-target {
         outbound: outbound-target,
         destination: option<endpoint>,
-        dns-resolver-id: option<dns-resolver-id>,
     }
 
     variant route-decision {

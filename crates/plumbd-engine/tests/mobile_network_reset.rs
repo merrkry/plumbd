@@ -230,7 +230,6 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     backend_policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(backend_sys),
         destination: None,
-        dns: None,
     });
     let (_, InboundAddress::Socket(anytls_addr)) = backend
         .create_inbound(InboundSpec::AnyTls {
@@ -626,7 +625,6 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     backend_policy.set(RouteDecision::Forward {
         outbound: OutboundTarget::Direct(backend_sys),
         destination: None,
-        dns: None,
     });
     let (_, InboundAddress::Socket(hy2_addr)) = backend
         .create_inbound(InboundSpec::Hysteria2 {

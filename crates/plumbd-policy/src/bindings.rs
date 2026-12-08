@@ -609,15 +609,9 @@ pub(crate) fn route_decision_from_wit(
                 .map(endpoint_from_wit)
                 .transpose()
                 .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
-            let dns = target
-                .dns_resolver_id
-                .map(dns_resolver_id_from_wit)
-                .transpose()
-                .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
             Ok(RouteDecision::Forward {
                 outbound,
                 destination,
-                dns,
             })
         }
     }
@@ -658,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_and_route_decision_conversions_validate_and_preserve_dns_override() {
+    fn endpoint_and_route_decision_conversions_validate_inputs() {
         assert!(matches!(
             endpoint_from_wit(types::Endpoint {
                 host: types::HostAddr::Domain(String::new()),
@@ -681,14 +675,12 @@ mod tests {
                     host: types::HostAddr::Domain("example.com".into()),
                     port: 443,
                 }),
-                dns_resolver_id: Some(types::DnsResolverId { raw: 9 }),
             }))
             .unwrap();
         match decision {
             RouteDecision::Forward {
                 outbound,
                 destination,
-                dns,
             } => {
                 assert_eq!(
                     outbound,
@@ -700,10 +692,6 @@ mod tests {
                         host: "example.com".into(),
                         port: 443,
                     })
-                );
-                assert_eq!(
-                    dns,
-                    Some(DnsResolverId::from_raw(NonZeroU64::new(9).unwrap()))
                 );
             }
             RouteDecision::Reject => panic!("expected forward decision"),

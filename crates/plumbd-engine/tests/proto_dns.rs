@@ -358,7 +358,6 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
                         Ok(RouteDecision::Forward {
                             outbound,
                             destination: Some(Endpoint::Ip(tls_target)),
-                            dns: None,
                         })
                     }
                     Some(ref s)
@@ -368,7 +367,6 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
                         Ok(RouteDecision::Forward {
                             outbound,
                             destination: Some(Endpoint::Ip(quic_target)),
-                            dns: None,
                         })
                     }
                     _ => Ok(RouteDecision::Reject),
@@ -599,8 +597,7 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     drop(tcp);
 
     // 3b. `SystemOutbound` without a DNS resolver must reject domain targets
-    //     (no implicit OS lookup_host fallback), while attaching a scoped resolver
-    //     via `engine.context_with_dns` resolves and dials cleanly!
+    //     (no implicit OS lookup_host fallback).
     let err = engine
         .connect_tcp_via(
             &root,
@@ -618,23 +615,6 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
         "unexpected error: {err}"
     );
 
-    let scoped_ctx = engine.context_with_dns(&root, resolver).unwrap();
-    let mut scoped_tcp = engine
-        .connect_tcp_via(
-            &scoped_ctx,
-            OutboundTarget::Direct(bootstrap_sys),
-            &Endpoint::Domain {
-                host: "app.local".into(),
-                port: echo_addr.port(),
-            },
-        )
-        .await
-        .unwrap();
-    scoped_tcp.write_all(b"via-ctx-dns").await.unwrap();
-    let n = scoped_tcp.read(&mut buf).await.unwrap();
-    assert_eq!(&buf[..n], b"DNS:via-ctx-dns");
-    drop(scoped_tcp);
-
     // 4. Full graceful drain tears down Dns inbound -> app_sys -> TCP-muxed DnsResolver -> bootstrap_sys cleanly!
     assert_eq!(
         engine.drain(Some(Duration::from_secs(5))).await,
@@ -645,4 +625,113 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     root_cancel.cancel();
     auth_graceful.abort().await;
     echo_task.abort();
+}
+
+#[tokio::test]
+async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let (mut sock, _) = echo_listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        sock.read_to_end(&mut received).await.unwrap();
+        sock.write_all(&received).await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let (sniff_cancelled_tx, sniff_cancelled_rx) = tokio::sync::oneshot::channel();
+    struct CancelSniffPolicy {
+        engine: parking_lot::Mutex<Option<std::sync::Weak<Engine>>>,
+        outbound: parking_lot::Mutex<Option<OutboundTarget>>,
+        sniff_cancelled: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        target: SocketAddr,
+    }
+    impl Policy for CancelSniffPolicy {
+        fn route<'a>(
+            &'a self,
+            ctx: &'a Context,
+            info: SessionInfo,
+        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+            let engine = self.engine.lock().as_ref().and_then(|w| w.upgrade());
+            let outbound = *self.outbound.lock();
+            let sniff_cancelled = self.sniff_cancelled.lock().take();
+            let target = self.target;
+            Box::pin(async move {
+                let (Some(engine), Some(outbound)) = (engine, outbound) else {
+                    return Ok(RouteDecision::Reject);
+                };
+                // Drop the `sniff_session` future mid-flight via an external timeout
+                // while it is waiting for more HTTP header bytes.
+                let res = tokio::time::timeout(
+                    Duration::from_millis(20),
+                    engine.sniff_session(
+                        ctx,
+                        info.id,
+                        SniffConfig {
+                            timeout: Duration::from_secs(10),
+                            ..SniffConfig::default()
+                        },
+                    ),
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "sniff_session should time out on incomplete HTTP header"
+                );
+                if let Some(tx) = sniff_cancelled {
+                    let _ = tx.send(());
+                }
+                Ok(RouteDecision::Forward {
+                    outbound,
+                    destination: Some(Endpoint::Ip(target)),
+                })
+            })
+        }
+    }
+
+    let policy = Arc::new(CancelSniffPolicy {
+        engine: parking_lot::Mutex::new(None),
+        outbound: parking_lot::Mutex::new(None),
+        sniff_cancelled: parking_lot::Mutex::new(Some(sniff_cancelled_tx)),
+        target: echo_addr,
+    });
+    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    *policy.engine.lock() = Some(Arc::downgrade(&engine));
+    let sys_out = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+            dns: None,
+        })
+        .unwrap();
+    *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
+
+    let (_, InboundAddress::Socket(inbound_addr)) = engine
+        .create_inbound(InboundSpec::Direct {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+            udp: false,
+            udp_idle_timeout: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected socket address");
+    };
+
+    let payload = b"GET /incomplete HTTP/1.1\r\nHost: cancel.local\r\n\r\nbody";
+    let mut client = TcpStream::connect(inbound_addr).await.unwrap();
+    client.write_all(&payload[..12]).await.unwrap();
+    // Wait until the policy has cancelled `sniff_session` and returned `Forward`.
+    sniff_cancelled_rx.await.unwrap();
+    client.write_all(&payload[12..]).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    client.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, payload);
+
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+    echo_task.await.unwrap();
 }

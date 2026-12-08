@@ -154,9 +154,8 @@ pub enum InboundSpec {
 pub enum OutboundSpec {
     System {
         hints: SocketHints,
-        /// Optional default DNS resolver used for domain targets (Happy Eyeballs)
-        /// unless overridden by a narrower [`Context`] DNS resolver binding.
-        /// Domain targets fail with `InvalidConfig` when neither is configured.
+        /// Optional DNS resolver used for domain targets (Happy Eyeballs).
+        /// Domain targets fail with `CoreError::Unsupported` when `None`.
         dns: Option<DnsResolverId>,
     },
     #[cfg(feature = "http-outbound")]

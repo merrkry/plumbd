@@ -10,7 +10,7 @@ use std::{
     cell::RefCell,
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
@@ -821,16 +821,6 @@ pub trait Connector: Send + Sync {
         let _ = (ctx, target);
         Box::pin(async { Err(CoreError::Unsupported("udp flow")) })
     }
-}
-
-/// Explicit DNS resolution interface carried by [`Context`] scopes and outbound
-/// configurations so domain resolution never falls back silently to OS lookup.
-pub trait DnsResolver: Send + Sync {
-    fn resolve_ips<'a>(
-        &'a self,
-        ctx: &'a Context,
-        host: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<IpAddr>>>;
 }
 
 /// Unified callback invoked by inbound servers (socket protocols and TUN) once
