@@ -12,7 +12,7 @@ use plumbd_engine::{
     Engine, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
     SessionInfo,
 };
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, ShutdownHook};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, PreparedLaunch};
 use std::{
     future::Future,
     net::SocketAddr,
@@ -93,10 +93,7 @@ impl Policy for StaticForwardPolicy {
     ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
         self.routed_count.fetch_add(1, Ordering::AcqRel);
         let decision = match self.outbound.get().copied() {
-            Some(outbound) => RouteDecision::Forward {
-                outbound,
-                destination: None,
-            },
+            Some(outbound) => RouteDecision::forward(outbound),
             None => RouteDecision::Reject,
         };
         Box::pin(async move { Ok(decision) })
@@ -120,7 +117,6 @@ pub async fn start_in_process_socks5(
             listen,
             credentials: None,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await?;
     let InboundAddress::Socket(bound) = addr else {
@@ -130,44 +126,39 @@ pub async fn start_in_process_socks5(
 }
 
 struct NativeTunLauncher {
-    policy: Arc<StaticForwardPolicy>,
     config: TunConfig,
     via_socks5: Option<SocketAddr>,
 }
 
 impl EngineLauncher for NativeTunLauncher {
-    fn create_policy(&self) -> Arc<dyn Policy> {
-        self.policy.clone()
-    }
+    fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        let policy = StaticForwardPolicy::new();
+        let setup_policy = policy.clone();
+        let config = self.config.clone();
+        let via_socks5 = self.via_socks5;
+        Ok(PreparedLaunch {
+            policy,
+            setup: Box::new(move |_ctx, engine| {
+                Box::pin(async move {
+                    let system = engine.create_outbound(OutboundSpec::System {
+                        hints: SocketHints::default(),
+                        dns: None,
+                    })?;
+                    let outbound = match via_socks5 {
+                        Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
+                            server: Endpoint::Ip(server),
+                            credentials: None,
+                            carrier: system,
+                        })?,
+                        None => system,
+                    };
+                    setup_policy.set_outbound(OutboundTarget::Direct(outbound));
 
-    fn setup<'a>(
-        &'a self,
-        _ctx: Context,
-        engine: Arc<Engine>,
-    ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
-        Box::pin(async move {
-            let system = engine.create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-                dns: None,
-            })?;
-            let outbound = match self.via_socks5 {
-                Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
-                    server: Endpoint::Ip(server),
-                    credentials: None,
-                    carrier: system,
-                })?,
-                None => system,
-            };
-            self.policy.set_outbound(OutboundTarget::Direct(outbound));
-
-            let (_id, address) = engine
-                .create_inbound(InboundSpec::Tun {
-                    config: self.config.clone(),
-                    sniff: None,
+                    let (_id, address) = engine.create_inbound(InboundSpec::Tun { config }).await?;
+                    tracing::info!(event = "inbound_listening", ?address, "inbound listening");
+                    Ok(None)
                 })
-                .await?;
-            tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(None)
+            }),
         })
     }
 }
@@ -216,7 +207,6 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
         tokio::pin!(shutdown_signal);
 
         let launcher: Arc<dyn EngineLauncher> = Arc::new(NativeTunLauncher {
-            policy: StaticForwardPolicy::new(),
             config: TunConfig {
                 name: args.name,
                 mtu: args.mtu,

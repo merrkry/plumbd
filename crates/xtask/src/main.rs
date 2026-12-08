@@ -198,7 +198,7 @@ fn check_all(root: &Path) -> Result<()> {
             &["check", "--locked", "-p", lib_crate, "--lib"],
         )?;
     }
-    for no_server_crate in [
+    for minimal_crate in [
         "plumbd-proto",
         "plumbd-dns",
         "plumbd-ss2022",
@@ -213,9 +213,36 @@ fn check_all(root: &Path) -> Result<()> {
                 "check",
                 "--locked",
                 "-p",
-                no_server_crate,
+                minimal_crate,
                 "--lib",
                 "--no-default-features",
+            ],
+        )?;
+    }
+    for (crate_name, feature) in [
+        ("plumbd-proto", "http-inbound"),
+        ("plumbd-proto", "http-outbound"),
+        ("plumbd-proto", "socks5-inbound"),
+        ("plumbd-proto", "socks5-outbound"),
+        ("plumbd-ss2022", "inbound"),
+        ("plumbd-ss2022", "outbound"),
+        ("plumbd-anytls", "inbound"),
+        ("plumbd-anytls", "outbound"),
+        ("plumbd-hysteria2", "inbound"),
+        ("plumbd-hysteria2", "outbound"),
+    ] {
+        exec(
+            root,
+            "cargo",
+            &[
+                "check",
+                "--locked",
+                "-p",
+                crate_name,
+                "--lib",
+                "--no-default-features",
+                "--features",
+                feature,
             ],
         )?;
     }
@@ -233,13 +260,27 @@ fn check_all(root: &Path) -> Result<()> {
             "pulley",
         ],
     )?;
+    exec(
+        root,
+        "cargo",
+        &[
+            "check",
+            "--locked",
+            "-p",
+            "plumbd-policy",
+            "--lib",
+            "--no-default-features",
+            "--features",
+            "pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,hysteria2-outbound",
+        ],
+    )?;
     verify_mobile_feature_invariants(root)?;
     exec(root, "cargo", &["test", "--workspace", "--locked"])?;
-    // `--workspace` unifies features (enabling `server` on all protocol crates via
-    // `plumbd-engine`), so also run unit tests with default features disabled.
-    for no_server_crate in [
+    // `--workspace` unifies features (enabling all protocol inbound/outbound
+    // features via `plumbd-engine`), so also run unit tests with default features
+    // disabled.
+    for minimal_crate in [
         "plumbd-proto",
-        "plumbd-dns",
         "plumbd-ss2022",
         "plumbd-anytls",
         "plumbd-hysteria2",
@@ -252,7 +293,7 @@ fn check_all(root: &Path) -> Result<()> {
                 "test",
                 "--locked",
                 "-p",
-                no_server_crate,
+                minimal_crate,
                 "--lib",
                 "--no-default-features",
             ],
@@ -362,41 +403,59 @@ fn line_has_feature(line: &str, feature: &str) -> bool {
     features.split(',').any(|f| f.trim() == feature)
 }
 
+fn line_has_inbound_feature(line: &str) -> bool {
+    let Some(bracket_start) = line.rfind('[') else {
+        return false;
+    };
+    let Some((features, _)) = line[bracket_start + 1..].split_once(']') else {
+        return false;
+    };
+    features.split(',').any(|f| {
+        let f = f.trim();
+        f == "inbound" || f.ends_with("-inbound")
+    })
+}
+
 fn verify_mobile_feature_invariants(root: &Path) -> Result<()> {
-    let pulley_tree = cargo_tree_features(
-        root,
-        &[
-            "tree",
-            "--locked",
-            "-p",
-            "plumbd-policy",
-            "--no-default-features",
-            "--features",
-            "pulley",
-            "-f",
-            "{p} [{f}]",
-        ],
-    )?;
-    for line in pulley_tree.lines() {
-        if line.contains("plumbd-") && line_has_feature(line, "server") {
-            bail!(
-                "mobile Pulley build unexpectedly enabled `server` feature: {}",
-                line.trim()
-            );
-        }
-        if (line.contains("wasmtime ") || line.contains("plumbd-policy "))
-            && line_has_feature(line, "cranelift")
-        {
-            bail!(
-                "mobile Pulley build unexpectedly enabled `cranelift` feature: {}",
-                line.trim()
-            );
-        }
-        if line.contains("wasmtime-cranelift ") {
-            bail!(
-                "mobile Pulley build unexpectedly depends on `wasmtime-cranelift`: {}",
-                line.trim()
-            );
+    for pulley_features in [
+        "pulley",
+        "pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,hysteria2-outbound",
+    ] {
+        let pulley_tree = cargo_tree_features(
+            root,
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "plumbd-policy",
+                "--no-default-features",
+                "--features",
+                pulley_features,
+                "-f",
+                "{p} [{f}]",
+            ],
+        )?;
+        for line in pulley_tree.lines() {
+            if line.contains("plumbd-") && line_has_inbound_feature(line) {
+                bail!(
+                    "mobile Pulley build unexpectedly enabled an inbound feature: {}",
+                    line.trim()
+                );
+            }
+            if (line.contains("wasmtime ") || line.contains("plumbd-policy "))
+                && line_has_feature(line, "cranelift")
+            {
+                bail!(
+                    "mobile Pulley build unexpectedly enabled `cranelift` feature: {}",
+                    line.trim()
+                );
+            }
+            if line.contains("wasmtime-cranelift ") {
+                bail!(
+                    "mobile Pulley build unexpectedly depends on `wasmtime-cranelift`: {}",
+                    line.trim()
+                );
+            }
         }
     }
 
@@ -405,9 +464,9 @@ fn verify_mobile_feature_invariants(root: &Path) -> Result<()> {
         &["tree", "--locked", "-p", "plumbd-host", "-f", "{p} [{f}]"],
     )?;
     for line in host_tree.lines() {
-        if line.contains("plumbd-") && line_has_feature(line, "server") {
+        if line.contains("plumbd-") && line_has_inbound_feature(line) {
             bail!(
-                "plumbd-host unexpectedly enabled `server` feature: {}",
+                "plumbd-host unexpectedly enabled an inbound feature: {}",
                 line.trim()
             );
         }

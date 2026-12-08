@@ -3,10 +3,12 @@ use plumbd_core::{
     BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints,
 };
 use plumbd_engine::{
-    Engine, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision, SessionInfo,
+    InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision, SessionInfo,
 };
-use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, ShutdownHook};
-use plumbd_policy::{PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource};
+use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, PreparedLaunch};
+use plumbd_policy::{
+    DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
+};
 use std::{
     future::Future,
     io::IsTerminal,
@@ -58,6 +60,9 @@ enum Command {
         /// Environment variables passed to the policy (`KEY=VALUE`).
         #[arg(long = "env", value_parser = parse_key_val)]
         envs: Vec<(String, String)>,
+        /// Preopen a host directory into the policy (`HOST:GUEST[:ro|:rw]`, defaults to `ro`).
+        #[arg(long = "preopen", value_parser = parse_preopen)]
+        preopens: Vec<PreopenedDir>,
         /// Disable the optional subprocess capability for the policy.
         #[arg(long, default_value_t = false)]
         no_subprocess: bool,
@@ -77,6 +82,37 @@ fn parse_key_val(raw: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
+fn parse_preopen(raw: &str) -> Result<PreopenedDir, String> {
+    let mut parts = raw.split(':');
+    let host_path = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid preopen spec '{raw}': expected HOST:GUEST[:ro|:rw]"))?;
+    let guest_path = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid preopen spec '{raw}': expected HOST:GUEST[:ro|:rw]"))?;
+    let perms = match parts.next() {
+        None | Some("ro") => DirPerms::ReadOnly,
+        Some("rw") => DirPerms::ReadWrite,
+        Some(other) => {
+            return Err(format!(
+                "invalid preopen mode '{other}' in '{raw}': expected 'ro' or 'rw'"
+            ));
+        }
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "invalid preopen spec '{raw}': too many ':'-separated segments"
+        ));
+    }
+    Ok(PreopenedDir {
+        host_path: PathBuf::from(host_path),
+        guest_path: guest_path.to_owned(),
+        perms,
+    })
+}
+
 struct StaticDirectPolicy {
     outbound: OnceLock<OutboundTarget>,
 }
@@ -88,10 +124,7 @@ impl Policy for StaticDirectPolicy {
         _info: SessionInfo,
     ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
         let decision = match self.outbound.get().copied() {
-            Some(outbound) => RouteDecision::Forward {
-                outbound,
-                destination: None,
-            },
+            Some(outbound) => RouteDecision::forward(outbound),
             None => RouteDecision::Reject,
         };
         Box::pin(async move { Ok(decision) })
@@ -99,40 +132,42 @@ impl Policy for StaticDirectPolicy {
 }
 
 struct DirectLauncher {
-    policy: Arc<StaticDirectPolicy>,
     listen: SocketAddr,
     target: SocketAddr,
     udp: bool,
 }
 
 impl EngineLauncher for DirectLauncher {
-    fn create_policy(&self) -> Arc<dyn Policy> {
-        self.policy.clone()
-    }
+    fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        let policy = Arc::new(StaticDirectPolicy {
+            outbound: OnceLock::new(),
+        });
+        let setup_policy = policy.clone();
+        let listen = self.listen;
+        let target = self.target;
+        let udp = self.udp;
+        Ok(PreparedLaunch {
+            policy,
+            setup: Box::new(move |_ctx, engine| {
+                Box::pin(async move {
+                    let outbound = engine.create_outbound(OutboundSpec::System {
+                        hints: SocketHints::default(),
+                        dns: None,
+                    })?;
+                    let _ = setup_policy.outbound.set(OutboundTarget::Direct(outbound));
 
-    fn setup<'a>(
-        &'a self,
-        _ctx: Context,
-        engine: Arc<Engine>,
-    ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
-        Box::pin(async move {
-            let outbound = engine.create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-                dns: None,
-            })?;
-            let _ = self.policy.outbound.set(OutboundTarget::Direct(outbound));
-
-            let (_inbound_id, address) = engine
-                .create_inbound(InboundSpec::Direct {
-                    listen: self.listen,
-                    destination: Endpoint::Ip(self.target),
-                    udp: self.udp,
-                    udp_idle_timeout: None,
-                    sniff: None,
+                    let (_inbound_id, address) = engine
+                        .create_inbound(InboundSpec::Direct {
+                            listen,
+                            destination: Endpoint::Ip(target),
+                            udp,
+                            udp_idle_timeout: None,
+                        })
+                        .await?;
+                    tracing::info!(event = "inbound_listening", ?address, "inbound listening");
+                    Ok(None)
                 })
-                .await?;
-            tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(None)
+            }),
         })
     }
 }
@@ -246,9 +281,6 @@ async fn run(cli: Cli) -> Result<(), String> {
             shutdown_timeout,
         } => {
             let launcher: Arc<dyn EngineLauncher> = Arc::new(DirectLauncher {
-                policy: Arc::new(StaticDirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
                 listen,
                 target,
                 udp,
@@ -258,6 +290,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Command::Run {
             policy,
             envs,
+            preopens,
             no_subprocess,
             shutdown_timeout,
         } => {
@@ -271,6 +304,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 PolicyInstanceConfig {
                     env: envs,
                     inherit_stdio: true,
+                    preopened_dirs: preopens,
                     ..Default::default()
                 },
             );
