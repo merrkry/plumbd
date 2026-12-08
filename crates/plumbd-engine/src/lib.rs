@@ -529,6 +529,33 @@ struct OwnedBoundStream {
     _caller_link: plumbd_core::CancelGuard,
 }
 
+/// Active outbound lease owned by a routed session.
+///
+/// Field order enforces teardown order: unlink the session cancellation bridge
+/// and cancel the outbound child context before releasing the outbound's
+/// `WorkGuard`.
+struct SessionOutboundLease {
+    connector: Arc<dyn Connector>,
+    relay_ctx: Context,
+    dial_ctx: Context,
+    _session_link: plumbd_core::CancelGuard,
+    _cancel_on_drop: plumbd_core::context::CancelOnDrop,
+    _work: plumbd_core::WorkGuard,
+}
+
+/// Fully admitted and routed session ready for outbound dialing and relaying.
+///
+/// Field order drops the outbound lease (releasing outbound work) before
+/// unregistering the session and cancelling its inbound context.
+struct RoutedSession {
+    transport: PendingTransport,
+    target: Endpoint,
+    counters: Arc<TrafficCounters>,
+    outbound: SessionOutboundLease,
+    _registration: sessions::SessionGuard,
+    _session_cancel_on_drop: plumbd_core::context::CancelOnDrop,
+}
+
 impl tokio::io::AsyncRead for OwnedBoundStream {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -950,6 +977,105 @@ impl EngineInner {
         }
     }
 
+    /// Admit, route, and acquire an outbound lease for a TCP or UDP session.
+    /// Encapsulates session registration, sniff-slot lifetime, outbound cancel
+    /// linking, work-guard tracking, and per-route DNS resolver override in a
+    /// single drop-ordered [`RoutedSession`] value.
+    async fn admit_and_route_session(
+        self: &Arc<Self>,
+        info: SessionInfo,
+        session_ctx: Context,
+        session_cancel: CancelHandle,
+        transport: PendingTransport,
+    ) -> Option<RoutedSession> {
+        let session_id = info.id;
+        let original_destination = info.destination.clone();
+        let session_cancel_on_drop = session_cancel
+            .clone()
+            .cancel_on_drop(CancelCause::Cancelled);
+        let counters = TrafficCounters::new();
+
+        let registration = self
+            .sessions
+            .register(&info, counters.clone(), session_cancel);
+
+        let sniff_slot = Arc::new(PendingSniffSlot {
+            session_ctx: session_ctx.clone(),
+            transport: tokio::sync::Mutex::new(Some(transport)),
+        });
+        self.pending_sniff
+            .lock()
+            .insert(session_id, sniff_slot.clone());
+        let sniff_guard = PendingSniffGuard {
+            map: &self.pending_sniff,
+            session_id,
+        };
+
+        let decision = match self.call_route(&session_ctx, info).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                tracing::debug!(%error, "route failed");
+                return None;
+            }
+        };
+        drop(sniff_guard);
+
+        let (outbound_target, target, dns_override) = match decision {
+            RouteDecision::Reject => {
+                tracing::debug!("session rejected by policy");
+                return None;
+            }
+            RouteDecision::Forward {
+                outbound,
+                destination: override_dest,
+                dns,
+            } => (outbound, override_dest.unwrap_or(original_destination), dns),
+        };
+
+        let transport = {
+            let Ok(mut guard) = session_ctx.run(sniff_slot.transport.lock()).await else {
+                return None;
+            };
+            guard.take()?
+        };
+
+        let acquired = match self.graph.acquire_outbound(outbound_target, &session_ctx) {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                tracing::debug!(%error, "outbound acquire failed");
+                return None;
+            }
+        };
+        registration.set_routed(acquired.id, target.clone());
+
+        let session_link = link_cancel(&session_ctx, acquired.cancel.clone());
+        let out_cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
+        let dial_ctx = if let Some(resolver_id) = dns_override {
+            acquired.ctx.with_dns_resolver(Arc::new(BoundResolver {
+                engine: Arc::downgrade(self),
+                id: resolver_id,
+            }))
+        } else {
+            acquired.ctx.clone()
+        };
+
+        Some(RoutedSession {
+            transport,
+            target,
+            counters,
+            outbound: SessionOutboundLease {
+                connector: acquired.connector,
+                relay_ctx: acquired.ctx,
+                dial_ctx,
+                _session_link: session_link,
+                _cancel_on_drop: out_cancel_on_drop,
+                _work: acquired.work,
+            },
+            _registration: registration,
+            _session_cancel_on_drop: session_cancel_on_drop,
+        })
+    }
+
     pub(crate) async fn handle_tcp_session(
         self: &Arc<Self>,
         inbound_id: InboundId,
@@ -990,90 +1116,38 @@ impl EngineInner {
         );
 
         async move {
-            let _cancel_on_drop = session_cancel
-                .clone()
-                .cancel_on_drop(CancelCause::Cancelled);
-            let counters = TrafficCounters::new();
-
             let info = SessionInfo {
                 id: session_id,
                 inbound: inbound_id,
                 source,
                 protocol: TransportProtocol::Tcp,
-                destination: destination.clone(),
+                destination,
+            };
+            let Some(routed) = self
+                .admit_and_route_session(
+                    info,
+                    session_ctx,
+                    session_cancel,
+                    PendingTransport::Tcp(inbound_stream),
+                )
+                .await
+            else {
+                return;
+            };
+            let PendingTransport::Tcp(inbound_stream) = routed.transport else {
+                debug_assert!(false, "TCP session returned non-TCP pending transport");
+                return;
             };
 
-            let session_reg =
-                self.sessions
-                    .register(&info, counters.clone(), session_cancel.clone());
-
-            let sniff_slot = Arc::new(PendingSniffSlot {
-                session_ctx: session_ctx.clone(),
-                transport: tokio::sync::Mutex::new(Some(PendingTransport::Tcp(inbound_stream))),
-            });
-            self.pending_sniff
-                .lock()
-                .insert(session_id, sniff_slot.clone());
-            let sniff_guard = PendingSniffGuard {
-                map: &self.pending_sniff,
-                session_id,
-            };
-
-            let decision = match self.call_route(&session_ctx, info).await {
-                Ok(decision) => decision,
-                Err(error) => {
-                    tracing::debug!(%error, "route failed");
-                    return;
-                }
-            };
-            drop(sniff_guard);
-
-            let (outbound_target, target_endpoint, dns_override) = match decision {
-                RouteDecision::Reject => {
-                    tracing::debug!("session rejected by policy");
-                    return;
-                }
-                RouteDecision::Forward {
-                    outbound,
-                    destination: override_dest,
-                    dns,
-                } => (outbound, override_dest.unwrap_or(destination), dns),
-            };
-
-            let inbound_stream = {
-                let Ok(mut guard) = session_ctx.run(sniff_slot.transport.lock()).await else {
-                    return;
-                };
-                match guard.take() {
-                    Some(PendingTransport::Tcp(stream)) => stream,
-                    _ => return,
-                }
-            };
-
-            let acquired = match self.graph.acquire_outbound(outbound_target, &session_ctx) {
-                Ok(acquired) => acquired,
-                Err(error) => {
-                    tracing::debug!(%error, "outbound acquire failed");
-                    return;
-                }
-            };
-            session_reg.set_routed(acquired.id, target_endpoint.clone());
-
-            let _out_cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-            let _session_link = link_cancel(&session_ctx, acquired.cancel.clone());
-            let _work = acquired.work;
-
-            let dial_ctx = if let Some(resolver_id) = dns_override {
-                acquired.ctx.with_dns_resolver(Arc::new(BoundResolver {
-                    engine: Arc::downgrade(self),
-                    id: resolver_id,
-                }))
-            } else {
-                acquired.ctx.clone()
-            };
-
-            let outbound_stream = match dial_ctx
-                .run(acquired.connector.connect_tcp(&dial_ctx, &target_endpoint))
+            let outbound_stream = match routed
+                .outbound
+                .dial_ctx
+                .run(
+                    routed
+                        .outbound
+                        .connector
+                        .connect_tcp(&routed.outbound.dial_ctx, &routed.target),
+                )
                 .await
             {
                 Ok(Ok(stream)) => stream,
@@ -1087,8 +1161,13 @@ impl EngineInner {
                 }
             };
 
-            if let Err(error) =
-                relay_tcp_boxed(&acquired.ctx, inbound_stream, outbound_stream, &counters).await
+            if let Err(error) = relay_tcp_boxed(
+                &routed.outbound.relay_ctx,
+                inbound_stream,
+                outbound_stream,
+                &routed.counters,
+            )
+            .await
                 && !error.is_closed_or_cancelled()
             {
                 tracing::debug!(%error, "tcp relay ended with error");
@@ -1138,93 +1217,37 @@ impl EngineInner {
         );
 
         async move {
-            let _cancel_on_drop = session_cancel
-                .clone()
-                .cancel_on_drop(CancelCause::Cancelled);
-            let counters = TrafficCounters::new();
-
             let info = SessionInfo {
                 id: session_id,
                 inbound: inbound_id,
                 source,
                 protocol: TransportProtocol::Udp,
-                destination: destination.clone(),
+                destination,
+            };
+            let Some(routed) = self
+                .admit_and_route_session(
+                    info,
+                    session_ctx,
+                    session_cancel,
+                    PendingTransport::Udp(inbound_flow),
+                )
+                .await
+            else {
+                return;
+            };
+            let PendingTransport::Udp(inbound_flow) = routed.transport else {
+                debug_assert!(false, "UDP session returned non-UDP pending transport");
+                return;
             };
 
-            let session_reg =
-                self.sessions
-                    .register(&info, counters.clone(), session_cancel.clone());
-
-            let sniff_slot = Arc::new(PendingSniffSlot {
-                session_ctx: session_ctx.clone(),
-                transport: tokio::sync::Mutex::new(Some(PendingTransport::Udp(inbound_flow))),
-            });
-            self.pending_sniff
-                .lock()
-                .insert(session_id, sniff_slot.clone());
-            let sniff_guard = PendingSniffGuard {
-                map: &self.pending_sniff,
-                session_id,
-            };
-
-            let decision = match self.call_route(&session_ctx, info).await {
-                Ok(decision) => decision,
-                Err(error) => {
-                    tracing::debug!(%error, "udp route failed");
-                    return;
-                }
-            };
-            drop(sniff_guard);
-
-            let (outbound_target, target_endpoint, dns_override) = match decision {
-                RouteDecision::Reject => {
-                    tracing::debug!("udp session rejected by policy");
-                    return;
-                }
-                RouteDecision::Forward {
-                    outbound,
-                    destination: override_dest,
-                    dns,
-                } => (outbound, override_dest.unwrap_or(destination), dns),
-            };
-
-            let inbound_flow = {
-                let Ok(mut guard) = session_ctx.run(sniff_slot.transport.lock()).await else {
-                    return;
-                };
-                match guard.take() {
-                    Some(PendingTransport::Udp(flow)) => flow,
-                    _ => return,
-                }
-            };
-
-            let acquired = match self.graph.acquire_outbound(outbound_target, &session_ctx) {
-                Ok(acquired) => acquired,
-                Err(error) => {
-                    tracing::debug!(%error, "udp outbound acquire failed");
-                    return;
-                }
-            };
-            session_reg.set_routed(acquired.id, target_endpoint.clone());
-
-            let _out_cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-            let _session_link = link_cancel(&session_ctx, acquired.cancel.clone());
-            let _work = acquired.work;
-
-            let dial_ctx = if let Some(resolver_id) = dns_override {
-                acquired.ctx.with_dns_resolver(Arc::new(BoundResolver {
-                    engine: Arc::downgrade(self),
-                    id: resolver_id,
-                }))
-            } else {
-                acquired.ctx.clone()
-            };
-
-            let outbound_flow = match dial_ctx
+            let outbound_flow = match routed
+                .outbound
+                .dial_ctx
                 .run(
-                    acquired
+                    routed
+                        .outbound
                         .connector
-                        .connect_udp_flow(&dial_ctx, &target_endpoint),
+                        .connect_udp_flow(&routed.outbound.dial_ctx, &routed.target),
                 )
                 .await
             {
@@ -1239,8 +1262,13 @@ impl EngineInner {
                 }
             };
 
-            if let Err(error) =
-                relay_udp_flow(&acquired.ctx, inbound_flow, outbound_flow, &counters).await
+            if let Err(error) = relay_udp_flow(
+                &routed.outbound.relay_ctx,
+                inbound_flow,
+                outbound_flow,
+                &routed.counters,
+            )
+            .await
                 && !error.is_closed_or_cancelled()
             {
                 tracing::debug!(%error, "udp relay ended with error");
