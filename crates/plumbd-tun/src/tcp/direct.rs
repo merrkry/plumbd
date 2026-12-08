@@ -12,6 +12,9 @@ use tokio::sync::oneshot;
 
 pub(super) struct Attachment {
     pub peer: BoxStream,
+    /// Bytes already read from `Stream` (e.g. during lossless sniffing) before
+    /// handoff; NOT counted in `rx.outstanding`.
+    pub prefix: Bytes,
     /// Unread suffix of the chunk partially consumed by `Stream` (still counted in `rx.outstanding`).
     pub head: Bytes,
     pub counters: Arc<TrafficCounters>,
@@ -41,6 +44,7 @@ impl Drop for Cancellation {
 struct State {
     attachment: Attachment,
     buffer: ChunkBuffer,
+    prefix: Bytes,
     upload: VecDeque<Bytes>,
     download: Bytes,
     needs_consume: bool,
@@ -56,6 +60,7 @@ pub(super) struct Direct {
 impl Direct {
     pub fn new(mut attachment: Attachment, waker: Waker) -> Self {
         let mut upload = VecDeque::new();
+        let prefix = std::mem::take(&mut attachment.prefix);
         let head = std::mem::take(&mut attachment.head);
         if !head.is_empty() {
             upload.push_back(head);
@@ -66,6 +71,7 @@ impl Direct {
             state: State {
                 attachment,
                 buffer: ChunkBuffer::default(),
+                prefix,
                 upload,
                 download: Bytes::new(),
                 needs_consume,
@@ -129,24 +135,40 @@ impl State {
                 .map_err(io::Error::other)?;
         }
 
-        if !self.upload.is_empty() {
+        if !self.prefix.is_empty() || !self.upload.is_empty() {
             let mut vectors = [IoSlice::new(&[]); 32];
-            for (vector, bytes) in vectors.iter_mut().zip(&self.upload) {
+            let mut vec_len = 0usize;
+            if !self.prefix.is_empty() {
+                vectors[0] = IoSlice::new(&self.prefix);
+                vec_len = 1;
+            }
+            for bytes in &self.upload {
+                if vec_len == vectors.len() {
+                    break;
+                }
                 debug_assert!(!bytes.is_empty());
-                *vector = IoSlice::new(bytes);
+                vectors[vec_len] = IoSlice::new(bytes);
+                vec_len += 1;
             }
             let count = ready!(
                 self.attachment
                     .peer
                     .as_mut()
-                    .poll_write_vectored(cx, &vectors[..self.upload.len()])
+                    .poll_write_vectored(cx, &vectors[..vec_len])
             )?;
             if count == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            debug_assert!(count <= self.upload.iter().map(Bytes::len).sum::<usize>());
+            debug_assert!(
+                count <= self.prefix.len() + self.upload.iter().map(Bytes::len).sum::<usize>()
+            );
 
-            let mut remaining = count;
+            let from_prefix = count.min(self.prefix.len());
+            if from_prefix > 0 {
+                self.prefix.advance(from_prefix);
+            }
+            let from_upload = count - from_prefix;
+            let mut remaining = from_upload;
             while remaining > 0 {
                 #[expect(
                     clippy::expect_used,
@@ -160,11 +182,15 @@ impl State {
                     self.upload.pop_front();
                 }
             }
-            Self::release_upload_credit(shared, count);
+            Self::release_upload_credit(shared, from_upload);
             self.attachment.counters.add_tx_bytes(count as u64);
         }
 
-        if !self.upload.is_empty() || socket.can_recv() || !shared.incoming.is_empty() {
+        if !self.prefix.is_empty()
+            || !self.upload.is_empty()
+            || socket.can_recv()
+            || !shared.incoming.is_empty()
+        {
             shared.wake();
         } else if !socket.may_recv() {
             ready!(self.attachment.peer.as_mut().poll_shutdown(cx))?;

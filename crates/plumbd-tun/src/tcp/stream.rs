@@ -146,6 +146,7 @@ impl AsyncWrite for Stream {
 impl ProxyStream for Stream {
     fn take_over<'a>(
         mut self: Pin<&'a mut Self>,
+        prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'a, io::Result<()>>> {
@@ -153,10 +154,11 @@ impl ProxyStream for Stream {
             return None;
         }
         let peer = peer.take()?;
+        let prefix = std::mem::take(prefix);
         let head = std::mem::take(&mut self.head);
         if self.shared.reset.load(Ordering::Acquire) || self.shared.retired.load(Ordering::Acquire)
         {
-            drop((peer, head));
+            drop((peer, prefix, head));
             self.read_eof = true;
             self.write_eof = true;
             return Some(Box::pin(async { Err(reset_error()) }));
@@ -164,6 +166,7 @@ impl ProxyStream for Stream {
         let (done, completion) = oneshot::channel();
         self.shared.attachment.push(direct::Attachment {
             peer,
+            prefix,
             head,
             counters: counters.clone(),
             done,

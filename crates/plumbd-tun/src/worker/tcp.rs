@@ -28,7 +28,7 @@ fn spawn_tcp_handler(
     let handler = context.handler.clone();
     let fut = handler.handle_tcp(
         &session_ctx,
-        session_cancel.clone(),
+        Some(session_cancel.clone()),
         flow.source,
         Endpoint::Ip(flow.destination),
         Box::pin(stream) as BoxStream,

@@ -1,2 +1,6 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+disallowed-methods = [
+  { path = "tokio::net::lookup_host", reason = "resolve domains through plumbd's explicit DNS/context infrastructure instead of implicit OS lookup_host" },
+  { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "resolve domains through plumbd's explicit DNS/context infrastructure instead of implicit OS resolution" },
+]

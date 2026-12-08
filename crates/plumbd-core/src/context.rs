@@ -3,6 +3,7 @@
 //! cross-tree completion tracking, and unified `Graceful` / `ShutdownController`
 //! (joinable, deadline-tightening, abort-escalating `drain` vs `abort`).
 
+use crate::{Connector, DnsResolver};
 use ahash::AHashMap;
 use futures_util::task::AtomicWaker;
 use parking_lot::Mutex;
@@ -299,10 +300,19 @@ impl Drop for ContextNode {
     }
 }
 
-/// Cloneable handle representing a cancellation and structured-concurrency scope.
+#[derive(Clone, Default)]
+struct ContextScope {
+    dns: Option<Arc<dyn DnsResolver>>,
+    outbound: Option<Arc<dyn Connector>>,
+}
+
+/// Cloneable handle representing a cancellation, structured-concurrency, and
+/// scoped dependency inheritance boundary (explicit DNS resolver and outbound
+/// overrides without process-global defaults).
 #[derive(Clone)]
 pub struct Context {
     node: Arc<ContextNode>,
+    scope: Option<Arc<ContextScope>>,
 }
 
 impl fmt::Debug for Context {
@@ -313,6 +323,8 @@ impl fmt::Debug for Context {
                 "active_work",
                 &self.node.active_work.load(Ordering::Relaxed),
             )
+            .field("has_dns", &self.dns_resolver().is_some())
+            .field("has_outbound", &self.outbound().is_some())
             .finish()
     }
 }
@@ -439,17 +451,27 @@ impl Context {
     pub fn root() -> (Self, CancelHandle) {
         let node = ContextNode::root();
         let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        (Self { node, scope: None }, handle)
     }
 
     pub fn child(&self) -> (Self, CancelHandle) {
         let node = ContextNode::new_child(&self.node, &[]);
         let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        (
+            Self {
+                node,
+                scope: self.scope.clone(),
+            },
+            handle,
+        )
     }
 
     /// Create a child context whose cancellation follows `self` while its work
     /// and descendant work also count toward `caller.wait()`.
+    ///
+    /// Inherits `self`'s scoped dependencies (`dns_resolver`, `outbound`),
+    /// falling back to `caller`'s scoped dependencies only where `self` does
+    /// not define one.
     pub fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
         let own_ancestors = ContextNode::collect_ancestors(&self.node);
         let extra: Vec<Arc<ContextNode>> = ContextNode::collect_ancestors(&caller.node)
@@ -462,7 +484,88 @@ impl Context {
             .collect();
         let node = ContextNode::new_child(&self.node, &extra);
         let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        let scope = match (&self.scope, &caller.scope) {
+            (Some(own), Some(other)) => Some(Arc::new(ContextScope {
+                dns: own.dns.clone().or_else(|| other.dns.clone()),
+                outbound: own.outbound.clone().or_else(|| other.outbound.clone()),
+            })),
+            (Some(own), None) => Some(own.clone()),
+            (None, Some(other)) => Some(other.clone()),
+            (None, None) => None,
+        };
+        (Self { node, scope }, handle)
+    }
+
+    /// Derive a context sharing this cancellation/work scope with an explicit
+    /// DNS resolver binding inherited by all descendants unless overridden.
+    pub fn with_dns_resolver(&self, resolver: Arc<dyn DnsResolver>) -> Self {
+        let mut next = self.scope.as_deref().cloned().unwrap_or_default();
+        next.dns = Some(resolver);
+        Self {
+            node: self.node.clone(),
+            scope: Some(Arc::new(next)),
+        }
+    }
+
+    /// Derive a context clearing any inherited DNS resolver binding.
+    pub fn without_dns_resolver(&self) -> Self {
+        let Some(current) = &self.scope else {
+            return self.clone();
+        };
+        if current.dns.is_none() {
+            return self.clone();
+        }
+        let scope = current.outbound.as_ref().map(|outbound| {
+            Arc::new(ContextScope {
+                dns: None,
+                outbound: Some(outbound.clone()),
+            })
+        });
+        Self {
+            node: self.node.clone(),
+            scope,
+        }
+    }
+
+    /// Return the DNS resolver bound to this context scope, if any.
+    pub fn dns_resolver(&self) -> Option<&Arc<dyn DnsResolver>> {
+        self.scope.as_ref().and_then(|s| s.dns.as_ref())
+    }
+
+    /// Derive a context sharing this cancellation/work scope with an explicit
+    /// outbound connector binding inherited by all descendants unless overridden.
+    pub fn with_outbound(&self, outbound: Arc<dyn Connector>) -> Self {
+        let mut next = self.scope.as_deref().cloned().unwrap_or_default();
+        next.outbound = Some(outbound);
+        Self {
+            node: self.node.clone(),
+            scope: Some(Arc::new(next)),
+        }
+    }
+
+    /// Derive a context clearing any inherited outbound connector binding.
+    pub fn without_outbound(&self) -> Self {
+        let Some(current) = &self.scope else {
+            return self.clone();
+        };
+        if current.outbound.is_none() {
+            return self.clone();
+        }
+        let scope = current.dns.as_ref().map(|dns| {
+            Arc::new(ContextScope {
+                dns: Some(dns.clone()),
+                outbound: None,
+            })
+        });
+        Self {
+            node: self.node.clone(),
+            scope,
+        }
+    }
+
+    /// Return the outbound connector bound to this context scope, if any.
+    pub fn outbound(&self) -> Option<&Arc<dyn Connector>> {
+        self.scope.as_ref().and_then(|s| s.outbound.as_ref())
     }
 
     pub fn with_timeout(&self, duration: Duration) -> (Self, CancelHandle) {
@@ -476,7 +579,13 @@ impl Context {
         if deadline <= Instant::now() {
             let node = ContextNode::new_cancelled_child(&self.node, CancelCause::DeadlineExceeded);
             let handle = CancelHandle { node: node.clone() };
-            return (Self { node }, handle);
+            return (
+                Self {
+                    node,
+                    scope: self.scope.clone(),
+                },
+                handle,
+            );
         }
 
         let (child, handle) = self.child();
@@ -1547,5 +1656,108 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn context_scope_inherits_overrides_and_clears_dns_and_outbound() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct StubDns(Ipv4Addr);
+        impl DnsResolver for StubDns {
+            fn resolve_ips<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _host: &'a str,
+            ) -> crate::BoxFuture<'a, crate::Result<Vec<IpAddr>>> {
+                let ip = IpAddr::V4(self.0);
+                Box::pin(async move { Ok(vec![ip]) })
+            }
+        }
+
+        struct StubConnector;
+        impl Connector for StubConnector {
+            fn connect_tcp<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _target: &'a crate::Endpoint,
+            ) -> crate::BoxFuture<'a, crate::Result<crate::BoxStream>> {
+                Box::pin(async { Err(crate::CoreError::Unsupported("stub")) })
+            }
+        }
+
+        let (root, _root_cancel) = Context::root();
+        assert!(root.dns_resolver().is_none());
+        assert!(root.outbound().is_none());
+
+        let dns_a: Arc<dyn DnsResolver> = Arc::new(StubDns(Ipv4Addr::new(1, 1, 1, 1)));
+        let dns_b: Arc<dyn DnsResolver> = Arc::new(StubDns(Ipv4Addr::new(8, 8, 8, 8)));
+        let conn_a: Arc<dyn Connector> = Arc::new(StubConnector);
+
+        let scoped = root
+            .with_dns_resolver(dns_a.clone())
+            .with_outbound(conn_a.clone());
+        let (child, _c1) = scoped.child();
+        assert_eq!(
+            child
+                .dns_resolver()
+                .unwrap()
+                .resolve_ips(&child, "example.com")
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+        );
+        assert!(child.outbound().is_some());
+
+        // Override DNS in a descendant without touching parent or outbound.
+        let overridden = child.with_dns_resolver(dns_b.clone());
+        assert_eq!(
+            overridden
+                .dns_resolver()
+                .unwrap()
+                .resolve_ips(&overridden, "example.com")
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+        );
+        assert!(overridden.outbound().is_some());
+        assert_eq!(
+            scoped
+                .dns_resolver()
+                .unwrap()
+                .resolve_ips(&scoped, "example.com")
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+        );
+
+        // Clear DNS while preserving outbound.
+        let cleared = overridden.without_dns_resolver();
+        assert!(cleared.dns_resolver().is_none());
+        assert!(cleared.outbound().is_some());
+        assert!(cleared.without_outbound().outbound().is_none());
+
+        // Cross-tree child_also_tracked_by inherits caller scope when self has none,
+        // and keeps self's binding when both set one.
+        let (other_root, _other_cancel) = Context::root();
+        let (cross_inherited, _c2) = other_root.child_also_tracked_by(&overridden);
+        assert_eq!(
+            cross_inherited
+                .dns_resolver()
+                .unwrap()
+                .resolve_ips(&cross_inherited, "example.com")
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+        );
+        let (cross_own, _c3) = scoped.child_also_tracked_by(&overridden);
+        assert_eq!(
+            cross_own
+                .dns_resolver()
+                .unwrap()
+                .resolve_ips(&cross_own, "example.com")
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]
+        );
     }
 }

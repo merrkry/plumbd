@@ -1,5 +1,5 @@
 use crate::{
-    PacketReceive, PacketSend, ReceiveBuffer, Received, TunContext, TunHandler,
+    PacketReceive, PacketSend, ReceiveBuffer, Received, TunContext,
     fragments::Routes,
     packet::{self, Decoder, FlowKey, RouteKey},
     reassembly::Limits,
@@ -158,11 +158,11 @@ impl EchoHandler {
     }
 }
 
-impl TunHandler for EchoHandler {
+impl plumbd_core::InboundHandler for EchoHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
-        _cancel: plumbd_core::CancelHandle,
+        _cancel: Option<plumbd_core::CancelHandle>,
         _source: SocketAddr,
         _destination: Endpoint,
         mut stream: BoxStream,
@@ -192,7 +192,7 @@ impl TunHandler for EchoHandler {
     fn handle_udp(
         &self,
         ctx: &Context,
-        _cancel: plumbd_core::CancelHandle,
+        _cancel: Option<plumbd_core::CancelHandle>,
         _source: SocketAddr,
         _destination: Endpoint,
         mut flow: UdpFlow,
@@ -352,11 +352,11 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
 #[tokio::test]
 async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
     struct ImmediateCloseHandler;
-    impl TunHandler for ImmediateCloseHandler {
+    impl plumbd_core::InboundHandler for ImmediateCloseHandler {
         fn handle_tcp(
             &self,
             _ctx: &Context,
-            _cancel: plumbd_core::CancelHandle,
+            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             mut stream: BoxStream,
@@ -376,7 +376,7 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: plumbd_core::CancelHandle,
+            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,
@@ -836,11 +836,11 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
     struct CaptureScopeHandler {
         captured: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Context>>>,
     }
-    impl TunHandler for CaptureScopeHandler {
+    impl plumbd_core::InboundHandler for CaptureScopeHandler {
         fn handle_tcp(
             &self,
             ctx: &Context,
-            _cancel: plumbd_core::CancelHandle,
+            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _stream: BoxStream,
@@ -857,7 +857,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: plumbd_core::CancelHandle,
+            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,
@@ -917,6 +917,143 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         .expect("handler scope must cancel when handle_tcp returns");
     assert_eq!(cause, plumbd_core::CancelCause::Cancelled);
     assert!(!graceful.work().is_cancelled());
+
+    graceful
+        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
+        .await;
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
+    use plumbd_core::{TrafficCounters, prefix_stream};
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut conn, _) = backend.accept().await.unwrap();
+        let mut received = vec![0u8; 16];
+        conn.read_exact(&mut received).await.unwrap();
+        conn.write_all(&received).await.unwrap();
+        conn.shutdown().await.unwrap();
+        received
+    });
+
+    let took_over = Arc::new(AtomicBool::new(false));
+    struct PrefixTakeOverHandler {
+        backend: SocketAddr,
+        took_over: Arc<AtomicBool>,
+    }
+    impl plumbd_core::InboundHandler for PrefixTakeOverHandler {
+        fn handle_tcp(
+            &self,
+            ctx: &Context,
+            _cancel: Option<plumbd_core::CancelHandle>,
+            _source: SocketAddr,
+            _destination: Endpoint,
+            mut stream: BoxStream,
+        ) -> BoxFuture<'static, ()> {
+            let backend = self.backend;
+            let took_over = self.took_over.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                // Simulate lossless TCP sniffing by reading the opening bytes and replaying them.
+                let mut sniff_buf = [0u8; 6];
+                stream.read_exact(&mut sniff_buf).await.unwrap();
+                let mut replayed = prefix_stream(Bytes::copy_from_slice(&sniff_buf), stream);
+
+                let outbound: BoxStream = Box::pin(TcpStream::connect(backend).await.unwrap());
+                let counters = TrafficCounters::new();
+                let mut prefix = Bytes::new();
+                let mut peer = Some(outbound);
+                let fut = replayed
+                    .as_mut()
+                    .take_over(&mut prefix, &mut peer, &counters);
+                assert!(
+                    fut.is_some(),
+                    "PrefixStream wrapping TUN Stream must accept direct take_over"
+                );
+                took_over.store(true, Ordering::SeqCst);
+                let _ = ctx.run(fut.unwrap()).await;
+            })
+        }
+
+        fn handle_udp(
+            &self,
+            _ctx: &Context,
+            _cancel: Option<plumbd_core::CancelHandle>,
+            _source: SocketAddr,
+            _destination: Endpoint,
+            _flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let (root, _root_cancel) = Context::root();
+    let graceful = Graceful::new(&root);
+    let (in_txs, mut out_rx, queues) = memory_queues(1);
+    let runner = tokio::spawn(run(
+        queues,
+        1500,
+        TunContext {
+            admission: graceful.admission().clone(),
+            work: graceful.work().clone(),
+            handler: Arc::new(PrefixTakeOverHandler {
+                backend: backend_addr,
+                took_over: took_over.clone(),
+            }),
+            udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
+        },
+    ));
+
+    let flow = FlowKey {
+        source: "192.0.2.2:42000".parse().unwrap(),
+        destination: "198.51.100.1:443".parse().unwrap(),
+    };
+    let client_isn = 12_000;
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn,
+            None,
+            TcpControl::Syn,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let (_, synack) = recv_tcp(&mut out_rx).await;
+    let server_seq = synack.seq_number.0 + 1;
+    in_txs[0]
+        .send(build_tcp_segment(
+            flow,
+            client_isn + 1,
+            Some(server_seq),
+            TcpControl::None,
+            b"PREFIX_AND_TAIL!",
+        ))
+        .await
+        .unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(3), backend_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received, b"PREFIX_AND_TAIL!");
+    assert!(took_over.load(Ordering::SeqCst));
+
+    // Read echoed bytes back from TUN to ensure bidirectional direct relay works.
+    let mut echoed = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while echoed.len() < 16 {
+        let (_, seg) = tokio::time::timeout_at(deadline, recv_tcp(&mut out_rx))
+            .await
+            .unwrap();
+        echoed.extend_from_slice(seg.payload);
+    }
+    assert_eq!(&echoed[..16], b"PREFIX_AND_TAIL!");
 
     graceful
         .drain_with(Some(Duration::from_secs(2)), true, |_| {})

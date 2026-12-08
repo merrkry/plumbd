@@ -7,14 +7,13 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, CancelHandle, Context as CoreContext, Endpoint, UdpFlow,
+    BoxFuture, CancelCause, Context as CoreContext, InboundHandler,
     pool::{Lease, Pool},
     queue,
 };
 use std::{
     future::poll_fn,
     io,
-    net::SocketAddr,
     num::NonZeroU16,
     sync::Arc,
     task::{Context, Poll},
@@ -26,30 +25,6 @@ use tracing::Instrument;
 /// Default idle lifetime for TUN UDP flows when unspecified.
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Session handler invoked by a TUN inbound when a TCP handshake completes or a
-/// new UDP 4-tuple flow arrives. Each invocation receives a per-flow child
-/// [`CoreContext`] and its [`CancelHandle`], which cancels when the handler
-/// returns.
-pub trait TunHandler: Send + Sync + 'static {
-    fn handle_tcp(
-        &self,
-        ctx: &CoreContext,
-        cancel: CancelHandle,
-        source: SocketAddr,
-        destination: Endpoint,
-        stream: BoxStream,
-    ) -> BoxFuture<'static, ()>;
-
-    fn handle_udp(
-        &self,
-        ctx: &CoreContext,
-        cancel: CancelHandle,
-        source: SocketAddr,
-        destination: Endpoint,
-        flow: UdpFlow,
-    ) -> BoxFuture<'static, ()>;
-}
-
 /// Execution context passed into a TUN inbound runner.
 #[derive(Clone)]
 pub struct TunContext {
@@ -58,7 +33,7 @@ pub struct TunContext {
     pub admission: CoreContext,
     /// Cancels on abort or drain timeout; tracks spawned session tasks.
     pub work: CoreContext,
-    pub handler: Arc<dyn TunHandler>,
+    pub handler: Arc<dyn InboundHandler>,
     pub udp_idle_timeout: Duration,
 }
 
@@ -618,6 +593,7 @@ async fn transmit<W: PacketSend>(
 mod tests {
     use super::*;
     use crate::packet::Decoder;
+    use std::net::SocketAddr;
     use tokio::time::Instant;
 
     struct Sink(mpsc::Sender<Vec<u8>>);

@@ -1,15 +1,16 @@
 use crate::{
-    CancelGuard, Context, CoreError, Endpoint, Result, WorkGuard,
+    CancelGuard, CancelHandle, Context, CoreError, Endpoint, Result, WorkGuard,
     context::CancelOnDrop,
     pool::{Lease, Pool},
     queue,
 };
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
     future::Future,
     io,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -67,11 +68,13 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
         Poll::Ready(Ok(false))
     }
 
-    /// Optional handoff before relay I/O. Acceptance takes `peer` and returns a
-    /// completion future; dropping that future must cancel the handoff. Declining
-    /// leaves `peer` intact.
+    /// Optional handoff before relay I/O. Acceptance takes `peer` and any
+    /// already-read `prefix` bytes (which are NOT counted in the inner stream's
+    /// receive credit) and returns a completion future; dropping that future
+    /// must cancel the handoff. Declining leaves `prefix` and `peer` intact.
     fn take_over<'a>(
         self: Pin<&'a mut Self>,
+        _prefix: &mut Bytes,
         _peer: &mut Option<BoxStream>,
         _counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'a, io::Result<()>>> {
@@ -176,10 +179,11 @@ impl ProxyStream for BoxStream {
 
     fn take_over<'a>(
         self: Pin<&'a mut Self>,
+        prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'a, io::Result<()>>> {
-        self.get_mut().as_mut().take_over(peer, counters)
+        self.get_mut().as_mut().take_over(prefix, peer, counters)
     }
 
     fn poll_read_chunk(
@@ -273,21 +277,33 @@ impl AsyncWrite for PrefixStream {
 
 impl ProxyStream for PrefixStream {
     fn poll_direct(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
-        if self.bytes.is_empty() {
-            self.inner.as_mut().poll_direct(cx)
-        } else {
-            Poll::Ready(Ok(false))
-        }
+        self.inner.as_mut().poll_direct(cx)
     }
 
     fn take_over<'a>(
         self: Pin<&'a mut Self>,
+        prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'a, io::Result<()>>> {
         let this = self.get_mut();
         if this.bytes.is_empty() {
-            this.inner.as_mut().take_over(peer, counters)
+            return this.inner.as_mut().take_over(prefix, peer, counters);
+        }
+        if prefix.is_empty() {
+            return this
+                .inner
+                .as_mut()
+                .take_over(&mut this.bytes, peer, counters);
+        }
+        let mut combined = BytesMut::with_capacity(prefix.len() + this.bytes.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(&this.bytes);
+        let mut merged = combined.freeze();
+        if let Some(fut) = this.inner.as_mut().take_over(&mut merged, peer, counters) {
+            *prefix = Bytes::new();
+            this.bytes = Bytes::new();
+            Some(fut)
         } else {
             None
         }
@@ -807,6 +823,42 @@ pub trait Connector: Send + Sync {
     }
 }
 
+/// Explicit DNS resolution interface carried by [`Context`] scopes and outbound
+/// configurations so domain resolution never falls back silently to OS lookup.
+pub trait DnsResolver: Send + Sync {
+    fn resolve_ips<'a>(
+        &'a self,
+        ctx: &'a Context,
+        host: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>>>;
+}
+
+/// Unified callback invoked by inbound servers (socket protocols and TUN) once
+/// a TCP stream or UDP flow has been independently admitted.
+///
+/// When `cancel` is `Some`, `ctx` is already a per-session child scope owned by
+/// the inbound adapter (e.g. a TUN worker); when `None`, the engine creates a
+/// child session scope from `ctx`.
+pub trait InboundHandler: Send + Sync + 'static {
+    fn handle_tcp(
+        &self,
+        ctx: &Context,
+        cancel: Option<CancelHandle>,
+        source: SocketAddr,
+        destination: Endpoint,
+        stream: BoxStream,
+    ) -> BoxFuture<'static, ()>;
+
+    fn handle_udp(
+        &self,
+        ctx: &Context,
+        cancel: Option<CancelHandle>,
+        source: SocketAddr,
+        destination: Endpoint,
+        flow: UdpFlow,
+    ) -> BoxFuture<'static, ()>;
+}
+
 #[derive(Default)]
 struct RelayDirection {
     buffer: ChunkBuffer,
@@ -891,8 +943,9 @@ pub async fn relay_tcp_boxed(
     let work = async {
         let direct = std::future::poll_fn(|cx| outbound.as_mut().poll_direct(cx)).await?;
         if direct {
+            let mut prefix = Bytes::new();
             let mut peer = Some(outbound);
-            if let Some(completion) = inbound.as_mut().take_over(&mut peer, counters) {
+            if let Some(completion) = inbound.as_mut().take_over(&mut prefix, &mut peer, counters) {
                 completion.await?;
                 return Ok::<(), CoreError>(());
             }
