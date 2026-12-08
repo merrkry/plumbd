@@ -29,7 +29,7 @@ use plumbd_engine::{
     DnsResolverId, DnsResolverSpec, Engine, InboundAddress, InboundSpec, OutboundId, OutboundSpec,
     OutboundTarget, Policy, RouteDecision, SessionInfo,
 };
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, ShutdownHook};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, PreparedLaunch};
 use plumbd_hysteria2::{Hysteria2ClientConfig, server::Hysteria2ServerConfig};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -268,66 +268,71 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     }
 
     impl EngineLauncher for ResetLauncher {
-        fn create_policy(&self) -> Arc<dyn Policy> {
-            StaticPolicy::new()
-        }
+        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+            let dns_addr = self.dns_addr;
+            let anytls_addr = self.anytls_addr;
+            let anytls_cert = self.anytls_cert.clone();
+            let hy2_addr = self.hy2_addr;
+            let hy2_cert = self.hy2_cert.clone();
+            let anytls_tcp_dials = self.anytls_tcp_dials.clone();
+            let hy2_udp_dials = self.hy2_udp_dials.clone();
+            let ids = self.ids.clone();
+            Ok(PreparedLaunch {
+                policy: StaticPolicy::new(),
+                setup: Box::new(move |_startup_ctx, engine| {
+                    Box::pin(async move {
+                        let sys = engine.create_outbound(OutboundSpec::System {
+                            hints: SocketHints::default(),
+                            dns: None,
+                        })?;
+                        let sys_conn = engine.outbound_connector(sys)?;
 
-        fn setup<'a>(
-            &'a self,
-            _startup_ctx: Context,
-            engine: Arc<Engine>,
-        ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
-            Box::pin(async move {
-                let sys = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                    dns: None,
-                })?;
-                let sys_conn = engine.outbound_connector(sys)?;
+                        let anytls_carrier = engine.create_outbound(OutboundSpec::Custom {
+                            connector: Arc::new(CountingConnector {
+                                inner: sys_conn.clone(),
+                                tcp_dials: anytls_tcp_dials,
+                                udp_dials: Arc::new(AtomicUsize::new(0)),
+                            }),
+                            uses: vec![sys],
+                        })?;
+                        let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
+                            connector: Arc::new(CountingConnector {
+                                inner: sys_conn,
+                                tcp_dials: Arc::new(AtomicUsize::new(0)),
+                                udp_dials: hy2_udp_dials,
+                            }),
+                            uses: vec![sys],
+                        })?;
 
-                let anytls_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    connector: Arc::new(CountingConnector {
-                        inner: sys_conn.clone(),
-                        tcp_dials: self.anytls_tcp_dials.clone(),
-                        udp_dials: Arc::new(AtomicUsize::new(0)),
-                    }),
-                    uses: vec![sys],
-                })?;
-                let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    connector: Arc::new(CountingConnector {
-                        inner: sys_conn,
-                        tcp_dials: Arc::new(AtomicUsize::new(0)),
-                        udp_dials: self.hy2_udp_dials.clone(),
-                    }),
-                    uses: vec![sys],
-                })?;
+                        let resolver = engine.create_dns_resolver(DnsResolverSpec {
+                            config: DnsConfig::new(DnsUpstream::Tcp {
+                                server: Endpoint::Ip(dns_addr),
+                            }),
+                            carrier: sys,
+                        })?;
 
-                let resolver = engine.create_dns_resolver(DnsResolverSpec {
-                    config: DnsConfig::new(DnsUpstream::Tcp {
-                        server: Endpoint::Ip(self.dns_addr),
-                    }),
-                    carrier: sys,
-                })?;
+                        let mut anytls_cfg =
+                            AnyTlsClientConfig::new(Endpoint::Ip(anytls_addr), "reset-pass");
+                        anytls_cfg.server_name = Some("anytls.reset.test".into());
+                        anytls_cfg.ca_pem = Some(anytls_cert);
+                        let anytls_out = engine.create_outbound(OutboundSpec::AnyTls {
+                            config: anytls_cfg,
+                            carrier: anytls_carrier,
+                        })?;
 
-                let mut anytls_cfg =
-                    AnyTlsClientConfig::new(Endpoint::Ip(self.anytls_addr), "reset-pass");
-                anytls_cfg.server_name = Some("anytls.reset.test".into());
-                anytls_cfg.ca_pem = Some(self.anytls_cert.clone());
-                let anytls_out = engine.create_outbound(OutboundSpec::AnyTls {
-                    config: anytls_cfg,
-                    carrier: anytls_carrier,
-                })?;
+                        let mut hy2_cfg =
+                            Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "reset-pass");
+                        hy2_cfg.server_name = Some("hy2.reset.test".into());
+                        hy2_cfg.ca_pem = Some(hy2_cert);
+                        let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
+                            config: hy2_cfg,
+                            carrier: hy2_carrier,
+                        })?;
 
-                let mut hy2_cfg =
-                    Hysteria2ClientConfig::new(Endpoint::Ip(self.hy2_addr), "reset-pass");
-                hy2_cfg.server_name = Some("hy2.reset.test".into());
-                hy2_cfg.ca_pem = Some(self.hy2_cert.clone());
-                let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
-                    config: hy2_cfg,
-                    carrier: hy2_carrier,
-                })?;
-
-                let _ = self.ids.set((resolver, anytls_out, hy2_out));
-                Ok(None)
+                        let _ = ids.set((resolver, anytls_out, hy2_out));
+                        Ok(None)
+                    })
+                }),
             })
         }
     }
@@ -664,70 +669,81 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     }
 
     impl EngineLauncher for InflightLauncher {
-        fn create_policy(&self) -> Arc<dyn Policy> {
-            StaticPolicy::new()
-        }
+        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+            let dns_addr = self.dns_addr;
+            let hy2_addr = self.hy2_addr;
+            let hy2_cert = self.hy2_cert.clone();
+            let dns_dials = self.dns_dials.clone();
+            let dns_entered = self.dns_entered.clone();
+            let dns_aborted = self.dns_aborted.clone();
+            let dns_aborted_flag = self.dns_aborted_flag.clone();
+            let dns_gate = self.dns_gate.clone();
+            let hy2_dials = self.hy2_dials.clone();
+            let hy2_entered = self.hy2_entered.clone();
+            let hy2_aborted = self.hy2_aborted.clone();
+            let hy2_aborted_flag = self.hy2_aborted_flag.clone();
+            let hy2_gate = self.hy2_gate.clone();
+            let ids = self.ids.clone();
+            Ok(PreparedLaunch {
+                policy: StaticPolicy::new(),
+                setup: Box::new(move |_startup_ctx, engine| {
+                    Box::pin(async move {
+                        let sys = engine.create_outbound(OutboundSpec::System {
+                            hints: SocketHints::default(),
+                            dns: None,
+                        })?;
+                        let sys_conn = engine.outbound_connector(sys)?;
 
-        fn setup<'a>(
-            &'a self,
-            _startup_ctx: Context,
-            engine: Arc<Engine>,
-        ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
-            Box::pin(async move {
-                let sys = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                    dns: None,
-                })?;
-                let sys_conn = engine.outbound_connector(sys)?;
+                        let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
+                            connector: Arc::new(GatedFirstDialConnector {
+                                inner: sys_conn.clone(),
+                                tcp_dials: dns_dials,
+                                udp_dials: Arc::new(AtomicUsize::new(0)),
+                                gate_tcp: true,
+                                gate_udp: false,
+                                first_entered: dns_entered,
+                                first_aborted: dns_aborted,
+                                aborted_flag: dns_aborted_flag,
+                                gate: dns_gate,
+                            }),
+                            uses: vec![sys],
+                        })?;
 
-                let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    connector: Arc::new(GatedFirstDialConnector {
-                        inner: sys_conn.clone(),
-                        tcp_dials: self.dns_dials.clone(),
-                        udp_dials: Arc::new(AtomicUsize::new(0)),
-                        gate_tcp: true,
-                        gate_udp: false,
-                        first_entered: self.dns_entered.clone(),
-                        first_aborted: self.dns_aborted.clone(),
-                        aborted_flag: self.dns_aborted_flag.clone(),
-                        gate: self.dns_gate.clone(),
-                    }),
-                    uses: vec![sys],
-                })?;
+                        let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
+                            connector: Arc::new(GatedFirstDialConnector {
+                                inner: sys_conn,
+                                tcp_dials: Arc::new(AtomicUsize::new(0)),
+                                udp_dials: hy2_dials,
+                                gate_tcp: false,
+                                gate_udp: true,
+                                first_entered: hy2_entered,
+                                first_aborted: hy2_aborted,
+                                aborted_flag: hy2_aborted_flag,
+                                gate: hy2_gate,
+                            }),
+                            uses: vec![sys],
+                        })?;
 
-                let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    connector: Arc::new(GatedFirstDialConnector {
-                        inner: sys_conn,
-                        tcp_dials: Arc::new(AtomicUsize::new(0)),
-                        udp_dials: self.hy2_dials.clone(),
-                        gate_tcp: false,
-                        gate_udp: true,
-                        first_entered: self.hy2_entered.clone(),
-                        first_aborted: self.hy2_aborted.clone(),
-                        aborted_flag: self.hy2_aborted_flag.clone(),
-                        gate: self.hy2_gate.clone(),
-                    }),
-                    uses: vec![sys],
-                })?;
+                        let resolver = engine.create_dns_resolver(DnsResolverSpec {
+                            config: DnsConfig::new(DnsUpstream::Tcp {
+                                server: Endpoint::Ip(dns_addr),
+                            }),
+                            carrier: dns_carrier,
+                        })?;
 
-                let resolver = engine.create_dns_resolver(DnsResolverSpec {
-                    config: DnsConfig::new(DnsUpstream::Tcp {
-                        server: Endpoint::Ip(self.dns_addr),
-                    }),
-                    carrier: dns_carrier,
-                })?;
+                        let mut hy2_cfg =
+                            Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "inflight-pass");
+                        hy2_cfg.server_name = Some("hy2.inflight.test".into());
+                        hy2_cfg.ca_pem = Some(hy2_cert);
+                        let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
+                            config: hy2_cfg,
+                            carrier: hy2_carrier,
+                        })?;
 
-                let mut hy2_cfg =
-                    Hysteria2ClientConfig::new(Endpoint::Ip(self.hy2_addr), "inflight-pass");
-                hy2_cfg.server_name = Some("hy2.inflight.test".into());
-                hy2_cfg.ca_pem = Some(self.hy2_cert.clone());
-                let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
-                    config: hy2_cfg,
-                    carrier: hy2_carrier,
-                })?;
-
-                let _ = self.ids.set((resolver, hy2_out));
-                Ok(None)
+                        let _ = ids.set((resolver, hy2_out));
+                        Ok(None)
+                    })
+                }),
             })
         }
     }

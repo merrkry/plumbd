@@ -13,7 +13,7 @@ use plumbd_engine::{
     Engine, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
     SessionInfo,
 };
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, ShutdownHook};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, PreparedLaunch};
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
     wire::{
@@ -452,40 +452,40 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
     }
 
     impl EngineLauncher for TunLauncher {
-        fn create_policy(&self) -> Arc<dyn Policy> {
-            self.policy.clone()
-        }
-
-        fn setup<'a>(
-            &'a self,
-            _startup_ctx: Context,
-            engine: Arc<Engine>,
-        ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
-            Box::pin(async move {
-                let outbound = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                    dns: None,
-                })?;
-                self.policy.set(RouteDecision::Forward {
-                    outbound: OutboundTarget::Direct(outbound),
-                    destination: Some(Endpoint::Ip(self.target)),
-                    dns: None,
-                });
-                let (_id, addr) = engine
-                    .create_inbound(InboundSpec::Tun {
-                        config: TunConfig {
-                            name: "android-tun0".into(),
-                            mtu: 1500,
-                            addresses: vec![TunAddress {
-                                address: "198.18.0.1".parse().unwrap(),
-                                prefix: 24,
-                            }],
-                            udp_idle_timeout: Some(Duration::from_secs(30)),
-                        },
+        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+            let policy = self.policy.clone();
+            let setup_policy = self.policy.clone();
+            let target = self.target;
+            Ok(PreparedLaunch {
+                policy,
+                setup: Box::new(move |_startup_ctx, engine| {
+                    Box::pin(async move {
+                        let outbound = engine.create_outbound(OutboundSpec::System {
+                            hints: SocketHints::default(),
+                            dns: None,
+                        })?;
+                        setup_policy.set(RouteDecision::Forward {
+                            outbound: OutboundTarget::Direct(outbound),
+                            destination: Some(Endpoint::Ip(target)),
+                            dns: None,
+                        });
+                        let (_id, addr) = engine
+                            .create_inbound(InboundSpec::Tun {
+                                config: TunConfig {
+                                    name: "android-tun0".into(),
+                                    mtu: 1500,
+                                    addresses: vec![TunAddress {
+                                        address: "198.18.0.1".parse().unwrap(),
+                                        prefix: 24,
+                                    }],
+                                    udp_idle_timeout: Some(Duration::from_secs(30)),
+                                },
+                            })
+                            .await?;
+                        assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
+                        Ok(None)
                     })
-                    .await?;
-                assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
-                Ok(None)
+                }),
             })
         }
     }

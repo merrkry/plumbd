@@ -12,13 +12,38 @@ use tokio::{sync::watch, time::Instant};
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
-/// Optional teardown hook returned by [`EngineLauncher::setup`].
+/// Optional teardown hook returned by [`PreparedLaunch::setup`].
 ///
 /// Runs after entry points have drained (so already-accepted sessions still in
 /// policy routing can finish) and before service resources (outbounds) are
 /// drained (so policy-owned connections release outbounds cleanly). Returning
 /// an error signals a fatal runtime failure instead of a clean drain.
-pub type ShutdownHook = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send>;
+///
+/// The passed [`Context`] is cancelled with [`CancelCause::Aborted`] if the
+/// shutdown deadline elapses while the hook is still running. Cooperative hooks
+/// should observe that cancellation to escalate into immediate teardown and
+/// finish awaiting background state (such as a policy driver or store drop)
+/// before returning; if a hook still does not finish within the abort grace
+/// window, [`HostRuntime`] aborts and joins the hook task before publishing
+/// `Idle`.
+pub type ShutdownHook = Box<dyn FnOnce(Context) -> BoxFuture<'static, Result<()>> + Send>;
+
+/// One-shot setup callback paired with a freshly constructed [`Policy`].
+///
+/// `startup_ctx` is a **startup-only** cancellation context: it is cancelled
+/// only if the caller drops `start()` before startup commits, never on `stop`
+/// or `restart`. Long-lived tasks belonging to this engine generation must be
+/// owned by resources on `engine` or stopped in the returned [`ShutdownHook`].
+pub type SetupFn = Box<
+    dyn FnOnce(Context, Arc<Engine>) -> BoxFuture<'static, Result<Option<ShutdownHook>>> + Send,
+>;
+
+/// Per-generation [`Policy`] and setup callback produced atomically by
+/// [`EngineLauncher::prepare`].
+pub struct PreparedLaunch {
+    pub policy: Arc<dyn Policy>,
+    pub setup: SetupFn,
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HostError {
@@ -44,21 +69,15 @@ impl From<EngineError> for HostError {
 /// [`Engine`] pair. `HostRuntime` owns the [`Engine`] before `setup` begins so
 /// a failed, panicked, or cancelled startup always aborts and releases partial
 /// resources before the host returns to `Idle`.
+///
+/// Because [`Self::prepare`] pairs each generation's [`Policy`] with its own
+/// one-shot [`SetupFn`] in a single call, the same `Arc<dyn EngineLauncher>` can
+/// safely be shared across concurrent [`HostRuntime`] instances without mutable
+/// handoff state.
 pub trait EngineLauncher: Send + Sync + 'static {
-    /// Construct the pure-Rust policy bridge for this engine generation.
-    fn create_policy(&self) -> Arc<dyn Policy>;
-
-    /// Configure resources (inbounds, outbounds, slots) on `engine`.
-    ///
-    /// `startup_ctx` is a **startup-only** cancellation context: it is cancelled
-    /// only if the caller drops `start()` before startup commits, never on `stop`
-    /// or `restart`. Long-lived tasks belonging to this engine generation must be
-    /// owned by resources on `engine` or stopped in the returned [`ShutdownHook`].
-    fn setup<'a>(
-        &'a self,
-        startup_ctx: Context,
-        engine: Arc<Engine>,
-    ) -> BoxFuture<'a, Result<Option<ShutdownHook>>>;
+    /// Construct a fresh [`Policy`] and its matching setup callback for one
+    /// engine generation.
+    fn prepare(&self) -> Result<PreparedLaunch>;
 }
 
 #[derive(Debug, Clone)]
@@ -163,32 +182,38 @@ impl HostRuntime {
                 fallback: Some(HostError::Startup("startup task panicked".into())),
             };
 
-            // Isolate `create_policy` in a spawned task so panics never wedge `HostState`.
-            let policy_join = tokio::spawn({
+            // Isolate `prepare` in a spawned task so panics never wedge `HostState`.
+            let prepared_join = tokio::spawn({
                 let launcher = launcher.clone();
-                async move { launcher.create_policy() }
+                async move { launcher.prepare() }
             })
             .await;
 
-            let policy = match policy_join {
-                Ok(policy) => policy,
+            let prepared = match prepared_join {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(error)) => {
+                    *state_ref.lock() = HostState::Idle;
+                    guard.complete(Err(error));
+                    return;
+                }
                 Err(join_err) => {
                     *state_ref.lock() = HostState::Idle;
                     guard.complete(Err(HostError::Startup(format!(
-                        "create_policy panicked: {join_err}"
+                        "prepare panicked: {join_err}"
                     ))));
                     return;
                 }
             };
 
-            let engine = Arc::new(Engine::new(policy, platform));
+            let engine = Arc::new(Engine::new(prepared.policy, platform));
 
             // Isolate `setup` in a spawned task so panics are caught and `engine.abort()`
             // still runs before returning to `Idle`.
             let setup_ctx = start_ctx.clone();
             let setup_engine = engine.clone();
+            let setup_fn = prepared.setup;
             let mut setup_task =
-                tokio::spawn(async move { launcher.setup(setup_ctx, setup_engine).await });
+                tokio::spawn(async move { setup_fn(setup_ctx, setup_engine).await });
 
             let outcome: std::result::Result<
                 Option<ShutdownHook>,
@@ -248,7 +273,9 @@ impl HostRuntime {
                     }
                     if let Some(hook) = rejected_hook {
                         let deadline = Instant::now().checked_add(shutdown_timeout);
-                        let _ = run_shutdown_hook(hook, deadline).await;
+                        let _ =
+                            run_shutdown_hook(hook, deadline, hook_abort_grace(shutdown_timeout))
+                                .await;
                     }
                     engine.abort().await;
                     *state_ref.lock() = HostState::Idle;
@@ -257,7 +284,9 @@ impl HostRuntime {
                 Err((hook, error)) => {
                     if let Some(hook) = hook {
                         let deadline = Instant::now().checked_add(shutdown_timeout);
-                        let _ = run_shutdown_hook(hook, deadline).await;
+                        let _ =
+                            run_shutdown_hook(hook, deadline, hook_abort_grace(shutdown_timeout))
+                                .await;
                     }
                     engine.abort().await;
                     *state_ref.lock() = HostState::Idle;
@@ -396,7 +425,8 @@ impl HostRuntime {
                         // Step 2: stop policy/runtime state so policy-owned connections
                         // release service resources before Step 3 drains outbounds.
                         if let Some(hook) = running.shutdown_hook.take() {
-                            match run_shutdown_hook(hook, deadline).await {
+                            match run_shutdown_hook(hook, deadline, hook_abort_grace(timeout)).await
+                            {
                                 HookOutcome::Completed(Ok(())) => {
                                     let remaining = remaining_now();
                                     if remaining.is_some_and(|r| r.is_zero()) {
@@ -439,7 +469,9 @@ impl HostRuntime {
                                 .filter(|r| !r.is_zero())
                                 .or_else(|| Some(timeout.min(Duration::from_secs(5))))
                                 .and_then(|d| Instant::now().checked_add(d));
-                            match run_shutdown_hook(hook, hook_deadline).await {
+                            match run_shutdown_hook(hook, hook_deadline, hook_abort_grace(timeout))
+                                .await
+                            {
                                 HookOutcome::Completed(Ok(())) | HookOutcome::TimedOut => {
                                     Ok(ShutdownOutcome::Aborted)
                                 }
@@ -472,10 +504,19 @@ enum HookOutcome {
     Panicked(String),
 }
 
-async fn run_shutdown_hook(hook: ShutdownHook, deadline: Option<Instant>) -> HookOutcome {
-    // Invoke `hook()` inside a spawned task so a panic while building or
+fn hook_abort_grace(shutdown_timeout: Duration) -> Duration {
+    shutdown_timeout.clamp(Duration::from_millis(50), Duration::from_secs(5))
+}
+
+async fn run_shutdown_hook(
+    hook: ShutdownHook,
+    deadline: Option<Instant>,
+    abort_grace: Duration,
+) -> HookOutcome {
+    let (hook_ctx, hook_cancel) = Context::root();
+    // Invoke `hook(hook_ctx)` inside a spawned task so a panic while building or
     // polling the hook future is isolated.
-    let mut hook_task = tokio::spawn(async move { hook().await });
+    let mut hook_task = tokio::spawn(async move { hook(hook_ctx).await });
     let sleep_deadline = async {
         match deadline {
             Some(at) => tokio::time::sleep_until(at).await,
@@ -490,10 +531,15 @@ async fn run_shutdown_hook(hook: ShutdownHook, deadline: Option<Instant>) -> Hoo
             Err(join_err) => HookOutcome::Panicked(format!("shutdown hook failed: {join_err}")),
         },
         () = sleep_deadline => {
-            hook_task.abort();
-            // Await the aborted hook task so its destructors finish before
-            // teardown publishes `Idle` and allows another generation to start.
-            let _ = hook_task.await;
+            // Escalate cooperatively first so hooks that own background drivers
+            // or stores can abort and join them cleanly before `Idle` is published.
+            hook_cancel.cancel_with(CancelCause::Aborted);
+            if tokio::time::timeout(abort_grace, &mut hook_task).await.is_err() {
+                hook_task.abort();
+                // Await the aborted hook task so its destructors finish before
+                // teardown publishes `Idle` and allows another generation to start.
+                let _ = hook_task.await;
+            }
             HookOutcome::TimedOut
         }
     }
