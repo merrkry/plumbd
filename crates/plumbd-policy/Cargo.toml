@@ -7,6 +7,7 @@ publish.workspace = true
 [features]
 default = [
   "cranelift",
+  "host",
   "process",
   "http-inbound",
   "http-outbound",
@@ -20,6 +21,7 @@ default = [
   "hysteria2-outbound",
 ]
 cranelift = ["wasmtime/cranelift"]
+host = ["dep:plumbd-host"]
 pulley = ["wasmtime/pulley"]
 process = ["tokio/process"]
 http-inbound = ["plumbd-engine/http-inbound"]
@@ -42,7 +44,7 @@ hyper.workspace = true
 parking_lot.workspace = true
 plumbd-core.workspace = true
 plumbd-engine = { workspace = true, default-features = false }
-plumbd-host.workspace = true
+plumbd-host = { workspace = true, optional = true }
 plumbd-proto = { workspace = true, default-features = false }
 rustls.workspace = true
 thiserror.workspace = true

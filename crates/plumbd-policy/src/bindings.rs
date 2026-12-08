@@ -296,6 +296,14 @@ pub(crate) fn inbound_config_from_wit(
                     mtu: tun.mtu,
                     addresses,
                     udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
+                    congestion_control: match tun.congestion_control {
+                        Some(types::TunCongestionControl::None) => {
+                            plumbd_core::TunCongestionControl::None
+                        }
+                        None | Some(types::TunCongestionControl::Cubic) => {
+                            plumbd_core::TunCongestionControl::Cubic
+                        }
+                    },
                 },
             })
         }
@@ -612,5 +620,156 @@ pub(crate) fn route_decision_from_wit(
                 dns,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_ids_are_rejected_across_id_converters() {
+        assert!(matches!(
+            outbound_id_from_wit(types::OutboundId { raw: 0 }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            dns_resolver_id_from_wit(types::DnsResolverId { raw: 0 }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            slot_id_from_wit(types::SlotId { raw: 0 }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            session_id_from_wit(types::SessionId { raw: 0 }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            resource_id_from_wit(types::ResourceId::Inbound(types::InboundId { raw: 0 })),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn map_engine_error_preserves_has_dependents_variant() {
+        let mapped = map_engine_error(EngineError::HasDependents(2));
+        assert!(matches!(mapped, types::EngineError::HasDependents(_)));
+    }
+
+    #[test]
+    fn endpoint_and_route_decision_conversions_validate_and_preserve_dns_override() {
+        assert!(matches!(
+            endpoint_from_wit(types::Endpoint {
+                host: types::HostAddr::Domain(String::new()),
+                port: 443,
+            }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            endpoint_from_wit(types::Endpoint {
+                host: types::HostAddr::Ip("not-an-ip".into()),
+                port: 443,
+            }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
+
+        let decision =
+            route_decision_from_wit(types::RouteDecision::Forward(types::ForwardTarget {
+                outbound: types::OutboundTarget::Slot(types::SlotId { raw: 7 }),
+                destination: Some(types::Endpoint {
+                    host: types::HostAddr::Domain("example.com".into()),
+                    port: 443,
+                }),
+                dns_resolver_id: Some(types::DnsResolverId { raw: 9 }),
+            }))
+            .unwrap();
+        match decision {
+            RouteDecision::Forward {
+                outbound,
+                destination,
+                dns,
+            } => {
+                assert_eq!(
+                    outbound,
+                    OutboundTarget::Slot(SlotId::from_raw(NonZeroU64::new(7).unwrap()))
+                );
+                assert_eq!(
+                    destination,
+                    Some(Endpoint::Domain {
+                        host: "example.com".into(),
+                        port: 443,
+                    })
+                );
+                assert_eq!(
+                    dns,
+                    Some(DnsResolverId::from_raw(NonZeroU64::new(9).unwrap()))
+                );
+            }
+            RouteDecision::Reject => panic!("expected forward decision"),
+        }
+    }
+
+    #[test]
+    fn tun_inbound_config_defaults_to_cubic_and_accepts_none() {
+        let default_spec =
+            inbound_config_from_wit(types::InboundConfig::Tun(types::TunInboundConfig {
+                name: "tun0".into(),
+                mtu: 1500,
+                addresses: vec![types::TunAddress {
+                    address: "198.18.0.1".into(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout_ms: None,
+                congestion_control: None,
+            }))
+            .unwrap();
+        let InboundSpec::Tun { config } = default_spec else {
+            panic!("expected Tun inbound spec");
+        };
+        assert_eq!(
+            config.congestion_control,
+            plumbd_core::TunCongestionControl::Cubic
+        );
+
+        let none_spec =
+            inbound_config_from_wit(types::InboundConfig::Tun(types::TunInboundConfig {
+                name: "tun1".into(),
+                mtu: 1500,
+                addresses: vec![types::TunAddress {
+                    address: "198.18.0.1".into(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout_ms: Some(15_000),
+                congestion_control: Some(types::TunCongestionControl::None),
+            }))
+            .unwrap();
+        let InboundSpec::Tun { config } = none_spec else {
+            panic!("expected Tun inbound spec");
+        };
+        assert_eq!(
+            config.congestion_control,
+            plumbd_core::TunCongestionControl::None
+        );
+        assert_eq!(config.udp_idle_timeout, Some(Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn dns_resolver_config_requires_non_zero_carrier() {
+        let err = dns_resolver_config_from_wit(types::DnsResolverConfig {
+            upstream: types::DnsUpstream::Doq(types::DnsTlsUpstream {
+                server: types::Endpoint {
+                    host: types::HostAddr::Ip("1.1.1.1".into()),
+                    port: 853,
+                },
+                server_name: Some("cloudflare-dns.com".into()),
+                ca_pem: None,
+            }),
+            carrier_id: types::OutboundId { raw: 0 },
+            timeout_ms: None,
+            cache_capacity: None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, types::EngineError::InvalidConfig(_)));
     }
 }

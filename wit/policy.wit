@@ -92,11 +92,17 @@ interface types {
         prefix: u8,
     }
 
+    enum tun-congestion-control {
+        none,
+        cubic,
+    }
+
     record tun-inbound-config {
         name: string,
         mtu: u16,
         addresses: list<tun-address>,
         udp-idle-timeout-ms: option<u64>,
+        congestion-control: option<tun-congestion-control>,
     }
 
     record http-inbound-config {

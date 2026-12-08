@@ -378,6 +378,7 @@ impl PolicyHandler for TestPolicy {
                         prefix,
                     }],
                     udp_idle_timeout_ms: Some(30_000),
+                    congestion_control: None,
                 }))
                 .await;
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {

@@ -1,3 +1,4 @@
+#![cfg(all(feature = "cranelift", feature = "host"))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

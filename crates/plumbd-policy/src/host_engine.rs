@@ -610,33 +610,100 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     fn session_events(
         mut store: Access<'_, PolicyState, Self>,
     ) -> wasmtime::Result<StreamReader<types::SessionEvent>> {
-        let (tx, rx) = mpsc::channel(SESSION_EVENT_BUFFER);
-        if let Ok(engine) = upgrade_engine(store.get()) {
-            let mut sub = engine.subscribe_events();
+        let rx = if let Ok(engine) = upgrade_engine(store.get()) {
+            let sub = engine.subscribe_events();
             let driver_ctx = store.get().driver_ctx.clone();
-            let _ = driver_ctx.spawn(async move {
-                loop {
-                    let event = tokio::select! {
-                        biased;
-                        () = tx.closed() => break,
-                        received = sub.recv() => received,
-                    };
-                    match event {
-                        Ok(ev) => {
-                            if tx.send(session_event_to_wit(&ev)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            if tx.send(types::SessionEvent::Lagged(skipped)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            spawn_session_event_bridge(&driver_ctx, sub, SESSION_EVENT_BUFFER)
+        } else {
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        };
+        StreamReader::new(&mut store, SessionEventProducer { rx })
+    }
+}
+
+fn spawn_session_event_bridge(
+    driver_ctx: &plumbd_core::Context,
+    mut sub: tokio::sync::broadcast::Receiver<plumbd_engine::EngineEvent>,
+    buffer: usize,
+) -> mpsc::Receiver<types::SessionEvent> {
+    let (tx, rx) = mpsc::channel(buffer);
+    let _ = driver_ctx.spawn(async move {
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = tx.closed() => break,
+                received = sub.recv() => received,
+            };
+            match event {
+                Ok(ev) => {
+                    if tx.send(session_event_to_wit(&ev)).await.is_err() {
+                        break;
                     }
                 }
-            });
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    if tx.send(types::SessionEvent::Lagged(skipped)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
         }
-        StreamReader::new(&mut store, SessionEventProducer { rx })
+    });
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::{Context, Endpoint, TrafficSnapshot, TransportProtocol};
+    use plumbd_engine::{EngineEvent, InboundId, SessionId, SessionSnapshot};
+    use std::num::NonZeroU64;
+
+    fn sample_event(id: u64) -> EngineEvent {
+        EngineEvent::SessionOpened(SessionSnapshot {
+            id: SessionId::from_raw(NonZeroU64::new(id).unwrap()),
+            inbound: InboundId::from_raw(NonZeroU64::new(1).unwrap()),
+            outbound: None,
+            protocol: TransportProtocol::Tcp,
+            source: "127.0.0.1:40000".parse().unwrap(),
+            destination: Endpoint::Ip("127.0.0.1:80".parse().unwrap()),
+            traffic: TrafficSnapshot {
+                tx_bytes: 0,
+                rx_bytes: 0,
+                tx_packets: 0,
+                rx_packets: 0,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn session_event_bridge_emits_lagged_marker_on_broadcast_overflow() {
+        let (ctx, cancel) = Context::root();
+        let (btx, brx) = tokio::sync::broadcast::channel(2);
+
+        // Overflow the broadcast buffer before the bridge drains it so recv() observes Lagged(3).
+        for id in 1..=5 {
+            let _ = btx.send(sample_event(id));
+        }
+
+        let mut rx = spawn_session_event_bridge(&ctx, brx, 8);
+        match rx.recv().await {
+            Some(types::SessionEvent::Lagged(skipped)) => assert_eq!(skipped, 3),
+            other => panic!("expected Lagged(3), got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(types::SessionEvent::Opened(snap)) => assert_eq!(snap.id.raw, 4),
+            other => panic!("expected Opened(4), got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(types::SessionEvent::Opened(snap)) => assert_eq!(snap.id.raw, 5),
+            other => panic!("expected Opened(5), got {other:?}"),
+        }
+
+        drop(btx);
+        assert!(rx.recv().await.is_none());
+        cancel.cancel();
+        ctx.wait().await;
     }
 }

@@ -7,8 +7,8 @@
 mod common;
 
 use common::{read_http_request_head_and_body, spawn_tagged_echo, write_http_response};
-use plumbd_core::{DefaultPlatformHost, ShutdownOutcome};
-use plumbd_host::{HostConfig, HostRuntime};
+use plumbd_core::{Context, DefaultPlatformHost, ShutdownOutcome};
+use plumbd_engine::Engine;
 use plumbd_policy::{
     CompilerBackend, PolicyError, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig,
     PolicySource, PrecompiledComponent,
@@ -66,13 +66,7 @@ async fn pulley_only_build_executes_precompiled_artifact_under_auto_and_pulley()
             Err(PolicyError::BackendUnavailable(_))
         ));
 
-        let host = HostRuntime::new(
-            Arc::new(DefaultPlatformHost),
-            HostConfig {
-                shutdown_timeout: Duration::from_secs(5),
-            },
-        );
-        let launcher = runtime.launcher(
+        let prepared = runtime.prepare_policy(
             PolicySource::Precompiled(precompiled.clone()),
             PolicyInstanceConfig {
                 env: vec![
@@ -84,8 +78,12 @@ async fn pulley_only_build_executes_precompiled_artifact_under_auto_and_pulley()
                 ..Default::default()
             },
         );
-
-        let _engine = host.start(launcher).await.unwrap();
+        let engine = Arc::new(Engine::new(
+            prepared.policy(),
+            Arc::new(DefaultPlatformHost),
+        ));
+        let (startup_ctx, _startup_cancel) = Context::root();
+        let session = prepared.start(startup_ctx, engine.clone()).await.unwrap();
         let listen_addr: SocketAddr = report_rx.recv().await.unwrap().parse().unwrap();
 
         let mut client = TcpStream::connect(listen_addr).await.unwrap();
@@ -95,7 +93,17 @@ async fn pulley_only_build_executes_precompiled_artifact_under_auto_and_pulley()
         client.read_to_end(&mut resp).await.unwrap();
         assert_eq!(resp, b"pulley-only:ping");
 
-        assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+        assert!(
+            engine
+                .drain_entry_points(Some(Duration::from_secs(5)))
+                .await
+        );
+        let (stop_ctx, _stop_cancel) = Context::root();
+        session.stop(stop_ctx).await.unwrap();
+        assert_eq!(
+            engine.drain(Some(Duration::from_secs(5))).await,
+            ShutdownOutcome::Drained
+        );
     }
 
     target_task.abort();

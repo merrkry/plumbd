@@ -456,6 +456,12 @@ fn verify_mobile_feature_invariants(root: &Path) -> Result<()> {
                     line.trim()
                 );
             }
+            if line.contains("plumbd-host ") {
+                bail!(
+                    "mobile Pulley build unexpectedly depends on `plumbd-host`: {}",
+                    line.trim()
+                );
+            }
         }
     }
 

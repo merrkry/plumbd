@@ -10,6 +10,7 @@ use crate::{
 use parking_lot::{Mutex, RwLock};
 use plumbd_core::{BoxFuture, CancelCause, Context, CoreError};
 use plumbd_engine::{Engine, EngineError, OutboundTarget, Policy, RouteDecision, SessionInfo};
+#[cfg(feature = "host")]
 use plumbd_host::{EngineLauncher, HostError, PreparedLaunch, ShutdownHook};
 use std::{
     path::{Path, PathBuf},
@@ -40,6 +41,10 @@ pub enum PolicyError {
     Wasmtime(String),
     #[error("compiler backend unavailable: {0}")]
     BackendUnavailable(&'static str),
+    #[error("policy startup failed: {0}")]
+    Startup(String),
+    #[error("policy shutdown failed: {0}")]
+    Shutdown(String),
 }
 
 pub type Result<T> = std::result::Result<T, PolicyError>;
@@ -374,7 +379,29 @@ impl PolicyRuntime {
         }
     }
 
+    /// Prepare a host-independent WASI 0.3 policy generation without requiring
+    /// `plumbd-host`. Construct [`Engine::new`] with [`PreparedPolicy::policy`],
+    /// then call [`PreparedPolicy::start`] to compile, instantiate, and run
+    /// `handler.init`.
+    pub fn prepare_policy(
+        &self,
+        source: PolicySource,
+        instance: PolicyInstanceConfig,
+    ) -> PreparedPolicy {
+        let max_in_flight = instance.max_in_flight_routes.max(1);
+        let (tx, route_rx) = mpsc::channel(max_in_flight);
+        let permits = Arc::new(Semaphore::new(max_in_flight));
+        PreparedPolicy {
+            policy: Arc::new(WasiPolicy { tx, permits }),
+            runtime: self.clone(),
+            source,
+            instance,
+            route_rx,
+        }
+    }
+
     /// Create an [`EngineLauncher`] that instantiates `source` inside `HostRuntime`.
+    #[cfg(feature = "host")]
     pub fn launcher(
         &self,
         source: PolicySource,
@@ -385,21 +412,6 @@ impl PolicyRuntime {
             source,
             instance,
         })
-    }
-
-    /// Prepare a standalone [`PreparedLaunch`] (policy handle + setup callback)
-    /// for embedders that drive [`Engine`] directly without [`plumbd_host::HostRuntime`].
-    pub fn prepare_launch(
-        &self,
-        source: PolicySource,
-        instance: PolicyInstanceConfig,
-    ) -> plumbd_host::Result<PreparedLaunch> {
-        WasiPolicyLauncher {
-            runtime: self.clone(),
-            source,
-            instance,
-        }
-        .prepare()
     }
 
     fn load_component(&self, source: &PolicySource) -> Result<Component> {
@@ -453,235 +465,292 @@ fn load_component_from_file(engine: &wasmtime::Engine, path: &Path) -> Result<Co
     }
 }
 
+/// Host-independent handle to a running WASI 0.3 policy driver.
+///
+/// Call [`Self::stop`] after draining engine entry points and before draining
+/// service resources (outbounds/resolvers) so policy-owned connections release
+/// outbounds cleanly.
+pub struct PolicySession {
+    store_terminating: Arc<AtomicBool>,
+    driver_cancel: plumbd_core::CancelHandle,
+    wasm_engine: Arc<wasmtime::Engine>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    driver_handle: tokio::task::JoinHandle<()>,
+    fatal_error: Arc<Mutex<Option<String>>>,
+}
+
+impl PolicySession {
+    /// Stop the WASI policy driver and wait for store teardown and background
+    /// tasks (such as subprocess reapers) to finish. If `ctx` is cancelled while
+    /// waiting, teardown escalates immediately to abort.
+    pub async fn stop(mut self, ctx: Context) -> Result<()> {
+        self.store_terminating.store(true, Ordering::Release);
+        self.driver_cancel.cancel_with(CancelCause::Draining);
+        self.wasm_engine.increment_epoch();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        tokio::select! {
+            biased;
+            _ = &mut self.driver_handle => {}
+            _ = ctx.cancelled() => {
+                self.driver_cancel.cancel_with(CancelCause::Aborted);
+                self.wasm_engine.increment_epoch();
+                let _ = self.driver_handle.await;
+            }
+        }
+        if let Some(err) = self.fatal_error.lock().clone() {
+            return Err(PolicyError::Shutdown(err));
+        }
+        Ok(())
+    }
+}
+
+/// Prepared WASI 0.3 policy generation pairing a [`WasiPolicy`] routing handle
+/// with its unstarted driver state.
+pub struct PreparedPolicy {
+    policy: Arc<WasiPolicy>,
+    runtime: PolicyRuntime,
+    source: PolicySource,
+    instance: PolicyInstanceConfig,
+    route_rx: mpsc::Receiver<RouteRequest>,
+}
+
+impl PreparedPolicy {
+    /// Return the [`WasiPolicy`] handle to pass into [`Engine::new`].
+    pub fn policy(&self) -> Arc<WasiPolicy> {
+        self.policy.clone()
+    }
+
+    /// Compile/deserialize the policy component, instantiate its WASI 0.3 store,
+    /// run `handler.init`, and return the running [`PolicySession`].
+    pub async fn start(self, startup_ctx: Context, engine: Arc<Engine>) -> Result<PolicySession> {
+        let Self {
+            runtime,
+            source,
+            instance,
+            route_rx,
+            ..
+        } = self;
+
+        let runtime_for_compile = runtime.clone();
+        let source_for_compile = source.clone();
+        let component = startup_ctx
+            .run(tokio::task::spawn_blocking(move || {
+                runtime_for_compile.load_component(&source_for_compile)
+            }))
+            .await
+            .map_err(|_| PolicyError::Startup("startup cancelled during compilation".into()))?
+            .map_err(|err| PolicyError::Startup(format!("compile task failed: {err}")))??;
+
+        let mut linker = Linker::<PolicyState>::new(&runtime.wasm_engine);
+        // Link standard WASI 0.3 interfaces excluding raw `wasi:sockets` so
+        // policy networking cannot bypass Plumbd's outbounds.
+        wasmtime_wasi::p3::cli::add_to_linker(&mut linker)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        wasmtime_wasi::p3::random::add_to_linker(&mut linker)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        wasmtime_wasi_http::p3::add_to_linker(&mut linker)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+
+        let mut wasi_builder = WasiCtx::builder();
+        if instance.inherit_stdio {
+            wasi_builder.inherit_stdio();
+        }
+        if !instance.args.is_empty() {
+            wasi_builder.args(&instance.args);
+        }
+        if !instance.env.is_empty() {
+            wasi_builder.envs(&instance.env);
+        }
+        for dir in &instance.preopened_dirs {
+            let perms = match dir.perms {
+                DirPerms::ReadOnly => FsPerms::ReadOnly,
+                DirPerms::ReadWrite => FsPerms::ReadWrite,
+            };
+            wasi_builder
+                .preopened_dir(&dir.host_path, &dir.guest_path, perms)
+                .map_err(|err| {
+                    PolicyError::Startup(format!(
+                        "failed to preopen '{}': {err}",
+                        dir.host_path.display()
+                    ))
+                })?;
+        }
+
+        let (driver_ctx, driver_cancel) = Context::root();
+        let default_http_outbound = Arc::new(RwLock::new(None));
+        let allow_subprocess = instance
+            .allow_subprocess
+            .unwrap_or(runtime.config.allow_subprocess);
+
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(instance.max_memory_bytes)
+            .table_elements(instance.max_table_elements)
+            .build();
+
+        let state = PolicyState {
+            wasi: wasi_builder.build(),
+            http_ctx: WasiHttpCtx::new(),
+            http_hooks: PlumbdHttpHooks {
+                engine: Arc::downgrade(&engine),
+                driver_ctx: driver_ctx.clone(),
+                default_outbound: default_http_outbound.clone(),
+            },
+            table: ResourceTable::new(),
+            engine: Arc::downgrade(&engine),
+            driver_ctx: driver_ctx.clone(),
+            default_http_outbound,
+            allow_subprocess,
+            limits,
+        };
+
+        let store_terminating = Arc::new(AtomicBool::new(false));
+        let mut store = Store::new(&runtime.wasm_engine, state);
+        store.limiter(|state| &mut state.limits);
+        store.set_epoch_deadline(1);
+        {
+            let terminating = store_terminating.clone();
+            store.epoch_deadline_callback(move |_| {
+                if terminating.load(Ordering::Acquire) {
+                    Ok(UpdateDeadline::Interrupt)
+                } else {
+                    Ok(UpdateDeadline::YieldCustom(
+                        1,
+                        Box::pin(tokio::task::yield_now()),
+                    ))
+                }
+            });
+        }
+
+        let epoch_guard = runtime.epoch_ticker.acquire();
+        let bindings = startup_ctx
+            .run(PolicyBindings::instantiate_async(
+                &mut store, &component, &linker,
+            ))
+            .await
+            .map_err(|_| PolicyError::Startup("startup cancelled during instantiation".into()))?
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+
+        let (init_tx, init_rx) = oneshot::channel::<std::result::Result<(), String>>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let hook_driver_cancel = driver_cancel.clone();
+        let driver_handle = tokio::spawn(run_policy_driver(
+            store,
+            bindings,
+            route_rx,
+            init_tx,
+            shutdown_rx,
+            driver_ctx,
+            driver_cancel,
+            store_terminating.clone(),
+            fatal_error.clone(),
+            Arc::downgrade(&engine),
+            epoch_guard,
+        ));
+
+        // If startup is cancelled while `handler::init` is running (including
+        // inside a CPU-bound loop), interrupt the store epoch and signal shutdown.
+        struct CancelDriverOnDrop {
+            shutdown_tx: Option<oneshot::Sender<()>>,
+            store_terminating: Arc<AtomicBool>,
+            wasm_engine: Arc<wasmtime::Engine>,
+            driver_cancel: plumbd_core::CancelHandle,
+        }
+        impl Drop for CancelDriverOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.shutdown_tx.take() {
+                    self.store_terminating.store(true, Ordering::Release);
+                    self.driver_cancel.cancel_with(CancelCause::Aborted);
+                    self.wasm_engine.increment_epoch();
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut cancel_driver = CancelDriverOnDrop {
+            shutdown_tx: Some(shutdown_tx),
+            store_terminating: store_terminating.clone(),
+            wasm_engine: runtime.wasm_engine.clone(),
+            driver_cancel: hook_driver_cancel.clone(),
+        };
+
+        let init_result = startup_ctx.run(init_rx).await;
+        match init_result {
+            Ok(Ok(Ok(()))) => Ok(PolicySession {
+                store_terminating,
+                driver_cancel: hook_driver_cancel,
+                wasm_engine: runtime.wasm_engine.clone(),
+                shutdown_tx: cancel_driver.shutdown_tx.take(),
+                driver_handle,
+                fatal_error,
+            }),
+            Ok(Ok(Err(msg))) => {
+                drop(cancel_driver);
+                let _ = driver_handle.await;
+                Err(PolicyError::Startup(format!("policy init failed: {msg}")))
+            }
+            Ok(Err(_)) => {
+                drop(cancel_driver);
+                let _ = driver_handle.await;
+                Err(PolicyError::Startup(
+                    "policy driver exited before completing init".into(),
+                ))
+            }
+            Err(_) => {
+                drop(cancel_driver);
+                let _ = driver_handle.await;
+                Err(PolicyError::Startup("startup cancelled during init".into()))
+            }
+        }
+    }
+}
+
 /// [`EngineLauncher`] implementation backed by a WASI 0.3 component.
 ///
 /// Stateless and safe to share concurrently across multiple [`plumbd_host::HostRuntime`]
 /// instances: each [`EngineLauncher::prepare`] call allocates its own route channel
 /// and one-shot setup callback.
+#[cfg(feature = "host")]
 pub struct WasiPolicyLauncher {
     runtime: PolicyRuntime,
     source: PolicySource,
     instance: PolicyInstanceConfig,
 }
 
+#[cfg(feature = "host")]
 impl EngineLauncher for WasiPolicyLauncher {
     fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
-        let max_in_flight = self.instance.max_in_flight_routes.max(1);
-        let (tx, route_rx) = mpsc::channel(max_in_flight);
-        let permits = Arc::new(Semaphore::new(max_in_flight));
-        let policy: Arc<dyn Policy> = Arc::new(WasiPolicy { tx, permits });
-
-        let runtime = self.runtime.clone();
-        let source = self.source.clone();
-        let instance = self.instance.clone();
-
+        let prepared = self
+            .runtime
+            .prepare_policy(self.source.clone(), self.instance.clone());
+        let policy: Arc<dyn Policy> = prepared.policy();
         let setup = Box::new(move |startup_ctx: Context, engine: Arc<Engine>| {
             Box::pin(async move {
-                let runtime_for_compile = runtime.clone();
-                let source_for_compile = source.clone();
-                let component = startup_ctx
-                    .run(tokio::task::spawn_blocking(move || {
-                        runtime_for_compile.load_component(&source_for_compile)
-                    }))
+                let session = prepared
+                    .start(startup_ctx, engine)
                     .await
-                    .map_err(|_| HostError::Startup("startup cancelled during compilation".into()))?
-                    .map_err(|err| HostError::Startup(format!("compile task failed: {err}")))?
                     .map_err(|err| HostError::Startup(err.to_string()))?;
-
-                let mut linker = Linker::<PolicyState>::new(&runtime.wasm_engine);
-                // Link standard WASI 0.3 interfaces excluding raw `wasi:sockets` so
-                // policy networking cannot bypass Plumbd's outbounds.
-                wasmtime_wasi::p3::cli::add_to_linker(&mut linker)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                wasmtime_wasi::p3::random::add_to_linker(&mut linker)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                wasmtime_wasi_http::p3::add_to_linker(&mut linker)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-
-                let mut wasi_builder = WasiCtx::builder();
-                if instance.inherit_stdio {
-                    wasi_builder.inherit_stdio();
-                }
-                if !instance.args.is_empty() {
-                    wasi_builder.args(&instance.args);
-                }
-                if !instance.env.is_empty() {
-                    wasi_builder.envs(&instance.env);
-                }
-                for dir in &instance.preopened_dirs {
-                    let perms = match dir.perms {
-                        DirPerms::ReadOnly => FsPerms::ReadOnly,
-                        DirPerms::ReadWrite => FsPerms::ReadWrite,
-                    };
-                    wasi_builder
-                        .preopened_dir(&dir.host_path, &dir.guest_path, perms)
-                        .map_err(|err| {
-                            HostError::Startup(format!(
-                                "failed to preopen '{}': {err}",
-                                dir.host_path.display()
-                            ))
-                        })?;
-                }
-
-                let (driver_ctx, driver_cancel) = Context::root();
-                let default_http_outbound = Arc::new(RwLock::new(None));
-                let allow_subprocess = instance
-                    .allow_subprocess
-                    .unwrap_or(runtime.config.allow_subprocess);
-
-                let limits = StoreLimitsBuilder::new()
-                    .memory_size(instance.max_memory_bytes)
-                    .table_elements(instance.max_table_elements)
-                    .build();
-
-                let state = PolicyState {
-                    wasi: wasi_builder.build(),
-                    http_ctx: WasiHttpCtx::new(),
-                    http_hooks: PlumbdHttpHooks {
-                        engine: Arc::downgrade(&engine),
-                        driver_ctx: driver_ctx.clone(),
-                        default_outbound: default_http_outbound.clone(),
-                    },
-                    table: ResourceTable::new(),
-                    engine: Arc::downgrade(&engine),
-                    driver_ctx: driver_ctx.clone(),
-                    default_http_outbound,
-                    allow_subprocess,
-                    limits,
-                };
-
-                let store_terminating = Arc::new(AtomicBool::new(false));
-                let mut store = Store::new(&runtime.wasm_engine, state);
-                store.limiter(|state| &mut state.limits);
-                store.set_epoch_deadline(1);
-                {
-                    let terminating = store_terminating.clone();
-                    store.epoch_deadline_callback(move |_| {
-                        if terminating.load(Ordering::Acquire) {
-                            Ok(UpdateDeadline::Interrupt)
-                        } else {
-                            Ok(UpdateDeadline::YieldCustom(
-                                1,
-                                Box::pin(tokio::task::yield_now()),
-                            ))
-                        }
-                    });
-                }
-
-                let epoch_guard = runtime.epoch_ticker.acquire();
-                let bindings = startup_ctx
-                    .run(PolicyBindings::instantiate_async(
-                        &mut store, &component, &linker,
-                    ))
-                    .await
-                    .map_err(|_| {
-                        HostError::Startup("startup cancelled during instantiation".into())
-                    })?
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-
-                let (init_tx, init_rx) = oneshot::channel::<std::result::Result<(), String>>();
-                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-                let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-                let hook_driver_cancel = driver_cancel.clone();
-                let mut driver_handle = tokio::spawn(run_policy_driver(
-                    store,
-                    bindings,
-                    route_rx,
-                    init_tx,
-                    shutdown_rx,
-                    driver_ctx,
-                    driver_cancel,
-                    store_terminating.clone(),
-                    fatal_error.clone(),
-                    Arc::downgrade(&engine),
-                    epoch_guard,
-                ));
-
-                // If startup is cancelled while `handler::init` is running (including
-                // inside a CPU-bound loop), interrupt the store epoch and signal shutdown.
-                struct CancelDriverOnDrop {
-                    shutdown_tx: Option<oneshot::Sender<()>>,
-                    store_terminating: Arc<AtomicBool>,
-                    wasm_engine: Arc<wasmtime::Engine>,
-                    driver_cancel: plumbd_core::CancelHandle,
-                }
-                impl Drop for CancelDriverOnDrop {
-                    fn drop(&mut self) {
-                        if let Some(tx) = self.shutdown_tx.take() {
-                            self.store_terminating.store(true, Ordering::Release);
-                            self.driver_cancel.cancel_with(CancelCause::Aborted);
-                            self.wasm_engine.increment_epoch();
-                            let _ = tx.send(());
-                        }
-                    }
-                }
-                let mut cancel_driver = CancelDriverOnDrop {
-                    shutdown_tx: Some(shutdown_tx),
-                    store_terminating: store_terminating.clone(),
-                    wasm_engine: runtime.wasm_engine.clone(),
-                    driver_cancel: hook_driver_cancel.clone(),
-                };
-
-                let init_result = startup_ctx.run(init_rx).await;
-                match init_result {
-                    Ok(Ok(Ok(()))) => {
-                        let shutdown_tx = cancel_driver.shutdown_tx.take();
-                        let wasm_engine = runtime.wasm_engine.clone();
-                        let hook: ShutdownHook = Box::new(move |hook_ctx| {
-                            Box::pin(async move {
-                                store_terminating.store(true, Ordering::Release);
-                                hook_driver_cancel.cancel_with(CancelCause::Draining);
-                                wasm_engine.increment_epoch();
-                                if let Some(tx) = shutdown_tx {
-                                    let _ = tx.send(());
-                                }
-                                tokio::select! {
-                                    biased;
-                                    _ = &mut driver_handle => {}
-                                    _ = hook_ctx.cancelled() => {
-                                        hook_driver_cancel.cancel_with(CancelCause::Aborted);
-                                        wasm_engine.increment_epoch();
-                                        let _ = driver_handle.await;
-                                    }
-                                }
-                                if let Some(err) = fatal_error.lock().clone() {
-                                    return Err(HostError::Shutdown(err));
-                                }
-                                Ok(())
-                            })
-                        });
-                        Ok(Some(hook))
-                    }
-                    Ok(Ok(Err(msg))) => {
-                        drop(cancel_driver);
-                        let _ = driver_handle.await;
-                        Err(HostError::Startup(format!("policy init failed: {msg}")))
-                    }
-                    Ok(Err(_)) => {
-                        drop(cancel_driver);
-                        let _ = driver_handle.await;
-                        Err(HostError::Startup(
-                            "policy driver exited before completing init".into(),
-                        ))
-                    }
-                    Err(_) => {
-                        drop(cancel_driver);
-                        let _ = driver_handle.await;
-                        Err(HostError::Startup("startup cancelled during init".into()))
-                    }
-                }
+                let hook: ShutdownHook = Box::new(move |hook_ctx| {
+                    Box::pin(async move {
+                        session
+                            .stop(hook_ctx)
+                            .await
+                            .map_err(|err| HostError::Shutdown(err.to_string()))
+                    })
+                });
+                Ok(Some(hook))
             }) as BoxFuture<'static, plumbd_host::Result<Option<ShutdownHook>>>
         });
-
         Ok(PreparedLaunch { policy, setup })
     }
 }

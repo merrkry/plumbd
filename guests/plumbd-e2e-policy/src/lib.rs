@@ -197,11 +197,22 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
             let addresses = parse_tun_addresses(&require_env("TUN_ADDRESSES")?)?;
             let udp_idle_timeout_ms =
                 env_var("TUN_UDP_IDLE_TIMEOUT_MS").and_then(|v| v.parse().ok());
+            let congestion_control = match env_var("TUN_CONGESTION_CONTROL").as_deref() {
+                None => None,
+                Some("none") => Some(types::TunCongestionControl::None),
+                Some("cubic") => Some(types::TunCongestionControl::Cubic),
+                Some(other) => {
+                    return Err(types::EngineError::InvalidConfig(format!(
+                        "unsupported TUN_CONGESTION_CONTROL `{other}`"
+                    )));
+                }
+            };
             types::InboundConfig::Tun(types::TunInboundConfig {
                 name,
                 mtu,
                 addresses,
                 udp_idle_timeout_ms,
+                congestion_control,
             })
         }
         "direct" => {
