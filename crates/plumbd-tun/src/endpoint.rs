@@ -255,13 +255,45 @@ impl CustomTun {
     }
 }
 
-#[cfg(target_os = "linux")]
-struct WorkerRuntimes(Vec<tokio::runtime::Runtime>);
+#[derive(Default)]
+struct WorkerRuntimes {
+    #[cfg(target_os = "linux")]
+    runtimes: Vec<tokio::runtime::Runtime>,
+}
+
+impl WorkerRuntimes {
+    fn spawn<F>(
+        &mut self,
+        workers: &mut JoinSet<Result<()>>,
+        id: usize,
+        dedicated: bool,
+        work: F,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        #[cfg(target_os = "linux")]
+        if dedicated {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name(format!("tun-queue-{id}"))
+                .enable_all()
+                .build()?;
+            workers.spawn_on(work, runtime.handle());
+            self.runtimes.push(runtime);
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (id, dedicated);
+        workers.spawn(work);
+        Ok(())
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl Drop for WorkerRuntimes {
     fn drop(&mut self) {
-        for runtime in self.0.drain(..) {
+        for runtime in self.runtimes.drain(..) {
             runtime.shutdown_background();
         }
     }
@@ -327,10 +359,7 @@ where
     });
     let encoder = udp::Encoder::new(mtu);
     let mut workers: JoinSet<Result<()>> = JoinSet::new();
-    #[cfg(target_os = "linux")]
-    let mut runtimes = WorkerRuntimes(Vec::new());
-    #[cfg(not(target_os = "linux"))]
-    let _ = dedicated;
+    let mut runtimes = WorkerRuntimes::default();
     let count = queues.len();
 
     for (id, (open, inbox)) in queues.into_iter().zip(receivers).enumerate() {
@@ -363,20 +392,7 @@ where
             Ok(())
         }
         .in_current_span();
-        #[cfg(target_os = "linux")]
-        if dedicated {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name(format!("tun-queue-{id}"))
-                .enable_all()
-                .build()?;
-            workers.spawn_on(work, runtime.handle());
-            runtimes.0.push(runtime);
-        } else {
-            workers.spawn(work);
-        }
-        #[cfg(not(target_os = "linux"))]
-        workers.spawn(work);
+        runtimes.spawn(&mut workers, id, dedicated, work)?;
     }
 
     let result = async {

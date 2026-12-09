@@ -10,8 +10,7 @@ use plumbd_core::{BoxFuture, BoxStream, CancelCause, Context, Endpoint, Graceful
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
     wire::{
-        IpProtocol, IpRepr, Ipv4Address, Ipv4Packet, Ipv4Repr, Ipv6Address, Ipv6Repr, TcpControl,
-        TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket,
+        IpProtocol, IpRepr, Ipv4Address, Ipv6Address, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
     },
 };
 use std::{
@@ -648,6 +647,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
 #[test]
 fn linux_virtio_offload_normalizes_tcp_and_udp_gso_and_rejects_malformed() {
     use crate::platform::offload;
+    use plumbd_netstack::wire::{Ipv4Packet, Ipv4Repr, UdpPacket};
     use tun_rs::{
         VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_UDP_L4, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
     };
@@ -723,16 +723,6 @@ fn linux_virtio_offload_normalizes_tcp_and_udp_gso_and_rejects_malformed() {
     .encode(&mut udp_frame[..VIRTIO_NET_HDR_LEN])
     .unwrap();
     assert!(offload::normalize(&mut udp_frame).is_err());
-
-    // Ensure IPv6 repr helper compiles cleanly.
-    let _ = Ipv6Repr {
-        src_addr: Ipv6Address::LOCALHOST,
-        dst_addr: Ipv6Address::LOCALHOST,
-        next_header: IpProtocol::Udp,
-        payload_len: 8,
-        hop_limit: 64,
-    };
-    let _ = CancelCause::Cancelled;
 }
 
 #[tokio::test]
@@ -915,7 +905,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
     let cause = tokio::time::timeout(Duration::from_secs(2), handler_ctx.cancelled())
         .await
         .expect("handler scope must cancel when handle_tcp returns");
-    assert_eq!(cause, plumbd_core::CancelCause::Cancelled);
+    assert_eq!(cause, CancelCause::Cancelled);
     assert!(!graceful.work().is_cancelled());
 
     graceful
