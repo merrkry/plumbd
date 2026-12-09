@@ -1,18 +1,24 @@
 //! AnyTLS v2 multiplexed session engine, 4 MiB receive budget, and `LogicalStream`.
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use crate::frame::decode_settings;
+#[cfg(feature = "outbound")]
+use crate::{AnyTlsError, Result, frame::write_auth_preamble};
 use crate::{
-    AnyTlsError, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
-    frame::{Frame, FrameReader, encode_frame, encode_settings, write_auth_preamble},
+    HANDSHAKE_TIMEOUT, PaddingScheme,
+    frame::{Frame, FrameReader, encode_frame, encode_settings},
     padding::write_shaped_packet,
 };
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use plumbd_core::BoxStream;
-use plumbd_core::{CancelCause, CancelHandle, Context, CoreError, Endpoint, ProxyStream};
+use plumbd_core::{CancelCause, CancelHandle, Context, ProxyStream};
+#[cfg(feature = "outbound")]
+use plumbd_core::{CoreError, Endpoint};
 use plumbd_proto::socks5_addr;
+#[cfg(feature = "outbound")]
+use std::sync::atomic::AtomicU32;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -20,7 +26,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -38,9 +44,9 @@ const WRITE_QUEUE_CAP: usize = 64;
 const CONTROL_QUEUE_CAP: usize = 16;
 const WRITE_BATCH_MAX: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 const SERVER_MAX_STREAMS: usize = 128;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(crate) enum StreamEvent {
@@ -51,7 +57,7 @@ pub(crate) enum StreamEvent {
 
 pub(crate) enum CtrlItem {
     Frame(Frame),
-    #[cfg(feature = "server")]
+    #[cfg(feature = "inbound")]
     AlertAndFlush {
         message: String,
         flushed: oneshot::Sender<()>,
@@ -60,6 +66,7 @@ pub(crate) enum CtrlItem {
 
 pub(crate) enum WriteItem {
     /// Coalesced opening frames written as one counted packet on client (e.g. `[Settings, Syn, Push]`).
+    #[cfg(feature = "outbound")]
     Batch(Vec<Frame>),
     Frame(Frame),
     FinAndFlush {
@@ -187,6 +194,7 @@ impl SessionShared {
         }
     }
 
+    #[cfg(feature = "outbound")]
     fn on_client_synack(&self, sid: u32, error: Option<String>) {
         let (unacked_removed, became_idle) = {
             let mut tables = self.tables.lock();
@@ -213,6 +221,7 @@ impl SessionShared {
         }
     }
 
+    #[cfg(feature = "outbound")]
     fn on_client_push(&self, sid: u32, data: Bytes, permit: OwnedSemaphorePermit) {
         let (unacked_removed, became_idle) = {
             let mut tables = self.tables.lock();
@@ -470,6 +479,7 @@ impl AsyncWrite for LogicalStream {
 impl ProxyStream for LogicalStream {}
 
 /// Active client-side AnyTLS v2 session handle.
+#[cfg(feature = "outbound")]
 pub(crate) struct ClientSession {
     open_lock: tokio::sync::Mutex<()>,
     next_sid: AtomicU32,
@@ -478,12 +488,14 @@ pub(crate) struct ClientSession {
     shared: Arc<SessionShared>,
 }
 
+#[cfg(feature = "outbound")]
 impl Drop for ClientSession {
     fn drop(&mut self) {
         self.close();
     }
 }
 
+#[cfg(feature = "outbound")]
 impl ClientSession {
     /// Authenticate a fresh TLS stream and start the client session reader/writer tasks.
     pub(crate) async fn connect<S>(
@@ -652,6 +664,7 @@ impl ClientSession {
     }
 }
 
+#[cfg(feature = "outbound")]
 async fn run_client_reader<R: AsyncRead + Unpin>(
     ctx: &Context,
     reader: R,
@@ -760,7 +773,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 Some(ctrl) = ctrl_rx.recv() => {
                     match ctrl {
                         CtrlItem::Frame(f) => encode_frame(&f, &mut ctrl_buf),
-                        #[cfg(feature = "server")]
+                        #[cfg(feature = "inbound")]
                         CtrlItem::AlertAndFlush { message, flushed } => {
                             encode_frame(&Frame::Alert(message), &mut ctrl_buf);
                             pending_flushes.push(flushed);
@@ -791,10 +804,18 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         // Drain up to WRITE_BATCH_MAX data items first. Overflow drop-FINs from
         // `fin_rx` are appended to `data_buf` only after `writes_rx` is completely
         // empty, so a FIN never overtakes earlier Settings/SYN/PUSH frames.
+        #[cfg_attr(
+            not(feature = "outbound"),
+            expect(
+                unused_mut,
+                reason = "only outbound Batch frames set batched_single_packet"
+            )
+        )]
         let mut batched_single_packet = false;
         let mut writes_empty = false;
         if let Some(item) = first {
             match item {
+                #[cfg(feature = "outbound")]
                 WriteItem::Batch(frames) => {
                     for f in &frames {
                         encode_frame(f, &mut data_buf);
@@ -813,6 +834,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
             for _ in 1..WRITE_BATCH_MAX {
                 match writes_rx.try_recv() {
                     Ok(WriteItem::Frame(f)) => encode_frame(&f, &mut data_buf),
+                    #[cfg(feature = "outbound")]
                     Ok(WriteItem::Batch(frames)) => {
                         for f in &frames {
                             encode_frame(f, &mut data_buf);
@@ -849,7 +871,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         for _ in 0..8 {
             match ctrl_rx.try_recv() {
                 Ok(CtrlItem::Frame(f)) => encode_frame(&f, &mut ctrl_buf),
-                #[cfg(feature = "server")]
+                #[cfg(feature = "inbound")]
                 Ok(CtrlItem::AlertAndFlush { message, flushed }) => {
                     encode_frame(&Frame::Alert(message), &mut ctrl_buf);
                     pending_flushes.push(flushed);
@@ -900,7 +922,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 async fn send_alert_and_flush(ctx: &Context, ctrl_tx: &mpsc::Sender<CtrlItem>, message: &str) {
     let (flushed_tx, flushed_rx) = oneshot::channel();
     if ctrl_tx
@@ -918,14 +940,14 @@ async fn send_alert_and_flush(ctx: &Context, ctrl_tx: &mpsc::Sender<CtrlItem>, m
 }
 
 /// Drive one authenticated server-side AnyTLS v2 session.
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) async fn run_server_session<S>(
     admission: &Context,
     session_ctx: &Context,
     peer: std::net::SocketAddr,
     tls_stream: S,
     server_scheme: Arc<PaddingScheme>,
-    handler: Arc<dyn plumbd_proto::InboundHandler>,
+    handler: Arc<dyn plumbd_core::InboundHandler>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1566,7 +1588,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "server")]
+    #[cfg(feature = "inbound")]
     #[tokio::test]
     async fn server_enforces_max_streams_after_client_fin() {
         use plumbd_core::{BoxFuture, BoxStream, UdpFlow};
@@ -1577,7 +1599,7 @@ mod tests {
             release: Arc<Notify>,
         }
 
-        impl plumbd_proto::InboundHandler for HoldHandler {
+        impl plumbd_core::InboundHandler for HoldHandler {
             fn handle_tcp(
                 &self,
                 _ctx: &Context,

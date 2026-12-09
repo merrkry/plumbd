@@ -3,22 +3,23 @@
 
 pub mod authority;
 pub mod happy_eyeballs;
+#[cfg(any(feature = "http-inbound", feature = "http-outbound"))]
 pub mod http;
+#[cfg(feature = "quinn")]
+pub mod quic;
 pub mod sniff;
+#[cfg(any(feature = "socks5-inbound", feature = "socks5-outbound"))]
 pub mod socks5;
 pub mod socks5_addr;
 pub mod tls;
 
-#[cfg(feature = "server")]
 use ahash::AHashMap;
-#[cfg(feature = "server")]
-use plumbd_core::{BoxFuture, BoxStream, Endpoint, UdpFlow};
 use plumbd_core::{Context, CoreError};
-use std::{io, time::Duration};
-#[cfg(feature = "server")]
 use std::{
-    net::{IpAddr, SocketAddr},
+    io,
+    net::IpAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use subtle::ConstantTimeEq;
 
@@ -79,28 +80,7 @@ impl Credentials {
     }
 }
 
-/// Callback invoked by protocol inbound servers once a TCP or UDP session is admitted.
-#[cfg(feature = "server")]
-pub trait InboundHandler: Send + Sync + 'static {
-    fn handle_tcp(
-        &self,
-        ctx: &Context,
-        source: SocketAddr,
-        destination: Endpoint,
-        stream: BoxStream,
-    ) -> BoxFuture<'static, ()>;
-
-    fn handle_udp(
-        &self,
-        ctx: &Context,
-        source: SocketAddr,
-        destination: Endpoint,
-        flow: UdpFlow,
-    ) -> BoxFuture<'static, ()>;
-}
-
 /// Bounded global + per-source-IP limiter for pre-auth handshakes and connections.
-#[cfg(feature = "server")]
 #[derive(Clone)]
 pub struct HandshakeLimiter {
     inner: Arc<Mutex<HandshakeLimiterState>>,
@@ -108,19 +88,16 @@ pub struct HandshakeLimiter {
     max_per_ip: usize,
 }
 
-#[cfg(feature = "server")]
 struct HandshakeLimiterState {
     total: usize,
     per_ip: AHashMap<IpAddr, usize>,
 }
 
-#[cfg(feature = "server")]
 pub struct HandshakePermit {
     inner: Arc<Mutex<HandshakeLimiterState>>,
     ip: IpAddr,
 }
 
-#[cfg(feature = "server")]
 impl Drop for HandshakePermit {
     fn drop(&mut self) {
         let mut state = self
@@ -139,7 +116,6 @@ impl Drop for HandshakePermit {
     }
 }
 
-#[cfg(feature = "server")]
 impl HandshakeLimiter {
     pub fn new(max_total: usize, max_per_ip: usize) -> Self {
         Self {
@@ -175,7 +151,6 @@ impl HandshakeLimiter {
 }
 
 /// Check whether a UDP socket error is transient and should not tear down a listener loop.
-#[cfg(feature = "server")]
 pub fn is_transient_udp_recv_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),

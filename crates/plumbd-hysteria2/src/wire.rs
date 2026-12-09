@@ -95,6 +95,7 @@ pub(crate) async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<
 }
 
 /// Encode a Hysteria 2 TCP request: `varint(0x401) | varint(addr.len) | addr | varint(pad.len) | pad`.
+#[cfg(feature = "outbound")]
 pub(crate) fn encode_tcp_request(target: &Endpoint) -> Result<Bytes> {
     let addr = authority::format(target);
     authority::parse(&addr)?;
@@ -114,7 +115,7 @@ pub(crate) fn encode_tcp_request(target: &Endpoint) -> Result<Bytes> {
 }
 
 /// Read the remainder of a Hysteria 2 TCP request AFTER `varint(0x401)` has already been read.
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) async fn read_tcp_request_body<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Endpoint> {
@@ -148,7 +149,7 @@ pub(crate) async fn read_tcp_request_body<R: AsyncRead + Unpin>(
 }
 
 /// Encode a Hysteria 2 TCP response: `status: u8 | varint(msg.len) | msg | varint(pad.len) | pad`.
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn encode_tcp_response(status: u8, message: &str) -> Result<Bytes> {
     if message.len() > MAX_ADDRESS_LEN {
         return Err(Hysteria2Error::Protocol(
@@ -166,6 +167,7 @@ pub(crate) fn encode_tcp_response(status: u8, message: &str) -> Result<Bytes> {
 }
 
 /// Read a Hysteria 2 TCP response and verify `status == 0`.
+#[cfg(feature = "outbound")]
 pub(crate) async fn read_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
     let status = reader.read_u8().await?;
     let (msg_len, _) = read_varint(reader).await?;

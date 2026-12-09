@@ -4,10 +4,6 @@ edition.workspace = true
 publish.workspace = true
 version.workspace = true
 
-[features]
-default = []
-server = ["plumbd-proto/server"]
-
 [dependencies]
 bytes.workspace = true
 hickory-proto.workspace = true
@@ -17,11 +13,10 @@ hyper.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 plumbd-core.workspace = true
-plumbd-proto.workspace = true
+plumbd-proto = { workspace = true, default-features = false, features = ["quinn"] }
 quinn.workspace = true
 rand.workspace = true
 rustls.workspace = true
-socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
 tokio-rustls.workspace = true

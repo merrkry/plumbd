@@ -299,7 +299,7 @@ impl Drop for ContextNode {
     }
 }
 
-/// Cloneable handle representing a cancellation and structured-concurrency scope.
+/// Cloneable handle representing a cancellation and structured-concurrency boundary.
 #[derive(Clone)]
 pub struct Context {
     node: Arc<ContextNode>,

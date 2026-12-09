@@ -1,4 +1,4 @@
-//! Shadowsocks 2022 server (TCP + UDP listener) gated behind the `server` feature.
+//! Shadowsocks 2022 server (TCP + UDP listener) gated behind the `inbound` feature.
 
 use crate::{
     CipherMethod, HANDSHAKE_TIMEOUT, RawKey, Result, Ss2022Error,
@@ -11,11 +11,10 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, Graceful,
-    ScopedStream, UdpFlow, queue,
+    InboundHandler, ScopedStream, UdpFlow, queue,
 };
 use plumbd_proto::{
-    HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error,
-    with_handshake_timeout,
+    HandshakeLimiter, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error, with_handshake_timeout,
 };
 use rand::RngExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -501,6 +500,7 @@ pub async fn spawn(
 }
 
 #[cfg(test)]
+#[cfg(feature = "outbound")]
 mod tests {
     use super::*;
     use crate::Ss2022Connector;

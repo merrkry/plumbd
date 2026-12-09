@@ -6,7 +6,8 @@ version.workspace = true
 
 [features]
 default = []
-server = ["dep:ahash", "dep:parking_lot", "dep:tracing", "plumbd-proto/server"]
+outbound = ["dep:rand"]
+inbound = ["dep:ahash", "dep:parking_lot", "dep:rand", "dep:tracing"]
 
 [dependencies]
 aes.workspace = true
@@ -19,7 +20,7 @@ chacha20poly1305.workspace = true
 parking_lot = { workspace = true, optional = true }
 plumbd-core.workspace = true
 plumbd-proto = { workspace = true, default-features = false }
-rand.workspace = true
+rand = { workspace = true, optional = true }
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }

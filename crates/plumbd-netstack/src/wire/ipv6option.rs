@@ -117,7 +117,10 @@ pub struct Ipv6Option<T: AsRef<[u8]>> {
 //
 // See https://tools.ietf.org/html/rfc8200#section-4.2 for details.
 mod field {
-    #![allow(non_snake_case)]
+    #![allow(
+        non_snake_case,
+        reason = "wire field range helper functions use uppercase names"
+    )]
 
     use crate::wire::field::*;
 

@@ -327,14 +327,18 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn src_addr(&self) -> Address {
         let data = self.buffer.as_ref();
-        Address::from_octets(data[field::SRC_ADDR].try_into().unwrap())
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&data[field::SRC_ADDR]);
+        Address::from_octets(octets)
     }
 
     /// Return the destination address field.
     #[inline]
     pub fn dst_addr(&self) -> Address {
         let data = self.buffer.as_ref();
-        Address::from_octets(data[field::DST_ADDR].try_into().unwrap())
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&data[field::DST_ADDR]);
+        Address::from_octets(octets)
     }
 }
 
@@ -512,15 +516,15 @@ impl fmt::Display for Repr {
 pub(crate) mod test {
     use super::*;
 
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv6 test constants")]
     pub(crate) const MOCK_IP_ADDR_1: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv6 test constants")]
     pub(crate) const MOCK_IP_ADDR_2: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv6 test constants")]
     pub(crate) const MOCK_IP_ADDR_3: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 3);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv6 test constants")]
     pub(crate) const MOCK_IP_ADDR_4: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 4);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv6 test constants")]
     pub(crate) const MOCK_UNSPECIFIED: Address = Address::UNSPECIFIED;
 
     const LINK_LOCAL_ADDR: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);

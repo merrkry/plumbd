@@ -1,12 +1,12 @@
-//! AnyTLS v2 TLS server (`server` feature) per `docs/conformance/anytls.md`.
+//! AnyTLS v2 TLS server (`inbound` feature) per `docs/conformance/anytls.md`.
 
 use crate::{
     AnyTlsError, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
     frame::{password_hash, verify_auth_preamble},
     session::run_server_session,
 };
-use plumbd_core::{CancelCause, CoreError, Graceful, ScopedStream};
-use plumbd_proto::{HandshakeLimiter, InboundHandler, tls, with_handshake_timeout};
+use plumbd_core::{CancelCause, CoreError, Graceful, InboundHandler, ScopedStream};
+use plumbd_proto::{HandshakeLimiter, tls, with_handshake_timeout};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -131,6 +131,7 @@ pub async fn spawn(
 }
 
 #[cfg(test)]
+#[cfg(feature = "outbound")]
 mod tests {
     use super::*;
     use crate::{AnyTlsClientConfig, AnyTlsConnector};

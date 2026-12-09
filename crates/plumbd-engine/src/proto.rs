@@ -1,26 +1,36 @@
+#[cfg(any(feature = "http-inbound", feature = "socks5-inbound"))]
+use crate::map_proto_error;
 use crate::{
     DnsResolverId, EngineError, EngineInner, InboundAddress, InboundId, ResourceId, Result,
-    map_dns_error, map_proto_error,
+    map_dns_error,
 };
-use plumbd_core::{BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, UdpFlow};
+use plumbd_core::{
+    BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, InboundHandler, UdpFlow,
+};
 use plumbd_dns::{
     DnsError, DnsHandler, DnsHandlerResult,
     server::{Responder, listener},
 };
-use plumbd_proto::{Credentials, InboundHandler, http, sniff::SniffConfig, socks5};
+#[cfg(any(feature = "http-inbound", feature = "socks5-inbound"))]
+use plumbd_proto::Credentials;
+#[cfg(feature = "http-inbound")]
+use plumbd_proto::http;
+#[cfg(feature = "socks5-inbound")]
+use plumbd_proto::socks5;
+#[cfg(feature = "socks5-inbound")]
+use std::time::Duration;
 use std::{
     net::SocketAddr,
     sync::{Arc, Weak},
-    time::Duration,
 };
 
-struct EngineProtoHandler {
-    engine: Arc<EngineInner>,
-    inbound_id: InboundId,
-    sniff: Option<SniffConfig>,
+/// Unified [`InboundHandler`] shared by TUN and every socket protocol inbound.
+pub(crate) struct EngineInboundHandler {
+    pub(crate) engine: Arc<EngineInner>,
+    pub(crate) inbound_id: InboundId,
 }
 
-impl InboundHandler for EngineProtoHandler {
+impl InboundHandler for EngineInboundHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
@@ -30,11 +40,10 @@ impl InboundHandler for EngineProtoHandler {
     ) -> BoxFuture<'static, ()> {
         let engine = self.engine.clone();
         let inbound_id = self.inbound_id;
-        let sniff = self.sniff.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
             engine
-                .handle_tcp_session(inbound_id, &ctx, source, destination, sniff, stream)
+                .handle_tcp_session(inbound_id, &ctx, source, destination, stream)
                 .await;
         })
     }
@@ -48,11 +57,10 @@ impl InboundHandler for EngineProtoHandler {
     ) -> BoxFuture<'static, ()> {
         let engine = self.engine.clone();
         let inbound_id = self.inbound_id;
-        let sniff = self.sniff.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
             engine
-                .handle_udp_flow_session(inbound_id, &ctx, source, destination, sniff, flow)
+                .handle_udp_flow_session(inbound_id, &ctx, source, destination, flow)
                 .await;
         })
     }
@@ -87,9 +95,15 @@ impl DnsHandler for EngineDnsHandler {
     }
 }
 
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "socks5-inbound",
+    feature = "ss2022-inbound",
+    feature = "anytls-inbound",
+    feature = "hysteria2-inbound"
+))]
 async fn spawn_socket_inbound<F, Fut>(
     engine: &Arc<EngineInner>,
-    sniff: Option<SniffConfig>,
     spawn_fn: F,
 ) -> Result<(InboundId, InboundAddress)>
 where
@@ -98,10 +112,9 @@ where
 {
     let inbound_id = engine.graph.alloc_inbound_id()?;
     let graceful = Graceful::new(&engine.root);
-    let handler: Arc<dyn InboundHandler> = Arc::new(EngineProtoHandler {
+    let handler: Arc<dyn InboundHandler> = Arc::new(EngineInboundHandler {
         engine: engine.clone(),
         inbound_id,
-        sniff,
     });
     let bound = spawn_fn(graceful.clone(), handler).await?;
     let address = InboundAddress::Socket(bound);
@@ -116,13 +129,13 @@ where
     Ok((inbound_id, address))
 }
 
+#[cfg(feature = "http-inbound")]
 pub(crate) async fn spawn_http_inbound(
     engine: &Arc<EngineInner>,
     listen: SocketAddr,
     credentials: Option<Credentials>,
-    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, sniff, move |graceful, handler| async move {
+    spawn_socket_inbound(engine, move |graceful, handler| async move {
         http::server::spawn(listen, credentials, graceful, handler)
             .await
             .map_err(map_proto_error)
@@ -130,15 +143,15 @@ pub(crate) async fn spawn_http_inbound(
     .await
 }
 
+#[cfg(feature = "socks5-inbound")]
 pub(crate) async fn spawn_socks5_inbound(
     engine: &Arc<EngineInner>,
     listen: SocketAddr,
     credentials: Option<Credentials>,
     udp_idle_timeout: Option<Duration>,
-    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
     let idle = udp_idle_timeout.unwrap_or(socks5::server::DEFAULT_UDP_IDLE_TIMEOUT);
-    spawn_socket_inbound(engine, sniff, move |graceful, handler| async move {
+    spawn_socket_inbound(engine, move |graceful, handler| async move {
         socks5::server::spawn(listen, credentials, idle, graceful, handler)
             .await
             .map_err(map_proto_error)
@@ -146,13 +159,13 @@ pub(crate) async fn spawn_socks5_inbound(
     .await
 }
 
+#[cfg(feature = "ss2022-inbound")]
 pub(crate) async fn spawn_ss2022_inbound(
     engine: &Arc<EngineInner>,
     listen: SocketAddr,
     config: plumbd_ss2022::server::ServerConfig,
-    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, sniff, move |graceful, handler| async move {
+    spawn_socket_inbound(engine, move |graceful, handler| async move {
         plumbd_ss2022::server::spawn(listen, config, graceful, handler)
             .await
             .map_err(crate::map_ss2022_error)
@@ -160,13 +173,13 @@ pub(crate) async fn spawn_ss2022_inbound(
     .await
 }
 
+#[cfg(feature = "anytls-inbound")]
 pub(crate) async fn spawn_anytls_inbound(
     engine: &Arc<EngineInner>,
     listen: SocketAddr,
     config: plumbd_anytls::server::AnyTlsServerConfig,
-    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, sniff, move |graceful, handler| async move {
+    spawn_socket_inbound(engine, move |graceful, handler| async move {
         plumbd_anytls::server::spawn(listen, config, graceful, handler)
             .await
             .map_err(crate::map_anytls_error)
@@ -174,13 +187,13 @@ pub(crate) async fn spawn_anytls_inbound(
     .await
 }
 
+#[cfg(feature = "hysteria2-inbound")]
 pub(crate) async fn spawn_hysteria2_inbound(
     engine: &Arc<EngineInner>,
     listen: SocketAddr,
     config: plumbd_hysteria2::server::Hysteria2ServerConfig,
-    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, sniff, move |graceful, handler| async move {
+    spawn_socket_inbound(engine, move |graceful, handler| async move {
         plumbd_hysteria2::server::spawn(listen, config, graceful, handler)
             .await
             .map_err(crate::map_hysteria2_error)

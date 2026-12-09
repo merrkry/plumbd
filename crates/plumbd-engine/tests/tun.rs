@@ -13,7 +13,7 @@ use plumbd_engine::{
     Engine, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
     SessionInfo,
 };
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, ShutdownHook};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, PreparedLaunch};
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
     wire::{
@@ -281,7 +281,6 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
                 vec![(MemRx(in_rx), MemTx(out_tx))],
             )
             .unwrap(),
-            sniff: None,
         })
         .await
         .unwrap();
@@ -452,40 +451,40 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
     }
 
     impl EngineLauncher for TunLauncher {
-        fn create_policy(&self) -> Arc<dyn Policy> {
-            self.policy.clone()
-        }
-
-        fn setup<'a>(
-            &'a self,
-            _startup_ctx: Context,
-            engine: Arc<Engine>,
-        ) -> BoxFuture<'a, plumbd_host::Result<Option<ShutdownHook>>> {
-            Box::pin(async move {
-                let outbound = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                    dns: None,
-                })?;
-                self.policy.set(RouteDecision::Forward {
-                    outbound: OutboundTarget::Direct(outbound),
-                    destination: Some(Endpoint::Ip(self.target)),
-                });
-                let (_id, addr) = engine
-                    .create_inbound(InboundSpec::Tun {
-                        config: TunConfig {
-                            name: "android-tun0".into(),
-                            mtu: 1500,
-                            addresses: vec![TunAddress {
-                                address: "198.18.0.1".parse().unwrap(),
-                                prefix: 24,
-                            }],
-                            udp_idle_timeout: Some(Duration::from_secs(30)),
-                        },
-                        sniff: None,
+        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+            let policy = self.policy.clone();
+            let setup_policy = self.policy.clone();
+            let target = self.target;
+            Ok(PreparedLaunch {
+                policy,
+                setup: Box::new(move |_startup_ctx, engine| {
+                    Box::pin(async move {
+                        let outbound = engine.create_outbound(OutboundSpec::System {
+                            hints: SocketHints::default(),
+                            dns: None,
+                        })?;
+                        setup_policy.set(RouteDecision::Forward {
+                            outbound: OutboundTarget::Direct(outbound),
+                            destination: Some(Endpoint::Ip(target)),
+                        });
+                        let (_id, addr) = engine
+                            .create_inbound(InboundSpec::Tun {
+                                config: TunConfig {
+                                    name: "android-tun0".into(),
+                                    mtu: 1500,
+                                    addresses: vec![TunAddress {
+                                        address: "198.18.0.1".parse().unwrap(),
+                                        prefix: 24,
+                                    }],
+                                    udp_idle_timeout: Some(Duration::from_secs(30)),
+                                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                                },
+                            })
+                            .await?;
+                        assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
+                        Ok(None)
                     })
-                    .await?;
-                assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
-                Ok(None)
+                }),
             })
         }
     }
@@ -611,7 +610,6 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
                     vec![(MemRx(in_rx), MemTx(out_tx))],
                 )
                 .unwrap(),
-                sniff: None,
             })
             .await
             .unwrap();
@@ -743,8 +741,8 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
                     prefix: 24,
                 }],
                 udp_idle_timeout: None,
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
-            sniff: None,
         })
         .await
         .unwrap_err();
@@ -792,8 +790,8 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
                     prefix: 24,
                 }],
                 udp_idle_timeout: None,
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
             },
-            sniff: None,
         })
         .await
         .unwrap_err();

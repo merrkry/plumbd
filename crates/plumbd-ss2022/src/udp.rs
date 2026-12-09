@@ -1,31 +1,38 @@
 //! SIP022/SIP023 UDP packet codec and client `Ss2022Connector` (`Connector`).
 
+#[cfg(feature = "outbound")]
+use crate::crypto::user_key_hash;
 use crate::{
-    AEAD_TAG_LEN, CipherMethod, HANDSHAKE_TIMEOUT, KeyChain, MAX_PADDING_LEN, RawKey, Result,
-    Ss2022Error,
+    AEAD_TAG_LEN, CipherMethod, MAX_PADDING_LEN, RawKey, Result, Ss2022Error,
     crypto::{
         StreamAead, aes_ecb_decrypt_block, aes_ecb_encrypt_block, derive_session_subkey,
-        unix_timestamp_secs, user_key_hash, validate_timestamp, xchacha_open_in_place,
-        xchacha_seal_in_place,
+        unix_timestamp_secs, validate_timestamp, xchacha_open_in_place, xchacha_seal_in_place,
     },
-    tcp::Ss2022TcpStream,
-    window::{PACKET_LIMIT, PacketWindowFilter},
+    window::PACKET_LIMIT,
 };
+#[cfg(feature = "outbound")]
+use crate::{HANDSHAKE_TIMEOUT, KeyChain, tcp::Ss2022TcpStream, window::PacketWindowFilter};
 use bytes::Bytes;
+use plumbd_core::Endpoint;
+#[cfg(feature = "outbound")]
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, Connector, Context, CoreError, Endpoint, UdpFlow, queue,
+    BoxFuture, BoxStream, CancelCause, Connector, Context, CoreError, UdpFlow, queue,
 };
-use plumbd_proto::{socks5_addr, with_handshake_timeout};
+use plumbd_proto::socks5_addr;
+#[cfg(feature = "outbound")]
+use plumbd_proto::with_handshake_timeout;
 use rand::RngExt;
+#[cfg(feature = "outbound")]
 use std::sync::Arc;
 
 const HEADER_TYPE_CLIENT_PACKET: u8 = 0;
 const HEADER_TYPE_SERVER_PACKET: u8 = 1;
 const MAX_UDP_WIRE: usize = 65_507;
+#[cfg(feature = "outbound")]
 const MAX_SERVER_WINDOWS: usize = 64;
 
 /// Decoded SIP022/SIP023 client UDP packet (server side).
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) struct DecodedClientPacket {
     pub(crate) session_key: RawKey,
     pub(crate) client_session_id: u64,
@@ -35,6 +42,7 @@ pub(crate) struct DecodedClientPacket {
 }
 
 /// Decoded SIP022/SIP023 server UDP reply packet (client side).
+#[cfg(feature = "outbound")]
 pub(crate) struct DecodedServerPacket {
     pub(crate) server_session_id: u64,
     pub(crate) packet_id: u64,
@@ -42,6 +50,7 @@ pub(crate) struct DecodedServerPacket {
     pub(crate) payload: Bytes,
 }
 
+#[cfg(feature = "outbound")]
 pub(crate) fn encode_client_udp_packet(
     method: CipherMethod,
     keys: &KeyChain,
@@ -143,6 +152,7 @@ pub(crate) fn encode_client_udp_packet(
     }
 }
 
+#[cfg(feature = "outbound")]
 pub(crate) fn decode_server_udp_packet(
     method: CipherMethod,
     session_key: &RawKey,
@@ -199,6 +209,7 @@ pub(crate) fn decode_server_udp_packet(
     }
 }
 
+#[cfg(feature = "outbound")]
 fn parse_server_udp_body(
     body: &[u8],
     server_session_id: u64,
@@ -229,7 +240,7 @@ fn parse_server_udp_body(
     })
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn decode_client_udp_packet(
     method: CipherMethod,
     outer_psk: &RawKey,
@@ -303,7 +314,7 @@ pub(crate) fn decode_client_udp_packet(
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 fn parse_client_udp_body(
     body: &[u8],
     session_key: RawKey,
@@ -331,7 +342,7 @@ fn parse_client_udp_body(
     })
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn encode_server_udp_packet(
     method: CipherMethod,
     session_key: &RawKey,
@@ -427,10 +438,12 @@ pub(crate) fn encode_server_udp_packet(
 }
 
 /// MRU table of server UDP session replay windows (bounded to 64 active server sessions).
+#[cfg(feature = "outbound")]
 struct ServerWindows {
     entries: Vec<(u64, PacketWindowFilter)>,
 }
 
+#[cfg(feature = "outbound")]
 impl ServerWindows {
     fn new() -> Self {
         Self {
@@ -461,6 +474,7 @@ impl ServerWindows {
 }
 
 /// Shadowsocks 2022 outbound (`Connector`) supporting TCP streams and UDP flows.
+#[cfg(feature = "outbound")]
 pub struct Ss2022Connector {
     server: Endpoint,
     method: CipherMethod,
@@ -468,6 +482,7 @@ pub struct Ss2022Connector {
     carrier: Arc<dyn Connector>,
 }
 
+#[cfg(feature = "outbound")]
 impl Ss2022Connector {
     pub fn new(
         server: Endpoint,
@@ -485,6 +500,7 @@ impl Ss2022Connector {
     }
 }
 
+#[cfg(feature = "outbound")]
 impl Connector for Ss2022Connector {
     fn connect_tcp<'a>(
         &'a self,

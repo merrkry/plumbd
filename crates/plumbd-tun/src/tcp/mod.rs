@@ -49,6 +49,7 @@ pub(crate) struct Link {
     pub mtu: usize,
     pub gso: bool,
     pub checksum_offload: bool,
+    pub congestion_control: plumbd_core::TunCongestionControl,
 }
 
 struct Shared {
@@ -197,7 +198,10 @@ impl Connection {
         let tx = Storage::tx(pool, tx_counters);
         let mut socket = tcp::Socket::with_buffers(rx, tx);
         socket.set_nagle_enabled(false);
-        socket.set_congestion_control(tcp::CongestionControl::Cubic);
+        socket.set_congestion_control(match link.congestion_control {
+            plumbd_core::TunCongestionControl::None => tcp::CongestionControl::None,
+            plumbd_core::TunCongestionControl::Cubic => tcp::CongestionControl::Cubic,
+        });
         socket.set_timeout(Some(plumbd_netstack::time::Duration::from_secs(120)));
         socket.set_keep_alive(Some(plumbd_netstack::time::Duration::from_secs(45)));
         socket.set_min_rto(plumbd_netstack::time::Duration::from_millis(200));

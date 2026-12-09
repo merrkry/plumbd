@@ -3,11 +3,13 @@
 use crate::{AnyTlsError, Result};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use std::collections::BTreeMap;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(feature = "outbound")]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 pub(crate) const HEADER_LEN: usize = 7;
 
@@ -46,6 +48,7 @@ pub(crate) fn password_hash(password: &str) -> [u8; 32] {
     out
 }
 
+#[cfg(feature = "outbound")]
 pub(crate) async fn write_auth_preamble<W: AsyncWrite + Unpin>(
     writer: &mut W,
     hash: &[u8; 32],
@@ -59,7 +62,7 @@ pub(crate) async fn write_auth_preamble<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) async fn verify_auth_preamble<R: AsyncRead + Unpin>(
     reader: &mut R,
     expected_hash: &[u8; 32],
@@ -74,7 +77,7 @@ pub(crate) async fn verify_auth_preamble<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 async fn discard_exact<R: AsyncRead + Unpin>(
     reader: &mut R,
     mut len: usize,
@@ -269,7 +272,7 @@ pub(crate) fn encode_settings(entries: &[(&str, &str)]) -> Bytes {
     Bytes::from(out)
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn decode_settings(raw: &[u8]) -> Result<BTreeMap<String, String>> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| AnyTlsError::Protocol("non-UTF-8 settings frame".into()))?;

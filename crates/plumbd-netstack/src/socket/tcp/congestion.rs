@@ -8,7 +8,7 @@ pub(super) mod cubic;
 
 pub(super) mod reno;
 
-#[allow(unused_variables)]
+#[expect(unused_variables, reason = "default no-op controller hook methods")]
 pub(super) trait Controller {
     /// Returns the number of bytes that can be sent.
     fn window(&self) -> usize;
@@ -46,29 +46,12 @@ pub(super) enum AnyController {
 
 impl AnyController {
     /// Create a new congestion controller.
-    /// `AnyController::new()` selects the best congestion controller based on the features.
     ///
-    /// - If `socket-tcp-cubic` feature is enabled, it will use `Cubic`.
-    /// - If `socket-tcp-reno` feature is enabled, it will use `Reno`.
-    /// - If both `socket-tcp-cubic` and `socket-tcp-reno` features are enabled, it will use `Cubic`.
-    ///    - `Cubic` is more efficient regarding throughput.
-    ///    - `Reno` is more conservative and is suitable for low-power devices.
-    /// - If no congestion controller is available, it will use `NoControl`.
-    ///
-    /// Users can also select a congestion controller manually by [`super::Socket::set_congestion_control()`]
-    /// method at run-time.
-    #[allow(unreachable_code)]
+    /// Defaults to CUBIC; use [`super::Socket::set_congestion_control`] to select
+    /// another controller at run-time.
     #[inline]
     pub fn new() -> Self {
-        {
-            return AnyController::Cubic(cubic::Cubic::new());
-        }
-
-        {
-            return AnyController::Reno(reno::Reno::new());
-        }
-
-        AnyController::None(no_control::NoControl)
+        AnyController::Cubic(cubic::Cubic::new())
     }
 
     #[inline]

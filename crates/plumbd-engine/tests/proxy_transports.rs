@@ -1,4 +1,13 @@
-#![cfg(feature = "server")]
+#![cfg(all(
+    feature = "socks5-inbound",
+    feature = "socks5-outbound",
+    feature = "ss2022-inbound",
+    feature = "ss2022-outbound",
+    feature = "anytls-inbound",
+    feature = "anytls-outbound",
+    feature = "hysteria2-inbound",
+    feature = "hysteria2-outbound"
+))]
 #![expect(
     clippy::unwrap_used,
     reason = "integration tests assert expected results with unwrap"
@@ -26,6 +35,8 @@ use tokio::{
 
 struct StaticPolicy {
     target: Mutex<Option<OutboundTarget>>,
+    engine: Mutex<Option<std::sync::Weak<Engine>>>,
+    sniff_config: Mutex<Option<SniffConfig>>,
     observed_sniff: Mutex<Vec<Option<String>>>,
 }
 
@@ -33,6 +44,8 @@ impl StaticPolicy {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             target: Mutex::new(None),
+            engine: Mutex::new(None),
+            sniff_config: Mutex::new(None),
             observed_sniff: Mutex::new(Vec::new()),
         })
     }
@@ -40,23 +53,37 @@ impl StaticPolicy {
     fn set_target(&self, target: OutboundTarget) {
         *self.target.lock().unwrap() = Some(target);
     }
+
+    fn set_sniff(&self, engine: &Arc<Engine>, config: SniffConfig) {
+        *self.engine.lock().unwrap() = Some(Arc::downgrade(engine));
+        *self.sniff_config.lock().unwrap() = Some(config);
+    }
 }
 
 impl Policy for StaticPolicy {
     fn route<'a>(
         &'a self,
-        _ctx: &'a Context,
+        ctx: &'a Context,
         info: SessionInfo,
     ) -> BoxFuture<'a, Result<RouteDecision>> {
-        let domain = info.sniffed.and_then(|s| s.domain);
-        self.observed_sniff.lock().unwrap().push(domain);
         let target = *self.target.lock().unwrap();
+        let engine = self
+            .engine
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        let sniff_cfg = self.sniff_config.lock().unwrap().clone();
         Box::pin(async move {
+            if let (Some(engine), Some(cfg)) = (engine, sniff_cfg) {
+                let sniffed = engine.sniff_session(ctx, info.id, cfg).await?;
+                self.observed_sniff
+                    .lock()
+                    .unwrap()
+                    .push(sniffed.and_then(|s| s.domain));
+            }
             match target {
-                Some(outbound) => Ok(RouteDecision::Forward {
-                    outbound,
-                    destination: None,
-                }),
+                Some(outbound) => Ok(RouteDecision::forward(outbound)),
                 None => Ok(RouteDecision::Reject),
             }
         })
@@ -130,7 +157,6 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
             listen: "127.0.0.1:0".parse().unwrap(),
             credentials: None,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -147,7 +173,6 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         .create_inbound(InboundSpec::Shadowsocks2022 {
             listen: "127.0.0.1:0".parse().unwrap(),
             config: ss_cfg,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -229,7 +254,10 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let (cert_pem, key_pem) = self_signed("anytls.local");
 
     let srv_policy = StaticPolicy::new();
-    let srv_engine = Engine::new(srv_policy.clone(), Arc::new(DefaultPlatformHost));
+    let srv_engine = Arc::new(Engine::new(
+        srv_policy.clone(),
+        Arc::new(DefaultPlatformHost),
+    ));
     let srv_sys = srv_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
@@ -237,16 +265,19 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         })
         .unwrap();
     srv_policy.set_target(OutboundTarget::Direct(srv_sys));
+    srv_policy.set_sniff(
+        &srv_engine,
+        SniffConfig {
+            protocols: vec![SniffProtocol::Http],
+            timeout: Duration::from_secs(2),
+        },
+    );
 
     let srv_cfg = AnyTlsServerConfig::new("anytls-pass", cert_pem.clone(), key_pem);
     let (_, InboundAddress::Socket(anytls_addr)) = srv_engine
         .create_inbound(InboundSpec::AnyTls {
             listen: "127.0.0.1:0".parse().unwrap(),
             config: srv_cfg,
-            sniff: Some(SniffConfig {
-                protocols: vec![SniffProtocol::Http],
-                timeout: Duration::from_secs(2),
-            }),
         })
         .await
         .unwrap()
@@ -345,7 +376,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
             listen: "127.0.0.1:0".parse().unwrap(),
             credentials: None,
             udp_idle_timeout: None,
-            sniff: None,
         })
         .await
         .unwrap()
@@ -359,7 +389,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         .create_inbound(InboundSpec::Hysteria2 {
             listen: "127.0.0.1:0".parse().unwrap(),
             config: hy2_srv_cfg,
-            sniff: None,
         })
         .await
         .unwrap()

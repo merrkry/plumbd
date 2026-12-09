@@ -4,7 +4,7 @@ use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, ScopedStream,
     UdpFlow, queue,
 };
-use plumbd_proto::{MAX_IDLE_TIMEOUT, sniff::SniffConfig};
+use plumbd_proto::MAX_IDLE_TIMEOUT;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, UdpSocket},
@@ -42,7 +42,6 @@ pub(crate) async fn spawn_direct_inbound(
     destination: Endpoint,
     udp: bool,
     udp_idle_timeout: Option<Duration>,
-    sniff: Option<SniffConfig>,
 ) -> Result<(InboundId, InboundAddress)> {
     let idle_timeout = udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
     if idle_timeout.is_zero() {
@@ -69,7 +68,6 @@ pub(crate) async fn spawn_direct_inbound(
 
     let tcp_engine = engine.clone();
     let tcp_dest = destination.clone();
-    let tcp_sniff = sniff.clone();
     let tcp_admission = graceful.admission().clone();
     let tcp_work = graceful.work().clone();
 
@@ -95,7 +93,6 @@ pub(crate) async fn spawn_direct_inbound(
                 };
                 let engine = tcp_engine.clone();
                 let dest = tcp_dest.clone();
-                let sniff = tcp_sniff.clone();
                 let work = tcp_work.clone();
                 let _ = tcp_work.spawn(async move {
                     engine
@@ -104,7 +101,6 @@ pub(crate) async fn spawn_direct_inbound(
                             &work,
                             peer,
                             dest,
-                            sniff,
                             Box::pin(scoped) as BoxStream,
                         )
                         .await;
@@ -127,7 +123,6 @@ pub(crate) async fn spawn_direct_inbound(
         let udp_admission = graceful.admission().clone();
         let udp_work = graceful.work().clone();
         let udp_dest = destination;
-        let udp_sniff = sniff;
 
         graceful
             .work()
@@ -237,7 +232,6 @@ pub(crate) async fn spawn_direct_inbound(
                             let flow = UdpFlow::new(reply_tx, in_rx);
                             let engine = udp_engine.clone();
                             let dest = udp_dest.clone();
-                            let sniff = udp_sniff.clone();
                             let finish_events = event_tx.clone();
                             let session_parent = peer_ctx.clone();
                             let _ = peer_ctx.spawn(async move {
@@ -249,7 +243,6 @@ pub(crate) async fn spawn_direct_inbound(
                                         &session_parent,
                                         peer,
                                         dest,
-                                        sniff,
                                         flow,
                                     )
                                     .await;

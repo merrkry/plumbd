@@ -227,7 +227,10 @@ impl<T: AsRef<[u8]>> Packet<T> {
     ///
     /// [set_header_len]: #method.set_header_len
     /// [set_total_len]: #method.set_total_len
-    #[allow(clippy::if_same_then_else)]
+    #[expect(
+        clippy::if_same_then_else,
+        reason = "checks are kept separate in header-order for readability"
+    )]
     pub fn check_len(&self) -> Result<()> {
         let len = self.buffer.as_ref().len();
         if len < field::DST_ADDR.end {
@@ -336,14 +339,18 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn src_addr(&self) -> Address {
         let data = self.buffer.as_ref();
-        Address::from_octets(data[field::SRC_ADDR].try_into().unwrap())
+        let mut octets = [0u8; 4];
+        octets.copy_from_slice(&data[field::SRC_ADDR]);
+        Address::from_octets(octets)
     }
 
     /// Return the destination address field.
     #[inline]
     pub fn dst_addr(&self) -> Address {
         let data = self.buffer.as_ref();
-        Address::from_octets(data[field::DST_ADDR].try_into().unwrap())
+        let mut octets = [0u8; 4];
+        octets.copy_from_slice(&data[field::DST_ADDR]);
+        Address::from_octets(octets)
     }
 
     /// Validate the header checksum.
@@ -653,15 +660,15 @@ impl fmt::Display for Repr {
 pub(crate) mod test {
     use super::*;
 
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv4 test constants")]
     pub(crate) const MOCK_IP_ADDR_1: Address = Address::new(192, 168, 1, 1);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv4 test constants")]
     pub(crate) const MOCK_IP_ADDR_2: Address = Address::new(192, 168, 1, 2);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv4 test constants")]
     pub(crate) const MOCK_IP_ADDR_3: Address = Address::new(192, 168, 1, 3);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv4 test constants")]
     pub(crate) const MOCK_IP_ADDR_4: Address = Address::new(192, 168, 1, 4);
-    #[allow(unused)]
+    #[expect(unused, reason = "shared mock IPv4 test constants")]
     pub(crate) const MOCK_UNSPECIFIED: Address = Address::UNSPECIFIED;
 
     static PACKET_BYTES: [u8; 30] = [

@@ -15,7 +15,7 @@ mod worker;
 
 pub use endpoint::{
     CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, PacketReceive, PacketSend, ReceiveBuffer, Received,
-    TcpOffload, TunContext, TunHandler, run,
+    TcpOffload, TunContext, run,
 };
 pub(crate) use platform::validate_runtime_params;
 pub use platform::{BoundTun, bind};

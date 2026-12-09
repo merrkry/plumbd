@@ -7,14 +7,13 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, CancelHandle, Context as CoreContext, Endpoint, UdpFlow,
+    BoxFuture, CancelCause, Context as CoreContext, InboundHandler, TunCongestionControl,
     pool::{Lease, Pool},
     queue,
 };
 use std::{
     future::poll_fn,
     io,
-    net::SocketAddr,
     num::NonZeroU16,
     sync::Arc,
     task::{Context, Poll},
@@ -26,30 +25,6 @@ use tracing::Instrument;
 /// Default idle lifetime for TUN UDP flows when unspecified.
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Session handler invoked by a TUN inbound when a TCP handshake completes or a
-/// new UDP 4-tuple flow arrives. Each invocation receives a per-flow child
-/// [`CoreContext`] and its [`CancelHandle`], which cancels when the handler
-/// returns.
-pub trait TunHandler: Send + Sync + 'static {
-    fn handle_tcp(
-        &self,
-        ctx: &CoreContext,
-        cancel: CancelHandle,
-        source: SocketAddr,
-        destination: Endpoint,
-        stream: BoxStream,
-    ) -> BoxFuture<'static, ()>;
-
-    fn handle_udp(
-        &self,
-        ctx: &CoreContext,
-        cancel: CancelHandle,
-        source: SocketAddr,
-        destination: Endpoint,
-        flow: UdpFlow,
-    ) -> BoxFuture<'static, ()>;
-}
-
 /// Execution context passed into a TUN inbound runner.
 #[derive(Clone)]
 pub struct TunContext {
@@ -58,8 +33,9 @@ pub struct TunContext {
     pub admission: CoreContext,
     /// Cancels on abort or drain timeout; tracks spawned session tasks.
     pub work: CoreContext,
-    pub handler: Arc<dyn TunHandler>,
+    pub handler: Arc<dyn InboundHandler>,
     pub udp_idle_timeout: Duration,
+    pub congestion_control: TunCongestionControl,
 }
 
 /// A queue has one receive owner. Implementations preserve packet boundaries
@@ -225,6 +201,7 @@ pub trait PacketSend: Send {
 pub struct CustomTun {
     name: String,
     udp_idle_timeout: Option<Duration>,
+    congestion_control: plumbd_core::TunCongestionControl,
     runner: Box<dyn FnOnce(TunContext) -> BoxFuture<'static, Result<()>> + Send>,
 }
 
@@ -248,8 +225,17 @@ impl CustomTun {
         Ok(Self {
             name: name.into(),
             udp_idle_timeout,
+            congestion_control: plumbd_core::TunCongestionControl::default(),
             runner: Box::new(move |context| Box::pin(run(queues, mtu_usize, context))),
         })
+    }
+
+    pub fn with_congestion_control(
+        mut self,
+        congestion_control: plumbd_core::TunCongestionControl,
+    ) -> Self {
+        self.congestion_control = congestion_control;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -260,13 +246,19 @@ impl CustomTun {
         self.udp_idle_timeout
     }
 
+    pub fn congestion_control(&self) -> plumbd_core::TunCongestionControl {
+        self.congestion_control
+    }
+
     pub fn into_future(self, context: TunContext) -> BoxFuture<'static, Result<()>> {
         (self.runner)(context)
     }
 }
 
+#[cfg(target_os = "linux")]
 struct WorkerRuntimes(Vec<tokio::runtime::Runtime>);
 
+#[cfg(target_os = "linux")]
 impl Drop for WorkerRuntimes {
     fn drop(&mut self) {
         for runtime in self.0.drain(..) {
@@ -314,6 +306,7 @@ where
         work: local_work.clone(),
         handler: context.handler.clone(),
         udp_idle_timeout: context.udp_idle_timeout,
+        congestion_control: context.congestion_control,
     };
 
     let (stop_ctx, stop_cancel) = CoreContext::root();
@@ -334,13 +327,17 @@ where
     });
     let encoder = udp::Encoder::new(mtu);
     let mut workers: JoinSet<Result<()>> = JoinSet::new();
+    #[cfg(target_os = "linux")]
     let mut runtimes = WorkerRuntimes(Vec::new());
+    #[cfg(not(target_os = "linux"))]
+    let _ = dedicated;
     let count = queues.len();
 
     for (id, (open, inbox)) in queues.into_iter().zip(receivers).enumerate() {
         let (output, packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
         let state = shared.clone();
         let worker_ctx = local_context.clone();
+        let congestion_control = local_context.congestion_control;
         let encoder = encoder.clone();
         let work = async move {
             let (read, write) = open().map_err(TunError::Io)?;
@@ -356,6 +353,7 @@ where
                         mtu,
                         gso,
                         checksum_offload,
+                        congestion_control,
                     },
                     worker_ctx,
                     output,
@@ -365,6 +363,7 @@ where
             Ok(())
         }
         .in_current_span();
+        #[cfg(target_os = "linux")]
         if dedicated {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -376,6 +375,8 @@ where
         } else {
             workers.spawn(work);
         }
+        #[cfg(not(target_os = "linux"))]
+        workers.spawn(work);
     }
 
     let result = async {
@@ -618,6 +619,7 @@ async fn transmit<W: PacketSend>(
 mod tests {
     use super::*;
     use crate::packet::Decoder;
+    use std::net::SocketAddr;
     use tokio::time::Instant;
 
     struct Sink(mpsc::Sender<Vec<u8>>);

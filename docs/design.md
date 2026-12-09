@@ -18,7 +18,7 @@ A running **engine** pairs the datapath with one policy instance, holds no behav
 
 ### Inbounds and outbounds
 
-An **inbound** accepts client traffic, such as a proxy listener or a TUN interface. An **outbound** sends traffic either directly over the host network with explicit socket settings or through another outbound as its carrier. A carrier must exist before, and outlive, any outbound that depends on it, keeping outbound chains acyclic and rooted at the host network.
+An **inbound** accepts client traffic, such as a proxy listener or a TUN interface. An **outbound** sends traffic either directly over the host network with explicit socket settings or through another outbound as its carrier. A carrier must exist before, and outlive, any resource that depends on it, keeping carrier chains acyclic and rooted at the host network.
 
 Policy's networking APIs bind directly to an outbound rather than re-entering inbound routing, preventing bootstrap deadlocks and routing loops, preserving domain targets when supported, and following the outbound's lifecycle. This is a routing design, not a security boundary or sandbox.
 
@@ -28,7 +28,7 @@ A **session** is the unit of routing: one per stream for TCP (including multiple
 
 ### Independent inbound admission
 
-Each inbound adapter terminates its own transport (including TCP on TUN) and admits sessions independently of routing and outbound dialing. This unifies TUN and socket inbounds under one model and lets policy inspect initial payload before routing even when clients wait for the inbound handshake. When payload inspection ends, buffered bytes are handed back unchanged and in order, and unsuccessful inspection yields no metadata. As a trade-off, inbound handshake replies cannot wait for or reflect outbound connection errors.
+Each inbound adapter terminates its own transport (including TCP on TUN) and admits sessions independently of routing and outbound dialing. This unifies TUN and socket inbounds under one model and lets policy inspect initial payload even when clients wait for the inbound handshake. When payload inspection ends, buffered bytes are handed back unchanged and in order, and unsuccessful inspection yields no metadata. As a trade-off, inbound handshake replies cannot wait for or reflect outbound connection errors.
 
 ### Abort and drain
 

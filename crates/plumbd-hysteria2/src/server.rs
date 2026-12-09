@@ -1,4 +1,4 @@
-//! Hysteria 2 QUIC/HTTP3 server (`server` feature) per `docs/conformance/hysteria2.md`.
+//! Hysteria 2 QUIC/HTTP3 server (`inbound` feature) per `docs/conformance/hysteria2.md`.
 
 use crate::{
     DEFAULT_UDP_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT, Hysteria2Error, Result,
@@ -14,9 +14,9 @@ use crate::{
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
-    UdpFlow, queue,
+    InboundHandler, UdpFlow, queue,
 };
-use plumbd_proto::{HandshakeLimiter, InboundHandler, MAX_IDLE_TIMEOUT, with_handshake_timeout};
+use plumbd_proto::{HandshakeLimiter, MAX_IDLE_TIMEOUT, with_handshake_timeout};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -678,6 +678,7 @@ async fn serve_udp_datagrams(
 }
 
 #[cfg(test)]
+#[cfg(feature = "outbound")]
 mod tests {
     use super::*;
     use crate::{Hysteria2ClientConfig, Hysteria2Connector};

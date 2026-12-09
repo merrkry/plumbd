@@ -1,14 +1,19 @@
-//! Clean-room Shadowsocks 2022 (SIP022 + SIP023 EIH) client (`Connector`) and
-//! optional server (`server` feature) supporting `2022-blake3-aes-128-gcm`,
+//! Clean-room Shadowsocks 2022 (SIP022 + SIP023 EIH) client (`outbound` feature)
+//! and server (`inbound` feature) supporting `2022-blake3-aes-128-gcm`,
 //! `2022-blake3-aes-256-gcm`, and `2022-blake3-chacha20-poly1305`.
 
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod crypto;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub mod server;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod tcp;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod udp;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 mod window;
 
+#[cfg(feature = "outbound")]
 pub use udp::Ss2022Connector;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};

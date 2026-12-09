@@ -71,7 +71,10 @@ pub struct Header<T: AsRef<[u8]>> {
 //
 // **NOTE**: The fields start counting after the header length field.
 mod field {
-    #![allow(non_snake_case)]
+    #![allow(
+        non_snake_case,
+        reason = "wire field range helper functions use uppercase names"
+    )]
 
     use crate::wire::field::*;
 
@@ -190,7 +193,9 @@ impl<T: AsRef<[u8]>> Header<T> {
     /// This function may panic if this header is not the Type2 Routing Header routing type.
     pub fn home_address(&self) -> Address {
         let data = self.buffer.as_ref();
-        Address::from_octets(data[field::HOME_ADDRESS].try_into().unwrap())
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&data[field::HOME_ADDRESS]);
+        Address::from_octets(octets)
     }
 }
 

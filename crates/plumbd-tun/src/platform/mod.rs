@@ -108,16 +108,16 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TunHandler;
-    use plumbd_core::{BoxStream, CancelHandle, Context, Endpoint, Graceful, TunAddress, UdpFlow};
+    use plumbd_core::{
+        BoxStream, Context, Endpoint, Graceful, InboundHandler, TunAddress, UdpFlow,
+    };
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
     struct NoopHandler;
-    impl TunHandler for NoopHandler {
+    impl InboundHandler for NoopHandler {
         fn handle_tcp(
             &self,
             _: &Context,
-            _: CancelHandle,
             _: SocketAddr,
             _: Endpoint,
             _: BoxStream,
@@ -127,7 +127,6 @@ mod tests {
         fn handle_udp(
             &self,
             _: &Context,
-            _: CancelHandle,
             _: SocketAddr,
             _: Endpoint,
             _: UdpFlow,
@@ -151,6 +150,7 @@ mod tests {
                 },
             ],
             udp_idle_timeout: None,
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         }
     }
 
@@ -163,6 +163,7 @@ mod tests {
             work: graceful.work().clone(),
             handler: Arc::new(NoopHandler),
             udp_idle_timeout: Duration::from_secs(60),
+            congestion_control: plumbd_core::TunCongestionControl::Cubic,
         };
         assert!(validate_config(&valid_config(), &context).is_ok());
 

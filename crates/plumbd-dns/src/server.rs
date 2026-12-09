@@ -1,5 +1,5 @@
 //! Inline DNS responder (RFC 6891 EDNS normalization and OPT-preserving
-//! truncation) plus standalone UDP/TCP DNS server (`server` feature).
+//! truncation) plus standalone UDP/TCP DNS listener (always built).
 
 use hickory_proto::{
     op::{Edns, Header, Message, MessageType, OpCode, ResponseCode},
@@ -162,7 +162,6 @@ fn encode_message(message: &Message, max_size: u16) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[cfg(feature = "server")]
 pub mod listener {
     use super::*;
     use crate::{DnsError, Result};
@@ -357,11 +356,7 @@ pub mod listener {
     }
 }
 
-#[cfg(all(test, feature = "server"))]
-#[expect(
-    clippy::unwrap_used,
-    reason = "unit tests assert expected results with unwrap"
-)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{DnsClient, DnsConfig, DnsUpstream};
@@ -372,8 +367,7 @@ mod tests {
     };
     use http_body_util::{BodyExt, Full};
     use plumbd_core::{
-        BoxStream, CancelCause, Connector, CoreError, DefaultPlatformHost, Endpoint, Graceful,
-        UdpFlow, queue,
+        BoxStream, CancelCause, Connector, CoreError, Endpoint, Graceful, UdpFlow, queue,
     };
     use plumbd_proto::tls;
     use std::{
@@ -534,7 +528,6 @@ mod tests {
                 server: Endpoint::Ip(addr),
             }),
             Arc::new(DirectCarrier),
-            Arc::new(DefaultPlatformHost),
             root.clone(),
         )
         .unwrap();
@@ -567,7 +560,6 @@ mod tests {
                     server: Endpoint::Ip(addr),
                 }),
                 Arc::new(DirectCarrier),
-                Arc::new(DefaultPlatformHost),
                 root.clone(),
             )
             .unwrap(),
@@ -637,7 +629,6 @@ mod tests {
                 ca_pem: Some(cert_pem.clone()),
             }),
             Arc::new(DirectCarrier),
-            Arc::new(DefaultPlatformHost),
             root.clone(),
         )
         .unwrap();
@@ -699,7 +690,6 @@ mod tests {
                 ca_pem: Some(cert_pem.clone()),
             }),
             Arc::new(DirectCarrier),
-            Arc::new(DefaultPlatformHost),
             root.clone(),
         )
         .unwrap();
@@ -760,7 +750,6 @@ mod tests {
                 ca_pem: Some(cert_pem),
             }),
             Arc::new(DirectCarrier),
-            Arc::new(DefaultPlatformHost),
             root.clone(),
         )
         .unwrap();
@@ -873,7 +862,6 @@ mod tests {
                 ca_pem: Some(cert_pem),
             }),
             Arc::new(DirectCarrier),
-            Arc::new(DefaultPlatformHost),
             graceful.work().clone(),
         )
         .unwrap();
@@ -1027,7 +1015,6 @@ mod tests {
                     started: dial_started.clone(),
                     release: dial_release.clone(),
                 }),
-                Arc::new(DefaultPlatformHost),
                 client_graceful.work().clone(),
             )
             .unwrap(),

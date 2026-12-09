@@ -5,26 +5,40 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-default = ["server"]
-server = [
-  "plumbd-proto/server",
-  "plumbd-dns/server",
-  "plumbd-ss2022/server",
-  "plumbd-anytls/server",
-  "plumbd-hysteria2/server",
+default = [
+  "http-inbound",
+  "http-outbound",
+  "socks5-inbound",
+  "socks5-outbound",
+  "ss2022-inbound",
+  "ss2022-outbound",
+  "anytls-inbound",
+  "anytls-outbound",
+  "hysteria2-inbound",
+  "hysteria2-outbound",
 ]
+http-inbound = ["plumbd-proto/http-inbound"]
+http-outbound = ["plumbd-proto/http-outbound"]
+socks5-inbound = ["plumbd-proto/socks5-inbound"]
+socks5-outbound = ["plumbd-proto/socks5-outbound"]
+ss2022-inbound = ["dep:plumbd-ss2022", "plumbd-ss2022/inbound"]
+ss2022-outbound = ["dep:plumbd-ss2022", "plumbd-ss2022/outbound"]
+anytls-inbound = ["dep:plumbd-anytls", "plumbd-anytls/inbound"]
+anytls-outbound = ["dep:plumbd-anytls", "plumbd-anytls/outbound"]
+hysteria2-inbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/inbound"]
+hysteria2-outbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/outbound"]
 
 [dependencies]
 ahash.workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
-plumbd-anytls = { workspace = true, default-features = false }
+plumbd-anytls = { workspace = true, default-features = false, optional = true }
 plumbd-core.workspace = true
-plumbd-dns = { workspace = true, default-features = false }
-plumbd-hysteria2 = { workspace = true, default-features = false }
+plumbd-dns.workspace = true
+plumbd-hysteria2 = { workspace = true, default-features = false, optional = true }
 plumbd-proto = { workspace = true, default-features = false }
-plumbd-ss2022 = { workspace = true, default-features = false }
+plumbd-ss2022 = { workspace = true, default-features = false, optional = true }
 plumbd-tun.workspace = true
 socket2.workspace = true
 thiserror.workspace = true

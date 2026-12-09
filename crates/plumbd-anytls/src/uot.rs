@@ -1,34 +1,37 @@
 //! UDP-over-TCP v2 (UoT v2) framing used by AnyTLS for UDP flows.
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use crate::AnyTlsError;
 use crate::Result;
 use bytes::Bytes;
-#[cfg(feature = "server")]
+#[cfg(feature = "outbound")]
+use plumbd_core::CoreError;
+#[cfg(feature = "inbound")]
 use plumbd_core::UdpFlowSender;
-use plumbd_core::{BoxStream, CancelCause, Context, CoreError, Endpoint, UdpFlow, queue};
-#[cfg(feature = "server")]
+use plumbd_core::{BoxStream, CancelCause, Context, Endpoint, UdpFlow, queue};
+#[cfg(feature = "inbound")]
 use plumbd_proto::authority;
 use plumbd_proto::socks5_addr;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 use tokio::io::AsyncRead;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Magic destination domain that signals a UoT v2 stream over AnyTLS.
 pub(crate) const UOT_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) const UOT_MODE_UNCONNECTED: u8 = 0;
 pub(crate) const UOT_MODE_CONNECTED: u8 = 1;
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 const UOT_ATYP_IPV4: u8 = 0;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 const UOT_ATYP_IPV6: u8 = 1;
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 const UOT_ATYP_DOMAIN: u8 = 2;
 
+#[cfg(feature = "outbound")]
 pub(crate) fn uot_magic_endpoint() -> Endpoint {
     Endpoint::Domain {
         host: UOT_MAGIC_HOST.to_owned(),
@@ -36,7 +39,7 @@ pub(crate) fn uot_magic_endpoint() -> Endpoint {
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) fn is_uot_magic(endpoint: &Endpoint) -> bool {
     matches!(
         endpoint,
@@ -45,6 +48,7 @@ pub(crate) fn is_uot_magic(endpoint: &Endpoint) -> bool {
 }
 
 /// Bridge a connected UoT v2 client stream (`mode = 1`) into a [`UdpFlow`].
+#[cfg(feature = "outbound")]
 pub(crate) async fn start_client_uot(
     ctx: &Context,
     mut stream: BoxStream,
@@ -102,12 +106,12 @@ pub(crate) async fn start_client_uot(
     Ok(app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 pub(crate) async fn handle_server_uot(
     ctx: &Context,
     source: SocketAddr,
     mut stream: BoxStream,
-    handler: std::sync::Arc<dyn plumbd_proto::InboundHandler>,
+    handler: std::sync::Arc<dyn plumbd_core::InboundHandler>,
 ) {
     let Ok(mode) = stream.read_u8().await else {
         return;
@@ -228,7 +232,7 @@ pub(crate) async fn handle_server_uot(
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Endpoint> {
     let atyp = reader.read_u8().await?;
     match atyp {
@@ -274,7 +278,7 @@ async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Endpoint>
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "inbound")]
 fn encode_uot_addr(endpoint: &Endpoint, out: &mut Vec<u8>) -> Result<()> {
     match endpoint {
         Endpoint::Ip(SocketAddr::V4(v4)) => {

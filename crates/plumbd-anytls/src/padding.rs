@@ -1,9 +1,12 @@
 //! AnyTLS v2 padding scheme parser and packet shaper (`docs/conformance/anytls.md`).
 
-use crate::{AnyTlsError, Result, frame::HEADER_LEN};
+#[cfg(any(feature = "inbound", feature = "outbound"))]
+use crate::FRAME_HEADER_LEN as HEADER_LEN;
+use crate::{AnyTlsError, Result};
 use md5::{Digest, Md5};
 use rand::RngExt;
 use std::collections::BTreeMap;
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const MAX_STOP: u32 = 64;
@@ -189,6 +192,7 @@ impl PaddingScheme {
 /// following `docs/conformance/anytls.md`:
 /// - When `payload` is exhausted, a `Record` writes a `Waste` frame with payload
 ///   length `size` (`7 + size` bytes total on the wire).
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 pub(crate) async fn write_shaped_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     mut payload: &[u8],
@@ -246,6 +250,7 @@ pub(crate) async fn write_shaped_packet<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(any(feature = "inbound", feature = "outbound"))]
 fn append_waste_frame(out: &mut Vec<u8>, len: u16) {
     out.push(0); // cmd = Waste
     out.extend_from_slice(&0u32.to_be_bytes());
@@ -270,6 +275,7 @@ mod tests {
         assert!(PaddingScheme::parse(b"stop=65\n0=10-10").is_err()); // stop > 64
     }
 
+    #[cfg(feature = "outbound")]
     #[tokio::test]
     async fn waste_frame_after_exhausted_payload_has_full_size_payload() {
         let scheme = PaddingScheme::parse(b"stop=3\n1=10-10,20-20").unwrap();

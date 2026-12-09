@@ -54,31 +54,64 @@ pub(super) enum Outcome {
     Unknown,
 }
 
-/// Losslessly inspect the opening bytes of a TCP stream for TLS SNI or HTTP/1.x Host.
-/// Every byte read from `stream` is always replayed ahead of subsequent I/O via [`prefix_stream`].
+/// Losslessly inspect the opening bytes of a TCP stream stored in `stream_slot`
+/// for TLS SNI or HTTP/1.x Host.
+///
+/// Cancellation-safe: even if the returned future is dropped mid-flight or an
+/// I/O error occurs, every byte already read is synchronously prepended ahead
+/// of subsequent reads via [`prefix_stream`] and restored into `stream_slot`.
 pub async fn tcp(
     ctx: &Context,
     config: &SniffConfig,
-    mut stream: BoxStream,
-) -> io::Result<(Option<SniffInfo>, BoxStream)> {
+    stream_slot: &mut Option<BoxStream>,
+) -> io::Result<Option<SniffInfo>> {
     let want_tls = config.has(SniffProtocol::Tls);
     let want_http = config.has(SniffProtocol::Http);
     if !want_tls && !want_http {
-        return Ok((None, stream));
+        return Ok(None);
     }
 
-    let mut bytes = BytesMut::with_capacity(1024);
+    struct TcpReplayGuard<'a> {
+        slot: &'a mut Option<BoxStream>,
+        stream: Option<BoxStream>,
+        bytes: BytesMut,
+    }
+
+    impl Drop for TcpReplayGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(stream) = self.stream.take() {
+                *self.slot = Some(if self.bytes.is_empty() {
+                    stream
+                } else {
+                    prefix_stream(self.bytes.split().freeze(), stream)
+                });
+            }
+        }
+    }
+
+    let stream = stream_slot
+        .take()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream unavailable"))?;
+    let mut guard = TcpReplayGuard {
+        slot: stream_slot,
+        stream: Some(stream),
+        bytes: BytesMut::with_capacity(1024),
+    };
     let mut scratch = [0u8; 4096];
     let mut acceptor = Acceptor::default();
     let mut fed = 0usize;
     let deadline = tokio::time::Instant::now().checked_add(config.timeout);
 
     let info = loop {
-        let remaining = MAX_BYTES.saturating_sub(bytes.len());
+        let remaining = MAX_BYTES.saturating_sub(guard.bytes.len());
         if remaining == 0 {
             break None;
         }
         let to_read = remaining.min(scratch.len());
+        let Some(stream) = guard.stream.as_mut() else {
+            debug_assert!(false, "stream held by replay guard");
+            break None;
+        };
         let read_fut = async {
             match deadline {
                 Some(at) => tokio::time::timeout_at(at, stream.read(&mut scratch[..to_read]))
@@ -98,16 +131,16 @@ pub async fn tcp(
         if read_res == 0 {
             break None;
         }
-        bytes.extend_from_slice(&scratch[..read_res]);
+        guard.bytes.extend_from_slice(&scratch[..read_res]);
 
-        let outcome = if bytes[0] == 22 {
+        let outcome = if guard.bytes[0] == 22 {
             if want_tls {
-                tls::records(&mut acceptor, &bytes, &mut fed)
+                tls::records(&mut acceptor, &guard.bytes, &mut fed)
             } else {
                 Outcome::Unknown
             }
         } else if want_http {
-            inspect_http(&bytes)
+            inspect_http(&guard.bytes)
         } else {
             Outcome::Unknown
         };
@@ -119,29 +152,48 @@ pub async fn tcp(
         }
     };
 
-    Ok((info, prefix_stream(bytes.freeze(), stream)))
+    drop(guard);
+    Ok(info)
 }
 
 /// Losslessly inspect the opening datagrams of a UDP flow for a QUIC Initial ClientHello SNI.
-/// Every inspected datagram is always replayed in arrival order via [`UdpFlow::prepend`].
+///
+/// Cancellation-safe: even if the returned future is dropped mid-flight, every
+/// inspected datagram is synchronously replayed in arrival order via [`UdpFlow::prepend`].
 pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Option<SniffInfo> {
     if !config.has(SniffProtocol::Quic) {
         return None;
     }
 
-    let mut packets: Vec<Bytes> = Vec::new();
+    struct UdpReplayGuard<'a> {
+        flow: &'a mut UdpFlow,
+        packets: Vec<Bytes>,
+    }
+
+    impl Drop for UdpReplayGuard<'_> {
+        fn drop(&mut self) {
+            if !self.packets.is_empty() {
+                self.flow.prepend(std::mem::take(&mut self.packets));
+            }
+        }
+    }
+
+    let mut guard = UdpReplayGuard {
+        flow,
+        packets: Vec::new(),
+    };
     let mut total_bytes = 0usize;
     let mut inspector = quic::Inspector::new();
     let deadline = tokio::time::Instant::now().checked_add(config.timeout);
 
     let info = loop {
-        if packets.len() >= MAX_PACKETS || total_bytes >= MAX_BYTES {
+        if guard.packets.len() >= MAX_PACKETS || total_bytes >= MAX_BYTES {
             break None;
         }
         let recv_fut = async {
             match deadline {
-                Some(at) => tokio::time::timeout_at(at, flow.recv()).await.ok(),
-                None => Some(flow.recv().await),
+                Some(at) => tokio::time::timeout_at(at, guard.flow.recv()).await.ok(),
+                None => Some(guard.flow.recv().await),
             }
         };
         let next = tokio::select! {
@@ -154,7 +206,7 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
         };
         total_bytes = total_bytes.saturating_add(next.len());
         let outcome = inspector.feed(&next);
-        packets.push(next);
+        guard.packets.push(next);
         match outcome {
             Outcome::Found(info) => break Some(info),
             Outcome::Unknown => break None,
@@ -162,7 +214,7 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
         }
     };
 
-    flow.prepend(packets);
+    drop(guard);
     info
 }
 
@@ -254,9 +306,9 @@ mod tests {
             client.shutdown().await.unwrap();
         });
 
-        let (info, mut stream) = tcp(&ctx, &SniffConfig::default(), Box::pin(server))
-            .await
-            .unwrap();
+        let mut slot: Option<BoxStream> = Some(Box::pin(server));
+        let info = tcp(&ctx, &SniffConfig::default(), &mut slot).await.unwrap();
+        let mut stream = slot.take().unwrap();
         assert_eq!(
             info,
             Some(SniffInfo {
@@ -282,9 +334,9 @@ mod tests {
             let _ = connector.connect(sni, client_io).await;
         });
 
-        let (info, mut stream) = tcp(&ctx, &SniffConfig::default(), Box::pin(server_io))
-            .await
-            .unwrap();
+        let mut slot: Option<BoxStream> = Some(Box::pin(server_io));
+        let info = tcp(&ctx, &SniffConfig::default(), &mut slot).await.unwrap();
+        let mut stream = slot.take().unwrap();
         assert_eq!(
             info,
             Some(SniffInfo {
@@ -429,7 +481,8 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let req = b"GET / HTTP/1.1\r\nHost: max-timeout.example\r\n\r\n";
         client.write_all(req).await.unwrap();
-        let (info, _replayed) = tcp(&ctx, &cfg, Box::pin(server)).await.unwrap();
+        let mut slot: Option<BoxStream> = Some(Box::pin(server));
+        let info = tcp(&ctx, &cfg, &mut slot).await.unwrap();
         assert_eq!(
             info,
             Some(SniffInfo {
@@ -445,5 +498,75 @@ mod tests {
         let mut flow = UdpFlow::new(tx_out, rx_in);
         let _keep = tx_in;
         assert_eq!(udp(&udp_ctx, &cfg, &mut flow).await, None);
+    }
+
+    #[tokio::test]
+    async fn dropping_sniff_futures_mid_flight_restores_partial_tcp_and_udp_payloads() {
+        let (ctx, _cancel) = Context::root();
+        let cfg = SniffConfig {
+            timeout: Duration::from_secs(10),
+            ..SniffConfig::default()
+        };
+
+        // 1. TCP: send partial HTTP headers, poll sniff_in_place until it blocks
+        //    waiting for more bytes, then drop the future and verify lossless replay.
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = b"GET /partial HTTP/1.1\r\nHost: cancel.example\r\n\r\nbody";
+        client.write_all(&req[..12]).await.unwrap();
+
+        let mut slot: Option<BoxStream> = Some(Box::pin(server));
+        {
+            let mut sniff_fut = std::pin::pin!(tcp(&ctx, &cfg, &mut slot));
+            tokio::select! {
+                _ = &mut sniff_fut => panic!("partial HTTP request should keep waiting"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        let mut restored = slot
+            .take()
+            .expect("dropping tcp must restore stream into slot");
+        let writer = tokio::spawn(async move {
+            client.write_all(&req[12..]).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut replayed = Vec::new();
+        restored.read_to_end(&mut replayed).await.unwrap();
+        assert_eq!(replayed, req);
+        writer.await.unwrap();
+
+        // 2. UDP: send one incomplete QUIC Initial fragment, drop udp() mid-flight,
+        //    and verify the datagram is prepended back in arrival order.
+        let (mut sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
+        let cfg_tls = Arc::new(proto_tls::client_config(None, vec![b"h3".to_vec()]).unwrap());
+        let mut conn = rustls::ClientConnection::new(
+            cfg_tls,
+            ServerName::try_from("cancel-quic.example".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut tls_records = Vec::new();
+        conn.write_tls(&mut tls_records).unwrap();
+        let client_hello = &tls_records[5..];
+        let dcid = b"\x11\x22\x33\x44\x55\x66\x77\x88";
+        let split = client_hello.len() / 2;
+        let pkt_part = build_quic_initial(
+            rustls::quic::Version::V1,
+            dcid,
+            0,
+            0,
+            &client_hello[..split],
+        );
+        sender.send(pkt_part.clone()).await.unwrap();
+
+        {
+            let mut sniff_fut = std::pin::pin!(udp(&ctx, &cfg, &mut receiver));
+            tokio::select! {
+                _ = &mut sniff_fut => panic!("incomplete QUIC ClientHello should keep waiting"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        let pkt_later = Bytes::from_static(b"second-datagram");
+        sender.send(pkt_later.clone()).await.unwrap();
+        assert_eq!(receiver.recv().await.unwrap(), pkt_part);
+        assert_eq!(receiver.recv().await.unwrap(), pkt_later);
     }
 }

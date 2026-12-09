@@ -90,7 +90,10 @@ impl Address {
     }
 
     /// Create an address wrapping an IPv6 address with the given octets.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "IPv6 address has 8 16-bit segments"
+    )]
     pub const fn v6(
         a0: u16,
         a1: u16,
@@ -235,7 +238,6 @@ impl Cidr {
         match (self, addr) {
             (Cidr::Ipv4(cidr), Address::Ipv4(addr)) => cidr.contains_addr(addr),
             (Cidr::Ipv6(cidr), Address::Ipv6(addr)) => cidr.contains_addr(addr),
-            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -246,7 +248,6 @@ impl Cidr {
         match (self, subnet) {
             (Cidr::Ipv4(cidr), Cidr::Ipv4(other)) => cidr.contains_subnet(other),
             (Cidr::Ipv6(cidr), Cidr::Ipv6(other)) => cidr.contains_subnet(other),
-            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -523,7 +524,6 @@ impl Repr {
                 payload_len,
                 hop_limit,
             }),
-            #[allow(unreachable_patterns)]
             _ => panic!("IP version mismatch: src={src_addr:?} dst={dst_addr:?}"),
         }
     }
@@ -661,15 +661,15 @@ pub mod checksum {
         // It does not seem to affect the auto-vectorization on bigger machines.
         let (chunks, mut rem) = data.as_chunks::<4>();
         for chunk in chunks {
-            let val_0 = u16::from_ne_bytes(chunk[..2].try_into().unwrap());
-            let val_1 = u16::from_ne_bytes(chunk[2..4].try_into().unwrap());
+            let val_0 = u16::from_ne_bytes([chunk[0], chunk[1]]);
+            let val_1 = u16::from_ne_bytes([chunk[2], chunk[3]]);
             accum += val_0 as u32;
             accum += val_1 as u32;
         }
 
         // Handle 2 bytes of tail, if present.
         if rem.len() >= 2 {
-            let val = u16::from_ne_bytes(rem[..2].try_into().unwrap());
+            let val = u16::from_ne_bytes([rem[0], rem[1]]);
             accum += val as u32;
             rem = &rem[2..];
         }
@@ -739,7 +739,6 @@ pub mod checksum {
             (Address::Ipv6(src_addr), Address::Ipv6(dst_addr)) => {
                 pseudo_header_v6(src_addr, dst_addr, next_header, length)
             }
-            #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
     }
@@ -747,7 +746,7 @@ pub mod checksum {
 
 #[cfg(test)]
 pub(crate) mod test {
-    #![allow(unused)]
+    #![expect(unused, reason = "test helper imports")]
 
     use super::*;
     use crate::wire::{IpAddress, IpCidr, IpProtocol, IpRepr};

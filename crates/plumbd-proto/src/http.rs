@@ -1,4 +1,4 @@
-//! HTTP/1.1 CONNECT outbound (`Connector`) and inbound (`server` feature) proxy.
+//! HTTP/1.1 CONNECT outbound (`http-outbound` feature) and inbound (`http-inbound` feature) proxy.
 //!
 //! Follows `docs/conformance/http.md`: the server sends `200 Connection Established`
 //! once the `CONNECT` request is parsed and authenticated so admission remains
@@ -9,19 +9,23 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{Bytes, BytesMut};
-use plumbd_core::{BoxFuture, BoxStream, Connector, Context, CoreError, Endpoint, prefix_stream};
+#[cfg(feature = "http-outbound")]
+use plumbd_core::{BoxFuture, Connector, Context};
+use plumbd_core::{BoxStream, CoreError, Endpoint, prefix_stream};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_HEADER: usize = 16 * 1024;
 
 /// HTTP/1.1 CONNECT outbound client chaining over an underlying [`Connector`].
+#[cfg(feature = "http-outbound")]
 pub struct HttpConnector {
     server: Endpoint,
     credentials: Option<Credentials>,
     carrier: Arc<dyn Connector>,
 }
 
+#[cfg(feature = "http-outbound")]
 impl HttpConnector {
     pub fn new(
         server: Endpoint,
@@ -36,6 +40,7 @@ impl HttpConnector {
     }
 }
 
+#[cfg(feature = "http-outbound")]
 impl Connector for HttpConnector {
     fn connect_tcp<'a>(
         &'a self,
@@ -105,6 +110,7 @@ async fn read_header(stream: &mut BoxStream) -> Result<(Bytes, Bytes)> {
     }
 }
 
+#[cfg(feature = "http-outbound")]
 fn parse_response_status(head: &[u8]) -> Result<u16> {
     fn inner<'a>(head: &'a [u8], headers: &mut [httparse::Header<'a>]) -> Result<u16> {
         let mut resp = httparse::Response::new(headers);
@@ -131,11 +137,10 @@ fn parse_response_status(head: &[u8]) -> Result<u16> {
     }
 }
 
-#[cfg(feature = "server")]
+#[cfg(feature = "http-inbound")]
 pub mod server {
     use super::*;
-    use crate::InboundHandler;
-    use plumbd_core::{CancelCause, Graceful};
+    use plumbd_core::{CancelCause, Graceful, InboundHandler};
     use std::{io, net::SocketAddr};
     use tokio::{net::TcpListener, sync::Semaphore};
 
@@ -314,11 +319,11 @@ pub mod server {
     }
 }
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(test)]
+#[cfg(all(feature = "http-inbound", feature = "http-outbound"))]
 mod tests {
     use super::*;
-    use crate::InboundHandler;
-    use plumbd_core::{Graceful, UdpFlow};
+    use plumbd_core::{Graceful, InboundHandler, UdpFlow};
     use std::net::SocketAddr;
     use tokio::net::TcpStream;
 

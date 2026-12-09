@@ -6,7 +6,8 @@ version.workspace = true
 
 [features]
 default = []
-server = ["dep:ahash", "dep:subtle", "plumbd-proto/server"]
+outbound = ["dep:sha2", "dep:tokio-rustls"]
+inbound = ["dep:ahash", "dep:sha2", "dep:subtle", "dep:tokio-rustls"]
 
 [dependencies]
 ahash = { workspace = true, optional = true }
@@ -17,11 +18,11 @@ plumbd-core.workspace = true
 plumbd-proto = { workspace = true, default-features = false }
 rand.workspace = true
 rustls.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
-tokio-rustls.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 
 [dev-dependencies]

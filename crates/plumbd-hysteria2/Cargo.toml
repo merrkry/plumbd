@@ -6,18 +6,19 @@ version.workspace = true
 
 [features]
 default = []
-server = ["dep:futures-util", "dep:subtle", "plumbd-proto/server"]
+outbound = ["dep:blake2", "dep:h3-quinn"]
+inbound = ["dep:blake2", "dep:futures-util", "dep:h3-quinn", "dep:subtle"]
 
 [dependencies]
-blake2.workspace = true
+blake2 = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util = { workspace = true, optional = true }
 h3.workspace = true
-h3-quinn.workspace = true
+h3-quinn = { workspace = true, optional = true }
 http.workspace = true
 parking_lot.workspace = true
 plumbd-core.workspace = true
-plumbd-proto = { workspace = true, default-features = false }
+plumbd-proto = { workspace = true, default-features = false, features = ["quinn"] }
 quinn.workspace = true
 rand.workspace = true
 rustls.workspace = true

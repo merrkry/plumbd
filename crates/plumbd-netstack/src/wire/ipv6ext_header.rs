@@ -1,10 +1,16 @@
-#![allow(unused)]
+#![allow(
+    unused,
+    reason = "complete IPv6 extension header codec retained from smoltcp"
+)]
 
 use super::IpProtocol;
 use super::{Error, Result};
 
 mod field {
-    #![allow(non_snake_case)]
+    #![allow(
+        non_snake_case,
+        reason = "wire field range helper functions use uppercase names"
+    )]
 
     use crate::wire::field::*;
 
