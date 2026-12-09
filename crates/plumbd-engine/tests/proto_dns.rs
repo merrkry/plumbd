@@ -660,24 +660,26 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
                 let (Some(engine), Some(outbound)) = (engine, outbound) else {
                     return Ok(RouteDecision::Reject);
                 };
-                // Drop the `sniff_session` future mid-flight via an external timeout
-                // while it is waiting for more HTTP header bytes.
-                let res = tokio::time::timeout(
-                    Duration::from_millis(20),
-                    engine.sniff_session(
+                // Poll `sniff_session` until it acquires the transport lock and parks
+                // awaiting more HTTP header bytes, then drop it mid-flight without
+                // relying on a fixed sleep.
+                {
+                    let mut sniff_fut = std::pin::pin!(engine.sniff_session(
                         ctx,
                         info.id,
                         SniffConfig {
                             timeout: Duration::from_secs(10),
                             ..SniffConfig::default()
                         },
-                    ),
-                )
-                .await;
-                assert!(
-                    res.is_err(),
-                    "sniff_session should time out on incomplete HTTP header"
-                );
+                    ));
+                    tokio::select! {
+                        biased;
+                        res = &mut sniff_fut => {
+                            panic!("incomplete HTTP sniff should remain pending, got {res:?}");
+                        }
+                        _ = tokio::task::yield_now() => {}
+                    }
+                }
                 if let Some(tx) = sniff_cancelled {
                     let _ = tx.send(());
                 }

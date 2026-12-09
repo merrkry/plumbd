@@ -230,6 +230,25 @@ impl ShutdownSignals {
     }
 }
 
+async fn stop_with_escalation(
+    host: &HostRuntime,
+    signals: &mut ShutdownSignals,
+) -> Result<ShutdownOutcome, String> {
+    let stop_fut = host.stop();
+    tokio::pin!(stop_fut);
+    tokio::select! {
+        biased;
+        result = &mut stop_fut => result.map_err(|e| e.to_string()),
+        () = signals.next() => {
+            tracing::warn!(
+                event = "engine_aborting",
+                "received second shutdown signal; escalating to abort"
+            );
+            host.abort().await.map_err(|e| e.to_string())
+        }
+    }
+}
+
 async fn serve_launcher(
     launcher: Arc<dyn EngineLauncher>,
     shutdown_timeout: u64,
@@ -248,7 +267,7 @@ async fn serve_launcher(
             tracing::info!(event = "engine_stopping", "engine stopping during startup");
             host.wait_idle().await;
             if host.active_engine().is_some() {
-                let _ = host.stop().await;
+                let _ = stop_with_escalation(&host, &mut signals).await;
             }
             tracing::info!(event = "engine_stopped", "engine stopped");
             return Ok(());
@@ -278,19 +297,7 @@ async fn serve_launcher(
         }
     }
 
-    let stop_fut = host.stop();
-    tokio::pin!(stop_fut);
-    let outcome = tokio::select! {
-        biased;
-        result = &mut stop_fut => result.map_err(|e| e.to_string())?,
-        () = signals.next() => {
-            tracing::warn!(
-                event = "engine_aborting",
-                "received second shutdown signal; escalating to abort"
-            );
-            host.abort().await.map_err(|e| e.to_string())?
-        }
-    };
+    let outcome = stop_with_escalation(&host, &mut signals).await?;
     if outcome == ShutdownOutcome::Aborted {
         return Err("shutdown aborted; remaining work was cancelled".into());
     }

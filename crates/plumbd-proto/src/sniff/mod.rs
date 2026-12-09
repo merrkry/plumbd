@@ -60,7 +60,7 @@ pub(super) enum Outcome {
 /// Cancellation-safe: even if the returned future is dropped mid-flight or an
 /// I/O error occurs, every byte already read is synchronously prepended ahead
 /// of subsequent reads via [`prefix_stream`] and restored into `stream_slot`.
-pub async fn tcp_in_place(
+pub async fn tcp(
     ctx: &Context,
     config: &SniffConfig,
     stream_slot: &mut Option<BoxStream>,
@@ -154,25 +154,6 @@ pub async fn tcp_in_place(
 
     drop(guard);
     Ok(info)
-}
-
-/// Losslessly inspect the opening bytes of a TCP stream for TLS SNI or HTTP/1.x Host.
-/// Every byte read from `stream` is always replayed ahead of subsequent I/O via [`prefix_stream`].
-pub async fn tcp(
-    ctx: &Context,
-    config: &SniffConfig,
-    stream: BoxStream,
-) -> io::Result<(Option<SniffInfo>, BoxStream)> {
-    let mut slot = Some(stream);
-    let info = tcp_in_place(ctx, config, &mut slot).await?;
-    let Some(stream) = slot else {
-        debug_assert!(false, "tcp_in_place always restores stream");
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "stream unavailable",
-        ));
-    };
-    Ok((info, stream))
 }
 
 /// Losslessly inspect the opening datagrams of a UDP flow for a QUIC Initial ClientHello SNI.
@@ -325,9 +306,9 @@ mod tests {
             client.shutdown().await.unwrap();
         });
 
-        let (info, mut stream) = tcp(&ctx, &SniffConfig::default(), Box::pin(server))
-            .await
-            .unwrap();
+        let mut slot: Option<BoxStream> = Some(Box::pin(server));
+        let info = tcp(&ctx, &SniffConfig::default(), &mut slot).await.unwrap();
+        let mut stream = slot.take().unwrap();
         assert_eq!(
             info,
             Some(SniffInfo {
@@ -353,9 +334,9 @@ mod tests {
             let _ = connector.connect(sni, client_io).await;
         });
 
-        let (info, mut stream) = tcp(&ctx, &SniffConfig::default(), Box::pin(server_io))
-            .await
-            .unwrap();
+        let mut slot: Option<BoxStream> = Some(Box::pin(server_io));
+        let info = tcp(&ctx, &SniffConfig::default(), &mut slot).await.unwrap();
+        let mut stream = slot.take().unwrap();
         assert_eq!(
             info,
             Some(SniffInfo {
@@ -500,7 +481,8 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let req = b"GET / HTTP/1.1\r\nHost: max-timeout.example\r\n\r\n";
         client.write_all(req).await.unwrap();
-        let (info, _replayed) = tcp(&ctx, &cfg, Box::pin(server)).await.unwrap();
+        let mut slot: Option<BoxStream> = Some(Box::pin(server));
+        let info = tcp(&ctx, &cfg, &mut slot).await.unwrap();
         assert_eq!(
             info,
             Some(SniffInfo {
@@ -534,7 +516,7 @@ mod tests {
 
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
         {
-            let mut sniff_fut = std::pin::pin!(tcp_in_place(&ctx, &cfg, &mut slot));
+            let mut sniff_fut = std::pin::pin!(tcp(&ctx, &cfg, &mut slot));
             tokio::select! {
                 _ = &mut sniff_fut => panic!("partial HTTP request should keep waiting"),
                 _ = tokio::task::yield_now() => {}
@@ -542,7 +524,7 @@ mod tests {
         }
         let mut restored = slot
             .take()
-            .expect("dropping tcp_in_place must restore stream into slot");
+            .expect("dropping tcp must restore stream into slot");
         let writer = tokio::spawn(async move {
             client.write_all(&req[12..]).await.unwrap();
             client.shutdown().await.unwrap();

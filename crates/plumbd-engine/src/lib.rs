@@ -919,7 +919,7 @@ impl EngineInner {
                     transport: &mut guard,
                     stream: Some(stream),
                 };
-                let res = sniff::tcp_in_place(&sniff_ctx, config, &mut restore.stream).await;
+                let res = sniff::tcp(&sniff_ctx, config, &mut restore.stream).await;
                 drop(restore);
                 match res {
                     Ok(info) => {

@@ -77,7 +77,7 @@ pub(crate) async fn spawn_custom_tun_inbound(
         .udp_idle_timeout()
         .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
     let (inbound_id, graceful, tun_ctx) =
-        prepare_tun_inbound(engine, udp_idle_timeout, TunCongestionControl::default())?;
+        prepare_tun_inbound(engine, udp_idle_timeout, custom.congestion_control())?;
     let name = custom.name().to_owned();
     let run = custom.into_future(tun_ctx);
     commit_and_spawn_tun(engine, inbound_id, graceful, name, run)

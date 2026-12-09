@@ -201,6 +201,7 @@ pub trait PacketSend: Send {
 pub struct CustomTun {
     name: String,
     udp_idle_timeout: Option<Duration>,
+    congestion_control: plumbd_core::TunCongestionControl,
     runner: Box<dyn FnOnce(TunContext) -> BoxFuture<'static, Result<()>> + Send>,
 }
 
@@ -224,8 +225,17 @@ impl CustomTun {
         Ok(Self {
             name: name.into(),
             udp_idle_timeout,
+            congestion_control: plumbd_core::TunCongestionControl::default(),
             runner: Box::new(move |context| Box::pin(run(queues, mtu_usize, context))),
         })
+    }
+
+    pub fn with_congestion_control(
+        mut self,
+        congestion_control: plumbd_core::TunCongestionControl,
+    ) -> Self {
+        self.congestion_control = congestion_control;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -234,6 +244,10 @@ impl CustomTun {
 
     pub fn udp_idle_timeout(&self) -> Option<Duration> {
         self.udp_idle_timeout
+    }
+
+    pub fn congestion_control(&self) -> plumbd_core::TunCongestionControl {
+        self.congestion_control
     }
 
     pub fn into_future(self, context: TunContext) -> BoxFuture<'static, Result<()>> {

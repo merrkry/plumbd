@@ -802,7 +802,7 @@ impl EngineLauncher for WasiPolicyLauncher {
 struct RouteRequest {
     info: types::SessionInfo,
     reply_tx: oneshot::Sender<plumbd_engine::Result<RouteDecision>>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 
 /// [`Policy`] handle forwarding routing queries to the WASI 0.3 store driver.
@@ -832,7 +832,7 @@ impl Policy for WasiPolicy {
             let req = RouteRequest {
                 info: session_info_to_wit(&info),
                 reply_tx,
-                _permit: permit,
+                permit,
             };
             if self.tx.send(req).is_err() {
                 return Err(EngineError::Policy("policy runtime is stopped".into()));
@@ -958,7 +958,7 @@ async fn run_policy_driver(
                             let handler_bindings = bindings.clone();
                             let reply_tx = req.reply_tx;
                             let info = req.info;
-                            let permit = req._permit;
+                            let permit = req.permit;
                             let task_trap_tx = trap_tx.clone();
                             if let Err(err) = accessor.spawn(async move |accessor| {
                                 let _permit = permit;
