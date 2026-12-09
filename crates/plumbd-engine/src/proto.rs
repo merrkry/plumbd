@@ -5,8 +5,7 @@ use crate::{
     map_dns_error,
 };
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelHandle, Context, CoreError, Endpoint, Graceful, InboundHandler,
-    UdpFlow,
+    BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, InboundHandler, UdpFlow,
 };
 use plumbd_dns::{
     DnsError, DnsHandler, DnsHandlerResult,
@@ -35,7 +34,6 @@ impl InboundHandler for EngineInboundHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
-        cancel: Option<CancelHandle>,
         source: SocketAddr,
         destination: Endpoint,
         stream: BoxStream,
@@ -44,32 +42,15 @@ impl InboundHandler for EngineInboundHandler {
         let inbound_id = self.inbound_id;
         let ctx = ctx.clone();
         Box::pin(async move {
-            match cancel {
-                Some(cancel) => {
-                    engine
-                        .handle_tcp_session_scoped(
-                            inbound_id,
-                            ctx,
-                            cancel,
-                            source,
-                            destination,
-                            stream,
-                        )
-                        .await;
-                }
-                None => {
-                    engine
-                        .handle_tcp_session(inbound_id, &ctx, source, destination, stream)
-                        .await;
-                }
-            }
+            engine
+                .handle_tcp_session(inbound_id, &ctx, source, destination, stream)
+                .await;
         })
     }
 
     fn handle_udp(
         &self,
         ctx: &Context,
-        cancel: Option<CancelHandle>,
         source: SocketAddr,
         destination: Endpoint,
         flow: UdpFlow,
@@ -78,25 +59,9 @@ impl InboundHandler for EngineInboundHandler {
         let inbound_id = self.inbound_id;
         let ctx = ctx.clone();
         Box::pin(async move {
-            match cancel {
-                Some(cancel) => {
-                    engine
-                        .handle_udp_flow_session_scoped(
-                            inbound_id,
-                            ctx,
-                            cancel,
-                            source,
-                            destination,
-                            flow,
-                        )
-                        .await;
-                }
-                None => {
-                    engine
-                        .handle_udp_flow_session(inbound_id, &ctx, source, destination, flow)
-                        .await;
-                }
-            }
+            engine
+                .handle_udp_flow_session(inbound_id, &ctx, source, destination, flow)
+                .await;
         })
     }
 }

@@ -171,7 +171,6 @@ impl Worker {
             let flow_ctx_watch = flow_ctx.clone();
             let handler_fut = handler.handle_udp(
                 &flow_ctx,
-                Some(flow_cancel.clone()),
                 flow.source,
                 Endpoint::Ip(flow.destination),
                 inbound_flow,

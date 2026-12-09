@@ -1204,7 +1204,7 @@ pub(crate) async fn run_server_session<S>(
                         .await;
                     } else {
                         handler
-                            .handle_tcp(&s_ctx, None, peer, dest, Box::pin(stream) as BoxStream)
+                            .handle_tcp(&s_ctx, peer, dest, Box::pin(stream) as BoxStream)
                             .await;
                     }
                 });
@@ -1603,7 +1603,6 @@ mod tests {
             fn handle_tcp(
                 &self,
                 _ctx: &Context,
-                _cancel: Option<plumbd_core::CancelHandle>,
                 _source: std::net::SocketAddr,
                 _destination: Endpoint,
                 stream: BoxStream,
@@ -1620,7 +1619,6 @@ mod tests {
             fn handle_udp(
                 &self,
                 _ctx: &Context,
-                _cancel: Option<plumbd_core::CancelHandle>,
                 _source: std::net::SocketAddr,
                 _destination: Endpoint,
                 _flow: UdpFlow,

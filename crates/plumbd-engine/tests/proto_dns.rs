@@ -735,3 +735,146 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
     );
     echo_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn sniff_session_outliving_route_is_cancelled_immediately() {
+    // Server-speaks-first protocol: client sends nothing until the server banner arrives.
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = server_listener.accept().await.unwrap();
+        sock.write_all(b"SSH-2.0-plumbd-test\r\n").await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let (sniff_started_tx, sniff_started_rx) = tokio::sync::oneshot::channel();
+    let (sniff_done_tx, sniff_done_rx) = tokio::sync::oneshot::channel();
+    let (long_ctx, _long_cancel) = Context::root();
+    struct DetachedSniffPolicy {
+        engine: parking_lot::Mutex<Option<std::sync::Weak<Engine>>>,
+        outbound: parking_lot::Mutex<Option<OutboundTarget>>,
+        target: SocketAddr,
+        long_ctx: Context,
+        sniff_started: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        sniff_done: parking_lot::Mutex<
+            Option<
+                tokio::sync::oneshot::Sender<
+                    plumbd_engine::Result<Option<plumbd_engine::SniffInfo>>,
+                >,
+            >,
+        >,
+    }
+    impl Policy for DetachedSniffPolicy {
+        fn route<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            info: SessionInfo,
+        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+            let engine = self.engine.lock().as_ref().and_then(|w| w.upgrade());
+            let outbound = *self.outbound.lock();
+            let target = self.target;
+            let long_ctx = self.long_ctx.clone();
+            let started_tx = self.sniff_started.lock().take();
+            let done_tx = self.sniff_done.lock().take();
+            Box::pin(async move {
+                let (Some(engine), Some(outbound)) = (engine, outbound) else {
+                    return Ok(RouteDecision::Reject);
+                };
+                // Start a 30s sniff using a long-lived caller context (like a WASI
+                // guest's `driver_ctx`), poll it past `pending_sniff` lookup and
+                // `slot.transport.lock()` so it is parked on `stream.read()`, then
+                // detach it into a background task and return `Forward` immediately.
+                let eng = engine.clone();
+                let sid = info.id;
+                let mut sniff_fut = Box::pin(async move {
+                    eng.sniff_session(
+                        &long_ctx,
+                        sid,
+                        SniffConfig {
+                            timeout: Duration::from_secs(30),
+                            ..SniffConfig::default()
+                        },
+                    )
+                    .await
+                });
+                tokio::select! {
+                    biased;
+                    res = &mut sniff_fut => {
+                        panic!("server-speaks-first sniff should remain pending, got {res:?}");
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                if let Some(tx) = started_tx {
+                    let _ = tx.send(());
+                }
+                tokio::spawn(async move {
+                    let res = sniff_fut.await;
+                    if let Some(tx) = done_tx {
+                        let _ = tx.send(res);
+                    }
+                });
+                Ok(RouteDecision::Forward {
+                    outbound,
+                    destination: Some(Endpoint::Ip(target)),
+                })
+            })
+        }
+    }
+
+    let policy = Arc::new(DetachedSniffPolicy {
+        engine: parking_lot::Mutex::new(None),
+        outbound: parking_lot::Mutex::new(None),
+        target: server_addr,
+        long_ctx,
+        sniff_started: parking_lot::Mutex::new(Some(sniff_started_tx)),
+        sniff_done: parking_lot::Mutex::new(Some(sniff_done_tx)),
+    });
+    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    *policy.engine.lock() = Some(Arc::downgrade(&engine));
+    let sys_out = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+            dns: None,
+        })
+        .unwrap();
+    *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
+
+    let (_, InboundAddress::Socket(inbound_addr)) = engine
+        .create_inbound(InboundSpec::Direct {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+            udp: false,
+            udp_idle_timeout: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected socket address");
+    };
+
+    let mut client = TcpStream::connect(inbound_addr).await.unwrap();
+    sniff_started_rx.await.unwrap();
+    // Forwarding must proceed immediately instead of blocking on the 30s sniff timeout.
+    let mut banner = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut banner))
+        .await
+        .expect("forwarding must not stall on a detached sniff_session")
+        .unwrap();
+    assert_eq!(banner, b"SSH-2.0-plumbd-test\r\n");
+    drop(client);
+
+    let sniff_res = tokio::time::timeout(Duration::from_secs(2), sniff_done_rx)
+        .await
+        .expect("detached sniff_session must finish promptly once route returns")
+        .unwrap();
+    assert!(
+        sniff_res.is_err(),
+        "detached sniff_session should be cancelled or rejected after route ends, got {sniff_res:?}"
+    );
+
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+    server_task.await.unwrap();
+}

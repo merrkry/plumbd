@@ -162,7 +162,6 @@ impl plumbd_core::InboundHandler for EchoHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
-        _cancel: Option<plumbd_core::CancelHandle>,
         _source: SocketAddr,
         _destination: Endpoint,
         mut stream: BoxStream,
@@ -192,7 +191,6 @@ impl plumbd_core::InboundHandler for EchoHandler {
     fn handle_udp(
         &self,
         ctx: &Context,
-        _cancel: Option<plumbd_core::CancelHandle>,
         _source: SocketAddr,
         _destination: Endpoint,
         mut flow: UdpFlow,
@@ -357,7 +355,6 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         fn handle_tcp(
             &self,
             _ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             mut stream: BoxStream,
@@ -377,7 +374,6 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,
@@ -845,7 +841,6 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         fn handle_tcp(
             &self,
             ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _stream: BoxStream,
@@ -862,7 +857,6 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,
@@ -956,7 +950,6 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
         fn handle_tcp(
             &self,
             ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             mut stream: BoxStream,
@@ -989,7 +982,6 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,

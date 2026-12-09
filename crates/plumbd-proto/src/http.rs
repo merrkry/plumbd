@@ -1,4 +1,4 @@
-//! HTTP/1.1 CONNECT outbound (`Connector`) and inbound (`server` feature) proxy.
+//! HTTP/1.1 CONNECT outbound (`http-outbound` feature) and inbound (`http-inbound` feature) proxy.
 //!
 //! Follows `docs/conformance/http.md`: the server sends `200 Connection Established`
 //! once the `CONNECT` request is parsed and authenticated so admission remains
@@ -197,7 +197,7 @@ pub mod server {
                         };
                         let stream = prefix_stream(trailing, stream);
                         handler
-                            .handle_tcp(&task_ctx, None, peer, destination, stream)
+                            .handle_tcp(&task_ctx, peer, destination, stream)
                             .await;
                     });
                 }
@@ -323,7 +323,7 @@ pub mod server {
 #[cfg(all(feature = "http-inbound", feature = "http-outbound"))]
 mod tests {
     use super::*;
-    use plumbd_core::{CancelHandle, Graceful, InboundHandler, UdpFlow};
+    use plumbd_core::{Graceful, InboundHandler, UdpFlow};
     use std::net::SocketAddr;
     use tokio::net::TcpStream;
 
@@ -350,7 +350,6 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
-            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -372,7 +371,6 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             _destination: Endpoint,
             _flow: UdpFlow,

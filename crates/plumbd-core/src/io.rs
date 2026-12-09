@@ -1,5 +1,5 @@
 use crate::{
-    CancelGuard, CancelHandle, Context, CoreError, Endpoint, Result, WorkGuard,
+    CancelGuard, Context, CoreError, Endpoint, Result, WorkGuard,
     context::CancelOnDrop,
     pool::{Lease, Pool},
     queue,
@@ -825,15 +825,10 @@ pub trait Connector: Send + Sync {
 
 /// Unified callback invoked by inbound servers (socket protocols and TUN) once
 /// a TCP stream or UDP flow has been independently admitted.
-///
-/// When `cancel` is `Some`, `ctx` is already a per-session child scope owned by
-/// the inbound adapter (e.g. a TUN worker); when `None`, the engine creates a
-/// child session scope from `ctx`.
 pub trait InboundHandler: Send + Sync + 'static {
     fn handle_tcp(
         &self,
         ctx: &Context,
-        cancel: Option<CancelHandle>,
         source: SocketAddr,
         destination: Endpoint,
         stream: BoxStream,
@@ -842,7 +837,6 @@ pub trait InboundHandler: Send + Sync + 'static {
     fn handle_udp(
         &self,
         ctx: &Context,
-        cancel: Option<CancelHandle>,
         source: SocketAddr,
         destination: Endpoint,
         flow: UdpFlow,

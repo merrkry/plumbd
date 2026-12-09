@@ -1,4 +1,4 @@
-//! RFC 1928 / RFC 1929 SOCKS5 outbound (`Connector`) and inbound (`server` feature) proxy.
+//! RFC 1928 / RFC 1929 SOCKS5 outbound (`socks5-outbound` feature) and inbound (`socks5-inbound` feature) proxy.
 //!
 //! Follows `docs/conformance/socks5.md`: the server reports its local inbound TCP
 //! endpoint in `CONNECT` replies so admission remains decoupled from routing.
@@ -367,7 +367,7 @@ pub mod server {
                         match cmd {
                             Command::Connect(destination) => {
                                 handler
-                                    .handle_tcp(&task_ctx, None, peer, destination, stream)
+                                    .handle_tcp(&task_ctx, peer, destination, stream)
                                     .await;
                             }
                             Command::UdpAssociate(advertised) => {
@@ -600,7 +600,6 @@ pub mod server {
                     let (flow_ctx, flow_cancel) = session_ctx.child();
                     let handler_fut = handler.handle_udp(
                         &flow_ctx,
-                        None,
                         raw_from,
                         destination.clone(),
                         UdpFlow::new(out_tx, in_rx),
@@ -647,7 +646,7 @@ pub mod server {
 #[cfg(all(feature = "socks5-inbound", feature = "socks5-outbound"))]
 mod tests {
     use super::*;
-    use plumbd_core::{CancelHandle, Graceful, InboundHandler};
+    use plumbd_core::{Graceful, InboundHandler};
     use tokio::net::{TcpStream, UdpSocket};
 
     struct DirectCarrier;
@@ -720,7 +719,6 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
-            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -742,7 +740,6 @@ mod tests {
         fn handle_udp(
             &self,
             ctx: &Context,
-            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,

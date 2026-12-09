@@ -1,5 +1,5 @@
-//! AnyTLS v2 multiplexed TLS proxy client (`AnyTlsConnector`) and optional
-//! server (`server` feature), following `docs/conformance/anytls.md`.
+//! AnyTLS v2 multiplexed TLS proxy client (`outbound` feature) and server
+//! (`inbound` feature), following `docs/conformance/anytls.md`.
 
 #[cfg(feature = "outbound")]
 mod client;

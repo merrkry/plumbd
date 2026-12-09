@@ -1,5 +1,5 @@
-//! Hysteria 2 QUIC/HTTP3 proxy client (`Hysteria2Connector`) and optional server
-//! (`server` feature), following `docs/conformance/hysteria2.md` (BBR congestion
+//! Hysteria 2 QUIC/HTTP3 proxy client (`outbound` feature) and server
+//! (`inbound` feature), following `docs/conformance/hysteria2.md` (BBR congestion
 //! control on both sides, `ring`-backed TLS 1.3, optional Salamander UDP obfs).
 
 #[cfg(feature = "outbound")]

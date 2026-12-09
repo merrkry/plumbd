@@ -1,5 +1,5 @@
 //! Inline DNS responder (RFC 6891 EDNS normalization and OPT-preserving
-//! truncation) plus standalone UDP/TCP DNS server (`server` feature).
+//! truncation) plus standalone UDP/TCP DNS listener (always built).
 
 use hickory_proto::{
     op::{Edns, Header, Message, MessageType, OpCode, ResponseCode},

@@ -1,4 +1,4 @@
-//! Shadowsocks 2022 server (TCP + UDP listener) gated behind the `server` feature.
+//! Shadowsocks 2022 server (TCP + UDP listener) gated behind the `inbound` feature.
 
 use crate::{
     CipherMethod, HANDSHAKE_TIMEOUT, RawKey, Result, Ss2022Error,
@@ -231,7 +231,6 @@ pub async fn spawn(
                         handler
                             .handle_tcp(
                                 &task_ctx,
-                                None,
                                 peer,
                                 accepted.destination,
                                 Box::pin(accepted.stream) as BoxStream,
@@ -480,7 +479,7 @@ pub async fn spawn(
                                 let _cancel_on_drop =
                                     flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                                 handler
-                                    .handle_udp(&session_parent, None, peer, dest.clone(), udp_flow)
+                                    .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
                                     .await;
                                 let _ = finish_events
                                     .send(UdpEvent::FlowFinished {
@@ -566,7 +565,6 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
-            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -591,7 +589,6 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: Option<CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,

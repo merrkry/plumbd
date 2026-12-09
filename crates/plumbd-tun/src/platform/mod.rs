@@ -109,7 +109,7 @@ pub fn bind(
 mod tests {
     use super::*;
     use plumbd_core::{
-        BoxStream, CancelHandle, Context, Endpoint, Graceful, InboundHandler, TunAddress, UdpFlow,
+        BoxStream, Context, Endpoint, Graceful, InboundHandler, TunAddress, UdpFlow,
     };
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -118,7 +118,6 @@ mod tests {
         fn handle_tcp(
             &self,
             _: &Context,
-            _: Option<CancelHandle>,
             _: SocketAddr,
             _: Endpoint,
             _: BoxStream,
@@ -128,7 +127,6 @@ mod tests {
         fn handle_udp(
             &self,
             _: &Context,
-            _: Option<CancelHandle>,
             _: SocketAddr,
             _: Endpoint,
             _: UdpFlow,

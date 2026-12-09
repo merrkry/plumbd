@@ -1,4 +1,4 @@
-//! AnyTLS v2 TLS server (`server` feature) per `docs/conformance/anytls.md`.
+//! AnyTLS v2 TLS server (`inbound` feature) per `docs/conformance/anytls.md`.
 
 use crate::{
     AnyTlsError, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
@@ -171,7 +171,6 @@ mod tests {
         fn handle_tcp(
             &self,
             _ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut stream: BoxStream,
@@ -196,7 +195,6 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _cancel: Option<plumbd_core::CancelHandle>,
             _source: SocketAddr,
             destination: Endpoint,
             mut flow: UdpFlow,
@@ -327,7 +325,6 @@ mod tests {
             fn handle_tcp(
                 &self,
                 _ctx: &Context,
-                _cancel: Option<plumbd_core::CancelHandle>,
                 _peer: SocketAddr,
                 _dest: Endpoint,
                 mut stream: BoxStream,
@@ -346,7 +343,6 @@ mod tests {
             fn handle_udp(
                 &self,
                 _ctx: &Context,
-                _cancel: Option<plumbd_core::CancelHandle>,
                 _peer: SocketAddr,
                 _dest: Endpoint,
                 _flow: UdpFlow,

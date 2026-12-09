@@ -165,7 +165,7 @@ pub(crate) async fn handle_server_uot(
         });
 
         handler
-            .handle_udp(&uot_ctx, None, source, initial_dest, flow)
+            .handle_udp(&uot_ctx, source, initial_dest, flow)
             .await;
         return;
     }
@@ -227,7 +227,7 @@ pub(crate) async fn handle_server_uot(
         let handler = handler.clone();
         let f_ctx = uot_ctx.clone();
         let _ = uot_ctx.spawn(async move {
-            handler.handle_udp(&f_ctx, None, source, dest, flow).await;
+            handler.handle_udp(&f_ctx, source, dest, flow).await;
         });
     }
 }

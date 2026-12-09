@@ -134,18 +134,20 @@ enum PendingTransport {
 }
 
 struct PendingSniffSlot {
-    session_ctx: Context,
+    route_ctx: Context,
     transport: tokio::sync::Mutex<Option<PendingTransport>>,
 }
 
 struct PendingSniffGuard<'a> {
     map: &'a Mutex<AHashMap<SessionId, Arc<PendingSniffSlot>>>,
     session_id: SessionId,
+    route_cancel: CancelHandle,
 }
 
 impl Drop for PendingSniffGuard<'_> {
     fn drop(&mut self) {
         self.map.lock().remove(&self.session_id);
+        self.route_cancel.cancel();
     }
 }
 
@@ -886,7 +888,7 @@ impl EngineInner {
             .ok_or_else(|| {
                 EngineError::NotFound(format!("session {session_id} is not awaiting routing"))
             })?;
-        let (sniff_ctx, sniff_cancel) = slot.session_ctx.child();
+        let (sniff_ctx, sniff_cancel) = slot.route_ctx.child();
         let _caller_link = link_cancel(caller_ctx, sniff_cancel.clone());
         let _cancel_on_drop = cancel_on_drop_guard(sniff_cancel);
 
@@ -961,8 +963,9 @@ impl EngineInner {
             .sessions
             .register(&info, counters.clone(), session_cancel);
 
+        let (route_ctx, route_cancel) = session_ctx.child();
         let sniff_slot = Arc::new(PendingSniffSlot {
-            session_ctx: session_ctx.clone(),
+            route_ctx: route_ctx.clone(),
             transport: tokio::sync::Mutex::new(Some(transport)),
         });
         self.pending_sniff
@@ -971,9 +974,10 @@ impl EngineInner {
         let sniff_guard = PendingSniffGuard {
             map: &self.pending_sniff,
             session_id,
+            route_cancel,
         };
 
-        let decision = match self.call_route(&session_ctx, info).await {
+        let decision = match self.call_route(&route_ctx, info).await {
             Ok(decision) => decision,
             Err(error) => {
                 tracing::debug!(%error, "route failed");
@@ -1037,26 +1041,6 @@ impl EngineInner {
         inbound_stream: BoxStream,
     ) {
         let (session_ctx, session_cancel) = inbound_work.child();
-        self.handle_tcp_session_scoped(
-            inbound_id,
-            session_ctx,
-            session_cancel,
-            source,
-            destination,
-            inbound_stream,
-        )
-        .await;
-    }
-
-    pub(crate) async fn handle_tcp_session_scoped(
-        self: &Arc<Self>,
-        inbound_id: InboundId,
-        session_ctx: Context,
-        session_cancel: CancelHandle,
-        source: SocketAddr,
-        destination: Endpoint,
-        inbound_stream: BoxStream,
-    ) {
         let session_id = self.sessions.next_id();
         let span = tracing::debug_span!(
             "session",
@@ -1138,26 +1122,6 @@ impl EngineInner {
         inbound_flow: UdpFlow,
     ) {
         let (session_ctx, session_cancel) = inbound_work.child();
-        self.handle_udp_flow_session_scoped(
-            inbound_id,
-            session_ctx,
-            session_cancel,
-            source,
-            destination,
-            inbound_flow,
-        )
-        .await;
-    }
-
-    pub(crate) async fn handle_udp_flow_session_scoped(
-        self: &Arc<Self>,
-        inbound_id: InboundId,
-        session_ctx: Context,
-        session_cancel: CancelHandle,
-        source: SocketAddr,
-        destination: Endpoint,
-        inbound_flow: UdpFlow,
-    ) {
         let session_id = self.sessions.next_id();
         let span = tracing::debug_span!(
             "session",
