@@ -65,9 +65,13 @@ pub(crate) async fn start_client_uot(
     let (app_flow, drv_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
     let (app_tx, mut app_rx) = drv_flow.split();
     let (mut reader, mut writer) = tokio::io::split(stream);
+    let task_cancel = flow_cancel.clone();
 
     flow_ctx
         .spawn(async move {
+            // Cancel `flow_ctx` on stream EOF or error so `app_flow` closes both
+            // queues and releases its internal tracking guard immediately.
+            let _cancel_on_exit = task_cancel.cancel_on_drop(CancelCause::Cancelled);
             let up = async {
                 while let Some(payload) = app_rx.recv().await {
                     let Ok(len) = u16::try_from(payload.len()) else {

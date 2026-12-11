@@ -99,7 +99,6 @@ impl EngineLauncher for TestLauncher {
                 Box::pin(async move {
                     let outbound = engine.create_outbound(OutboundSpec::System {
                         hints: SocketHints::default(),
-                        dns: None,
                     })?;
                     let _ = setup_policy.outbound.set(OutboundTarget::Direct(outbound));
 

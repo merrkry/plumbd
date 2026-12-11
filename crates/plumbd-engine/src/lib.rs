@@ -43,15 +43,17 @@ use plumbd_anytls::AnyTlsConnector;
 #[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
 use plumbd_anytls::AnyTlsError;
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, CancelHandle, ChunkBuffer, Connector, Context, CoreError,
-    Endpoint, Graceful, PlatformHost, ProxyStream, ScopedStream, ShutdownController,
-    ShutdownOutcome, TrafficCounters, TransportProtocol, UdpFlow, relay_tcp_boxed, relay_udp_flow,
+    AnyDialer, BoxFuture, BoxStream, CancelCause, CancelHandle, ConnLease, Context, CoreError,
+    DomainEndpoint, Endpoint, Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController,
+    ShutdownOutcome, TcpConn, TcpDialer, TrafficCounters, TransportProtocol, UdpConn, UdpDialer,
+    UdpFlow, relay_tcp_boxed, relay_udp_flow,
 };
 use plumbd_dns::{DnsClient, DnsError};
 #[cfg(feature = "hysteria2-outbound")]
 use plumbd_hysteria2::Hysteria2Connector;
 #[cfg(any(feature = "hysteria2-inbound", feature = "hysteria2-outbound"))]
 use plumbd_hysteria2::Hysteria2Error;
+use plumbd_proto::happy_eyeballs::ResolveDialer;
 #[cfg(feature = "http-outbound")]
 use plumbd_proto::http::HttpConnector;
 use plumbd_proto::sniff;
@@ -65,6 +67,7 @@ use resources::{ResourceGraph, Tier, cancel_on_drop_guard, link_cancel};
 use sessions::SessionRegistry;
 use std::{
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -374,15 +377,16 @@ impl Engine {
         self.inner.sniff_session(ctx, id, &config).await
     }
 
-    /// Return a resource-bound connector for an immutable outbound `id`.
+    /// Return a resource-bound [`AnyDialer`] for an immutable outbound `id`.
     /// Holds only a weak engine reference (so composing carriers never creates
-    /// a reference cycle) and checks live admission/tracking on every dial.
-    pub fn outbound_connector(&self, id: OutboundId) -> Result<Arc<dyn Connector>> {
-        self.validate_outbound_target(OutboundTarget::Direct(id))?;
-        Ok(Arc::new(BoundConnector {
-            engine: Arc::downgrade(&self.inner),
-            id,
-        }))
+    /// a reference cycle) and checks live admission and tracking on every dial.
+    pub fn outbound_dialer(&self, id: OutboundId) -> Result<Arc<dyn AnyDialer>> {
+        Ok(Arc::new(self.inner.bound_outbound(id)?))
+    }
+
+    /// Return a resource-bound [`Resolver`] for an immutable DNS resolver `id`.
+    pub fn resolver(&self, id: DnsResolverId) -> Result<Arc<dyn Resolver>> {
+        self.inner.bound_resolver(id)
     }
 
     /// Verify that `target` currently resolves to a live, accepting outbound.
@@ -395,15 +399,26 @@ impl Engine {
         Ok(())
     }
 
-    /// Dial a TCP stream directly through `target` (a concrete outbound or a
-    /// mutable slot), bound to both `ctx` and the resolved outbound's lifetime.
-    pub async fn connect_tcp_via(
+    /// Dial a lazy [`TcpConn`] directly through `target` (a concrete outbound
+    /// or a mutable slot), bound to the resolved outbound's lifecycle.
+    pub async fn dial_tcp_via(
         &self,
         ctx: &Context,
         target: OutboundTarget,
         destination: &Endpoint,
-    ) -> Result<BoxStream> {
-        self.inner.connect_tcp_via(ctx, target, destination).await
+    ) -> Result<TcpConn> {
+        self.inner.dial_tcp_via(ctx, target, destination).await
+    }
+
+    /// Dial a lazy [`UdpConn`] directly through `target` (a concrete outbound
+    /// or a mutable slot), bound to the resolved outbound's lifecycle.
+    pub async fn dial_udp_via(
+        &self,
+        ctx: &Context,
+        target: OutboundTarget,
+        destination: &Endpoint,
+    ) -> Result<UdpConn> {
+        self.inner.dial_udp_via(ctx, target, destination).await
     }
 }
 
@@ -414,168 +429,184 @@ impl Drop for Engine {
     }
 }
 
-/// Resource-bound [`Connector`] returned by [`Engine::outbound_connector`].
-struct BoundConnector {
-    engine: Weak<EngineInner>,
-    id: OutboundId,
+#[derive(Clone, Copy)]
+struct DialerCaps {
+    ip_tcp: bool,
+    ip_udp: bool,
+    domain_tcp: bool,
+    domain_udp: bool,
 }
 
-impl Connector for BoundConnector {
-    fn connect_tcp<'a>(
+impl DialerCaps {
+    fn from_dialer(dialer: &dyn AnyDialer) -> Self {
+        Self {
+            ip_tcp: dialer.as_ip_tcp().is_some(),
+            ip_udp: dialer.as_ip_udp().is_some(),
+            domain_tcp: dialer.as_domain_tcp().is_some(),
+            domain_udp: dialer.as_domain_udp().is_some(),
+        }
+    }
+}
+
+/// Resource-bound dialer returned by [`Engine::outbound_dialer`] and passed as
+/// a strongly-typed generic carrier into chained outbounds.
+#[derive(Clone)]
+struct BoundOutbound {
+    engine: Weak<EngineInner>,
+    id: OutboundId,
+    caps: DialerCaps,
+}
+
+impl BoundOutbound {
+    fn map_err(err: EngineError) -> CoreError {
+        match err {
+            EngineError::Core(c) => c,
+            _ => CoreError::Closed,
+        }
+    }
+}
+
+impl TcpDialer<Endpoint> for BoundOutbound {
+    fn dial_tcp<'a>(
         &'a self,
         ctx: &'a Context,
         target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
             engine
-                .connect_tcp_via(ctx, OutboundTarget::Direct(self.id), target)
+                .dial_tcp_via(ctx, OutboundTarget::Direct(self.id), target)
                 .await
-                .map_err(|err| match err {
-                    EngineError::Core(c) => c,
-                    _ => CoreError::Closed,
-                })
+                .map_err(Self::map_err)
         })
     }
+}
 
-    fn connect_udp_flow<'a>(
+impl TcpDialer<SocketAddr> for BoundOutbound {
+    fn dial_tcp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+        Box::pin(async move { self.dial_tcp(ctx, &Endpoint::Ip(addr)).await })
+    }
+}
+
+impl TcpDialer<DomainEndpoint> for BoundOutbound {
+    fn dial_tcp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        target: &'a DomainEndpoint,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+        let ep: Endpoint = target.clone().into();
+        Box::pin(async move { self.dial_tcp(ctx, &ep).await })
+    }
+}
+
+impl UdpDialer<Endpoint> for BoundOutbound {
+    fn dial_udp<'a>(
         &'a self,
         ctx: &'a Context,
         target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
-            let acquired = engine
-                .graph
-                .acquire_outbound(OutboundTarget::Direct(self.id), ctx)
-                .map_err(|_| CoreError::Closed)?;
-            let caller_link = link_cancel(ctx, acquired.cancel.clone());
-            let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-
-            let flow = acquired
-                .ctx
-                .run(acquired.connector.connect_udp_flow(&acquired.ctx, target))
+            engine
+                .dial_udp_via(ctx, OutboundTarget::Direct(self.id), target)
                 .await
-                .map_err(CoreError::Cancelled)??;
-            Ok(flow.push_lifetime(
-                &acquired.ctx,
-                acquired.work,
-                cancel_on_drop,
-                Some(caller_link),
-            ))
+                .map_err(Self::map_err)
         })
     }
 }
 
-struct OwnedBoundStream {
-    stream: ScopedStream<BoxStream>,
-    _cancel_on_drop: plumbd_core::context::CancelOnDrop,
-    _caller_link: plumbd_core::CancelGuard,
+impl UdpDialer<SocketAddr> for BoundOutbound {
+    fn dial_udp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+        Box::pin(async move { self.dial_udp(ctx, &Endpoint::Ip(addr)).await })
+    }
 }
 
-/// Active outbound lease owned by a routed session.
-///
-/// Field order enforces teardown order: unlink the session cancellation bridge
-/// and cancel the outbound child context before releasing the outbound's
-/// `WorkGuard`.
-struct SessionOutboundLease {
-    connector: Arc<dyn Connector>,
-    ctx: Context,
-    _session_link: plumbd_core::CancelGuard,
-    _cancel_on_drop: plumbd_core::context::CancelOnDrop,
-    _work: plumbd_core::WorkGuard,
+impl UdpDialer<DomainEndpoint> for BoundOutbound {
+    fn dial_udp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        target: &'a DomainEndpoint,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+        let ep: Endpoint = target.clone().into();
+        Box::pin(async move { self.dial_udp(ctx, &ep).await })
+    }
+}
+
+impl AnyDialer for BoundOutbound {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        self.caps
+            .ip_tcp
+            .then_some(self as &dyn TcpDialer<SocketAddr>)
+    }
+
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+        self.caps
+            .ip_udp
+            .then_some(self as &dyn UdpDialer<SocketAddr>)
+    }
+
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        self.caps
+            .domain_tcp
+            .then_some(self as &dyn TcpDialer<DomainEndpoint>)
+    }
+
+    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
+        self.caps
+            .domain_udp
+            .then_some(self as &dyn UdpDialer<DomainEndpoint>)
+    }
+}
+
+/// Resource-bound [`Resolver`] returned by [`Engine::resolver`].
+struct BoundResolver {
+    engine: Weak<EngineInner>,
+    id: DnsResolverId,
+}
+
+impl Resolver for BoundResolver {
+    fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
+        let Some(engine) = self.engine.upgrade() else {
+            return ResolveStream::from_error("engine is stopped");
+        };
+        let acquired = match engine.graph.acquire_resolver(self.id, ctx) {
+            Ok(acquired) => acquired,
+            Err(err) => return ResolveStream::from_error(err.to_string()),
+        };
+        let caller_link = link_cancel(ctx, acquired.cancel.clone());
+        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
+        if let Some(cause) = acquired.ctx.cause() {
+            return ResolveStream::from_error(cause.to_string());
+        }
+        let stream = acquired.client.resolve(&acquired.ctx, host);
+        drop(acquired.work);
+        stream
+            .with_drop_guard(caller_link)
+            .with_drop_guard(cancel_on_drop)
+    }
 }
 
 /// Fully admitted and routed session ready for outbound dialing and relaying.
 ///
-/// Field order drops the outbound lease (releasing outbound work) before
-/// unregistering the session and cancelling its inbound context.
+/// Connection lifetime tracking lives on the dialed [`TcpConn`] / [`UdpConn`]
+/// lease, which drops before `_registration` unregisters the session and
+/// cancels its inbound context.
 struct RoutedSession {
     transport: PendingTransport,
+    outbound_target: OutboundTarget,
     target: Endpoint,
     counters: Arc<TrafficCounters>,
-    outbound: SessionOutboundLease,
-    _registration: sessions::SessionGuard,
+    session_ctx: Context,
+    registration: sessions::SessionGuard,
     _session_cancel_on_drop: plumbd_core::context::CancelOnDrop,
-}
-
-impl tokio::io::AsyncRead for OwnedBoundStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl tokio::io::AsyncWrite for OwnedBoundStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
-impl ProxyStream for OwnedBoundStream {
-    fn poll_direct(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<bool>> {
-        std::pin::Pin::new(&mut self.stream).poll_direct(cx)
-    }
-
-    fn poll_read_chunk(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buffer: &mut ChunkBuffer,
-    ) -> std::task::Poll<std::io::Result<bytes::Bytes>> {
-        std::pin::Pin::new(&mut self.stream).poll_read_chunk(cx, buffer)
-    }
-
-    fn poll_write_chunk(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bytes: &mut bytes::Bytes,
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write_chunk(cx, bytes)
-    }
-
-    fn needs_consume_chunk(&self) -> bool {
-        self.stream.needs_consume_chunk()
-    }
-
-    fn consume_chunk(mut self: std::pin::Pin<&mut Self>, bytes: usize) {
-        std::pin::Pin::new(&mut self.stream).consume_chunk(bytes);
-    }
 }
 
 macro_rules! impl_protocol_error_map {
@@ -603,35 +634,73 @@ impl_protocol_error_map!(map_anytls_error, AnyTlsError);
 impl_protocol_error_map!(map_hysteria2_error, Hysteria2Error);
 
 impl EngineInner {
-    async fn connect_tcp_via(
+    async fn dial_tcp_via(
         &self,
         ctx: &Context,
         target: OutboundTarget,
         destination: &Endpoint,
-    ) -> Result<BoxStream> {
+    ) -> Result<TcpConn> {
         let acquired = self.graph.acquire_outbound(target, ctx)?;
-        let caller_link = link_cancel(ctx, acquired.cancel.clone());
-        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel.clone());
-
-        let stream = acquired
+        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
+        let conn = acquired
             .ctx
-            .run(acquired.connector.connect_tcp(&acquired.ctx, destination))
+            .run(acquired.dialer.dial_tcp(&acquired.ctx, destination))
             .await
             .map_err(CoreError::Cancelled)??;
-
-        let scoped = ScopedStream::new(&acquired.ctx, stream).map_err(CoreError::Cancelled)?;
-        Ok(Box::pin(OwnedBoundStream {
-            stream: scoped,
-            _cancel_on_drop: cancel_on_drop,
-            _caller_link: caller_link,
-        }) as BoxStream)
+        let lease = ConnLease::from_parts(
+            acquired.ctx,
+            cancel_on_drop,
+            acquired.work,
+            Some(acquired.caller_link),
+        );
+        Ok(conn
+            .with_lease(lease)
+            .with_resource_id(acquired.id.get())
+            .with_target(destination.clone()))
     }
 
-    fn bound_connector(self: &Arc<Self>, id: OutboundId) -> Result<Arc<dyn Connector>> {
-        let _ = self
+    async fn dial_udp_via(
+        &self,
+        ctx: &Context,
+        target: OutboundTarget,
+        destination: &Endpoint,
+    ) -> Result<UdpConn> {
+        let acquired = self.graph.acquire_outbound(target, ctx)?;
+        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
+        let conn = acquired
+            .ctx
+            .run(acquired.dialer.dial_udp(&acquired.ctx, destination))
+            .await
+            .map_err(CoreError::Cancelled)??;
+        let lease = ConnLease::from_parts(
+            acquired.ctx,
+            cancel_on_drop,
+            acquired.work,
+            Some(acquired.caller_link),
+        );
+        Ok(conn
+            .with_lease(lease)
+            .with_resource_id(acquired.id.get())
+            .with_target(destination.clone()))
+    }
+
+    fn bound_outbound(self: &Arc<Self>, id: OutboundId) -> Result<BoundOutbound> {
+        let acquired = self
             .graph
             .acquire_outbound(OutboundTarget::Direct(id), &self.root)?;
-        Ok(Arc::new(BoundConnector {
+        let caps = DialerCaps::from_dialer(acquired.dialer.as_ref());
+        drop(acquired);
+
+        Ok(BoundOutbound {
+            engine: Arc::downgrade(self),
+            id,
+            caps,
+        })
+    }
+
+    fn bound_resolver(self: &Arc<Self>, id: DnsResolverId) -> Result<Arc<dyn Resolver>> {
+        let _ = self.graph.acquire_resolver(id, &self.root)?;
+        Ok(Arc::new(BoundResolver {
             engine: Arc::downgrade(self),
             id,
         }))
@@ -641,16 +710,15 @@ impl EngineInner {
     fn register_pooled_outbound<C>(
         self: &Arc<Self>,
         carrier: OutboundId,
-        build: impl FnOnce(Arc<dyn Connector>, Context) -> Result<C>,
+        build: impl FnOnce(Context) -> Result<C>,
         begin_drain: fn(&C),
         reset_pools: fn(&C),
     ) -> Result<OutboundId>
     where
-        C: Connector + 'static,
+        C: AnyDialer,
     {
-        let carrier_conn = self.bound_connector(carrier)?;
         let graceful = Graceful::new(&self.root);
-        let connector = Arc::new(build(carrier_conn, graceful.work().clone())?);
+        let connector = Arc::new(build(graceful.work().clone())?);
         let drain_ref = connector.clone();
         let on_drain = graceful
             .admission()
@@ -661,7 +729,7 @@ impl EngineInner {
         });
         let res = self.graph.register_outbound_with_graceful(
             graceful,
-            connector.clone(),
+            connector.clone() as Arc<dyn AnyDialer>,
             vec![ResourceId::from(carrier)],
             Some(on_drain),
             Some(on_reset),
@@ -696,12 +764,12 @@ impl EngineInner {
     }
 
     fn create_dns_resolver(self: &Arc<Self>, spec: DnsResolverSpec) -> Result<DnsResolverId> {
-        let carrier_conn = self.bound_connector(spec.carrier)?;
+        let carrier_dialer: Arc<dyn AnyDialer> = Arc::new(self.bound_outbound(spec.carrier)?);
         let uses = vec![ResourceId::from(spec.carrier)];
 
         let graceful = Graceful::new(&self.root);
         let client = Arc::new(
-            DnsClient::new(spec.config, carrier_conn, graceful.work().clone())
+            DnsClient::new(spec.config, carrier_dialer, graceful.work().clone())
                 .map_err(map_dns_error)?,
         );
         self.graph.register_resolver(graceful, client, uses)
@@ -745,21 +813,29 @@ impl EngineInner {
 
     fn create_outbound(self: &Arc<Self>, spec: OutboundSpec) -> Result<OutboundId> {
         match spec {
-            OutboundSpec::System { hints, dns } => {
-                let mut uses = Vec::new();
-                let resolver_ref = if let Some(resolver_id) = dns {
-                    let _ = self.graph.acquire_resolver(resolver_id, &self.root)?;
-                    uses.push(ResourceId::from(resolver_id));
-                    Some((Arc::downgrade(self), resolver_id))
-                } else {
-                    None
+            OutboundSpec::System { hints } => {
+                let system: Arc<dyn AnyDialer> =
+                    Arc::new(system::SystemOutbound::new(self.platform.clone(), hints));
+                self.graph.register_outbound(&self.root, system, Vec::new())
+            }
+            OutboundSpec::Resolve { resolver, carrier } => {
+                let bound_resolver = self.bound_resolver(resolver)?;
+                let bound = self.bound_outbound(carrier)?;
+                let dialer: Arc<dyn AnyDialer> = match (bound.caps.ip_tcp, bound.caps.ip_udp) {
+                    (true, true) => Arc::new(ResolveDialer::new(bound_resolver, bound)),
+                    (true, false) => Arc::new(ResolveDialer::tcp_only(bound_resolver, bound)),
+                    (false, true) => Arc::new(ResolveDialer::udp_only(bound_resolver, bound)),
+                    (false, false) => {
+                        return Err(EngineError::InvalidConfig(
+                            "resolve outbound carrier must support IP TCP or IP UDP dialing".into(),
+                        ));
+                    }
                 };
-                let connector: Arc<dyn Connector> = Arc::new(system::SystemOutbound::new(
-                    self.platform.clone(),
-                    hints,
-                    resolver_ref,
-                ));
-                self.graph.register_outbound(&self.root, connector, uses)
+                self.graph.register_outbound(
+                    &self.root,
+                    dialer,
+                    vec![ResourceId::from(resolver), ResourceId::from(carrier)],
+                )
             }
             #[cfg(feature = "http-outbound")]
             OutboundSpec::Http {
@@ -767,11 +843,12 @@ impl EngineInner {
                 credentials,
                 carrier,
             } => {
-                let carrier_conn = self.bound_connector(carrier)?;
-                let connector: Arc<dyn Connector> =
-                    Arc::new(HttpConnector::new(server, credentials, carrier_conn));
+                let bound = self.bound_outbound(carrier)?;
+                (&bound as &dyn AnyDialer).require_tcp(&server)?;
+                let dialer: Arc<dyn AnyDialer> =
+                    Arc::new(HttpConnector::new(server, bound, credentials));
                 self.graph
-                    .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
+                    .register_outbound(&self.root, dialer, vec![ResourceId::from(carrier)])
             }
             #[cfg(feature = "socks5-outbound")]
             OutboundSpec::Socks5 {
@@ -779,11 +856,21 @@ impl EngineInner {
                 credentials,
                 carrier,
             } => {
-                let carrier_conn = self.bound_connector(carrier)?;
-                let connector: Arc<dyn Connector> =
-                    Arc::new(Socks5Connector::new(server, credentials, carrier_conn));
+                let bound = self.bound_outbound(carrier)?;
+                (&bound as &dyn AnyDialer).require_tcp(&server)?;
+                let has_udp = bound.caps.ip_udp;
+                let dialer: Arc<dyn AnyDialer> = if has_udp {
+                    Arc::new(Socks5Connector::with_endpoint_udp(
+                        server,
+                        credentials,
+                        bound.clone(),
+                        bound,
+                    ))
+                } else {
+                    Arc::new(Socks5Connector::tcp_only(server, credentials, bound))
+                };
                 self.graph
-                    .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
+                    .register_outbound(&self.root, dialer, vec![ResourceId::from(carrier)])
             }
             #[cfg(feature = "ss2022-outbound")]
             OutboundSpec::Shadowsocks2022 {
@@ -792,37 +879,64 @@ impl EngineInner {
                 password,
                 carrier,
             } => {
-                let carrier_conn = self.bound_connector(carrier)?;
-                let connector: Arc<dyn Connector> = Arc::new(
-                    Ss2022Connector::new(server, method, &password, carrier_conn)
-                        .map_err(map_ss2022_error)?,
-                );
+                let bound = self.bound_outbound(carrier)?;
+                let any_bound: &dyn AnyDialer = &bound;
+                let dialer: Arc<dyn AnyDialer> = match (
+                    any_bound.require_tcp(&server),
+                    any_bound.require_udp(&server),
+                ) {
+                    (Ok(()), Ok(())) => Arc::new(
+                        Ss2022Connector::new(server, method, &password, bound)
+                            .map_err(map_ss2022_error)?,
+                    ),
+                    (Ok(()), Err(_)) => Arc::new(
+                        Ss2022Connector::tcp_only(server, method, &password, bound)
+                            .map_err(map_ss2022_error)?,
+                    ),
+                    (Err(_), Ok(())) => Arc::new(
+                        Ss2022Connector::udp_only(server, method, &password, bound)
+                            .map_err(map_ss2022_error)?,
+                    ),
+                    (Err(err), Err(_)) => return Err(EngineError::Core(err)),
+                };
                 self.graph
-                    .register_outbound(&self.root, connector, vec![ResourceId::from(carrier)])
+                    .register_outbound(&self.root, dialer, vec![ResourceId::from(carrier)])
             }
             #[cfg(feature = "anytls-outbound")]
-            OutboundSpec::AnyTls { config, carrier } => self.register_pooled_outbound(
-                carrier,
-                |carrier_conn, work_ctx| {
-                    AnyTlsConnector::new(config, carrier_conn, work_ctx).map_err(map_anytls_error)
-                },
-                AnyTlsConnector::begin_drain,
-                AnyTlsConnector::reset_pools,
-            ),
+            OutboundSpec::AnyTls { config, carrier } => {
+                let bound = self.bound_outbound(carrier)?;
+                (&bound as &dyn AnyDialer).require_tcp(&config.server)?;
+                self.register_pooled_outbound(
+                    carrier,
+                    |work_ctx| {
+                        AnyTlsConnector::new(config, bound, work_ctx).map_err(map_anytls_error)
+                    },
+                    AnyTlsConnector::begin_drain,
+                    AnyTlsConnector::reset_pools,
+                )
+            }
             #[cfg(feature = "hysteria2-outbound")]
-            OutboundSpec::Hysteria2 { config, carrier } => self.register_pooled_outbound(
-                carrier,
-                |carrier_conn, work_ctx| {
-                    Hysteria2Connector::new(config, carrier_conn, work_ctx)
-                        .map_err(map_hysteria2_error)
-                },
-                Hysteria2Connector::begin_drain,
-                Hysteria2Connector::reset_pools,
-            ),
-            OutboundSpec::Custom { connector, uses } => {
+            OutboundSpec::Hysteria2 { config, carrier } => {
+                let bound = self.bound_outbound(carrier)?;
+                (&bound as &dyn AnyDialer).require_udp(&config.server)?;
+                self.register_pooled_outbound(
+                    carrier,
+                    |work_ctx| {
+                        Hysteria2Connector::new(config, bound, work_ctx)
+                            .map_err(map_hysteria2_error)
+                    },
+                    Hysteria2Connector::begin_drain,
+                    Hysteria2Connector::reset_pools,
+                )
+            }
+            OutboundSpec::Custom { dialer, uses } => {
+                if !dialer.has_any() {
+                    return Err(EngineError::InvalidConfig(
+                        "custom outbound must expose at least one dialing capability".into(),
+                    ));
+                }
                 let dep_rids = uses.into_iter().map(ResourceId::from).collect();
-                self.graph
-                    .register_outbound(&self.root, connector, dep_rids)
+                self.graph.register_outbound(&self.root, dialer, dep_rids)
             }
         }
     }
@@ -1004,30 +1118,13 @@ impl EngineInner {
             guard.take()?
         };
 
-        let acquired = match self.graph.acquire_outbound(outbound_target, &session_ctx) {
-            Ok(acquired) => acquired,
-            Err(error) => {
-                tracing::debug!(%error, "outbound acquire failed");
-                return None;
-            }
-        };
-        registration.set_routed(acquired.id, target.clone());
-
-        let session_link = link_cancel(&session_ctx, acquired.cancel.clone());
-        let out_cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
-
         Some(RoutedSession {
             transport,
+            outbound_target,
             target,
             counters,
-            outbound: SessionOutboundLease {
-                connector: acquired.connector,
-                ctx: acquired.ctx,
-                _session_link: session_link,
-                _cancel_on_drop: out_cancel_on_drop,
-                _work: acquired.work,
-            },
-            _registration: registration,
+            session_ctx,
+            registration,
             _session_cancel_on_drop: session_cancel_on_drop,
         })
     }
@@ -1075,30 +1172,38 @@ impl EngineInner {
                 return;
             };
 
-            let outbound_stream = match routed
-                .outbound
-                .ctx
-                .run(
-                    routed
-                        .outbound
-                        .connector
-                        .connect_tcp(&routed.outbound.ctx, &routed.target),
-                )
+            let conn = match self
+                .dial_tcp_via(&routed.session_ctx, routed.outbound_target, &routed.target)
                 .await
             {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => {
+                Ok(conn) => conn,
+                Err(error) => {
                     tracing::debug!(%error, "outbound tcp dial failed");
                     return;
                 }
-                Err(cause) => {
-                    tracing::debug!(%cause, "outbound tcp dial cancelled");
+            };
+            if let Some(raw_id) = conn.resource_id().and_then(NonZeroU64::new) {
+                routed
+                    .registration
+                    .set_routed(OutboundId::from_raw(raw_id), routed.target.clone());
+            }
+
+            let (relay_ctx, relay_cancel) = routed.session_ctx.child();
+            let _outbound_cancel_link = conn
+                .lease_ctx()
+                .map(|ctx| link_cancel(ctx, relay_cancel.clone()));
+            let _relay_cancel_on_drop = cancel_on_drop_guard(relay_cancel);
+
+            let outbound_stream = match conn.into_datapath(&routed.session_ctx).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    tracing::debug!(%error, "outbound tcp establish failed");
                     return;
                 }
             };
 
             if let Err(error) = relay_tcp_boxed(
-                &routed.outbound.ctx,
+                &relay_ctx,
                 inbound_stream,
                 outbound_stream,
                 &routed.counters,
@@ -1156,35 +1261,38 @@ impl EngineInner {
                 return;
             };
 
-            let outbound_flow = match routed
-                .outbound
-                .ctx
-                .run(
-                    routed
-                        .outbound
-                        .connector
-                        .connect_udp_flow(&routed.outbound.ctx, &routed.target),
-                )
+            let conn = match self
+                .dial_udp_via(&routed.session_ctx, routed.outbound_target, &routed.target)
                 .await
             {
-                Ok(Ok(flow)) => flow,
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "outbound udp flow failed");
+                Ok(conn) => conn,
+                Err(error) => {
+                    tracing::debug!(%error, "outbound udp dial failed");
                     return;
                 }
-                Err(cause) => {
-                    tracing::debug!(%cause, "outbound udp flow cancelled");
+            };
+            if let Some(raw_id) = conn.resource_id().and_then(NonZeroU64::new) {
+                routed
+                    .registration
+                    .set_routed(OutboundId::from_raw(raw_id), routed.target.clone());
+            }
+
+            let (relay_ctx, relay_cancel) = routed.session_ctx.child();
+            let _outbound_cancel_link = conn
+                .lease_ctx()
+                .map(|ctx| link_cancel(ctx, relay_cancel.clone()));
+            let _relay_cancel_on_drop = cancel_on_drop_guard(relay_cancel);
+
+            let outbound_flow = match conn.into_datapath(&routed.session_ctx).await {
+                Ok(flow) => flow,
+                Err(error) => {
+                    tracing::debug!(%error, "outbound udp establish failed");
                     return;
                 }
             };
 
-            if let Err(error) = relay_udp_flow(
-                &routed.outbound.ctx,
-                inbound_flow,
-                outbound_flow,
-                &routed.counters,
-            )
-            .await
+            if let Err(error) =
+                relay_udp_flow(&relay_ctx, inbound_flow, outbound_flow, &routed.counters).await
                 && !error.is_closed_or_cancelled()
             {
                 tracing::debug!(%error, "udp relay ended with error");

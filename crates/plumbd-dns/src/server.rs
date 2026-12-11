@@ -367,7 +367,8 @@ mod tests {
     };
     use http_body_util::{BodyExt, Full};
     use plumbd_core::{
-        BoxStream, CancelCause, Connector, CoreError, Endpoint, Graceful, UdpFlow, queue,
+        AnyDialer, BoxStream, CancelCause, ConnMeta, CoreError, Endpoint, Graceful, TcpConn,
+        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
     };
     use plumbd_proto::tls;
     use std::{
@@ -380,31 +381,31 @@ mod tests {
     };
 
     struct DirectCarrier;
-    impl Connector for DirectCarrier {
-        fn connect_tcp<'a>(
+    impl TcpDialer<SocketAddr> for DirectCarrier {
+        fn dial_tcp<'a>(
             &'a self,
             _ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-            let target = target.clone();
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
             Box::pin(async move {
-                let Endpoint::Ip(addr) = target else {
-                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
-                };
-                Ok(Box::pin(TcpStream::connect(addr).await?) as BoxStream)
+                Ok(TcpConn::established(
+                    Box::pin(TcpStream::connect(addr).await?) as BoxStream,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
+    }
 
-        fn connect_udp_flow<'a>(
+    impl UdpDialer<SocketAddr> for DirectCarrier {
+        fn dial_udp<'a>(
             &'a self,
             ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-            let target = target.clone();
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
             Box::pin(async move {
-                let Endpoint::Ip(addr) = target else {
-                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
-                };
                 let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
                 let (flow_ctx, flow_cancel) = ctx.child();
@@ -439,9 +440,29 @@ mod tests {
                     })
                     .map_err(CoreError::Cancelled)?;
                 let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                Ok(app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
+                Ok(UdpConn::established(
+                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
+    }
+
+    impl AnyDialer for DirectCarrier {
+        fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+            Some(self)
+        }
+
+        fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+            Some(self)
+        }
+    }
+
+    fn direct_carrier_set() -> Arc<dyn AnyDialer> {
+        Arc::new(DirectCarrier)
     }
 
     struct StaticHandler {
@@ -461,6 +482,10 @@ mod tests {
                 reply.metadata.recursion_desired = query.metadata.recursion_desired;
                 reply.metadata.recursion_available = true;
                 reply.add_query(q.clone());
+                if q.name().to_ascii() == "nxdomain.example." {
+                    reply.metadata.response_code = ResponseCode::NXDomain;
+                    return Ok(DnsHandlerResult::Reply(reply));
+                }
                 match q.query_type() {
                     RecordType::A => {
                         reply.add_answer(Record::from_rdata(
@@ -527,7 +552,7 @@ mod tests {
             DnsConfig::new(DnsUpstream::Udp {
                 server: Endpoint::Ip(addr),
             }),
-            Arc::new(DirectCarrier),
+            direct_carrier_set(),
             root.clone(),
         )
         .unwrap();
@@ -540,6 +565,21 @@ mod tests {
                 IpAddr::V6("2001:db8::7".parse().unwrap()),
                 IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             ]
+        );
+
+        // 1b. Non-NoError rcodes surface as errors on both `resolve_ips` and `Resolver::resolve`.
+        assert!(matches!(
+            client.resolve_ips(&root, "nxdomain.example").await,
+            Err(crate::DnsError::Protocol(_))
+        ));
+        let nx_err = plumbd_core::Resolver::resolve(&client, &root, "nxdomain.example")
+            .collect_ips(&root)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            nx_err.contains(&ResponseCode::NXDomain.to_string()),
+            "unexpected NXDomain error: {nx_err}"
         );
 
         // 2. Large TXT response truncates over UDP (TC=1) and automatically falls back to TCP.
@@ -559,7 +599,7 @@ mod tests {
                 DnsConfig::new(DnsUpstream::Tcp {
                     server: Endpoint::Ip(addr),
                 }),
-                Arc::new(DirectCarrier),
+                direct_carrier_set(),
                 root.clone(),
             )
             .unwrap(),
@@ -575,6 +615,84 @@ mod tests {
         for t in tasks {
             assert_eq!(t.await.unwrap().len(), 2);
         }
+
+        // 4. UDP-only carrier receiving TC=1 preserves TC on wire exchange but rejects
+        // truncated answers in hostname resolution (`resolve_ips` and `Resolver::resolve`).
+        struct UdpOnlyDirect;
+        impl plumbd_core::UdpDialer<SocketAddr> for UdpOnlyDirect {
+            fn dial_udp<'a>(
+                &'a self,
+                ctx: &'a Context,
+                addr: &'a SocketAddr,
+            ) -> BoxFuture<'a, plumbd_core::Result<plumbd_core::UdpConn>> {
+                DirectCarrier.dial_udp(ctx, addr)
+            }
+        }
+        impl AnyDialer for UdpOnlyDirect {
+            fn as_ip_udp(&self) -> Option<&dyn plumbd_core::UdpDialer<SocketAddr>> {
+                Some(self)
+            }
+        }
+
+        let tc_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tc_addr = tc_sock.local_addr().unwrap();
+        let tc_server = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = tc_sock.recv_from(&mut buf).await {
+                if let Ok(req) = Message::from_bytes(&buf[..n]) {
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.metadata.truncation = true;
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    if let Some(q) = req.queries.first() {
+                        resp.add_query(q.clone());
+                        if q.query_type() == RecordType::A {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(192, 0, 2, 1))),
+                            ));
+                        }
+                    }
+                    if let Ok(wire) = resp.to_bytes() {
+                        let _ = tc_sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+        let udp_only_client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Udp {
+                server: Endpoint::Ip(tc_addr),
+            }),
+            Arc::new(UdpOnlyDirect),
+            root.clone(),
+        )
+        .unwrap();
+        let mut tc_q = Message::new(99, MessageType::Query, OpCode::Query);
+        tc_q.metadata.recursion_desired = true;
+        tc_q.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("trunc.example.").unwrap(),
+            RecordType::A,
+        ));
+        let wire_resp = udp_only_client.exchange_message(&root, tc_q).await.unwrap();
+        assert!(wire_resp.metadata.truncation);
+        assert!(
+            udp_only_client
+                .resolve_ips(&root, "trunc.example")
+                .await
+                .is_err()
+        );
+        let mut stream = plumbd_core::Resolver::resolve(&udp_only_client, &root, "trunc.example");
+        let mut saw_error = false;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                plumbd_core::ResolveEvent::Addresses(ips) => {
+                    panic!("truncated DNS response must not yield addresses: {ips:?}");
+                }
+                plumbd_core::ResolveEvent::Error(_) => saw_error = true,
+            }
+        }
+        assert!(saw_error);
+        tc_server.abort();
 
         graceful.drain(Some(Duration::from_secs(2))).await;
     }
@@ -628,7 +746,7 @@ mod tests {
                 server_name: Some("dns.test".into()),
                 ca_pem: Some(cert_pem.clone()),
             }),
-            Arc::new(DirectCarrier),
+            direct_carrier_set(),
             root.clone(),
         )
         .unwrap();
@@ -689,7 +807,7 @@ mod tests {
                 path: "/dns-query".into(),
                 ca_pem: Some(cert_pem.clone()),
             }),
-            Arc::new(DirectCarrier),
+            direct_carrier_set(),
             root.clone(),
         )
         .unwrap();
@@ -749,7 +867,7 @@ mod tests {
                 server_name: Some("dns.test".into()),
                 ca_pem: Some(cert_pem),
             }),
-            Arc::new(DirectCarrier),
+            direct_carrier_set(),
             root.clone(),
         )
         .unwrap();
@@ -861,7 +979,7 @@ mod tests {
                 path: "/dns-query".into(),
                 ca_pem: Some(cert_pem),
             }),
-            Arc::new(DirectCarrier),
+            direct_carrier_set(),
             graceful.work().clone(),
         )
         .unwrap();
@@ -909,32 +1027,42 @@ mod tests {
             started: Arc<Notify>,
             release: Arc<Notify>,
         }
-        impl Connector for GatedCarrier {
-            fn connect_tcp<'a>(
+        impl TcpDialer<SocketAddr> for GatedCarrier {
+            fn dial_tcp<'a>(
                 &'a self,
                 ctx: &'a Context,
-                target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-                let Endpoint::Ip(addr) = *target else {
-                    panic!("expected IP endpoint");
-                };
+                &addr: &'a SocketAddr,
+            ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
                 let started = self.started.clone();
                 let release = self.release.clone();
+                let ctx = ctx.clone();
                 Box::pin(async move {
-                    started.notify_one();
-                    ctx.run(release.notified())
-                        .await
-                        .map_err(CoreError::Cancelled)?;
-                    let s = tokio::net::TcpStream::connect(addr).await?;
-                    Ok(Box::pin(plumbd_core::ScopedStream::new(ctx, s)?) as BoxStream)
+                    Ok(TcpConn::lazy(
+                        ConnMeta {
+                            remote_addr: Some(addr),
+                            ..ConnMeta::default()
+                        },
+                        move |dial_ctx, _conn_ctx| {
+                            Box::pin(async move {
+                                started.notify_one();
+                                dial_ctx
+                                    .run(release.notified())
+                                    .await
+                                    .map_err(CoreError::Cancelled)?;
+                                let s = tokio::net::TcpStream::connect(addr).await?;
+                                Ok((
+                                    Box::pin(plumbd_core::ScopedStream::new(&ctx, s)?) as BoxStream,
+                                    Some(addr),
+                                ))
+                            })
+                        },
+                    ))
                 })
             }
-            fn connect_udp_flow<'a>(
-                &'a self,
-                _ctx: &'a Context,
-                _target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-                Box::pin(async { Err(CoreError::Unsupported("udp unused")) })
+        }
+        impl AnyDialer for GatedCarrier {
+            fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+                Some(self)
             }
         }
 

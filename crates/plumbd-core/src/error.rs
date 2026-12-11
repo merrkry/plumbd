@@ -10,6 +10,10 @@ pub enum CoreError {
     Closed,
     #[error("cancelled: {0}")]
     Cancelled(#[from] CancelCause),
+    #[error("invalid target: {0}")]
+    InvalidTarget(String),
+    #[error("unsupported transport: {0}")]
+    UnsupportedTransport(&'static str),
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
     #[error(transparent)]

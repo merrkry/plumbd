@@ -10,7 +10,7 @@ use hickory_proto::{
 use http_body_util::{BodyExt, Full};
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
+    AnyDialer, BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint,
     context::CancelOnDrop,
 };
 use plumbd_proto::{
@@ -43,8 +43,8 @@ const SHARED_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) enum Transport {
     Udp {
         server: Endpoint,
-        carrier: Arc<dyn Connector>,
-        tcp_fallback: Arc<StreamPool>,
+        carrier: Arc<dyn AnyDialer>,
+        tcp_fallback: Option<Arc<StreamPool>>,
     },
     Stream(Arc<StreamPool>),
     Doh(Arc<DohTransport>),
@@ -54,18 +54,21 @@ pub(crate) enum Transport {
 impl Transport {
     pub(crate) fn new(
         upstream: DnsUpstream,
-        carrier: Arc<dyn Connector>,
+        carrier: Arc<dyn AnyDialer>,
         owner_ctx: Context,
     ) -> Result<Self> {
         match upstream {
             DnsUpstream::Udp { server } => {
                 validate_port(&server)?;
-                let tcp_fallback = Arc::new(StreamPool::new(
-                    server.clone(),
-                    None,
-                    carrier.clone(),
-                    owner_ctx,
-                ));
+                carrier.require_udp(&server).map_err(DnsError::Core)?;
+                let tcp_fallback = carrier.require_tcp(&server).ok().map(|()| {
+                    Arc::new(StreamPool::new(
+                        server.clone(),
+                        None,
+                        carrier.clone(),
+                        owner_ctx,
+                    ))
+                });
                 Ok(Self::Udp {
                     server,
                     carrier,
@@ -74,6 +77,7 @@ impl Transport {
             }
             DnsUpstream::Tcp { server } => {
                 validate_port(&server)?;
+                carrier.require_tcp(&server).map_err(DnsError::Core)?;
                 Ok(Self::Stream(Arc::new(StreamPool::new(
                     server, None, carrier, owner_ctx,
                 ))))
@@ -84,6 +88,7 @@ impl Transport {
                 ca_pem,
             } => {
                 validate_port(&server)?;
+                carrier.require_tcp(&server).map_err(DnsError::Core)?;
                 let sni = tls::server_name(server_name.as_deref(), &server)?;
                 let cfg = tls::client_config(ca_pem.as_deref(), vec![b"dot".to_vec()])?;
                 Ok(Self::Stream(Arc::new(StreamPool::new(
@@ -105,6 +110,7 @@ impl Transport {
                         "DoH path must start with '/'".into(),
                     ));
                 }
+                carrier.require_tcp(&server).map_err(DnsError::Core)?;
                 let sni = tls::server_name(server_name.as_deref(), &server)?;
                 let authority = format_doh_authority(server_name.as_deref(), &server);
                 let cfg = tls::client_config(
@@ -127,6 +133,7 @@ impl Transport {
                 ca_pem,
             } => {
                 validate_port(&server)?;
+                carrier.require_udp(&server).map_err(DnsError::Core)?;
                 let sni = tls::server_name_str(server_name.as_deref(), &server)?;
                 let tls_cfg = tls::client_config_tls13(ca_pem.as_deref(), vec![b"doq".to_vec()])?;
                 let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
@@ -149,7 +156,13 @@ impl Transport {
 
     pub(crate) fn begin_drain(&self) {
         match self {
-            Self::Udp { tcp_fallback, .. } => tcp_fallback.begin_drain(),
+            Self::Udp {
+                tcp_fallback: Some(pool),
+                ..
+            } => pool.begin_drain(),
+            Self::Udp {
+                tcp_fallback: None, ..
+            } => {}
             Self::Stream(pool) => pool.begin_drain(),
             Self::Doh(doh) => doh.begin_drain(),
             Self::Doq(doq) => doq.begin_drain(),
@@ -158,7 +171,13 @@ impl Transport {
 
     pub(crate) fn reset_pools(&self) {
         match self {
-            Self::Udp { tcp_fallback, .. } => tcp_fallback.reset_pools(),
+            Self::Udp {
+                tcp_fallback: Some(pool),
+                ..
+            } => pool.reset_pools(),
+            Self::Udp {
+                tcp_fallback: None, ..
+            } => {}
             Self::Stream(pool) => pool.reset_pools(),
             Self::Doh(doh) => doh.reset_pools(),
             Self::Doq(doq) => doq.reset_pools(),
@@ -184,9 +203,12 @@ impl Transport {
                 carrier,
                 tcp_fallback,
             } => {
-                let udp_resp = exchange_udp(ctx, carrier, server, request, &wire, deadline).await?;
-                if udp_resp.metadata.truncation {
-                    tcp_fallback.exchange(ctx, &wire, deadline).await?
+                let udp_resp =
+                    exchange_udp(ctx, server, carrier.as_ref(), request, &wire, deadline).await?;
+                if udp_resp.metadata.truncation
+                    && let Some(fallback) = tcp_fallback
+                {
+                    fallback.exchange(ctx, &wire, deadline).await?
                 } else {
                     udp_resp
                 }
@@ -250,8 +272,8 @@ async fn run_with_deadline<T>(
 
 async fn exchange_udp(
     ctx: &Context,
-    carrier: &Arc<dyn Connector>,
     server: &Endpoint,
+    carrier: &dyn AnyDialer,
     request: &Message,
     wire: &[u8],
     deadline: Instant,
@@ -259,7 +281,11 @@ async fn exchange_udp(
     let (query_ctx, query_cancel) = ctx.child();
     let _cancel_on_drop = query_cancel.cancel_on_drop(CancelCause::Cancelled);
     run_with_deadline(&query_ctx, deadline, async {
-        let mut flow = carrier.connect_udp_flow(&query_ctx, server).await?;
+        let mut flow = carrier
+            .dial_udp(&query_ctx, server)
+            .await?
+            .into_datapath(&query_ctx)
+            .await?;
         flow.send(Bytes::copy_from_slice(wire)).await?;
         loop {
             let Some(packet) = flow.recv().await else {
@@ -586,7 +612,7 @@ struct MuxConnection {
 pub(crate) struct StreamPool {
     server: Endpoint,
     tls: Option<(TlsConnector, rustls::pki_types::ServerName<'static>)>,
-    carrier: Arc<dyn Connector>,
+    carrier: Arc<dyn AnyDialer>,
     pool: Arc<SingleFlight<MuxConnection>>,
 }
 
@@ -594,7 +620,7 @@ impl StreamPool {
     fn new(
         server: Endpoint,
         tls: Option<(TlsConnector, rustls::pki_types::ServerName<'static>)>,
-        carrier: Arc<dyn Connector>,
+        carrier: Arc<dyn AnyDialer>,
         owner_ctx: Context,
     ) -> Self {
         Self {
@@ -630,7 +656,10 @@ impl StreamPool {
                     |dial_ctx| {
                         let this = Arc::clone(self);
                         async move {
-                            let raw = this.carrier.connect_tcp(&dial_ctx, &this.server).await?;
+                            let owner_ctx = this.pool.owner_ctx();
+                            let mut conn = this.carrier.dial_tcp(owner_ctx, &this.server).await?;
+                            conn.establish_with(&dial_ctx, owner_ctx).await?;
+                            let raw = conn.into_datapath(owner_ctx).await?;
                             let stream: BoxStream = if let Some((connector, sni)) = &this.tls {
                                 let tls_stream = connector.connect(sni.clone(), raw).await?;
                                 Box::pin(TlsProxyStream(tls_stream))
@@ -846,7 +875,7 @@ pub(crate) struct DohTransport {
     authority: String,
     path: String,
     tls: TlsConnector,
-    carrier: Arc<dyn Connector>,
+    carrier: Arc<dyn AnyDialer>,
     pool: Arc<SingleFlight<DohConn>>,
 }
 
@@ -897,15 +926,17 @@ impl DohTransport {
                     |dial_ctx| {
                         let transport = Arc::clone(self);
                         async move {
-                            let tcp = transport
+                            let owner_ctx = transport.pool.owner_ctx();
+                            let mut conn = transport
                                 .carrier
-                                .connect_tcp(&dial_ctx, &transport.server)
+                                .dial_tcp(owner_ctx, &transport.server)
                                 .await?;
+                            conn.establish_with(&dial_ctx, owner_ctx).await?;
+                            let tcp = conn.into_datapath(owner_ctx).await?;
                             let tls_stream =
                                 transport.tls.connect(transport.sni.clone(), tcp).await?;
                             let is_h2 =
                                 tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-                            let owner_ctx = transport.pool.owner_ctx();
                             let driver_ctx = owner_ctx.clone();
                             if is_h2 {
                                 let (sender, conn) = hyper::client::conn::http2::handshake(
@@ -1051,7 +1082,7 @@ pub(crate) struct DoqTransport {
     server: Endpoint,
     sni: String,
     client_cfg: quinn::ClientConfig,
-    carrier: Arc<dyn Connector>,
+    carrier: Arc<dyn AnyDialer>,
     pool: Arc<SingleFlight<PooledDoq>>,
 }
 
@@ -1075,10 +1106,9 @@ impl DoqTransport {
             move |cause| cancel.cancel_with(cause)
         });
 
-        let flow = self
-            .carrier
-            .connect_udp_flow(&conn_ctx, &self.server)
-            .await?;
+        let mut conn = self.carrier.dial_udp(&conn_ctx, &self.server).await?;
+        conn.establish_with(dial_ctx, &conn_ctx).await?;
+        let flow = conn.into_datapath(&conn_ctx).await?;
 
         let remote_addr = match &self.server {
             Endpoint::Ip(addr) => *addr,
@@ -1333,7 +1363,9 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for HyperIo<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::{BoxFuture, UdpFlow, queue};
+    use plumbd_core::{
+        AnyDialer, BoxFuture, ConnMeta, DomainEndpoint, UdpConn, UdpDialer, UdpFlow, queue,
+    };
 
     #[tokio::test]
     async fn doq_dials_domain_server_through_udp_carrier() {
@@ -1358,76 +1390,90 @@ mod tests {
 
         struct MappedUdpCarrier {
             target_addr: SocketAddr,
+            carrier_cancelled: Arc<std::sync::atomic::AtomicBool>,
         }
-        impl Connector for MappedUdpCarrier {
-            fn connect_tcp<'a>(
+        impl UdpDialer<DomainEndpoint> for MappedUdpCarrier {
+            fn dial_udp<'a>(
                 &'a self,
                 _ctx: &'a Context,
-                _target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-                Box::pin(async { Err(CoreError::Unsupported("tcp")) })
-            }
-
-            fn connect_udp_flow<'a>(
-                &'a self,
-                ctx: &'a Context,
-                target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+                target: &'a DomainEndpoint,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
                 let expected = self.target_addr;
                 let target = target.clone();
-                let ctx = ctx.clone();
+                let carrier_cancelled = self.carrier_cancelled.clone();
                 Box::pin(async move {
-                    assert!(
-                        matches!(target, Endpoint::Domain { ref host, .. } if host == "dns.test")
-                    );
-                    let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
-                    sock.connect(expected).await?;
-                    let (app_tx, mut sock_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                    let (sock_tx, app_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                    let send_sock = sock.clone();
-                    let _ = ctx.spawn(async move {
-                        while let Some(pkt) = sock_rx.recv().await {
-                            if send_sock.send(&pkt).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    let _ = ctx.spawn(async move {
-                        let mut buf = vec![0u8; 65535];
-                        while let Ok(n) = sock.recv(&mut buf).await {
-                            if sock_tx
-                                .send(Bytes::copy_from_slice(&buf[..n]))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                    Ok(UdpFlow::new(app_tx, app_rx))
+                    assert_eq!(target.host, "dns.test");
+                    Ok(UdpConn::lazy(
+                        ConnMeta::default(),
+                        move |_dial, conn_ctx| {
+                            Box::pin(async move {
+                                let sock =
+                                    Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                                sock.connect(expected).await?;
+                                let (app_tx, mut sock_rx) =
+                                    queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                                let (sock_tx, app_rx) =
+                                    queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                                let flag = carrier_cancelled.clone();
+                                let watch_ctx = conn_ctx.clone();
+                                tokio::spawn(async move {
+                                    watch_ctx.cancelled().await;
+                                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                });
+                                let send_sock = sock.clone();
+                                let _ = conn_ctx.spawn(async move {
+                                    while let Some(pkt) = sock_rx.recv().await {
+                                        if send_sock.send(&pkt).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                let _ = conn_ctx.spawn(async move {
+                                    let mut buf = vec![0u8; 65535];
+                                    while let Ok(n) = sock.recv(&mut buf).await {
+                                        if sock_tx
+                                            .send(Bytes::copy_from_slice(&buf[..n]))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok((UdpFlow::new(app_tx, app_rx), Some(expected)))
+                            })
+                        },
+                    ))
                 })
             }
         }
 
+        impl AnyDialer for MappedUdpCarrier {
+            fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
+                Some(self)
+            }
+        }
+
         let (root, cancel) = Context::root();
+        let (dial_ctx, _dial_cancel) = Context::root();
+        let carrier_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tls_cfg = tls::client_config_tls13(Some(&cert_pem), vec![b"doq".to_vec()]).unwrap();
         let quic_cfg =
             quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg)).unwrap();
+        let domain_target = DomainEndpoint::new("dns.test", server_addr.port());
         let transport = Arc::new(DoqTransport {
-            server: Endpoint::Domain {
-                host: "dns.test".into(),
-                port: server_addr.port(),
-            },
+            server: domain_target.into(),
             sni: "dns.test".into(),
             client_cfg: quinn::ClientConfig::new(Arc::new(quic_cfg)),
             carrier: Arc::new(MappedUdpCarrier {
                 target_addr: server_addr,
+                carrier_cancelled: carrier_cancelled.clone(),
             }),
             pool: Arc::new(SingleFlight::new(root.clone())),
         });
 
-        let (client_ep, conn, _drop) =
-            tokio::time::timeout(Duration::from_secs(5), transport.dial(&root))
+        let (client_ep, conn, conn_drop) =
+            tokio::time::timeout(Duration::from_secs(5), transport.dial(&dial_ctx))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1435,6 +1481,14 @@ mod tests {
 
         conn.close(0u32.into(), b"done");
         client_ep.close(0u32.into(), b"done");
+        drop(conn_drop);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !carrier_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping DoQ connection must cancel UDP carrier lifetime");
         cancel.cancel();
         root.wait().await;
         accept_task.abort();

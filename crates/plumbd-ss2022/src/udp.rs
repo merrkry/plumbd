@@ -16,7 +16,8 @@ use bytes::Bytes;
 use plumbd_core::Endpoint;
 #[cfg(feature = "outbound")]
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, Connector, Context, CoreError, UdpFlow, queue,
+    AnyDialer, BoxStream, CancelCause, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport,
+    TcpConn, TcpDialer, Transport, UdpConn, UdpDialer, UdpFlow, queue,
 };
 use plumbd_proto::socks5_addr;
 #[cfg(feature = "outbound")]
@@ -473,129 +474,409 @@ impl ServerWindows {
     }
 }
 
-/// Shadowsocks 2022 outbound (`Connector`) supporting TCP streams and UDP flows.
 #[cfg(feature = "outbound")]
-pub struct Ss2022Connector {
-    server: Endpoint,
+struct Ss2022Inner<S, T, U> {
+    server: S,
     method: CipherMethod,
-    keys: Arc<KeyChain>,
-    carrier: Arc<dyn Connector>,
+    keys: KeyChain,
+    tcp_carrier: T,
+    udp_carrier: U,
+}
+
+/// Shadowsocks 2022 outbound supporting generic TCP and/or UDP carriers.
+#[cfg(feature = "outbound")]
+pub struct Ss2022Connector<S, T, U = NoTransport> {
+    inner: Arc<Ss2022Inner<S, T, U>>,
 }
 
 #[cfg(feature = "outbound")]
-impl Ss2022Connector {
-    pub fn new(
-        server: Endpoint,
+impl<S, T, U> Clone for Ss2022Connector<S, T, U> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, D> Ss2022Connector<S, Transport<D>, Transport<D>>
+where
+    D: Clone,
+{
+    pub fn new(server: S, method: CipherMethod, password: &str, carrier: D) -> Result<Self> {
+        Self::with_transports(server, method, password, carrier.clone(), carrier)
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, T> Ss2022Connector<S, Transport<T>, NoTransport> {
+    pub fn tcp_only(
+        server: S,
         method: CipherMethod,
         password: &str,
-        carrier: Arc<dyn Connector>,
+        tcp_carrier: T,
+    ) -> Result<Self> {
+        Self::build(
+            server,
+            method,
+            password,
+            Transport(tcp_carrier),
+            NoTransport,
+        )
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, U> Ss2022Connector<S, NoTransport, Transport<U>> {
+    pub fn udp_only(
+        server: S,
+        method: CipherMethod,
+        password: &str,
+        udp_carrier: U,
+    ) -> Result<Self> {
+        Self::build(
+            server,
+            method,
+            password,
+            NoTransport,
+            Transport(udp_carrier),
+        )
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, T, U> Ss2022Connector<S, Transport<T>, Transport<U>> {
+    pub fn with_transports(
+        server: S,
+        method: CipherMethod,
+        password: &str,
+        tcp_carrier: T,
+        udp_carrier: U,
+    ) -> Result<Self> {
+        Self::build(
+            server,
+            method,
+            password,
+            Transport(tcp_carrier),
+            Transport(udp_carrier),
+        )
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, T, U> Ss2022Connector<S, T, U> {
+    fn build(
+        server: S,
+        method: CipherMethod,
+        password: &str,
+        tcp_carrier: T,
+        udp_carrier: U,
     ) -> Result<Self> {
         let keys = KeyChain::parse(method, password)?;
         Ok(Self {
-            server,
-            method,
-            keys: Arc::new(keys),
-            carrier,
+            inner: Arc::new(Ss2022Inner {
+                server,
+                method,
+                keys,
+                tcp_carrier,
+                udp_carrier,
+            }),
         })
     }
 }
 
 #[cfg(feature = "outbound")]
-impl Connector for Ss2022Connector {
-    fn connect_tcp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-        Box::pin(async move {
-            let carrier_stream = self.carrier.connect_tcp(ctx, &self.server).await?;
-            let ss_stream = with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
-                Ss2022TcpStream::connect_client(carrier_stream, self.method, &self.keys, target)
+impl<S, T, U> Ss2022Connector<S, Transport<T>, U>
+where
+    S: Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: Send + Sync + 'static,
+{
+    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        socks5_addr::encoded_len(&target)
+            .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target.clone()),
+            remote_addr,
+        };
+        Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+            Box::pin(async move {
+                let mut carrier_conn = inner
+                    .tcp_carrier
+                    .0
+                    .dial_tcp(&conn_ctx, &inner.server)
+                    .await?;
+                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
+                let carrier_stream = carrier_conn.into_datapath(&conn_ctx).await?;
+                let ss_stream = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
+                    Ss2022TcpStream::connect_client(
+                        carrier_stream,
+                        inner.method,
+                        &inner.keys,
+                        &target,
+                    )
                     .await
                     .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))
+                })
+                .await
+                .map_err(CoreError::from)?;
+                Ok((Box::pin(ss_stream) as BoxStream, remote_addr))
             })
-            .await
-            .map_err(CoreError::from)?;
-            Ok(Box::pin(ss_stream) as BoxStream)
-        })
+        }))
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, T, U> Ss2022Connector<S, T, Transport<U>>
+where
+    S: Send + Sync + 'static,
+    T: Send + Sync + 'static,
+    U: UdpDialer<S> + 'static,
+{
+    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        socks5_addr::encoded_len(&target)
+            .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target.clone()),
+            remote_addr,
+        };
+        Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+            Box::pin(async move {
+                let (flow_ctx, flow_cancel) = conn_ctx.child();
+                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let dial_link = dial_ctx.after_cancel({
+                    let cancel = flow_cancel.clone();
+                    move |cause| cancel.cancel_with(cause)
+                });
+                let carrier_flow = inner
+                    .udp_carrier
+                    .0
+                    .dial_udp(&flow_ctx, &inner.server)
+                    .await?
+                    .into_datapath(&flow_ctx)
+                    .await?;
+                drop(dial_link);
+                let (carrier_tx, mut carrier_rx) = carrier_flow.split();
+
+                let (app_flow, driver_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
+                let (app_tx, mut app_rx) = driver_flow.split();
+
+                let client_session_id: u64 = rand::rng().random();
+                let session_key = inner.keys.session_key().clone();
+                let method = inner.method;
+                let task_cancel = flow_cancel.clone();
+
+                flow_ctx
+                    .spawn(async move {
+                        // Cancel `flow_ctx` on driver exit (for example when a chained
+                        // carrier closes) so `app_flow` closes both queues and releases
+                        // its internal tracking guard immediately.
+                        let _cancel_on_exit = task_cancel.cancel_on_drop(CancelCause::Cancelled);
+                        let up = async {
+                            let mut packet_id: u64 = 1;
+                            while let Some(payload) = app_rx.recv().await {
+                                if packet_id >= PACKET_LIMIT {
+                                    break;
+                                }
+                                let Ok(wire) = encode_client_udp_packet(
+                                    method,
+                                    &inner.keys,
+                                    client_session_id,
+                                    packet_id,
+                                    &target,
+                                    &payload,
+                                ) else {
+                                    continue;
+                                };
+                                packet_id = packet_id.saturating_add(1);
+                                if carrier_tx.send(wire).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let down = async {
+                            let mut windows = ServerWindows::new();
+                            while let Some(wire) = carrier_rx.recv().await {
+                                let Ok(decoded) =
+                                    decode_server_udp_packet(method, &session_key, &wire)
+                                else {
+                                    continue;
+                                };
+                                if decoded.client_session_id != client_session_id {
+                                    continue;
+                                }
+                                if !windows
+                                    .check_and_record(decoded.server_session_id, decoded.packet_id)
+                                {
+                                    continue;
+                                }
+                                if app_tx.send(decoded.payload).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            () = up => {}
+                            () = down => {}
+                        }
+                    })
+                    .map_err(CoreError::Cancelled)?;
+
+                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                Ok((
+                    app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    remote_addr,
+                ))
+            })
+        }))
+    }
+}
+
+#[cfg(feature = "outbound")]
+plumbd_core::impl_endpoint_dialers!(
+    tcp for [S, T, U] Ss2022Connector<S, Transport<T>, U>
+    where [S: Send + Sync + 'static, T: TcpDialer<S> + 'static, U: Send + Sync + 'static]
+    via dial_tcp_endpoint
+);
+
+#[cfg(feature = "outbound")]
+plumbd_core::impl_endpoint_dialers!(
+    udp for [S, T, U] Ss2022Connector<S, T, Transport<U>>
+    where [S: Send + Sync + 'static, T: Send + Sync + 'static, U: UdpDialer<S> + 'static]
+    via dial_udp_endpoint
+);
+
+#[cfg(feature = "outbound")]
+impl<S, T, U> AnyDialer for Ss2022Connector<S, Transport<T>, Transport<U>>
+where
+    S: Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: UdpDialer<S> + 'static,
+{
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
+        Some(self)
     }
 
-    fn connect_udp_flow<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-        Box::pin(async move {
-            let (flow_ctx, flow_cancel) = ctx.child();
-            let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
-            let carrier_flow = self
-                .carrier
-                .connect_udp_flow(&flow_ctx, &self.server)
-                .await?;
-            let (carrier_tx, mut carrier_rx) = carrier_flow.split();
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
+        Some(self)
+    }
 
-            let (app_flow, driver_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
-            let (app_tx, mut app_rx) = driver_flow.split();
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        Some(self)
+    }
 
-            let method = self.method;
-            let keys = self.keys.clone();
-            let target = target.clone();
-            let client_session_id: u64 = rand::rng().random();
-            let session_key = keys.session_key().clone();
+    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
+        Some(self)
+    }
+}
 
-            flow_ctx
-                .spawn(async move {
-                    let up = async {
-                        let mut packet_id: u64 = 1;
-                        while let Some(payload) = app_rx.recv().await {
-                            if packet_id >= PACKET_LIMIT {
-                                break;
-                            }
-                            let Ok(wire) = encode_client_udp_packet(
-                                method,
-                                &keys,
-                                client_session_id,
-                                packet_id,
-                                &target,
-                                &payload,
-                            ) else {
-                                continue;
-                            };
-                            packet_id = packet_id.saturating_add(1);
-                            if carrier_tx.send(wire).await.is_err() {
-                                break;
-                            }
-                        }
-                    };
-                    let down = async {
-                        let mut windows = ServerWindows::new();
-                        while let Some(wire) = carrier_rx.recv().await {
-                            let Ok(decoded) = decode_server_udp_packet(method, &session_key, &wire)
-                            else {
-                                continue;
-                            };
-                            if decoded.client_session_id != client_session_id {
-                                continue;
-                            }
-                            if !windows
-                                .check_and_record(decoded.server_session_id, decoded.packet_id)
-                            {
-                                continue;
-                            }
-                            if app_tx.send(decoded.payload).await.is_err() {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        () = up => {}
-                        () = down => {}
-                    }
-                })
-                .map_err(CoreError::Cancelled)?;
+#[cfg(feature = "outbound")]
+impl<S, T> AnyDialer for Ss2022Connector<S, Transport<T>, NoTransport>
+where
+    S: Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+{
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
+        Some(self)
+    }
 
-            let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-            Ok(app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
-        })
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "outbound")]
+impl<S, U> AnyDialer for Ss2022Connector<S, NoTransport, Transport<U>>
+where
+    S: Send + Sync + 'static,
+    U: UdpDialer<S> + 'static,
+{
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
+        Some(self)
+    }
+}
+
+#[cfg(all(test, feature = "outbound"))]
+mod outbound_tests {
+    use super::*;
+    use plumbd_core::BoxFuture;
+    use std::net::SocketAddr;
+
+    #[derive(Clone, Copy)]
+    struct TypedOnlyCarrier;
+
+    impl TcpDialer<SocketAddr> for TypedOnlyCarrier {
+        fn dial_tcp<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            _target: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+            Box::pin(async { Err(CoreError::Closed) })
+        }
+    }
+
+    impl UdpDialer<SocketAddr> for TypedOnlyCarrier {
+        fn dial_udp<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            _target: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+            Box::pin(async { Err(CoreError::Closed) })
+        }
+    }
+
+    #[test]
+    fn ss2022_connector_erases_typed_only_carriers_to_any_dialer() {
+        let server: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+        let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
+        let both =
+            Ss2022Connector::new(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier).unwrap();
+        let tcp_only =
+            Ss2022Connector::tcp_only(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier)
+                .unwrap();
+        let udp_only =
+            Ss2022Connector::udp_only(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier)
+                .unwrap();
+
+        let both_any: &dyn AnyDialer = &both;
+        let tcp_any: &dyn AnyDialer = &tcp_only;
+        let udp_any: &dyn AnyDialer = &udp_only;
+        assert!(both_any.as_domain_tcp().is_some() && both_any.as_domain_udp().is_some());
+        assert!(tcp_any.as_domain_tcp().is_some() && tcp_any.as_domain_udp().is_none());
+        assert!(udp_any.as_domain_tcp().is_none() && udp_any.as_domain_udp().is_some());
+    }
+
+    #[tokio::test]
+    async fn ss2022_connector_rejects_oversized_domain_target_immediately() {
+        let server: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+        let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
+        let conn =
+            Ss2022Connector::new(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier).unwrap();
+        let (root, _cancel) = Context::root();
+        let oversized = DomainEndpoint::new("a".repeat(256), 443);
+        assert!(matches!(
+            conn.dial_tcp(&root, &oversized).await,
+            Err(CoreError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            conn.dial_udp(&root, &oversized).await,
+            Err(CoreError::InvalidTarget(_))
+        ));
     }
 }

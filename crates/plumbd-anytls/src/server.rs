@@ -137,32 +137,29 @@ mod tests {
     use crate::{AnyTlsClientConfig, AnyTlsConnector};
     use bytes::Bytes;
     use plumbd_core::{
-        BoxFuture, BoxStream, Connector, Context, Endpoint, ShutdownOutcome, UdpFlow,
+        BoxFuture, BoxStream, ConnMeta, Context, DomainEndpoint, Endpoint, ShutdownOutcome,
+        TcpConn, TcpDialer, UdpDialer, UdpFlow,
     };
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct DirectCarrier;
-    impl Connector for DirectCarrier {
-        fn connect_tcp<'a>(
+    impl TcpDialer<SocketAddr> for DirectCarrier {
+        fn dial_tcp<'a>(
             &'a self,
             ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-            let Endpoint::Ip(addr) = *target else {
-                panic!("expected IP endpoint");
-            };
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
             Box::pin(async move {
                 let s = tokio::net::TcpStream::connect(addr).await?;
-                Ok(Box::pin(ScopedStream::new(ctx, s)?) as BoxStream)
+                Ok(TcpConn::established(
+                    Box::pin(ScopedStream::new(ctx, s)?) as BoxStream,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
-        }
-        fn connect_udp_flow<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-            Box::pin(async { Err(CoreError::Unsupported("direct udp unused")) })
         }
     }
 
@@ -240,25 +237,19 @@ mod tests {
         .unwrap();
 
         let client_graceful = Graceful::new(&root);
-        let mut client_cfg = AnyTlsClientConfig::new(Endpoint::Ip(addr), "top-secret");
+        let mut client_cfg = AnyTlsClientConfig::new(addr, "top-secret");
         client_cfg.server_name = Some("anytls.test".into());
         client_cfg.ca_pem = Some(cert_pem.clone());
-        let client = AnyTlsConnector::new(
-            client_cfg,
-            Arc::new(DirectCarrier),
-            client_graceful.work().clone(),
-        )
-        .unwrap();
+        let client =
+            AnyTlsConnector::new(client_cfg, DirectCarrier, client_graceful.work().clone())
+                .unwrap();
 
         // 1. First TCP stream triggers auth, Settings, UpdatePaddingScheme, and returns to pool on drop.
         let mut s1 = client
-            .connect_tcp(
-                &root,
-                &Endpoint::Domain {
-                    host: "example.com".into(),
-                    port: 443,
-                },
-            )
+            .dial_tcp(&root, &DomainEndpoint::new("example.com", 443))
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         s1.write_all(b"first").await.unwrap();
@@ -272,13 +263,10 @@ mod tests {
 
         // 2. UoT v2 UDP flow reuses the pooled session seamlessly.
         let mut udp = client
-            .connect_udp_flow(
-                &root,
-                &Endpoint::Domain {
-                    host: "dns.example".into(),
-                    port: 53,
-                },
-            )
+            .dial_udp(&root, &DomainEndpoint::new("dns.example", 53))
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         udp.send(Bytes::from_static(b"q1")).await.unwrap();
@@ -286,13 +274,16 @@ mod tests {
         drop(udp);
 
         // 3. Wrong password causes server close, which surfaces as an I/O error (not clean EOF).
-        let mut bad_cfg = AnyTlsClientConfig::new(Endpoint::Ip(addr), "wrong");
+        let mut bad_cfg = AnyTlsClientConfig::new(addr, "wrong");
         bad_cfg.server_name = Some("anytls.test".into());
         bad_cfg.ca_pem = Some(cert_pem);
-        let bad_client =
-            AnyTlsConnector::new(bad_cfg, Arc::new(DirectCarrier), root.clone()).unwrap();
+        let bad_client = AnyTlsConnector::new(bad_cfg, DirectCarrier, root.clone()).unwrap();
+        let target_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let mut bad_s = bad_client
-            .connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .dial_tcp(&root, &target_ip)
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         let _ = bad_s.write_all(b"nope").await;
@@ -369,19 +360,20 @@ mod tests {
         .unwrap();
 
         let client_graceful = Graceful::new(&root);
-        let mut client_cfg = AnyTlsClientConfig::new(Endpoint::Ip(addr), "top-secret");
+        let mut client_cfg = AnyTlsClientConfig::new(addr, "top-secret");
         client_cfg.server_name = Some("anytls.test".into());
         client_cfg.ca_pem = Some(cert_pem);
-        let client = AnyTlsConnector::new(
-            client_cfg,
-            Arc::new(DirectCarrier),
-            client_graceful.work().clone(),
-        )
-        .unwrap();
+        let client =
+            AnyTlsConnector::new(client_cfg, DirectCarrier, client_graceful.work().clone())
+                .unwrap();
 
         // Write and shut down immediately before SYNACK can arrive.
+        let target_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let mut s = client
-            .connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .dial_tcp(&root, &target_ip)
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         s.write_all(b"request").await.unwrap();

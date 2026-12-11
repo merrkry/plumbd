@@ -682,26 +682,18 @@ async fn serve_udp_datagrams(
 mod tests {
     use super::*;
     use crate::{Hysteria2ClientConfig, Hysteria2Connector};
-    use plumbd_core::{BoxFuture, Connector, ShutdownOutcome};
+    use plumbd_core::{
+        BoxFuture, ConnMeta, DomainEndpoint, ShutdownOutcome, TcpDialer, UdpConn, UdpDialer,
+    };
     use tokio::io::AsyncReadExt;
 
     struct DirectUdpCarrier;
-    impl Connector for DirectUdpCarrier {
-        fn connect_tcp<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-            Box::pin(async { Err(CoreError::Unsupported("tcp unused")) })
-        }
-        fn connect_udp_flow<'a>(
+    impl UdpDialer<SocketAddr> for DirectUdpCarrier {
+        fn dial_udp<'a>(
             &'a self,
             ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-            let Endpoint::Ip(addr) = *target else {
-                panic!("expected IP endpoint");
-            };
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
             Box::pin(async move {
                 let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
@@ -726,7 +718,13 @@ mod tests {
                     };
                     tokio::select! { () = up => {} () = down => {} }
                 })?;
-                Ok(app)
+                Ok(UdpConn::established(
+                    app,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
     }
@@ -803,28 +801,25 @@ mod tests {
             .unwrap();
 
             let client_graceful = Graceful::new(&root);
-            let mut client_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(addr), "hy2-pass");
+            let mut client_cfg = Hysteria2ClientConfig::new(addr, "hy2-pass");
             client_cfg.server_name = Some("hy2.test".into());
             client_cfg.ca_pem = Some(cert_pem.clone());
             client_cfg.obfs_password = obfs.clone();
             let client = Hysteria2Connector::new(
                 client_cfg,
-                Arc::new(DirectUdpCarrier),
+                DirectUdpCarrier,
                 client_graceful.work().clone(),
             )
             .unwrap();
 
             // 1. TCP stream over QUIC bidi 0x401.
-            let mut tcp = tokio::time::timeout(
-                Duration::from_secs(3),
-                client.connect_tcp(
-                    &root,
-                    &Endpoint::Domain {
-                        host: "example.org".into(),
-                        port: 443,
-                    },
-                ),
-            )
+            let mut tcp = tokio::time::timeout(Duration::from_secs(3), async {
+                client
+                    .dial_tcp(&root, &DomainEndpoint::new("example.org", 443))
+                    .await?
+                    .into_datapath(&root)
+                    .await
+            })
             .await
             .expect("connect_tcp timed out")
             .unwrap();
@@ -842,16 +837,13 @@ mod tests {
             drop(tcp);
 
             // 2. Fragmented UDP datagram (3500 bytes > QUIC baseline MTU -> multiple fragments).
-            let mut udp = tokio::time::timeout(
-                Duration::from_secs(3),
-                client.connect_udp_flow(
-                    &root,
-                    &Endpoint::Domain {
-                        host: "dns.example".into(),
-                        port: 53,
-                    },
-                ),
-            )
+            let mut udp = tokio::time::timeout(Duration::from_secs(3), async {
+                client
+                    .dial_udp(&root, &DomainEndpoint::new("dns.example", 53))
+                    .await?
+                    .into_datapath(&root)
+                    .await
+            })
             .await
             .expect("connect_udp_flow timed out")
             .unwrap();
@@ -867,17 +859,18 @@ mod tests {
             drop(udp);
 
             // 3. Wrong password gets rejected (server returns 404 masquerade).
-            let mut bad_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(addr), "wrong-pass");
+            let mut bad_cfg = Hysteria2ClientConfig::new(addr, "wrong-pass");
             bad_cfg.server_name = Some("hy2.test".into());
             bad_cfg.ca_pem = Some(cert_pem);
             bad_cfg.obfs_password = obfs;
             let bad_client =
-                Hysteria2Connector::new(bad_cfg, Arc::new(DirectUdpCarrier), root.clone()).unwrap();
+                Hysteria2Connector::new(bad_cfg, DirectUdpCarrier, root.clone()).unwrap();
+            let bad_target: SocketAddr = "127.0.0.1:80".parse().unwrap();
             assert!(
-                tokio::time::timeout(
-                    Duration::from_secs(3),
-                    bad_client.connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap())),
-                )
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut conn = bad_client.dial_tcp(&root, &bad_target).await?;
+                    conn.establish(&root).await
+                })
                 .await
                 .expect("bad_client timed out")
                 .is_err()
@@ -924,22 +917,12 @@ mod tests {
                 }
             }
         }
-        impl Connector for KillableUdpCarrier {
-            fn connect_tcp<'a>(
-                &'a self,
-                _ctx: &'a Context,
-                _target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-                Box::pin(async { Err(CoreError::Unsupported("tcp unused")) })
-            }
-            fn connect_udp_flow<'a>(
+        impl UdpDialer<SocketAddr> for KillableUdpCarrier {
+            fn dial_udp<'a>(
                 &'a self,
                 ctx: &'a Context,
-                target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-                let Endpoint::Ip(remote) = *target else {
-                    panic!("expected IP endpoint");
-                };
+                &remote: &'a SocketAddr,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
                 Box::pin(async move {
                     let bind = if remote.is_ipv6() {
                         "[::1]:0"
@@ -971,7 +954,13 @@ mod tests {
                         };
                         tokio::select! { () = up => {} () = down => {} }
                     })?;
-                    Ok(app)
+                    Ok(UdpConn::established(
+                        app,
+                        ConnMeta {
+                            remote_addr: Some(remote),
+                            ..ConnMeta::default()
+                        },
+                    ))
                 })
             }
         }
@@ -980,7 +969,7 @@ mod tests {
             kills: parking_lot::Mutex::new(Vec::new()),
         });
         let client_graceful = Graceful::new(&root);
-        let mut client_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(addr), "hy2-v6");
+        let mut client_cfg = Hysteria2ClientConfig::new(addr, "hy2-v6");
         client_cfg.server_name = Some("hy2.test".into());
         client_cfg.ca_pem = Some(cert_pem.clone());
         let client =
@@ -988,10 +977,14 @@ mod tests {
                 .unwrap();
 
         // 1. IPv6 connection succeeds.
-        let mut tcp1 = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap())),
-        )
+        let target_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let mut tcp1 = tokio::time::timeout(Duration::from_secs(3), async {
+            client
+                .dial_tcp(&root, &target_ip)
+                .await?
+                .into_datapath(&root)
+                .await
+        })
         .await
         .unwrap()
         .unwrap();
@@ -1003,12 +996,15 @@ mod tests {
         drop(tcp1);
 
         // 2. Forcibly kill carrier UDP flow -> pooled session must close cleanly and
-        // subsequent connect_tcp must reconnect transparently instead of hanging.
+        // subsequent dial_tcp must reconnect transparently instead of hanging.
         carrier.kill_all();
-        let mut tcp2 = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap())),
-        )
+        let mut tcp2 = tokio::time::timeout(Duration::from_secs(3), async {
+            client
+                .dial_tcp(&root, &target_ip)
+                .await?
+                .into_datapath(&root)
+                .await
+        })
         .await
         .unwrap()
         .unwrap();
@@ -1068,23 +1064,12 @@ mod tests {
             closed: Arc<Notify>,
         }
 
-        impl Connector for TrackingUdpCarrier {
-            fn connect_tcp<'a>(
-                &'a self,
-                _ctx: &'a Context,
-                _target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-                Box::pin(async { Err(CoreError::Unsupported("tcp unused")) })
-            }
-
-            fn connect_udp_flow<'a>(
+        impl UdpDialer<SocketAddr> for TrackingUdpCarrier {
+            fn dial_udp<'a>(
                 &'a self,
                 ctx: &'a Context,
-                target: &'a Endpoint,
-            ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-                let Endpoint::Ip(remote) = *target else {
-                    panic!("expected IP endpoint");
-                };
+                &remote: &'a SocketAddr,
+            ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
                 let opened = Arc::clone(&self.opened);
                 let closed = Arc::clone(&self.closed);
                 Box::pin(async move {
@@ -1123,7 +1108,13 @@ mod tests {
                             () = down => {}
                         }
                     })?;
-                    Ok(app)
+                    Ok(UdpConn::established(
+                        app,
+                        ConnMeta {
+                            remote_addr: Some(remote),
+                            ..ConnMeta::default()
+                        },
+                    ))
                 })
             }
         }
@@ -1135,7 +1126,7 @@ mod tests {
             closed: Arc::clone(&closed),
         });
         let client_graceful = Graceful::new(&root);
-        let mut client_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(addr), "hy2-retire");
+        let mut client_cfg = Hysteria2ClientConfig::new(addr, "hy2-retire");
         client_cfg.server_name = Some("hy2.test".into());
         client_cfg.ca_pem = Some(cert_pem);
         client_cfg.idle_session_timeout = Duration::from_millis(80);
@@ -1146,8 +1137,9 @@ mod tests {
         let (dial_ctx, dial_cancel) = root.child();
         let c = Arc::clone(&client);
         let waiter = tokio::spawn(async move {
-            c.connect_tcp(&dial_ctx, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
-                .await
+            let target_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
+            let mut conn = c.dial_tcp(&dial_ctx, &target_ip).await?;
+            conn.establish(&dial_ctx).await
         });
 
         // Cancel the sole dial waiter as soon as the background dial opens the carrier.

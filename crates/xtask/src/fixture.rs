@@ -109,7 +109,6 @@ pub async fn start_in_process_socks5(
     let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
     let system = engine.create_outbound(OutboundSpec::System {
         hints: SocketHints::default(),
-        dns: None,
     })?;
     policy.set_outbound(OutboundTarget::Direct(system));
     let (_id, addr) = engine
@@ -142,7 +141,6 @@ impl EngineLauncher for NativeTunLauncher {
                 Box::pin(async move {
                     let system = engine.create_outbound(OutboundSpec::System {
                         hints: SocketHints::default(),
-                        dns: None,
                     })?;
                     let outbound = match via_socks5 {
                         Some(server) => engine.create_outbound(OutboundSpec::Socks5 {

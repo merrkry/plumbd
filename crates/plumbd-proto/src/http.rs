@@ -10,76 +10,126 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "http-outbound")]
-use plumbd_core::{BoxFuture, Connector, Context};
+use plumbd_core::{AnyDialer, ConnMeta, Context, DomainEndpoint, TcpConn, TcpDialer};
 use plumbd_core::{BoxStream, CoreError, Endpoint, prefix_stream};
+#[cfg(feature = "http-outbound")]
+use std::net::SocketAddr;
+#[cfg(any(feature = "http-inbound", feature = "http-outbound"))]
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_HEADER: usize = 16 * 1024;
 
-/// HTTP/1.1 CONNECT outbound client chaining over an underlying [`Connector`].
 #[cfg(feature = "http-outbound")]
-pub struct HttpConnector {
-    server: Endpoint,
+struct HttpInner<S, D> {
+    server: S,
+    carrier: D,
     credentials: Option<Credentials>,
-    carrier: Arc<dyn Connector>,
+}
+
+/// HTTP/1.1 CONNECT outbound client chaining over a generic TCP dialer.
+#[cfg(feature = "http-outbound")]
+pub struct HttpConnector<S, D> {
+    inner: Arc<HttpInner<S, D>>,
 }
 
 #[cfg(feature = "http-outbound")]
-impl HttpConnector {
-    pub fn new(
-        server: Endpoint,
-        credentials: Option<Credentials>,
-        carrier: Arc<dyn Connector>,
-    ) -> Self {
+impl<S, D> Clone for HttpConnector<S, D> {
+    fn clone(&self) -> Self {
         Self {
-            server,
-            credentials,
-            carrier,
+            inner: self.inner.clone(),
         }
     }
 }
 
 #[cfg(feature = "http-outbound")]
-impl Connector for HttpConnector {
-    fn connect_tcp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-        Box::pin(async move {
-            let target_auth = authority::format(target);
-            authority::parse(&target_auth).map_err(CoreError::from)?;
-            let mut stream = self.carrier.connect_tcp(ctx, &self.server).await?;
-            let mut request = format!("CONNECT {target_auth} HTTP/1.1\r\nHost: {target_auth}\r\n");
-            if let Some(creds) = &self.credentials {
-                let raw = format!("{}:{}", creds.username, creds.password);
-                let encoded = BASE64.encode(raw.as_bytes());
-                request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
-            }
-            request.push_str("\r\n");
+impl<S, D> HttpConnector<S, D>
+where
+    S: Send + Sync + 'static,
+    D: TcpDialer<S> + 'static,
+{
+    pub fn new(server: S, carrier: D, credentials: Option<Credentials>) -> Self {
+        Self {
+            inner: Arc::new(HttpInner {
+                server,
+                carrier,
+                credentials,
+            }),
+        }
+    }
 
-            let trailing = with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
-                stream.write_all(request.as_bytes()).await?;
-                stream.flush().await?;
-                let (head, trailing) = read_header(&mut stream).await?;
-                let status = parse_response_status(&head)?;
-                if !(200..300).contains(&status) {
-                    return if status == 407 {
-                        Err(ProtoError::AuthFailed)
-                    } else {
-                        Err(ProtoError::Protocol(format!(
-                            "HTTP CONNECT rejected with status {status}"
-                        )))
-                    };
+    fn dial_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        let target_auth = authority::format(&target);
+        authority::parse(&target_auth).map_err(CoreError::from)?;
+
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target),
+            remote_addr,
+        };
+        Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+            Box::pin(async move {
+                let mut carrier_conn = inner.carrier.dial_tcp(&conn_ctx, &inner.server).await?;
+                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
+                let mut stream = carrier_conn.into_datapath(&conn_ctx).await?;
+                let mut request =
+                    format!("CONNECT {target_auth} HTTP/1.1\r\nHost: {target_auth}\r\n");
+                if let Some(creds) = &inner.credentials {
+                    let raw = format!("{}:{}", creds.username, creds.password);
+                    let encoded = BASE64.encode(raw.as_bytes());
+                    request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
                 }
-                Ok(trailing)
-            })
-            .await
-            .map_err(CoreError::from)?;
+                request.push_str("\r\n");
 
-            Ok(prefix_stream(trailing, stream))
-        })
+                let trailing = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
+                    stream.write_all(request.as_bytes()).await?;
+                    stream.flush().await?;
+                    let (head, trailing) = read_header(&mut stream).await?;
+                    let status = parse_response_status(&head)?;
+                    if !(200..300).contains(&status) {
+                        return if status == 407 {
+                            Err(ProtoError::AuthFailed)
+                        } else {
+                            Err(ProtoError::Protocol(format!(
+                                "HTTP CONNECT rejected with status {status}"
+                            )))
+                        };
+                    }
+                    Ok(trailing)
+                })
+                .await
+                .map_err(CoreError::from)?;
+
+                Ok((prefix_stream(trailing, stream), remote_addr))
+            })
+        }))
+    }
+}
+
+#[cfg(feature = "http-outbound")]
+plumbd_core::impl_endpoint_dialers!(
+    tcp for [S, D] HttpConnector<S, D>
+    where [S: Send + Sync + 'static, D: TcpDialer<S> + 'static]
+    via dial_endpoint
+);
+
+#[cfg(feature = "http-outbound")]
+impl<S, D> AnyDialer for HttpConnector<S, D>
+where
+    S: Send + Sync + 'static,
+    D: TcpDialer<S> + 'static,
+{
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        Some(self)
     }
 }
 
@@ -323,24 +373,26 @@ pub mod server {
 #[cfg(all(feature = "http-inbound", feature = "http-outbound"))]
 mod tests {
     use super::*;
-    use plumbd_core::{Graceful, InboundHandler, UdpFlow};
+    use plumbd_core::{BoxFuture, Graceful, InboundHandler, TcpDialer, UdpFlow};
     use std::net::SocketAddr;
     use tokio::net::TcpStream;
 
     struct DirectTcpCarrier;
-    impl Connector for DirectTcpCarrier {
-        fn connect_tcp<'a>(
+    impl TcpDialer<SocketAddr> for DirectTcpCarrier {
+        fn dial_tcp<'a>(
             &'a self,
             _ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-            let target = target.clone();
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
             Box::pin(async move {
-                let Endpoint::Ip(addr) = target else {
-                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
-                };
                 let tcp = TcpStream::connect(addr).await?;
-                Ok(Box::pin(tcp) as BoxStream)
+                Ok(TcpConn::established(
+                    Box::pin(tcp) as BoxStream,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
     }
@@ -397,19 +449,12 @@ mod tests {
         .unwrap();
 
         // 1. Valid auth + domain target round-trip.
-        let client = HttpConnector::new(
-            Endpoint::Ip(listen),
-            Some(creds),
-            Arc::new(DirectTcpCarrier),
-        );
+        let client = HttpConnector::new(listen, DirectTcpCarrier, Some(creds));
         let mut stream = client
-            .connect_tcp(
-                &root,
-                &Endpoint::Domain {
-                    host: "example.com".into(),
-                    port: 443,
-                },
-            )
+            .dial_tcp(&root, &DomainEndpoint::new("example.com", 443))
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         stream.write_all(b"hello").await.unwrap();
@@ -419,19 +464,16 @@ mod tests {
 
         // 2. Wrong credentials rejected with 407.
         let bad_client = HttpConnector::new(
-            Endpoint::Ip(listen),
+            listen,
+            DirectTcpCarrier,
             Some(Credentials {
                 username: "alice".into(),
                 password: "wrong".into(),
             }),
-            Arc::new(DirectTcpCarrier),
         );
-        assert!(
-            bad_client
-                .connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
-                .await
-                .is_err()
-        );
+        let target_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let mut bad_conn = bad_client.dial_tcp(&root, &target_ip).await.unwrap();
+        assert!(bad_conn.establish(&root).await.is_err());
 
         // 3. Bare LF smuggling rejected with 400.
         let mut raw = TcpStream::connect(listen).await.unwrap();
@@ -445,12 +487,12 @@ mod tests {
         // 4. Client rejects CRLF-injected domain targets before sending any request.
         assert!(
             client
-                .connect_tcp(
+                .dial_tcp(
                     &root,
-                    &Endpoint::Domain {
-                        host: "evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n".into(),
-                        port: 443,
-                    },
+                    &DomainEndpoint::new(
+                        "evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+                        443,
+                    ),
                 )
                 .await
                 .is_err()

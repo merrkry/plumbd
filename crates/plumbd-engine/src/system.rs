@@ -1,17 +1,15 @@
-use crate::{DnsResolverId, EngineInner};
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, BoxStream, Connector, Context, CoreError, Endpoint, PacketIo, PlatformHost, Result,
-    ScopedStream, SocketHints, UdpFlow,
+    AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, Endpoint, PacketIo,
+    PlatformHost, Result, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow,
     pool::{Lease, Pool},
 };
-use plumbd_proto::happy_eyeballs::{DEFAULT_ATTEMPT_DELAY, dial_happy_eyeballs};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     cell::RefCell,
     io,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, Weak},
+    net::SocketAddr,
+    sync::Arc,
     task::{Context as TaskContext, Poll, ready},
 };
 #[cfg(target_os = "linux")]
@@ -168,148 +166,85 @@ impl PacketIo for NativeUdp {
     }
 }
 
-/// Direct host network outbound with cross-platform socket protection hooks,
-/// optional custom DNS resolution, and RFC 8305 Happy Eyeballs TCP dialing.
+/// Direct IP-only host network outbound with cross-platform socket protection
+/// hooks and batched Linux UDP (`recvmmsg` / `sendmmsg` / GRO / GSO).
 pub(crate) struct SystemOutbound {
     platform: Arc<dyn PlatformHost>,
     hints: SocketHints,
-    dns: Option<(Weak<EngineInner>, DnsResolverId)>,
 }
 
 impl SystemOutbound {
-    pub(crate) fn new(
-        platform: Arc<dyn PlatformHost>,
-        hints: SocketHints,
-        dns: Option<(Weak<EngineInner>, DnsResolverId)>,
-    ) -> Self {
-        Self {
-            platform,
-            hints,
-            dns,
-        }
-    }
-
-    async fn resolve_domain(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
-        let Some((engine_weak, resolver_id)) = &self.dns else {
-            return Err(CoreError::Unsupported(
-                "domain resolution requires a configured DNS resolver",
-            ));
-        };
-        let engine = engine_weak.upgrade().ok_or(CoreError::Closed)?;
-        let ips = engine
-            .resolve_ips(ctx, *resolver_id, host)
-            .await
-            .map_err(|err| match err {
-                crate::EngineError::Core(c) => c,
-                other => CoreError::Io(io::Error::other(other.to_string())),
-            })?;
-        if ips.is_empty() {
-            return Err(CoreError::Io(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("DNS resolution returned no addresses for '{host}'"),
-            )));
-        }
-        Ok(ips)
-    }
-
-    async fn dial_tcp_addr(&self, ctx: &Context, addr: SocketAddr) -> Result<TcpStream> {
-        dial_tcp_socket(&self.platform, &self.hints, ctx, addr).await
-    }
-
-    async fn open_udp_socket(&self, addr: SocketAddr) -> Result<UdpSocket> {
-        let domain = match addr {
-            SocketAddr::V4(_) => Domain::IPV4,
-            SocketAddr::V6(_) => Domain::IPV6,
-        };
-        let bind_addr: SocketAddr = match addr {
-            SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-            SocketAddr::V6(_) => ([0; 16], 0).into(),
-        };
-        let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        raw.set_nonblocking(true)?;
-        self.platform.configure_socket(&raw, &self.hints)?;
-        raw.bind(&bind_addr.into())?;
-
-        let socket = UdpSocket::from_std(raw.into())?;
-        socket.connect(addr).await?;
-        Ok(socket)
+    pub(crate) fn new(platform: Arc<dyn PlatformHost>, hints: SocketHints) -> Self {
+        Self { platform, hints }
     }
 }
 
-impl Connector for SystemOutbound {
-    fn connect_tcp<'a>(
+impl TcpDialer<SocketAddr> for SystemOutbound {
+    fn dial_tcp<'a>(
         &'a self,
         ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, Result<BoxStream>> {
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, Result<TcpConn>> {
+        if let Some(cause) = ctx.cause() {
+            return Box::pin(async move { Err(CoreError::Cancelled(cause)) });
+        }
+        let platform = self.platform.clone();
+        let hints = self.hints.clone();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(Endpoint::Ip(addr)),
+            remote_addr: Some(addr),
+        };
         Box::pin(async move {
-            let stream = match target {
-                Endpoint::Ip(addr) => self.dial_tcp_addr(ctx, *addr).await?,
-                Endpoint::Domain { host, port } => {
-                    let ips = self.resolve_domain(ctx, host).await?;
-                    if ips.len() == 1 {
-                        self.dial_tcp_addr(ctx, SocketAddr::new(ips[0], *port))
-                            .await?
-                    } else {
-                        let platform = self.platform.clone();
-                        let hints = self.hints.clone();
-                        dial_happy_eyeballs(
-                            ctx,
-                            ips,
-                            *port,
-                            DEFAULT_ATTEMPT_DELAY,
-                            move |attempt_ctx, addr| {
-                                let platform = platform.clone();
-                                let hints = hints.clone();
-                                Box::pin(async move {
-                                    dial_tcp_socket(&platform, &hints, &attempt_ctx, addr).await
-                                })
-                            },
-                        )
-                        .await?
-                    }
-                }
-            };
-            let scoped = ScopedStream::new(ctx, stream)?;
-            Ok(Box::pin(scoped) as BoxStream)
+            Ok(TcpConn::lazy(meta, move |dial_ctx, _conn_ctx| {
+                Box::pin(async move {
+                    let stream = dial_tcp_socket(&platform, &hints, &dial_ctx, addr).await?;
+                    Ok((Box::pin(stream) as BoxStream, Some(addr)))
+                })
+            }))
         })
     }
+}
 
-    fn connect_udp_flow<'a>(
+impl UdpDialer<SocketAddr> for SystemOutbound {
+    fn dial_udp<'a>(
         &'a self,
         ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, Result<UdpFlow>> {
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, Result<UdpConn>> {
+        if let Some(cause) = ctx.cause() {
+            return Box::pin(async move { Err(CoreError::Cancelled(cause)) });
+        }
+        let platform = self.platform.clone();
+        let hints = self.hints.clone();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(Endpoint::Ip(addr)),
+            remote_addr: Some(addr),
+        };
         Box::pin(async move {
-            let (socket, is_ipv4) = match target {
-                Endpoint::Ip(addr) => (self.open_udp_socket(*addr).await?, addr.is_ipv4()),
-                Endpoint::Domain { host, port } => {
-                    let ips = self.resolve_domain(ctx, host).await?;
-                    let mut last_err = None;
-                    let mut connected = None;
-                    for ip in ips {
-                        match self.open_udp_socket(SocketAddr::new(ip, *port)).await {
-                            Ok(sock) => {
-                                connected = Some((sock, ip.is_ipv4()));
-                                break;
-                            }
-                            Err(err) => {
-                                last_err = Some(err);
-                            }
-                        }
-                    }
-                    connected.ok_or_else(|| {
-                        last_err.unwrap_or_else(|| {
-                            CoreError::Io(io::Error::new(
-                                io::ErrorKind::AddrNotAvailable,
-                                "no reachable UDP address",
-                            ))
-                        })
-                    })?
-                }
-            };
-            UdpFlow::from_packet_io(ctx, NativeUdp::new(socket, is_ipv4))
+            Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+                Box::pin(async move {
+                    let socket = dial_ctx
+                        .run(open_udp_socket(&platform, &hints, addr))
+                        .await
+                        .map_err(CoreError::Cancelled)??;
+                    let flow =
+                        UdpFlow::from_packet_io(&conn_ctx, NativeUdp::new(socket, addr.is_ipv4()))?;
+                    Ok((flow, Some(addr)))
+                })
+            }))
         })
+    }
+}
+
+impl AnyDialer for SystemOutbound {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+        Some(self)
     }
 }
 
@@ -335,4 +270,27 @@ async fn dial_tcp_socket(
         .map_err(CoreError::Cancelled)??;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+async fn open_udp_socket(
+    platform: &Arc<dyn PlatformHost>,
+    hints: &SocketHints,
+    addr: SocketAddr,
+) -> Result<UdpSocket> {
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let bind_addr: SocketAddr = match addr {
+        SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+        SocketAddr::V6(_) => ([0; 16], 0).into(),
+    };
+    let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    raw.set_nonblocking(true)?;
+    platform.configure_socket(&raw, hints)?;
+    raw.bind(&bind_addr.into())?;
+
+    let socket = UdpSocket::from_std(raw.into())?;
+    socket.connect(addr).await?;
+    Ok(socket)
 }

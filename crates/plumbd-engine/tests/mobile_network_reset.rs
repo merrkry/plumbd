@@ -21,8 +21,8 @@ use hickory_proto::{
 };
 use plumbd_anytls::{AnyTlsClientConfig, server::AnyTlsServerConfig};
 use plumbd_core::{
-    BoxFuture, BoxStream, Connector, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome,
-    SocketHints, UdpFlow,
+    AnyDialer, BoxFuture, BoxStream, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome,
+    SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsConfig, DnsUpstream};
 use plumbd_engine::{
@@ -45,29 +45,41 @@ use tokio::{
     sync::Notify,
 };
 
-struct CountingConnector {
-    inner: Arc<dyn Connector>,
+struct CountingDialer {
+    inner: Arc<dyn AnyDialer>,
     tcp_dials: Arc<AtomicUsize>,
     udp_dials: Arc<AtomicUsize>,
 }
 
-impl Connector for CountingConnector {
-    fn connect_tcp<'a>(
+impl TcpDialer<SocketAddr> for CountingDialer {
+    fn dial_tcp<'a>(
         &'a self,
         ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
         self.tcp_dials.fetch_add(1, Ordering::AcqRel);
-        self.inner.connect_tcp(ctx, target)
+        Box::pin(async move { self.inner.dial_tcp(ctx, &Endpoint::Ip(addr)).await })
+    }
+}
+
+impl UdpDialer<SocketAddr> for CountingDialer {
+    fn dial_udp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+        self.udp_dials.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async move { self.inner.dial_udp(ctx, &Endpoint::Ip(addr)).await })
+    }
+}
+
+impl AnyDialer for CountingDialer {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
     }
 
-    fn connect_udp_flow<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-        self.udp_dials.fetch_add(1, Ordering::AcqRel);
-        self.inner.connect_udp_flow(ctx, target)
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+        Some(self)
     }
 }
 
@@ -224,7 +236,6 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let backend_sys = backend
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     backend_policy.set(RouteDecision::Forward {
@@ -282,21 +293,20 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
                     Box::pin(async move {
                         let sys = engine.create_outbound(OutboundSpec::System {
                             hints: SocketHints::default(),
-                            dns: None,
                         })?;
-                        let sys_conn = engine.outbound_connector(sys)?;
+                        let sys_dialer = engine.outbound_dialer(sys)?;
 
                         let anytls_carrier = engine.create_outbound(OutboundSpec::Custom {
-                            connector: Arc::new(CountingConnector {
-                                inner: sys_conn.clone(),
+                            dialer: Arc::new(CountingDialer {
+                                inner: sys_dialer.clone(),
                                 tcp_dials: anytls_tcp_dials,
                                 udp_dials: Arc::new(AtomicUsize::new(0)),
                             }),
                             uses: vec![sys],
                         })?;
                         let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
-                            connector: Arc::new(CountingConnector {
-                                inner: sys_conn,
+                            dialer: Arc::new(CountingDialer {
+                                inner: sys_dialer,
                                 tcp_dials: Arc::new(AtomicUsize::new(0)),
                                 udp_dials: hy2_udp_dials,
                             }),
@@ -385,11 +395,14 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     ] {
         for msg in [b"i1", b"i2"] {
             let mut s = engine
-                .connect_tcp_via(
+                .dial_tcp_via(
                     &ctx,
                     OutboundTarget::Direct(out),
                     &Endpoint::Ip(tcp_echo_addr),
                 )
+                .await
+                .unwrap()
+                .into_datapath(&ctx)
                 .await
                 .unwrap();
             echo_round_trip(&mut s, msg).await;
@@ -431,11 +444,14 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     ] {
         for msg in [b"r1", b"r2"] {
             let mut s = engine
-                .connect_tcp_via(
+                .dial_tcp_via(
                     &ctx,
                     OutboundTarget::Direct(out),
                     &Endpoint::Ip(tcp_echo_addr),
                 )
+                .await
+                .unwrap()
+                .into_datapath(&ctx)
                 .await
                 .unwrap();
             echo_round_trip(&mut s, msg).await;
@@ -452,19 +468,25 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     // the open streams must keep working across `reset_pools()`, and once they close,
     // neither pre-reset session may be recycled into the pool (next dial must be #3).
     let mut active_anytls = engine
-        .connect_tcp_via(
+        .dial_tcp_via(
             &ctx,
             OutboundTarget::Direct(anytls_out),
             &Endpoint::Ip(tcp_echo_addr),
         )
         .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
         .unwrap();
     let mut active_hy2 = engine
-        .connect_tcp_via(
+        .dial_tcp_via(
             &ctx,
             OutboundTarget::Direct(hy2_out),
             &Endpoint::Ip(tcp_echo_addr),
         )
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     echo_round_trip(&mut active_anytls, b"pre").await;
@@ -487,11 +509,14 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     ] {
         for msg in [b"p1", b"p2"] {
             let mut s = engine
-                .connect_tcp_via(
+                .dial_tcp_via(
                     &ctx,
                     OutboundTarget::Direct(out),
                     &Endpoint::Ip(tcp_echo_addr),
                 )
+                .await
+                .unwrap()
+                .into_datapath(&ctx)
                 .await
                 .unwrap();
             echo_round_trip(&mut s, msg).await;
@@ -513,11 +538,11 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     tcp_echo_task.abort();
 }
 
-/// Carrier connector that stalls its first dial until dropped/cancelled (without
+/// Carrier dialer that stalls its first dial until dropped/cancelled (without
 /// ever opening `gate`), letting tests verify that `reset_pools()` evicts and
 /// cancels an in-flight `Connecting` slot so post-reset callers dial immediately.
-struct GatedFirstDialConnector {
-    inner: Arc<dyn Connector>,
+struct GatedFirstDialer {
+    inner: Arc<dyn AnyDialer>,
     tcp_dials: Arc<AtomicUsize>,
     udp_dials: Arc<AtomicUsize>,
     gate_tcp: bool,
@@ -543,12 +568,12 @@ impl Drop for AbortSignalOnDrop {
     }
 }
 
-impl Connector for GatedFirstDialConnector {
-    fn connect_tcp<'a>(
+impl TcpDialer<SocketAddr> for GatedFirstDialer {
+    fn dial_tcp<'a>(
         &'a self,
         ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
         let seq = self.tcp_dials.fetch_add(1, Ordering::AcqRel) + 1;
         if self.gate_tcp && seq == 1 {
             let entered = self.first_entered.clone();
@@ -567,18 +592,20 @@ impl Connector for GatedFirstDialConnector {
                     return Err(plumbd_core::CoreError::Cancelled(cause));
                 }
                 guard.armed = false;
-                inner.connect_tcp(ctx, target).await
+                inner.dial_tcp(ctx, &Endpoint::Ip(addr)).await
             })
         } else {
-            self.inner.connect_tcp(ctx, target)
+            Box::pin(async move { self.inner.dial_tcp(ctx, &Endpoint::Ip(addr)).await })
         }
     }
+}
 
-    fn connect_udp_flow<'a>(
+impl UdpDialer<SocketAddr> for GatedFirstDialer {
+    fn dial_udp<'a>(
         &'a self,
         ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
         let seq = self.udp_dials.fetch_add(1, Ordering::AcqRel) + 1;
         if self.gate_udp && seq == 1 {
             let entered = self.first_entered.clone();
@@ -597,11 +624,21 @@ impl Connector for GatedFirstDialConnector {
                     return Err(plumbd_core::CoreError::Cancelled(cause));
                 }
                 guard.armed = false;
-                inner.connect_udp_flow(ctx, target).await
+                inner.dial_udp(ctx, &Endpoint::Ip(addr)).await
             })
         } else {
-            self.inner.connect_udp_flow(ctx, target)
+            Box::pin(async move { self.inner.dial_udp(ctx, &Endpoint::Ip(addr)).await })
         }
+    }
+}
+
+impl AnyDialer for GatedFirstDialer {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+        Some(self)
     }
 }
 
@@ -619,7 +656,6 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     let backend_sys = backend
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     backend_policy.set(RouteDecision::Forward {
@@ -688,13 +724,12 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
                     Box::pin(async move {
                         let sys = engine.create_outbound(OutboundSpec::System {
                             hints: SocketHints::default(),
-                            dns: None,
                         })?;
-                        let sys_conn = engine.outbound_connector(sys)?;
+                        let sys_dialer = engine.outbound_dialer(sys)?;
 
                         let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
-                            connector: Arc::new(GatedFirstDialConnector {
-                                inner: sys_conn.clone(),
+                            dialer: Arc::new(GatedFirstDialer {
+                                inner: sys_dialer.clone(),
                                 tcp_dials: dns_dials,
                                 udp_dials: Arc::new(AtomicUsize::new(0)),
                                 gate_tcp: true,
@@ -708,8 +743,8 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
                         })?;
 
                         let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
-                            connector: Arc::new(GatedFirstDialConnector {
-                                inner: sys_conn,
+                            dialer: Arc::new(GatedFirstDialer {
+                                inner: sys_dialer,
                                 tcp_dials: Arc::new(AtomicUsize::new(0)),
                                 udp_dials: hy2_dials,
                                 gate_tcp: false,
@@ -793,12 +828,16 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         let eng = engine.clone();
         let c = ctx.clone();
         tokio::spawn(async move {
-            eng.connect_tcp_via(
-                &c,
-                OutboundTarget::Direct(hy2_out),
-                &Endpoint::Ip(tcp_echo_addr),
-            )
-            .await
+            let conn = eng
+                .dial_tcp_via(
+                    &c,
+                    OutboundTarget::Direct(hy2_out),
+                    &Endpoint::Ip(tcp_echo_addr),
+                )
+                .await?;
+            conn.into_datapath(&c)
+                .await
+                .map_err(plumbd_engine::EngineError::Core)
         })
     };
 
@@ -844,14 +883,18 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     .unwrap();
     assert_eq!(dns_post, vec![Ipv4Addr::LOCALHOST]);
 
-    let mut hy2_post = tokio::time::timeout(
-        Duration::from_secs(3),
-        engine.connect_tcp_via(
-            &ctx,
-            OutboundTarget::Direct(hy2_out),
-            &Endpoint::Ip(tcp_echo_addr),
-        ),
-    )
+    let mut hy2_post = tokio::time::timeout(Duration::from_secs(3), async {
+        let conn = engine
+            .dial_tcp_via(
+                &ctx,
+                OutboundTarget::Direct(hy2_out),
+                &Endpoint::Ip(tcp_echo_addr),
+            )
+            .await?;
+        conn.into_datapath(&ctx)
+            .await
+            .map_err(plumbd_engine::EngineError::Core)
+    })
     .await
     .expect("post-reset Hysteria 2 dial must not block on pre-reset dial")
     .unwrap();
@@ -887,11 +930,14 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         vec![Ipv4Addr::LOCALHOST]
     );
     let mut hy2_reuse = engine
-        .connect_tcp_via(
+        .dial_tcp_via(
             &ctx,
             OutboundTarget::Direct(hy2_out),
             &Endpoint::Ip(tcp_echo_addr),
         )
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     echo_round_trip(&mut hy2_reuse, b"reuse").await;

@@ -113,7 +113,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     let backend_sys = backend
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     *backend_policy.0.lock() = Some(OutboundTarget::Direct(backend_sys));
@@ -186,7 +185,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     let front_sys = front
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     let http_out = front
@@ -386,7 +384,6 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
@@ -506,11 +503,10 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     let policy = Arc::new(ForwardPolicy(parking_lot::Mutex::new(None)));
     let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
 
-    // Acyclic chain: bootstrap System -> TCP-muxed DnsResolver -> System(dns: Some(resolver)) + Dns inbound.
+    // Acyclic chain: bootstrap System -> TCP-muxed DnsResolver -> Resolve(resolver + bootstrap_sys) + Dns inbound.
     let bootstrap_sys = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     let resolver = engine
@@ -521,13 +517,13 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
             carrier: bootstrap_sys,
         })
         .unwrap();
-    let app_sys = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-            dns: Some(resolver),
+    let app_resolve = engine
+        .create_outbound(OutboundSpec::Resolve {
+            resolver,
+            carrier: bootstrap_sys,
         })
         .unwrap();
-    *policy.0.lock() = Some(OutboundTarget::Direct(app_sys));
+    *policy.0.lock() = Some(OutboundTarget::Direct(app_resolve));
 
     let (_, InboundAddress::Socket(dns_listen_addr)) = engine
         .create_inbound(InboundSpec::Dns {
@@ -596,10 +592,10 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     assert_eq!(&buf[..n], b"DNS:via-custom-dns");
     drop(tcp);
 
-    // 3b. `SystemOutbound` without a DNS resolver must reject domain targets
+    // 3b. Bare `SystemOutbound` must reject domain targets with InvalidTarget
     //     (no implicit OS lookup_host fallback).
     let err = engine
-        .connect_tcp_via(
+        .dial_tcp_via(
             &root,
             OutboundTarget::Direct(bootstrap_sys),
             &Endpoint::Domain {
@@ -609,13 +605,34 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
         )
         .await
         .err()
-        .expect("SystemOutbound without DNS must reject domain target");
+        .expect("SystemOutbound must reject domain target");
     assert!(
-        err.to_string().contains("DNS resolver"),
-        "unexpected error: {err}"
+        matches!(
+            err,
+            EngineError::Core(plumbd_core::CoreError::InvalidTarget(_))
+        ),
+        "unexpected error: {err:?}"
     );
 
-    // 4. Full graceful drain tears down Dns inbound -> app_sys -> TCP-muxed DnsResolver -> bootstrap_sys cleanly!
+    // 3c. Construction-time carrier validation: domain DNS upstream over bare
+    //     IP-only System outbound must fail immediately at creation.
+    let bad_dns = engine
+        .create_dns_resolver(DnsResolverSpec {
+            config: DnsConfig::new(DnsUpstream::Tcp {
+                server: Endpoint::domain("dns.invalid", 53),
+            }),
+            carrier: bootstrap_sys,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            bad_dns,
+            EngineError::Core(plumbd_core::CoreError::InvalidTarget(_))
+        ),
+        "expected InvalidTarget for domain DNS upstream over IP-only System, got {bad_dns:?}"
+    );
+
+    // 4. Full graceful drain tears down Dns inbound -> app_resolve -> TCP-muxed DnsResolver -> bootstrap_sys cleanly!
     assert_eq!(
         engine.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained
@@ -702,7 +719,6 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
@@ -836,7 +852,6 @@ async fn sniff_session_outliving_route_is_cancelled_immediately() {
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));

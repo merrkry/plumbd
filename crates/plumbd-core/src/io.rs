@@ -70,14 +70,14 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
 
     /// Optional handoff before relay I/O. Acceptance takes `peer` and any
     /// already-read `prefix` bytes (which are NOT counted in the inner stream's
-    /// receive credit) and returns a completion future; dropping that future
-    /// must cancel the handoff. Declining leaves `prefix` and `peer` intact.
-    fn take_over<'a>(
-        self: Pin<&'a mut Self>,
+    /// receive credit) and returns a `'static` completion future; dropping that
+    /// future must cancel the handoff. Declining leaves `prefix` and `peer` intact.
+    fn take_over(
+        self: Pin<&mut Self>,
         _prefix: &mut Bytes,
         _peer: &mut Option<BoxStream>,
         _counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, io::Result<()>>> {
         None
     }
 
@@ -177,12 +177,12 @@ impl ProxyStream for BoxStream {
         self.as_mut().get_mut().as_mut().poll_direct(cx)
     }
 
-    fn take_over<'a>(
-        self: Pin<&'a mut Self>,
+    fn take_over(
+        self: Pin<&mut Self>,
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, io::Result<()>>> {
         self.get_mut().as_mut().take_over(prefix, peer, counters)
     }
 
@@ -280,12 +280,12 @@ impl ProxyStream for PrefixStream {
         self.inner.as_mut().poll_direct(cx)
     }
 
-    fn take_over<'a>(
-        self: Pin<&'a mut Self>,
+    fn take_over(
+        self: Pin<&mut Self>,
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, io::Result<()>>> {
         let this = self.get_mut();
         if this.bytes.is_empty() {
             return this.inner.as_mut().take_over(prefix, peer, counters);
@@ -402,21 +402,18 @@ impl TrafficCounters {
     }
 }
 
-/// Lifetime binding for a [`UdpFlow`]. Releases its [`WorkGuard`] immediately
-/// when `flow_ctx` cancels so an abort/timeout completes even while callers still
-/// retain a closed sender/receiver half.
+/// Lifetime binding for a [`UdpFlow`]. Revokes the underlying channel/packet I/O
+/// and releases its [`WorkGuard`] immediately when `ctx` cancels so an
+/// abort/timeout completes even while callers retain a closed handle or half.
+///
+/// Field order enforces teardown order on normal drop: unregister hooks first,
+/// cancel `ctx` via `_cancel_on_drop`, and drop `_work` strictly last.
 struct FlowLifetime {
-    work: Arc<Mutex<Option<WorkGuard>>>,
+    ctx: Context,
     _release_on_cancel: CancelGuard,
-    _cancel_on_drop: CancelOnDrop,
     _caller_link: Option<CancelGuard>,
-}
-
-impl Drop for FlowLifetime {
-    fn drop(&mut self) {
-        let guard = self.work.lock().take();
-        drop(guard);
-    }
+    _cancel_on_drop: Option<CancelOnDrop>,
+    _work: Arc<Mutex<Option<WorkGuard>>>,
 }
 
 /// Sending half of a [`UdpFlow`]. Keeps attached nested lifetimes alive until dropped.
@@ -477,6 +474,47 @@ pub trait PacketIo: Send {
 }
 
 pub type BoxPacketIo = Box<dyn PacketIo>;
+
+impl PacketIo for BoxPacketIo {
+    fn poll_recv(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        out: &mut Vec<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        (**self).poll_recv(cx, out)
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        packets: &[Bytes],
+    ) -> Poll<io::Result<usize>> {
+        (**self).poll_send(cx, packets)
+    }
+}
+
+struct ClosedPacketIo;
+
+impl PacketIo for ClosedPacketIo {
+    fn poll_recv(
+        &mut self,
+        _cx: &mut TaskContext<'_>,
+        _out: &mut Vec<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(0))
+    }
+
+    fn poll_send(
+        &mut self,
+        _cx: &mut TaskContext<'_>,
+        _packets: &[Bytes],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "packet io closed",
+        )))
+    }
+}
 
 /// Returns `true` for per-packet ICMP/transient socket errors that should not
 /// terminate a long-lived UDP association.
@@ -601,8 +639,9 @@ impl UdpFlow {
     }
 
     /// Push an outer resource lifetime onto this flow without displacing any
-    /// inner carrier lifetimes. On `flow_ctx` cancellation, the tracked work
-    /// guard releases immediately even if the caller keeps holding the flow.
+    /// inner carrier lifetimes. On `flow_ctx` cancellation, the underlying
+    /// channel or `PacketIo` is revoked before releasing the tracked work guard,
+    /// even if callers retain split halves or direct handoff handles.
     pub fn push_lifetime(
         mut self,
         flow_ctx: &Context,
@@ -610,9 +649,28 @@ impl UdpFlow {
         cancel_on_drop: CancelOnDrop,
         caller_link: Option<CancelGuard>,
     ) -> Self {
+        let channel_handles = match &mut self.inner {
+            UdpFlowInner::Channel { tx, rx, .. } => Some((tx.close_handle(), rx.close_handle())),
+            UdpFlowInner::Direct { ctx, io, .. } => {
+                if !ctx.same_as(flow_ctx) {
+                    let prev = std::mem::replace(io, Box::new(ClosedPacketIo));
+                    match crate::ScopedPacketIo::new(flow_ctx, prev) {
+                        Ok(scoped) => *io = Box::new(scoped),
+                        Err(_) => {
+                            // Already cancelled: `prev` dropped above; leave `ClosedPacketIo`.
+                        }
+                    }
+                }
+                None
+            }
+        };
         let work = Arc::new(Mutex::new(Some(work)));
         let weak_work = Arc::downgrade(&work);
         let release_on_cancel = flow_ctx.after_cancel(move |_| {
+            if let Some((tx_close, rx_close)) = &channel_handles {
+                tx_close.close();
+                rx_close.close();
+            }
             if let Some(slot) = weak_work.upgrade() {
                 let guard = slot.lock().take();
                 drop(guard);
@@ -622,19 +680,34 @@ impl UdpFlow {
         self.lifetimes.insert(
             0,
             Arc::new(FlowLifetime {
-                work,
+                ctx: flow_ctx.clone(),
                 _release_on_cancel: release_on_cancel,
-                _cancel_on_drop: cancel_on_drop,
                 _caller_link: caller_link,
+                _cancel_on_drop: Some(cancel_on_drop),
+                _work: work,
             }),
         );
         self
+    }
+
+    /// Returns `true` once the underlying channel queues or governing contexts
+    /// have closed.
+    pub fn is_closed(&self) -> bool {
+        if self.lifetimes.iter().any(|l| l.ctx.is_cancelled()) {
+            return true;
+        }
+        match &self.inner {
+            UdpFlowInner::Channel { tx, .. } => tx.is_closed(),
+            UdpFlowInner::Direct { ctx, .. } => ctx.is_cancelled(),
+        }
     }
 
     fn materialize_channel(&mut self) -> (&mut queue::Sender<Bytes>, &mut queue::Receiver<Bytes>) {
         if matches!(self.inner, UdpFlowInner::Direct { .. }) {
             let (caller_tx, driver_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
             let (driver_tx, caller_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+            let tx_close = caller_tx.close_handle();
+            let rx_close = caller_rx.close_handle();
             let prev = std::mem::replace(
                 &mut self.inner,
                 UdpFlowInner::Channel {
@@ -644,7 +717,45 @@ impl UdpFlow {
                 },
             );
             if let UdpFlowInner::Direct { ctx, io, runtime } = prev {
-                let _ = ctx.spawn_on(&runtime, drive_packet_io(io, driver_tx, driver_rx));
+                // Bind both newly created queues to `ctx` and every attached lifetime
+                // so abort/cancellation discards buffered packets immediately.
+                let mut cancel_ctxs: Vec<Context> =
+                    self.lifetimes.iter().map(|l| l.ctx.clone()).collect();
+                if !cancel_ctxs.iter().any(|c| c.same_as(&ctx)) {
+                    cancel_ctxs.push(ctx.clone());
+                }
+                for cancel_ctx in cancel_ctxs {
+                    let tx_c = tx_close.clone();
+                    let rx_c = rx_close.clone();
+                    let guard = cancel_ctx.after_cancel(move |_| {
+                        tx_c.close();
+                        rx_c.close();
+                    });
+                    self.lifetimes.push(Arc::new(FlowLifetime {
+                        ctx: cancel_ctx,
+                        _release_on_cancel: guard,
+                        _caller_link: None,
+                        _cancel_on_drop: None,
+                        _work: Arc::new(Mutex::new(None)),
+                    }));
+                }
+                let (driver_ctx, driver_cancel) = ctx.child();
+                let tx_c = tx_close;
+                let rx_c = rx_close;
+                let driver_guard = driver_ctx.after_cancel(move |_| {
+                    tx_c.close();
+                    rx_c.close();
+                });
+                self.lifetimes.push(Arc::new(FlowLifetime {
+                    ctx: driver_ctx.clone(),
+                    _release_on_cancel: driver_guard,
+                    _caller_link: None,
+                    _cancel_on_drop: Some(
+                        driver_cancel.cancel_on_drop(crate::CancelCause::Cancelled),
+                    ),
+                    _work: Arc::new(Mutex::new(None)),
+                }));
+                let _ = driver_ctx.spawn_on(&runtime, drive_packet_io(io, driver_tx, driver_rx));
             }
         }
         match &mut self.inner {
@@ -698,17 +809,22 @@ async fn drive_packet_io(
     let mut received_offset = 0usize;
     let mut pending_recv_send: Option<BoxFuture<'static, std::result::Result<(), queue::Error>>> =
         None;
+    let mut caller_tx_closed = false;
+    let mut caller_rx_closed = false;
     let _ = std::future::poll_fn(|cx| {
         for _ in 0..32 {
             let budget = ready!(coop::poll_proceed(cx));
-            if pending.is_empty() {
+            let mut progress = false;
+            if !caller_tx_closed && pending.is_empty() {
                 match rx.poll_recv_many(cx, &mut pending, 32) {
-                    Poll::Ready(0) => return Poll::Ready(()),
+                    Poll::Ready(0) => {
+                        caller_tx_closed = true;
+                        progress = true;
+                    }
                     Poll::Ready(_) => {}
                     Poll::Pending => {}
                 }
             }
-            let mut progress = false;
             if !pending.is_empty() {
                 match io.poll_send(cx, &pending) {
                     Poll::Ready(Ok(count)) => {
@@ -728,55 +844,95 @@ async fn drive_packet_io(
                 }
             }
 
-            if let Some(send_fut) = pending_recv_send.as_mut() {
-                match send_fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(())) => {
-                        pending_recv_send = None;
-                        progress = true;
-                    }
-                    Poll::Ready(Err(_)) => return Poll::Ready(()),
-                    Poll::Pending => {}
-                }
-            }
-
-            if pending_recv_send.is_none() && received_offset < received.len() {
-                while received_offset < received.len() {
-                    let payload = std::mem::take(&mut received[received_offset]);
-                    match tx.try_reserve(payload.len()) {
-                        Ok(permit) => {
-                            permit.send(payload);
-                            received_offset += 1;
+            if !caller_rx_closed {
+                if let Some(send_fut) = pending_recv_send.as_mut() {
+                    match send_fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(())) => {
+                            pending_recv_send = None;
                             progress = true;
                         }
-                        Err(queue::Error::Closed) => return Poll::Ready(()),
-                        Err(queue::Error::Full) => {
-                            received_offset += 1;
-                            let tx = tx.clone();
-                            let mut fut: BoxFuture<'static, std::result::Result<(), queue::Error>> =
-                                Box::pin(async move { tx.send(payload).await });
-                            match fut.as_mut().poll(cx) {
-                                Poll::Ready(Ok(())) => {
-                                    progress = true;
-                                }
-                                Poll::Ready(Err(_)) => return Poll::Ready(()),
-                                Poll::Pending => {
-                                    pending_recv_send = Some(fut);
-                                    break;
+                        Poll::Ready(Err(_)) => {
+                            caller_rx_closed = true;
+                            pending_recv_send = None;
+                            received.clear();
+                            received_offset = 0;
+                            progress = true;
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+
+                if !caller_rx_closed
+                    && pending_recv_send.is_none()
+                    && received_offset < received.len()
+                {
+                    while received_offset < received.len() {
+                        let payload = std::mem::take(&mut received[received_offset]);
+                        match tx.try_reserve(payload.len()) {
+                            Ok(permit) => {
+                                permit.send(payload);
+                                received_offset += 1;
+                                progress = true;
+                            }
+                            Err(queue::Error::Closed) => {
+                                caller_rx_closed = true;
+                                received.clear();
+                                received_offset = 0;
+                                progress = true;
+                                break;
+                            }
+                            Err(queue::Error::Full) => {
+                                received_offset += 1;
+                                let tx = tx.clone();
+                                let mut fut: BoxFuture<
+                                    'static,
+                                    std::result::Result<(), queue::Error>,
+                                > = Box::pin(async move { tx.send(payload).await });
+                                match fut.as_mut().poll(cx) {
+                                    Poll::Ready(Ok(())) => {
+                                        progress = true;
+                                    }
+                                    Poll::Ready(Err(_)) => {
+                                        caller_rx_closed = true;
+                                        received.clear();
+                                        received_offset = 0;
+                                        progress = true;
+                                        break;
+                                    }
+                                    Poll::Pending => {
+                                        pending_recv_send = Some(fut);
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    if received_offset == received.len() {
+                        received.clear();
+                        received_offset = 0;
+                    }
                 }
-                if received_offset == received.len() {
-                    received.clear();
-                    received_offset = 0;
-                }
+            }
+
+            if !caller_rx_closed && tx.is_closed() {
+                caller_rx_closed = true;
+                pending_recv_send = None;
+                received.clear();
+                received_offset = 0;
+                progress = true;
+            }
+
+            if caller_tx_closed && pending.is_empty() && caller_rx_closed {
+                return Poll::Ready(());
             }
 
             if pending_recv_send.is_none() && received.is_empty() {
                 match io.poll_recv(cx, &mut received) {
                     Poll::Ready(Ok(0)) => return Poll::Ready(()),
                     Poll::Ready(Ok(_)) => {
+                        if caller_rx_closed {
+                            received.clear();
+                        }
                         received_offset = 0;
                         progress = true;
                     }
@@ -802,25 +958,6 @@ async fn drive_packet_io(
         Poll::Pending
     })
     .await;
-}
-
-/// Unified outbound transport connector. Every outbound protocol chains over a
-/// lower `Connector`, terminating at the host network (`System`).
-pub trait Connector: Send + Sync {
-    fn connect_tcp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, Result<BoxStream>>;
-
-    fn connect_udp_flow<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, Result<UdpFlow>> {
-        let _ = (ctx, target);
-        Box::pin(async { Err(CoreError::Unsupported("udp flow")) })
-    }
 }
 
 /// Unified callback invoked by inbound servers (socket protocols and TUN) once
@@ -994,10 +1131,21 @@ pub async fn relay_udp_flow(
         else {
             unreachable!()
         };
-        if let Some(cause) = transport_ctx.cause() {
+        lifetimes.extend(outbound_lifetimes);
+        let mut governing_ctxs: Vec<Context> = Vec::with_capacity(1 + lifetimes.len());
+        governing_ctxs.push(transport_ctx);
+        governing_ctxs.extend(lifetimes.iter().map(|l| l.ctx.clone()));
+        if let Some(cause) = governing_ctxs.iter().find_map(Context::cause) {
             return Err(CoreError::Cancelled(cause));
         }
-        lifetimes.extend(outbound_lifetimes);
+        let (handoff_ctx, handoff_cancel) = ctx.child();
+        let _cancel_links: Vec<CancelGuard> = governing_ctxs
+            .iter()
+            .map(|c| {
+                let cancel = handoff_cancel.clone();
+                c.after_cancel(move |cause| cancel.cancel_with(cause))
+            })
+            .collect();
         let wrapped: BoxPacketIo = if lifetimes.is_empty() {
             io
         } else {
@@ -1010,13 +1158,9 @@ pub async fn relay_udp_flow(
         let work = async move {
             let completion = handoff.take_over(wrapped, incoming, counters);
             drop(reply_tx);
-            tokio::select! {
-                biased;
-                cause = transport_ctx.cancelled() => Err(CoreError::Cancelled(cause)),
-                res = completion => res.map_err(CoreError::Io),
-            }
+            completion.await.map_err(CoreError::Io)
         };
-        return match ctx.run(work).await {
+        return match handoff_ctx.run(work).await {
             Ok(result) => result,
             Err(cause) => Err(CoreError::Cancelled(cause)),
         };
@@ -1617,5 +1761,95 @@ mod tests {
         let err = task.await.unwrap().unwrap_err();
         assert!(err.is_closed_or_cancelled());
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flow_lifetime_drop_order_and_materialized_abort() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::Waker;
+
+        // 1. FlowLifetime drop cancels child_ctx strictly before releasing owner work.
+        let (owner_ctx, _owner_cancel) = Context::root();
+        let (child_ctx, child_cancel) = owner_ctx.child();
+        let work = child_ctx.track().unwrap();
+        let (_peer, flow) = UdpFlow::pair(queue::INITIAL_BYTES);
+        let flow = flow.push_lifetime(
+            &child_ctx,
+            work,
+            child_cancel.cancel_on_drop(crate::CancelCause::Cancelled),
+            None,
+        );
+        let saw_active = Arc::new(AtomicBool::new(false));
+        let flag = saw_active.clone();
+        let check_owner = owner_ctx.clone();
+        let _guard = child_ctx.after_cancel(move |_| {
+            let fut = check_owner.wait();
+            tokio::pin!(fut);
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            if fut.poll(&mut cx).is_pending() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+        drop(flow);
+        assert!(saw_active.load(Ordering::SeqCst));
+        owner_ctx.wait().await;
+
+        // 2. Materialized PacketIo flow discards buffered packets immediately on lease cancel.
+        struct OnePacketIo {
+            sent: bool,
+            delivered: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl PacketIo for OnePacketIo {
+            fn poll_recv(
+                &mut self,
+                _: &mut TaskContext<'_>,
+                out: &mut Vec<Bytes>,
+            ) -> Poll<io::Result<usize>> {
+                if !self.sent {
+                    self.sent = true;
+                    out.push(Bytes::from_static(b"buffered"));
+                    if let Some(tx) = self.delivered.take() {
+                        let _ = tx.send(());
+                    }
+                    Poll::Ready(Ok(1))
+                } else {
+                    Poll::Pending
+                }
+            }
+            fn poll_send(
+                &mut self,
+                _: &mut TaskContext<'_>,
+                packets: &[Bytes],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(packets.len()))
+            }
+        }
+        let (inner_ctx, _inner_cancel) = Context::root();
+        let (outer_ctx, outer_cancel) = Context::root();
+        let (lease_ctx, lease_cancel) = outer_ctx.child();
+        let lease_work = lease_ctx.track().unwrap();
+        let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
+        let flow = UdpFlow::from_packet_io(
+            &inner_ctx,
+            OnePacketIo {
+                sent: false,
+                delivered: Some(delivered_tx),
+            },
+        )
+        .unwrap()
+        .push_lifetime(
+            &lease_ctx,
+            lease_work,
+            lease_cancel.cancel_on_drop(crate::CancelCause::Cancelled),
+            None,
+        );
+        let (_tx, mut rx) = flow.split();
+        delivered_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        outer_cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_millis(100), outer_ctx.wait())
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await, None);
     }
 }
