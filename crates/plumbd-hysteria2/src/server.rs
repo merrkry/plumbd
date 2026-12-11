@@ -328,14 +328,22 @@ async fn serve_connection(
                 else {
                     return;
                 };
-                let Ok(resp) = encode_tcp_response(0, "") else {
-                    return;
-                };
-                if stream.write_all(&resp).await.is_err() || stream.flush().await.is_err() {
-                    return;
-                }
-                h.handle_tcp(&s_ctx, peer, destination, Box::pin(stream) as BoxStream)
-                    .await;
+                let request = plumbd_core::IncomingTcp::pending(
+                    peer,
+                    destination,
+                    Box::pin(stream) as BoxStream,
+                    |mut stream, reply| {
+                        Box::pin(async move {
+                            let status = u8::from(reply == plumbd_core::TcpReply::Reject);
+                            let response =
+                                encode_tcp_response(status, "").map_err(CoreError::from)?;
+                            stream.write_all(&response).await?;
+                            stream.flush().await?;
+                            Ok(stream)
+                        })
+                    },
+                );
+                h.handle_tcp(&s_ctx, request).await;
             });
         }
     });
@@ -733,12 +741,17 @@ mod tests {
     impl InboundHandler for EchoHandler {
         fn handle_tcp(
             &self,
-            _ctx: &Context,
-            _source: SocketAddr,
-            destination: Endpoint,
-            mut stream: BoxStream,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
             Box::pin(async move {
+                if request.destination() == &Endpoint::domain("refused.example", 443) {
+                    request.reject(&ctx).await.unwrap();
+                    return;
+                }
+                let destination = request.destination().clone();
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stream.read(&mut buf).await {
                     if n == 0 {
@@ -835,6 +848,15 @@ mod tests {
                 .unwrap();
             assert_eq!(resp, b"tcp:example.org:443:hy2-tcp");
             drop(tcp);
+
+            // A refusal applies only to its own stream on the shared connection.
+            let mut denied = client
+                .dial_tcp(&root, &DomainEndpoint::new("refused.example", 443))
+                .await
+                .unwrap();
+            let error = denied.establish(&root).await.unwrap_err();
+            assert!(error.to_string().contains("rejected (status 1)"), "{error}");
+            drop(denied);
 
             // 2. Fragmented UDP datagram (3500 bytes > QUIC baseline MTU -> multiple fragments).
             let mut udp = tokio::time::timeout(Duration::from_secs(3), async {

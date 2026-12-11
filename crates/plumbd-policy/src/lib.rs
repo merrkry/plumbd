@@ -8,10 +8,13 @@ use crate::{
     http_transport::PlumbdHttpHooks,
 };
 use parking_lot::{Mutex, RwLock};
-use plumbd_core::{BoxFuture, CancelCause, Context, CoreError};
-use plumbd_engine::{Engine, EngineError, OutboundTarget, Policy, RouteDecision, SessionInfo};
+use plumbd_core::{BoxFuture, CancelCause, Context};
+use plumbd_engine::{
+    Engine, EngineError, Forward, OutboundTarget, Outcome, SessionId, SessionInfo, SniffConfig,
+    SniffInfo, TcpHandler, TcpSession, UdpHandler, UdpSession,
+};
 #[cfg(feature = "host")]
-use plumbd_host::{EngineLauncher, HostError, PreparedLaunch, ShutdownHook};
+use plumbd_host::{EngineLauncher, HostError, SetupFuture, ShutdownHook};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -421,7 +424,7 @@ impl PolicyRuntime {
     }
 
     /// Prepare a host-independent WASI 0.3 policy generation without requiring
-    /// `plumbd-host`. Construct [`Engine::new`] with [`PreparedPolicy::policy`],
+    /// `plumbd-host`. Construct an [`Engine`],
     /// then call [`PreparedPolicy::start`] to compile, instantiate, and run
     /// `handler.init`.
     pub fn prepare_policy(
@@ -433,7 +436,11 @@ impl PolicyRuntime {
         let (tx, route_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(Semaphore::new(max_in_flight));
         PreparedPolicy {
-            policy: Arc::new(WasiPolicy { tx, permits }),
+            policy: Arc::new(WasiPolicy {
+                tx,
+                permits,
+                sniffers: Mutex::default(),
+            }),
             runtime: self.clone(),
             source,
             instance,
@@ -547,7 +554,7 @@ impl PolicySession {
     }
 }
 
-/// Prepared WASI 0.3 policy generation pairing a [`WasiPolicy`] routing handle
+/// Prepared WASI 0.3 policy generation pairing a routing handle
 /// with its unstarted driver state.
 pub struct PreparedPolicy {
     policy: Arc<WasiPolicy>,
@@ -558,11 +565,6 @@ pub struct PreparedPolicy {
 }
 
 impl PreparedPolicy {
-    /// Return the [`WasiPolicy`] handle to pass into [`Engine::new`].
-    pub fn policy(&self) -> Arc<WasiPolicy> {
-        self.policy.clone()
-    }
-
     /// Compile/deserialize the policy component, instantiate its WASI 0.3 store,
     /// run `handler.init`, and return the running [`PolicySession`].
     pub async fn start(self, startup_ctx: Context, engine: Arc<Engine>) -> Result<PolicySession> {
@@ -571,7 +573,7 @@ impl PreparedPolicy {
             source,
             instance,
             route_rx,
-            ..
+            policy,
         } = self;
 
         let runtime_for_compile = runtime.clone();
@@ -642,6 +644,7 @@ impl PreparedPolicy {
             .build();
 
         let state = PolicyState {
+            policy,
             wasi: wasi_builder.build(),
             http_ctx: WasiHttpCtx::new(),
             http_hooks: PlumbdHttpHooks {
@@ -761,9 +764,8 @@ impl PreparedPolicy {
 
 /// [`EngineLauncher`] implementation backed by a WASI 0.3 component.
 ///
-/// Stateless and safe to share concurrently across multiple [`plumbd_host::HostRuntime`]
-/// instances: each [`EngineLauncher::prepare`] call allocates its own route channel
-/// and one-shot setup callback.
+/// Each [`EngineLauncher::setup`] call creates its own route channel, so
+/// several host runtimes can share the same launcher.
 #[cfg(feature = "host")]
 pub struct WasiPolicyLauncher {
     runtime: PolicyRuntime,
@@ -773,87 +775,148 @@ pub struct WasiPolicyLauncher {
 
 #[cfg(feature = "host")]
 impl EngineLauncher for WasiPolicyLauncher {
-    fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+    fn setup(&self, startup_ctx: Context, engine: Arc<Engine>) -> SetupFuture {
         let prepared = self
             .runtime
             .prepare_policy(self.source.clone(), self.instance.clone());
-        let policy: Arc<dyn Policy> = prepared.policy();
-        let setup = Box::new(move |startup_ctx: Context, engine: Arc<Engine>| {
-            Box::pin(async move {
-                let session = prepared
-                    .start(startup_ctx, engine)
-                    .await
-                    .map_err(|err| HostError::Startup(err.to_string()))?;
-                let hook: ShutdownHook = Box::new(move |hook_ctx| {
-                    Box::pin(async move {
-                        session
-                            .stop(hook_ctx)
-                            .await
-                            .map_err(|err| HostError::Shutdown(err.to_string()))
-                    })
-                });
-                Ok(Some(hook))
-            }) as BoxFuture<'static, plumbd_host::Result<Option<ShutdownHook>>>
-        });
-        Ok(PreparedLaunch { policy, setup })
+
+        Box::pin(async move {
+            let session = prepared
+                .start(startup_ctx, engine)
+                .await
+                .map_err(|err| HostError::Startup(err.to_string()))?;
+            let hook: ShutdownHook = Box::new(move |hook_ctx| {
+                Box::pin(async move {
+                    session
+                        .stop(hook_ctx)
+                        .await
+                        .map_err(|err| HostError::Shutdown(err.to_string()))
+                })
+            });
+            Ok(Some(hook))
+        })
     }
 }
 
 struct RouteRequest {
     info: types::SessionInfo,
-    reply_tx: oneshot::Sender<plumbd_engine::Result<RouteDecision>>,
+    reply_tx: oneshot::Sender<plumbd_engine::Result<Option<Forward>>>,
     permit: OwnedSemaphorePermit,
 }
 
-/// [`Policy`] handle forwarding routing queries to the WASI 0.3 store driver.
-pub struct WasiPolicy {
-    tx: mpsc::UnboundedSender<RouteRequest>,
-    permits: Arc<Semaphore>,
+struct SniffRequest {
+    config: SniffConfig,
+    reply: oneshot::Sender<plumbd_engine::Result<Option<SniffInfo>>>,
 }
 
-impl Policy for WasiPolicy {
-    fn route<'a>(
-        &'a self,
-        ctx: &'a Context,
-        info: SessionInfo,
-    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-        Box::pin(async move {
-            if let Some(cause) = ctx.cause() {
-                return Err(EngineError::Core(CoreError::Cancelled(cause)));
+struct WasiPolicy {
+    tx: mpsc::UnboundedSender<RouteRequest>,
+    permits: Arc<Semaphore>,
+    sniffers: Mutex<std::collections::HashMap<SessionId, mpsc::Sender<SniffRequest>>>,
+}
+
+struct ActiveRoute<'a>(&'a WasiPolicy, SessionId);
+
+impl Drop for ActiveRoute<'_> {
+    fn drop(&mut self) {
+        self.0.sniffers.lock().remove(&self.1);
+    }
+}
+
+enum Incoming<'a, 'b> {
+    Tcp(&'a mut TcpSession<'b>),
+    Udp(&'a mut UdpSession<'b>),
+}
+
+impl Incoming<'_, '_> {
+    async fn sniff(&mut self, config: &SniffConfig) -> plumbd_engine::Result<Option<SniffInfo>> {
+        match self {
+            Self::Tcp(session) => {
+                session.accept().await?;
+                session.sniff(config).await
             }
+            Self::Udp(session) => session.sniff(config).await,
+        }
+    }
+}
 
-            let permit = match ctx.run(self.permits.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return Err(EngineError::Policy("policy runtime is stopped".into())),
-                Err(cause) => return Err(EngineError::Core(CoreError::Cancelled(cause))),
-            };
-
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let req = RouteRequest {
-                info: session_info_to_wit(&info),
+impl WasiPolicy {
+    async fn route(
+        &self,
+        info: &SessionInfo,
+        mut incoming: Incoming<'_, '_>,
+    ) -> plumbd_engine::Result<Option<Forward>> {
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| EngineError::Policy("policy runtime is stopped".into()))?;
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::channel(1);
+        self.sniffers.lock().insert(info.id, tx);
+        let _active = ActiveRoute(self, info.id);
+        self.tx
+            .send(RouteRequest {
+                info: session_info_to_wit(info),
                 reply_tx,
                 permit,
-            };
-            if self.tx.send(req).is_err() {
-                return Err(EngineError::Policy("policy runtime is stopped".into()));
-            }
+            })
+            .map_err(|_| EngineError::Policy("policy runtime is stopped".into()))?;
 
-            // If `ctx` is cancelled while routing is in flight, stop waiting
-            // immediately. Wasmtime 51 cannot cancel a single in-flight guest
-            // component task without dropping the store, so the guest call runs
-            // to completion or until policy shutdown while holding its permit.
-            match ctx.run(reply_rx).await {
-                Ok(Ok(decision)) => decision,
-                Ok(Err(_)) => Err(EngineError::Policy(
-                    "policy route task terminated without returning a decision".into(),
-                )),
-                Err(cause) => Err(EngineError::Core(CoreError::Cancelled(cause))),
+        // The guest may outlive its route. Borrow the incoming connection only
+        // inside this future so cancellation restores any buffered payload.
+        let inspect = async {
+            while let Some(SniffRequest { config, mut reply }) = rx.recv().await {
+                tokio::select! {
+                    () = reply.closed() => {},
+                    value = incoming.sniff(&config) => { let _ = reply.send(value); }
+                }
+            }
+        };
+        tokio::select! {
+            result = &mut reply_rx => result.map_err(|_| EngineError::Policy("policy route task terminated without returning a decision".into()))?,
+            () = inspect => Err(EngineError::Closed),
+        }
+    }
+}
+
+impl TcpHandler for WasiPolicy {
+    fn handle_tcp<'a>(
+        &'a self,
+        mut session: TcpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
+        Box::pin(async move {
+            match self
+                .route(session.info, Incoming::Tcp(&mut session))
+                .await?
+            {
+                Some(forward) => forward.handle_tcp(session).await,
+                None => Ok(Outcome::Reject),
+            }
+        })
+    }
+}
+
+impl UdpHandler for WasiPolicy {
+    fn handle_udp<'a>(
+        &'a self,
+        mut session: UdpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
+        Box::pin(async move {
+            match self
+                .route(session.info, Incoming::Udp(&mut session))
+                .await?
+            {
+                Some(forward) => forward.handle_udp(session).await,
+                None => Ok(Outcome::Reject),
             }
         })
     }
 }
 
 pub(crate) struct PolicyState {
+    policy: Arc<WasiPolicy>,
     pub(crate) wasi: WasiCtx,
     pub(crate) http_ctx: WasiHttpCtx,
     pub(crate) http_hooks: PlumbdHttpHooks,
@@ -1021,6 +1084,81 @@ async fn run_policy_driver(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[cfg(feature = "http-inbound")]
+    #[tokio::test]
+    async fn route_reply_cancels_pending_guest_sniff_before_relay() {
+        use plumbd_core::{DefaultPlatformHost, SocketHints};
+        use plumbd_engine::{Handlers, InboundAddress, InboundSpec, OutboundSpec};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+
+        let engine = Engine::new(Arc::new(DefaultPlatformHost));
+        let system = engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap();
+        let (tx, mut routes) = mpsc::unbounded_channel();
+        let policy = Arc::new(WasiPolicy {
+            tx,
+            permits: Arc::new(Semaphore::new(1)),
+            sniffers: Mutex::default(),
+        });
+        let (_, InboundAddress::Socket(addr)) = engine
+            .create_inbound(
+                InboundSpec::Http {
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    credentials: None,
+                },
+                Handlers::tcp(policy.clone()),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected HTTP socket")
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let route = routes.recv().await.unwrap();
+        let id = bindings::session_id_from_wit(route.info.id).unwrap();
+        let sniff = policy.sniffers.lock()[&id].clone();
+        let (reply, result) = oneshot::channel();
+        let config = SniffConfig {
+            timeout: Duration::from_secs(30),
+            ..SniffConfig::default()
+        };
+        assert!(sniff.send(SniffRequest { config, reply }).await.is_ok());
+
+        // The success reply proves the guest's sniff is active. The client
+        // sends no payload, so only completing the route can release it.
+        let success = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+        let mut response = vec![0; success.len()];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, success);
+        assert!(
+            route
+                .reply_tx
+                .send(Ok(Some(Forward::new(OutboundTarget::Direct(system)))))
+                .is_ok()
+        );
+        assert!(result.await.is_err());
+        assert!(sniff.is_closed());
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        upstream.write_all(b"banner").await.unwrap();
+        let mut banner = [0; 6];
+        client.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"banner");
+        assert!(policy.sniffers.lock().is_empty());
+        engine.abort().await;
+    }
 
     fn wait_for_sleeping(ticker: &EpochTicker, expected: bool) {
         let deadline = Instant::now() + Duration::from_secs(2);

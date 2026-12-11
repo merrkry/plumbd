@@ -608,7 +608,7 @@ pub mod server {
                         let _cancel_on_drop = session_cancel.cancel_on_drop(CancelCause::Cancelled);
                         let mut stream: BoxStream = Box::pin(tcp);
                         let cmd = with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                            handshake(&mut stream, credentials.as_ref(), tcp_local).await
+                            handshake(&mut stream, credentials.as_ref()).await
                         })
                         .await;
                         drop(permit);
@@ -617,9 +617,22 @@ pub mod server {
                         };
                         match cmd {
                             Command::Connect(destination) => {
-                                handler
-                                    .handle_tcp(&task_ctx, peer, destination, stream)
-                                    .await;
+                                let request = plumbd_core::IncomingTcp::pending(
+                                    peer,
+                                    destination,
+                                    stream,
+                                    move |mut stream, reply| {
+                                        Box::pin(async move {
+                                            let rep = match reply {
+                                                plumbd_core::TcpReply::Accept => REP_SUCCEEDED,
+                                                plumbd_core::TcpReply::Reject => 0x02,
+                                            };
+                                            write_reply(&mut stream, rep, tcp_local).await?;
+                                            Ok(stream)
+                                        })
+                                    },
+                                );
+                                handler.handle_tcp(&task_ctx, request).await;
                             }
                             Command::UdpAssociate(advertised) => {
                                 run_udp_associate(
@@ -654,11 +667,7 @@ pub mod server {
         Ok(())
     }
 
-    async fn handshake(
-        stream: &mut BoxStream,
-        expected: Option<&Credentials>,
-        local_addr: SocketAddr,
-    ) -> Result<Command> {
+    async fn handshake(stream: &mut BoxStream, expected: Option<&Credentials>) -> Result<Command> {
         let mut greeting = [0u8; 2];
         stream.read_exact(&mut greeting).await?;
         if greeting[0] != VERSION || greeting[1] == 0 {
@@ -722,11 +731,7 @@ pub mod server {
             }
         };
         match req_head[1] {
-            CMD_CONNECT => {
-                // Per docs/conformance/socks5.md, reply with local inbound TCP endpoint.
-                write_reply(stream, REP_SUCCEEDED, local_addr).await?;
-                Ok(Command::Connect(destination))
-            }
+            CMD_CONNECT => Ok(Command::Connect(destination)),
             CMD_UDP_ASSOCIATE => Ok(Command::UdpAssociate(destination)),
             _ => {
                 let zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -986,12 +991,13 @@ mod tests {
     impl InboundHandler for EchoHandler {
         fn handle_tcp(
             &self,
-            _ctx: &Context,
-            _source: SocketAddr,
-            destination: Endpoint,
-            mut stream: BoxStream,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
             Box::pin(async move {
+                let destination = request.destination().clone();
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
                 let mut buf = [0u8; 256];
                 if let Ok(n) = stream.read(&mut buf).await
                     && n > 0

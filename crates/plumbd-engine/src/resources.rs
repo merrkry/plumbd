@@ -1,10 +1,10 @@
-use crate::{EngineError, Result};
+use crate::{DialScope, EngineError, Result};
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, CancelCause, CancelGuard, CancelHandle, Context, Graceful, ShutdownOutcome,
-    SocketHints, WorkGuard,
+    AnyDialer, CancelCause, CancelGuard, CancelHandle, ConnLease, Context, CoreError, Graceful,
+    ShutdownOutcome, SocketHints, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
 #[cfg(any(
@@ -55,6 +55,32 @@ define_id!(InboundId);
 define_id!(OutboundId);
 define_id!(DnsResolverId);
 define_id!(SlotId);
+define_id!(HandlerId);
+define_id!(DnsHandlerId);
+
+impl From<HandlerId> for ResourceId {
+    fn from(id: HandlerId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl From<DnsHandlerId> for ResourceId {
+    fn from(id: DnsHandlerId) -> Self {
+        Self(id.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DnsTarget {
+    Forward(DnsResolverId),
+    Handler(DnsHandlerId),
+}
+
+#[derive(Clone)]
+pub(crate) enum Callback {
+    Sessions(crate::Handlers),
+    Dns(Arc<dyn plumbd_dns::DnsHandler>),
+}
 
 impl From<InboundId> for ResourceId {
     fn from(id: InboundId) -> Self {
@@ -123,13 +149,6 @@ pub enum InboundSpec {
         listen: SocketAddr,
         credentials: Option<Credentials>,
         udp_idle_timeout: Option<Duration>,
-    },
-    /// Standalone UDP/TCP DNS listener backed by a registered [`DnsResolverId`].
-    Dns {
-        listen: SocketAddr,
-        udp: bool,
-        tcp: bool,
-        resolver: DnsResolverId,
     },
     /// Shadowsocks 2022 (SIP022/SIP023) TCP + optional UDP inbound.
     #[cfg(feature = "ss2022-inbound")]
@@ -241,22 +260,61 @@ pub(crate) struct OutboundEntry {
     on_reset_pools: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+enum Caller {
+    Operation { link: CancelGuard, _work: WorkGuard },
+    Carrier(CancelGuard),
+}
+
 pub(crate) struct AcquiredOutbound {
     pub(crate) id: OutboundId,
     pub(crate) dialer: Arc<dyn AnyDialer>,
     pub(crate) ctx: Context,
-    pub(crate) cancel: CancelHandle,
-    pub(crate) work: WorkGuard,
-    pub(crate) caller_link: CancelGuard,
+    caller: Caller,
+    cancel: plumbd_core::context::CancelOnDrop,
+    work: WorkGuard,
+}
+
+impl AcquiredOutbound {
+    pub(crate) fn into_lease(self) -> Result<ConnLease> {
+        let owner = match self.caller {
+            Caller::Carrier(link) => Some(link),
+            Caller::Operation { link, .. } => {
+                // If cancellation already took the hook, it can still revoke this
+                // context. Never hand a raced connection to a relay or pool.
+                if !link.unregister() {
+                    return Err(CoreError::Cancelled(
+                        self.ctx.cause().unwrap_or(CancelCause::Cancelled),
+                    )
+                    .into());
+                }
+                None
+            }
+        };
+        Ok(ConnLease::from_parts(
+            self.ctx,
+            self.cancel,
+            self.work,
+            owner,
+        ))
+    }
 }
 
 impl OutboundEntry {
-    /// Atomically checks live admission and acquires a tracked child context whose
-    /// work counts toward both the outbound and `caller_ctx`, and cancels whenever
-    /// either the outbound or `caller_ctx` cancels.
-    pub(crate) fn acquire(&self, caller_ctx: &Context) -> Result<AcquiredOutbound> {
-        let (ctx, cancel) = self.graceful.work().child_also_tracked_by(caller_ctx);
-        let caller_link = link_cancel(caller_ctx, cancel.clone());
+    fn acquire(&self, caller_ctx: &Context, scope: DialScope) -> Result<AcquiredOutbound> {
+        let resource = self.graceful.work();
+        let (ctx, cancel, caller) = match scope {
+            DialScope::Operation => {
+                let work = caller_ctx.track().map_err(CoreError::Cancelled)?;
+                let (ctx, cancel) = resource.child();
+                let link = link_cancel(caller_ctx, cancel.clone());
+                (ctx, cancel, Caller::Operation { link, _work: work })
+            }
+            DialScope::Carrier => {
+                let (ctx, cancel) = resource.child_also_tracked_by(caller_ctx);
+                let link = link_cancel(caller_ctx, cancel.clone());
+                (ctx, cancel, Caller::Carrier(link))
+            }
+        };
         let work = ctx.track().map_err(|cause| {
             if !self.graceful.is_admitting() {
                 EngineError::Closed
@@ -272,9 +330,9 @@ impl OutboundEntry {
             id: self.id,
             dialer: self.dialer.clone(),
             ctx,
-            cancel,
+            cancel: cancel_on_drop_guard(cancel),
             work,
-            caller_link,
+            caller,
         })
     }
 }
@@ -292,6 +350,7 @@ struct GraphState {
     accepting: bool,
     entries: AHashMap<ResourceId, ResourceEntry>,
     slots: AHashMap<SlotId, OutboundId>,
+    callbacks: AHashMap<ResourceId, Callback>,
 }
 
 impl GraphState {
@@ -342,6 +401,7 @@ impl ResourceGraph {
                 accepting: true,
                 entries: AHashMap::new(),
                 slots: AHashMap::new(),
+                callbacks: AHashMap::new(),
             }),
             outbounds: ArcSwap::from_pointee(AHashMap::new()),
             resolvers: ArcSwap::from_pointee(AHashMap::new()),
@@ -407,15 +467,44 @@ impl ResourceGraph {
         Ok(())
     }
 
-    pub(crate) fn register_inbound(
+    pub(crate) fn register_callback(
         &self,
         root: &Context,
-        address: InboundAddress,
-    ) -> Result<(InboundId, Graceful)> {
-        let id = self.alloc_inbound_id()?;
-        let graceful = Graceful::new(root);
-        self.commit_inbound(id, graceful.clone(), address, Vec::new())?;
-        Ok((id, graceful))
+        value: Callback,
+        uses: Vec<ResourceId>,
+    ) -> Result<NonZeroU64> {
+        let id = self.alloc_id()?;
+        let mut state = self.state.lock();
+        state.retain_dependencies(&uses, "handler dependency")?;
+        state.entries.insert(
+            ResourceId(id),
+            ResourceEntry {
+                tier: Tier::Service,
+                graceful: Graceful::new(root),
+                uses,
+                users: 0,
+                closing: false,
+                inbound_address: None,
+            },
+        );
+        state.callbacks.insert(ResourceId(id), value);
+        Ok(id)
+    }
+
+    pub(crate) fn callback(&self, id: ResourceId) -> Result<(Callback, Graceful)> {
+        let state = self.state.lock();
+        let entry = state
+            .entries
+            .get(&id)
+            .ok_or_else(|| EngineError::NotFound(format!("handler {id}")))?;
+        if entry.closing || !entry.graceful.is_admitting() {
+            return Err(EngineError::Closed);
+        }
+        let callback = state
+            .callbacks
+            .get(&id)
+            .ok_or_else(|| EngineError::NotFound(format!("handler {id}")))?;
+        Ok((callback.clone(), entry.graceful.clone()))
     }
 
     pub(crate) fn register_outbound(
@@ -527,6 +616,14 @@ impl ResourceGraph {
         for entry in resolvers.values() {
             entry.client.reset_pools();
         }
+    }
+
+    pub(crate) fn resolver_lifetime(&self, id: DnsResolverId) -> Result<Graceful> {
+        self.resolvers
+            .load()
+            .get(&id)
+            .map(|entry| entry.graceful.clone())
+            .ok_or_else(|| EngineError::NotFound(format!("dns resolver {id}")))
     }
 
     pub(crate) fn acquire_resolver(
@@ -666,6 +763,7 @@ impl ResourceGraph {
         &self,
         target: OutboundTarget,
         caller_ctx: &Context,
+        scope: DialScope,
     ) -> Result<AcquiredOutbound> {
         match target {
             OutboundTarget::Direct(id) => {
@@ -675,7 +773,7 @@ impl ResourceGraph {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| EngineError::NotFound(format!("outbound {id}")))?;
-                entry.acquire(caller_ctx)
+                entry.acquire(caller_ctx, scope)
             }
             OutboundTarget::Slot(slot_id) => loop {
                 let slots = self.slot_refs.load();
@@ -683,7 +781,7 @@ impl ResourceGraph {
                     .get(&slot_id)
                     .ok_or_else(|| EngineError::NotFound(format!("slot {slot_id}")))?;
                 let entry = slot.load_full();
-                match entry.acquire(caller_ctx) {
+                match entry.acquire(caller_ctx, scope) {
                     Ok(acquired) => return Ok(acquired),
                     Err(EngineError::Closed) => {
                         let current = slot.load_full();
@@ -821,7 +919,7 @@ impl ResourceGraph {
         self.clear_slots();
 
         loop {
-            let (wave_uses, retired_outbounds, retired_resolvers) = {
+            let (wave_uses, retired_outbounds, retired_resolvers, callbacks) = {
                 let mut state = self.state.lock();
                 state.accepting = false;
                 if state.entries.is_empty() {
@@ -848,7 +946,11 @@ impl ResourceGraph {
                 let mut outbounds_changed = false;
                 let mut resolvers_changed = false;
 
+                let mut callbacks = Vec::new();
                 for id in wave {
+                    if let Some(callback) = state.callbacks.remove(&id) {
+                        callbacks.push(callback);
+                    }
                     if let Some(entry) = state.entries.remove(&id) {
                         uses.extend(entry.uses);
                     }
@@ -872,9 +974,10 @@ impl ResourceGraph {
                 } else {
                     None
                 };
-                (uses, retired_outbounds, retired_resolvers)
+                (uses, retired_outbounds, retired_resolvers, callbacks)
             };
 
+            drop(callbacks);
             drop(retired_outbounds);
             drop(retired_resolvers);
 
@@ -891,7 +994,7 @@ impl ResourceGraph {
     /// Remove `id` from the live graph, drop its connector/resolver snapshot OUTSIDE the
     /// lock, and ONLY THEN decrement its carriers' `users` counts.
     fn release_entry(&self, id: ResourceId) {
-        let (uses, retired_outbounds, retired_resolvers) = {
+        let (uses, retired_outbounds, retired_resolvers, callback) = {
             let mut state = self.state.lock();
             let Some(entry) = state.entries.remove(&id) else {
                 return;
@@ -912,9 +1015,15 @@ impl ResourceGraph {
             } else {
                 None
             };
-            (entry.uses, retired_outbounds, retired_resolvers)
+            (
+                entry.uses,
+                retired_outbounds,
+                retired_resolvers,
+                state.callbacks.remove(&id),
+            )
         };
 
+        drop(callback);
         drop(retired_outbounds);
         drop(retired_resolvers);
 

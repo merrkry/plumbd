@@ -19,9 +19,9 @@ use plumbd_core::{
 };
 use plumbd_dns::{DnsHandler, DnsHandlerResult, Responder, server::listener};
 use plumbd_engine::{
-    Credentials, DnsConfig, DnsResolverSpec, DnsUpstream, Engine, EngineError, InboundAddress,
-    InboundSpec, OutboundSpec, OutboundTarget, Policy, ResourceId, RouteDecision, SessionInfo,
-    SniffConfig, SniffProtocol,
+    Credentials, DnsConfig, DnsResolverSpec, DnsUpstream, Engine, EngineError, Forward, Handlers,
+    InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Outcome, ResourceId, SniffConfig,
+    SniffProtocol, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
 use plumbd_proto::tls;
 use std::{
@@ -87,35 +87,12 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     let (tcp_echo, tcp_task) = spawn_tcp_tagged_echo(b"TCP:").await;
     let (udp_echo, udp_task) = spawn_udp_tagged_echo(b"UDP:").await;
 
-    struct RouteTo(parking_lot::Mutex<Option<OutboundTarget>>);
-    impl Policy for RouteTo {
-        fn route<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let target = *self.0.lock();
-            Box::pin(async move {
-                Ok(match target {
-                    Some(outbound) => RouteDecision::forward(outbound),
-                    None => RouteDecision::Reject,
-                })
-            })
-        }
-    }
-
-    // Backend engine exposing authenticated HTTP CONNECT and SOCKS5 servers.
-    let backend_policy = Arc::new(RouteTo(parking_lot::Mutex::new(None)));
-    let backend = Arc::new(Engine::new(
-        backend_policy.clone(),
-        Arc::new(DefaultPlatformHost),
-    ));
+    let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let backend_sys = backend
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
-    *backend_policy.0.lock() = Some(OutboundTarget::Direct(backend_sys));
 
     let http_creds = Credentials {
         username: "http-u".into(),
@@ -127,21 +104,27 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     };
 
     let (_, InboundAddress::Socket(http_server_addr)) = backend
-        .create_inbound(InboundSpec::Http {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            credentials: Some(http_creds.clone()),
-        })
+        .create_inbound(
+            InboundSpec::Http {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                credentials: Some(http_creds.clone()),
+            },
+            Forward::new(OutboundTarget::Direct(backend_sys)),
+        )
         .await
         .unwrap()
     else {
         panic!("expected socket address");
     };
     let (_, InboundAddress::Socket(socks_server_addr)) = backend
-        .create_inbound(InboundSpec::Socks5 {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            credentials: Some(socks_creds.clone()),
-            udp_idle_timeout: Some(Duration::from_secs(30)),
-        })
+        .create_inbound(
+            InboundSpec::Socks5 {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                credentials: Some(socks_creds.clone()),
+                udp_idle_timeout: Some(Duration::from_secs(30)),
+            },
+            Forward::new(OutboundTarget::Direct(backend_sys)),
+        )
         .await
         .unwrap()
     else {
@@ -151,37 +134,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     // Frontend engine chaining:
     // - TCP traffic: Frontend SOCKS5 inbound -> SOCKS5 outbound -> HTTP outbound -> System -> backend HTTP -> backend SOCKS5 -> echo!
     // - UDP traffic: Frontend Direct UDP inbound -> SOCKS5 outbound -> System -> backend SOCKS5 -> echo!
-    struct FrontendPolicy {
-        tcp_out: parking_lot::Mutex<Option<OutboundTarget>>,
-        udp_out: parking_lot::Mutex<Option<OutboundTarget>>,
-    }
-    impl Policy for FrontendPolicy {
-        fn route<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let out = match info.protocol {
-                plumbd_core::TransportProtocol::Tcp => *self.tcp_out.lock(),
-                plumbd_core::TransportProtocol::Udp => *self.udp_out.lock(),
-            };
-            Box::pin(async move {
-                Ok(match out {
-                    Some(outbound) => RouteDecision::forward(outbound),
-                    None => RouteDecision::Reject,
-                })
-            })
-        }
-    }
-
-    let front_policy = Arc::new(FrontendPolicy {
-        tcp_out: parking_lot::Mutex::new(None),
-        udp_out: parking_lot::Mutex::new(None),
-    });
-    let front = Arc::new(Engine::new(
-        front_policy.clone(),
-        Arc::new(DefaultPlatformHost),
-    ));
+    let front = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let front_sys = front
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
@@ -208,8 +161,6 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
             carrier: front_sys,
         })
         .unwrap();
-    *front_policy.tcp_out.lock() = Some(OutboundTarget::Direct(chained_socks_out));
-    *front_policy.udp_out.lock() = Some(OutboundTarget::Direct(direct_socks_out));
 
     // Dependency protection: cannot close http_out while chained_socks_out depends on it.
     let err = front
@@ -219,22 +170,33 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     assert!(matches!(err, EngineError::HasDependents(1)));
 
     let (_, InboundAddress::Socket(front_http_addr)) = front
-        .create_inbound(InboundSpec::Http {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            credentials: None,
-        })
+        .create_inbound(
+            InboundSpec::Http {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                credentials: None,
+            },
+            Forward::new(OutboundTarget::Direct(chained_socks_out)),
+        )
         .await
         .unwrap()
     else {
         panic!("expected socket address");
     };
     let (_, InboundAddress::Socket(front_udp_addr)) = front
-        .create_inbound(InboundSpec::Direct {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            destination: Endpoint::Ip(udp_echo),
-            udp: true,
-            udp_idle_timeout: Some(Duration::from_secs(30)),
-        })
+        .create_inbound(
+            InboundSpec::Direct {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                destination: Endpoint::Ip(udp_echo),
+                udp: true,
+                udp_idle_timeout: Some(Duration::from_secs(30)),
+            },
+            Handlers::tcp(Arc::new(Forward::new(OutboundTarget::Direct(
+                chained_socks_out,
+            ))))
+            .with_udp(Arc::new(Forward::new(OutboundTarget::Direct(
+                direct_socks_out,
+            )))),
+        )
         .await
         .unwrap()
     else {
@@ -323,79 +285,77 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
         }
     });
 
-    // Policy awaits `engine.sniff_session` on demand and rewrites the dummy destination
-    // to the real TLS/QUIC backend!
     struct SniffRouter {
-        engine: parking_lot::Mutex<Option<std::sync::Weak<Engine>>>,
-        outbound: parking_lot::Mutex<Option<OutboundTarget>>,
+        outbound: OutboundTarget,
         tls_target: SocketAddr,
         quic_target: SocketAddr,
     }
-    impl Policy for SniffRouter {
-        fn route<'a>(
+    impl TcpHandler for SniffRouter {
+        fn handle_tcp<'a>(
             &'a self,
-            ctx: &'a Context,
-            info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let engine = self.engine.lock().as_ref().and_then(|w| w.upgrade());
-            let outbound = *self.outbound.lock();
-            let tls_target = self.tls_target;
-            let quic_target = self.quic_target;
+            mut session: TcpSession<'a>,
+        ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
             Box::pin(async move {
-                let (Some(engine), Some(outbound)) = (engine, outbound) else {
-                    return Ok(RouteDecision::Reject);
-                };
-                let sniffed = engine
-                    .sniff_session(ctx, info.id, SniffConfig::default())
-                    .await?;
-                match sniffed {
-                    Some(ref s)
-                        if s.protocol == SniffProtocol::Tls
-                            && s.domain.as_deref() == Some("sniff.internal") =>
-                    {
-                        Ok(RouteDecision::Forward {
-                            outbound,
-                            destination: Some(Endpoint::Ip(tls_target)),
-                        })
-                    }
-                    Some(ref s)
-                        if s.protocol == SniffProtocol::Quic
-                            && s.domain.as_deref() == Some("sniff.internal") =>
-                    {
-                        Ok(RouteDecision::Forward {
-                            outbound,
-                            destination: Some(Endpoint::Ip(quic_target)),
-                        })
-                    }
-                    _ => Ok(RouteDecision::Reject),
+                let info = session.sniff(&SniffConfig::default()).await?;
+                if info.is_some_and(|s| {
+                    s.protocol == SniffProtocol::Tls
+                        && s.domain.as_deref() == Some("sniff.internal")
+                }) {
+                    Ok(Outcome::Relay(
+                        session
+                            .dial(self.outbound, &Endpoint::Ip(self.tls_target))
+                            .await?,
+                    ))
+                } else {
+                    Ok(Outcome::Reject)
                 }
             })
         }
     }
-
-    let policy = Arc::new(SniffRouter {
-        engine: parking_lot::Mutex::new(None),
-        outbound: parking_lot::Mutex::new(None),
-        tls_target,
-        quic_target,
-    });
-    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
-    *policy.engine.lock() = Some(Arc::downgrade(&engine));
+    impl UdpHandler for SniffRouter {
+        fn handle_udp<'a>(
+            &'a self,
+            mut session: UdpSession<'a>,
+        ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
+            Box::pin(async move {
+                let info = session.sniff(&SniffConfig::default()).await?;
+                if info.is_some_and(|s| {
+                    s.protocol == SniffProtocol::Quic
+                        && s.domain.as_deref() == Some("sniff.internal")
+                }) {
+                    Ok(Outcome::Relay(
+                        session
+                            .dial(self.outbound, &Endpoint::Ip(self.quic_target))
+                            .await?,
+                    ))
+                } else {
+                    Ok(Outcome::Reject)
+                }
+            })
+        }
+    }
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
-    *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
 
     // Direct TCP+UDP inbound pointing to unreachable dummy port 9; only sniffed SNI routes cleanly!
     let (_, InboundAddress::Socket(inbound_addr)) = engine
-        .create_inbound(InboundSpec::Direct {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-            udp: true,
-            udp_idle_timeout: Some(Duration::from_secs(10)),
-        })
+        .create_inbound(
+            InboundSpec::Direct {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+                udp: true,
+                udp_idle_timeout: Some(Duration::from_secs(10)),
+            },
+            Handlers::both(Arc::new(SniffRouter {
+                outbound: OutboundTarget::Direct(sys_out),
+                tls_target,
+                quic_target,
+            })),
+        )
         .await
         .unwrap()
     else {
@@ -483,25 +443,7 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     .await
     .unwrap();
 
-    struct ForwardPolicy(parking_lot::Mutex<Option<OutboundTarget>>);
-    impl Policy for ForwardPolicy {
-        fn route<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let out = *self.0.lock();
-            Box::pin(async move {
-                Ok(match out {
-                    Some(outbound) => RouteDecision::forward(outbound),
-                    None => RouteDecision::Reject,
-                })
-            })
-        }
-    }
-
-    let policy = Arc::new(ForwardPolicy(parking_lot::Mutex::new(None)));
-    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
     // Acyclic chain: bootstrap System -> TCP-muxed DnsResolver -> Resolve(resolver + bootstrap_sys) + Dns inbound.
     let bootstrap_sys = engine
@@ -523,15 +465,14 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
             carrier: bootstrap_sys,
         })
         .unwrap();
-    *policy.0.lock() = Some(OutboundTarget::Direct(app_resolve));
 
     let (_, InboundAddress::Socket(dns_listen_addr)) = engine
-        .create_inbound(InboundSpec::Dns {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            udp: true,
-            tcp: true,
-            resolver,
-        })
+        .create_dns_inbound(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            true,
+            plumbd_engine::DnsTarget::Forward(resolver),
+        )
         .await
         .unwrap()
     else {
@@ -552,7 +493,7 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
         .unwrap();
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
 
-    // 2. Standalone DNS inbound answers UDP queries cleanly.
+    // Forward through the same resolver on both entry points.
     let mut query = Message::new(0x4242, MessageType::Query, OpCode::Query);
     query.metadata.recursion_desired = true;
     let mut name = Name::from_utf8("app.local").unwrap();
@@ -560,25 +501,37 @@ async fn dns_resolver_inbound_and_system_outbound_domain_resolution_drain_in_ord
     query.add_query(Query::query(name, RecordType::A));
     let wire = query.to_bytes().unwrap();
 
-    let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    client_udp.send_to(&wire, dns_listen_addr).await.unwrap();
-    let mut resp_buf = [0u8; 512];
-    let (n, _) = client_udp.recv_from(&mut resp_buf).await.unwrap();
-    let resp = Message::from_bytes(&resp_buf[..n]).unwrap();
-    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(resp.answers.len(), 1);
+    let intercepted = intercept_dns(&engine, plumbd_engine::DnsTarget::Forward(resolver)).await;
+    for addr in [dns_listen_addr, intercepted] {
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_udp.send_to(&wire, addr).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let (n, _) = client_udp.recv_from(&mut resp_buf).await.unwrap();
+        let resp = Message::from_bytes(&resp_buf[..n]).unwrap();
+        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(resp.answers.len(), 1);
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_dns(&mut tcp, &wire).await;
+        let reply = receive_dns(&mut tcp).await;
+        assert_eq!(reply.metadata.id, query.metadata.id);
+        assert_eq!(reply.answers.len(), 1);
+    }
 
     // 3. `SystemOutbound` with custom `DnsResolverId` resolves domain target + dials TCP!
     let (_, InboundAddress::Socket(direct_addr)) = engine
-        .create_inbound(InboundSpec::Direct {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            destination: Endpoint::Domain {
-                host: "app.local".into(),
-                port: echo_addr.port(),
+        .create_inbound(
+            InboundSpec::Direct {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                destination: Endpoint::Domain {
+                    host: "app.local".into(),
+                    port: echo_addr.port(),
+                },
+                udp: false,
+                udp_idle_timeout: None,
             },
-            udp: false,
-            udp_idle_timeout: None,
-        })
+            Forward::new(OutboundTarget::Direct(app_resolve)),
+        )
         .await
         .unwrap()
     else {
@@ -657,79 +610,61 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
     });
 
     let (sniff_cancelled_tx, sniff_cancelled_rx) = tokio::sync::oneshot::channel();
-    struct CancelSniffPolicy {
-        engine: parking_lot::Mutex<Option<std::sync::Weak<Engine>>>,
-        outbound: parking_lot::Mutex<Option<OutboundTarget>>,
+    struct CancelSniff {
+        outbound: OutboundTarget,
         sniff_cancelled: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         target: SocketAddr,
     }
-    impl Policy for CancelSniffPolicy {
-        fn route<'a>(
+    impl TcpHandler for CancelSniff {
+        fn handle_tcp<'a>(
             &'a self,
-            ctx: &'a Context,
-            info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let engine = self.engine.lock().as_ref().and_then(|w| w.upgrade());
-            let outbound = *self.outbound.lock();
-            let sniff_cancelled = self.sniff_cancelled.lock().take();
-            let target = self.target;
+            mut session: TcpSession<'a>,
+        ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
             Box::pin(async move {
-                let (Some(engine), Some(outbound)) = (engine, outbound) else {
-                    return Ok(RouteDecision::Reject);
-                };
-                // Poll `sniff_session` until it acquires the transport lock and parks
-                // awaiting more HTTP header bytes, then drop it mid-flight without
-                // relying on a fixed sleep.
                 {
-                    let mut sniff_fut = std::pin::pin!(engine.sniff_session(
-                        ctx,
-                        info.id,
-                        SniffConfig {
-                            timeout: Duration::from_secs(10),
-                            ..SniffConfig::default()
-                        },
-                    ));
+                    let cfg = SniffConfig::default();
+                    let mut sniff_fut = std::pin::pin!(session.sniff(&cfg));
                     tokio::select! {
                         biased;
-                        res = &mut sniff_fut => {
-                            panic!("incomplete HTTP sniff should remain pending, got {res:?}");
-                        }
-                        _ = tokio::task::yield_now() => {}
+                        res=&mut sniff_fut=>panic!("incomplete HTTP sniff should remain pending, got {res:?}"),
+                        _=tokio::task::yield_now()=>{}
                     }
                 }
-                if let Some(tx) = sniff_cancelled {
-                    let _ = tx.send(());
-                }
-                Ok(RouteDecision::Forward {
-                    outbound,
-                    destination: Some(Endpoint::Ip(target)),
-                })
+                self.sniff_cancelled
+                    .lock()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                Ok(Outcome::Relay(
+                    session
+                        .dial(self.outbound, &Endpoint::Ip(self.target))
+                        .await?,
+                ))
             })
         }
     }
-
-    let policy = Arc::new(CancelSniffPolicy {
-        engine: parking_lot::Mutex::new(None),
-        outbound: parking_lot::Mutex::new(None),
-        sniff_cancelled: parking_lot::Mutex::new(Some(sniff_cancelled_tx)),
-        target: echo_addr,
-    });
-    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
-    *policy.engine.lock() = Some(Arc::downgrade(&engine));
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
-    *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
 
     let (_, InboundAddress::Socket(inbound_addr)) = engine
-        .create_inbound(InboundSpec::Direct {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-            udp: false,
-            udp_idle_timeout: None,
-        })
+        .create_inbound(
+            InboundSpec::Direct {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+                udp: false,
+                udp_idle_timeout: None,
+            },
+            Handlers::tcp(Arc::new(CancelSniff {
+                outbound: OutboundTarget::Direct(sys_out),
+                target: echo_addr,
+                sniff_cancelled: parking_lot::Mutex::new(Some(sniff_cancelled_tx)),
+            })),
+        )
         .await
         .unwrap()
     else {
@@ -739,7 +674,7 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
     let payload = b"GET /incomplete HTTP/1.1\r\nHost: cancel.local\r\n\r\nbody";
     let mut client = TcpStream::connect(inbound_addr).await.unwrap();
     client.write_all(&payload[..12]).await.unwrap();
-    // Wait until the policy has cancelled `sniff_session` and returned `Forward`.
+    // Wait for the handler to drop the pending sniff.
     sniff_cancelled_rx.await.unwrap();
     client.write_all(&payload[12..]).await.unwrap();
     client.shutdown().await.unwrap();
@@ -755,7 +690,7 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
 }
 
 #[tokio::test]
-async fn sniff_session_outliving_route_is_cancelled_immediately() {
+async fn lazy_relay_reads_server_banner_without_client_payload() {
     // Server-speaks-first protocol: client sends nothing until the server banner arrives.
     let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server_listener.local_addr().unwrap();
@@ -765,104 +700,26 @@ async fn sniff_session_outliving_route_is_cancelled_immediately() {
         let _ = sock.shutdown().await;
     });
 
-    let (sniff_started_tx, sniff_started_rx) = tokio::sync::oneshot::channel();
-    let (sniff_done_tx, sniff_done_rx) = tokio::sync::oneshot::channel();
-    let (long_ctx, _long_cancel) = Context::root();
-    struct DetachedSniffPolicy {
-        engine: parking_lot::Mutex<Option<std::sync::Weak<Engine>>>,
-        outbound: parking_lot::Mutex<Option<OutboundTarget>>,
-        target: SocketAddr,
-        long_ctx: Context,
-        sniff_started: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-        sniff_done: parking_lot::Mutex<
-            Option<
-                tokio::sync::oneshot::Sender<
-                    plumbd_engine::Result<Option<plumbd_engine::SniffInfo>>,
-                >,
-            >,
-        >,
-    }
-    impl Policy for DetachedSniffPolicy {
-        fn route<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let engine = self.engine.lock().as_ref().and_then(|w| w.upgrade());
-            let outbound = *self.outbound.lock();
-            let target = self.target;
-            let long_ctx = self.long_ctx.clone();
-            let started_tx = self.sniff_started.lock().take();
-            let done_tx = self.sniff_done.lock().take();
-            Box::pin(async move {
-                let (Some(engine), Some(outbound)) = (engine, outbound) else {
-                    return Ok(RouteDecision::Reject);
-                };
-                // Start a 30s sniff using a long-lived caller context (like a WASI
-                // guest's `driver_ctx`), poll it past `pending_sniff` lookup and
-                // `slot.transport.lock()` so it is parked on `stream.read()`, then
-                // detach it into a background task and return `Forward` immediately.
-                let eng = engine.clone();
-                let sid = info.id;
-                let mut sniff_fut = Box::pin(async move {
-                    eng.sniff_session(
-                        &long_ctx,
-                        sid,
-                        SniffConfig {
-                            timeout: Duration::from_secs(30),
-                            ..SniffConfig::default()
-                        },
-                    )
-                    .await
-                });
-                tokio::select! {
-                    biased;
-                    res = &mut sniff_fut => {
-                        panic!("server-speaks-first sniff should remain pending, got {res:?}");
-                    }
-                    _ = tokio::task::yield_now() => {}
-                }
-                if let Some(tx) = started_tx {
-                    let _ = tx.send(());
-                }
-                tokio::spawn(async move {
-                    let res = sniff_fut.await;
-                    if let Some(tx) = done_tx {
-                        let _ = tx.send(res);
-                    }
-                });
-                Ok(RouteDecision::Forward {
-                    outbound,
-                    destination: Some(Endpoint::Ip(target)),
-                })
-            })
-        }
-    }
-
-    let policy = Arc::new(DetachedSniffPolicy {
-        engine: parking_lot::Mutex::new(None),
-        outbound: parking_lot::Mutex::new(None),
-        target: server_addr,
-        long_ctx,
-        sniff_started: parking_lot::Mutex::new(Some(sniff_started_tx)),
-        sniff_done: parking_lot::Mutex::new(Some(sniff_done_tx)),
-    });
-    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
-    *policy.engine.lock() = Some(Arc::downgrade(&engine));
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let sys_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
-    *policy.outbound.lock() = Some(OutboundTarget::Direct(sys_out));
 
     let (_, InboundAddress::Socket(inbound_addr)) = engine
-        .create_inbound(InboundSpec::Direct {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-            udp: false,
-            udp_idle_timeout: None,
-        })
+        .create_inbound(
+            InboundSpec::Direct {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+                udp: false,
+                udp_idle_timeout: None,
+            },
+            Forward {
+                outbound: OutboundTarget::Direct(sys_out),
+                destination: Some(Endpoint::Ip(server_addr)),
+            },
+        )
         .await
         .unwrap()
     else {
@@ -870,28 +727,362 @@ async fn sniff_session_outliving_route_is_cancelled_immediately() {
     };
 
     let mut client = TcpStream::connect(inbound_addr).await.unwrap();
-    sniff_started_rx.await.unwrap();
-    // Forwarding must proceed immediately instead of blocking on the 30s sniff timeout.
     let mut banner = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut banner))
         .await
-        .expect("forwarding must not stall on a detached sniff_session")
+        .expect("the server banner must arrive before the first client write")
         .unwrap();
     assert_eq!(banner, b"SSH-2.0-plumbd-test\r\n");
     drop(client);
-
-    let sniff_res = tokio::time::timeout(Duration::from_secs(2), sniff_done_rx)
-        .await
-        .expect("detached sniff_session must finish promptly once route returns")
-        .unwrap();
-    assert!(
-        sniff_res.is_err(),
-        "detached sniff_session should be cancelled or rejected after route ends, got {sniff_res:?}"
-    );
 
     assert_eq!(
         engine.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained
     );
     server_task.await.unwrap();
+}
+
+struct Deny;
+impl TcpHandler for Deny {
+    fn handle_tcp<'a>(
+        &'a self,
+        mut session: TcpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
+        Box::pin(async move {
+            assert_eq!(session.state(), plumbd_core::ConnState::Lazy);
+            assert!(session.sniff(&SniffConfig::default()).await.is_err());
+            Ok(Outcome::Reject)
+        })
+    }
+}
+
+impl UdpHandler for Deny {
+    fn handle_udp<'a>(
+        &'a self,
+        _: UdpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
+        Box::pin(async { Ok(Outcome::Reject) })
+    }
+}
+
+#[tokio::test]
+async fn shared_handler_refuses_pending_connects_with_protocol_errors() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let handler = engine
+        .create_handler(Handlers::both(Arc::new(Deny)), vec![])
+        .unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let (_, InboundAddress::Socket(http)) = engine
+        .create_inbound(
+            InboundSpec::Http {
+                listen,
+                credentials: None,
+            },
+            handler,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (_, InboundAddress::Socket(socks)) = engine
+        .create_inbound(
+            InboundSpec::Socks5 {
+                listen,
+                credentials: None,
+                udp_idle_timeout: None,
+            },
+            handler,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        engine.abort_resource(handler.into()).await,
+        Err(EngineError::HasDependents(2))
+    ));
+
+    let mut client = TcpStream::connect(http).await.unwrap();
+    client
+        .write_all(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+
+    let mut client = TcpStream::connect(socks).await.unwrap();
+    client
+        .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+        .await
+        .unwrap();
+    reply.clear();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(&reply[..6], &[5, 0, 5, 2, 0, 1]);
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+}
+
+#[tokio::test]
+async fn established_peer_survives_handler_return_and_connect_read_ahead_is_replayed_once() {
+    struct Inspect(OutboundTarget, tokio::sync::mpsc::Sender<Context>);
+    impl TcpHandler for Inspect {
+        fn handle_tcp<'a>(
+            &'a self,
+            mut session: TcpSession<'a>,
+        ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
+            Box::pin(async move {
+                let mut peer = session.dial(self.0, &session.info.destination).await?;
+                peer.establish(session.ctx).await?;
+                assert_eq!(session.state(), plumbd_core::ConnState::Lazy);
+                session.accept().await?;
+                session.accept().await?;
+                let sniff = session.sniff(&SniffConfig::default()).await?.unwrap();
+                assert_eq!(sniff.domain.as_deref(), Some("origin.test"));
+                self.1.send(session.ctx.clone()).await.unwrap();
+                Ok(Outcome::Relay(peer))
+            })
+        }
+    }
+
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let sys = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (_, InboundAddress::Socket(http)) = engine
+        .create_inbound(
+            InboundSpec::Http {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                credentials: None,
+            },
+            Handlers::tcp(Arc::new(Inspect(OutboundTarget::Direct(sys), tx))),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(http).await.unwrap();
+    let payload = "GET / HTTP/1.1\r\nHost: origin.test\r\n\r\n";
+    client
+        .write_all(
+            format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n{payload}").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    let call = rx.recv().await.unwrap();
+    call.cancelled().await;
+    call.wait().await;
+    client.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    upstream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, payload.as_bytes());
+    upstream.write_all(b"reply").await.unwrap();
+    upstream.shutdown().await.unwrap();
+    received.clear();
+    client.read_to_end(&mut received).await.unwrap();
+    assert_eq!(
+        received,
+        b"HTTP/1.1 200 Connection Established\r\n\r\nreply"
+    );
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+}
+
+#[tokio::test]
+async fn silent_drop_keeps_pending_connect_open_until_drain() {
+    struct Silent(tokio::sync::mpsc::Sender<Context>);
+    impl TcpHandler for Silent {
+        fn handle_tcp<'a>(
+            &'a self,
+            session: TcpSession<'a>,
+        ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
+            Box::pin(async move {
+                self.0.send(session.ctx.clone()).await.unwrap();
+                Ok(Outcome::Drop)
+            })
+        }
+    }
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (_, InboundAddress::Socket(http)) = engine
+        .create_inbound(
+            InboundSpec::Http {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                credentials: None,
+            },
+            Handlers::tcp(Arc::new(Silent(tx))),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut client = TcpStream::connect(http).await.unwrap();
+    client
+        .write_all(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")
+        .await
+        .unwrap();
+    rx.recv().await.unwrap().cancelled().await;
+    assert_eq!(engine.sessions().len(), 1);
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+}
+
+struct Intercept(plumbd_engine::DnsTarget);
+
+impl TcpHandler for Intercept {
+    fn handle_tcp<'a>(
+        &'a self,
+        _: TcpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
+        Box::pin(async move { Ok(Outcome::HijackDns(self.0)) })
+    }
+}
+
+impl UdpHandler for Intercept {
+    fn handle_udp<'a>(
+        &'a self,
+        _: UdpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
+        Box::pin(async move { Ok(Outcome::HijackDns(self.0)) })
+    }
+}
+
+async fn intercept_dns(engine: &Engine, target: plumbd_engine::DnsTarget) -> SocketAddr {
+    let dependency = match target {
+        plumbd_engine::DnsTarget::Handler(id) => ResourceId::from(id),
+        plumbd_engine::DnsTarget::Forward(id) => ResourceId::from(id),
+    };
+    let handler = engine
+        .create_handler(
+            Handlers::both(Arc::new(Intercept(target))),
+            vec![dependency],
+        )
+        .unwrap();
+    let (_, InboundAddress::Socket(addr)) = engine
+        .create_inbound(
+            InboundSpec::Direct {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                destination: Endpoint::Ip("192.0.2.1:53".parse().unwrap()),
+                udp: true,
+                udp_idle_timeout: None,
+            },
+            handler,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    addr
+}
+
+async fn send_dns(tcp: &mut TcpStream, wire: &[u8]) {
+    tcp.write_u16(u16::try_from(wire.len()).unwrap())
+        .await
+        .unwrap();
+    tcp.write_all(wire).await.unwrap();
+}
+
+async fn receive_dns(tcp: &mut TcpStream) -> Message {
+    let mut reply = vec![0; usize::from(tcp.read_u16().await.unwrap())];
+    tcp.read_exact(&mut reply).await.unwrap();
+    Message::from_bytes(&reply).unwrap()
+}
+
+#[tokio::test]
+async fn registered_dns_handler_replies_and_drops_on_standalone_and_intercepted_tcp_and_udp() {
+    struct Filter(tokio::sync::mpsc::Sender<()>);
+    impl DnsHandler for Filter {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Context,
+            query: Message,
+        ) -> BoxFuture<'a, plumbd_dns::Result<DnsHandlerResult>> {
+            Box::pin(async move {
+                if query.metadata.id == 1 {
+                    self.0.send(()).await.unwrap();
+                    return Ok(DnsHandlerResult::Drop);
+                }
+                let mut reply = Message::error_msg(0, OpCode::Query, ResponseCode::Refused);
+                reply.queries = query.queries;
+                Ok(DnsHandlerResult::Reply(reply))
+            })
+        }
+    }
+
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (tx, mut dropped) = tokio::sync::mpsc::channel(1);
+    let id = engine
+        .create_dns_handler(Arc::new(Filter(tx)), vec![])
+        .unwrap();
+    let target = plumbd_engine::DnsTarget::Handler(id);
+    let (_, InboundAddress::Socket(standalone)) = engine
+        .create_dns_inbound("127.0.0.1:0".parse().unwrap(), true, true, target)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let intercepted = intercept_dns(&engine, target).await;
+    assert!(matches!(
+        engine.abort_resource(id.into()).await,
+        Err(EngineError::HasDependents(2))
+    ));
+    let mut query = Message::new(1, MessageType::Query, OpCode::Query);
+    query.add_query(Query::query(
+        Name::from_utf8("example.org.").unwrap(),
+        RecordType::A,
+    ));
+    let silent = query.to_bytes().unwrap();
+    query.metadata.id = 2;
+    let answer = query.to_bytes().unwrap();
+    let check = |reply: Message| {
+        assert_eq!(reply.metadata.id, 2);
+        assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+        assert_eq!(reply.queries, query.queries);
+    };
+    for addr in [standalone, intercepted] {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(addr).await.unwrap();
+        socket.send(&silent).await.unwrap();
+        dropped.recv().await.unwrap();
+        socket.send(&answer).await.unwrap();
+        let mut buf = [0; 512];
+        let n = socket.recv(&mut buf).await.unwrap();
+        check(Message::from_bytes(&buf[..n]).unwrap());
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        send_dns(&mut tcp, &silent).await;
+        dropped.recv().await.unwrap();
+        send_dns(&mut tcp, &answer).await;
+        tcp.shutdown().await.unwrap();
+        check(receive_dns(&mut tcp).await);
+        assert_eq!(tcp.read(&mut buf).await.unwrap(), 0);
+    }
+    let mut idle = TcpStream::connect(intercepted).await.unwrap();
+    send_dns(&mut idle, &answer).await;
+    check(receive_dns(&mut idle).await);
+    assert_eq!(
+        engine.drain(Some(Duration::from_secs(5))).await,
+        ShutdownOutcome::Drained
+    );
+    assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(engine.resource_count(), 0);
 }

@@ -5,19 +5,18 @@
 use anyhow::{Context as AnyhowContext, Result, bail};
 use clap::Args;
 use plumbd_core::{
-    BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress,
-    TunConfig,
+    BoxFuture, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress, TunConfig,
 };
 use plumbd_engine::{
-    Engine, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
-    SessionInfo,
+    Engine, Forward, Handlers, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Outcome,
+    TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, PreparedLaunch};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use std::{
     future::Future,
     net::SocketAddr,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -64,39 +63,33 @@ fn parse_tun_address(raw: &str) -> std::result::Result<TunAddress, String> {
 
 /// Minimal static forwarding policy for non-WASI Rust datapath fixtures.
 pub struct StaticForwardPolicy {
-    outbound: OnceLock<OutboundTarget>,
+    forward: Forward,
     routed_count: AtomicU64,
 }
 
 impl StaticForwardPolicy {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            outbound: OnceLock::new(),
-            routed_count: AtomicU64::new(0),
-        })
-    }
-
-    pub fn set_outbound(&self, target: OutboundTarget) {
-        let _ = self.outbound.set(target);
-    }
-
     pub fn routed_count(&self) -> u64 {
         self.routed_count.load(Ordering::Acquire)
     }
 }
 
-impl Policy for StaticForwardPolicy {
-    fn route<'a>(
+impl TcpHandler for StaticForwardPolicy {
+    fn handle_tcp<'a>(
         &'a self,
-        _ctx: &'a Context,
-        _info: SessionInfo,
-    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
+        session: TcpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
         self.routed_count.fetch_add(1, Ordering::AcqRel);
-        let decision = match self.outbound.get().copied() {
-            Some(outbound) => RouteDecision::forward(outbound),
-            None => RouteDecision::Reject,
-        };
-        Box::pin(async move { Ok(decision) })
+        self.forward.handle_tcp(session)
+    }
+}
+
+impl UdpHandler for StaticForwardPolicy {
+    fn handle_udp<'a>(
+        &'a self,
+        session: UdpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
+        self.routed_count.fetch_add(1, Ordering::AcqRel);
+        self.forward.handle_udp(session)
     }
 }
 
@@ -105,18 +98,23 @@ impl Policy for StaticForwardPolicy {
 pub async fn start_in_process_socks5(
     listen: SocketAddr,
 ) -> Result<(Arc<Engine>, SocketAddr, Arc<StaticForwardPolicy>)> {
-    let policy = StaticForwardPolicy::new();
-    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let system = engine.create_outbound(OutboundSpec::System {
         hints: SocketHints::default(),
     })?;
-    policy.set_outbound(OutboundTarget::Direct(system));
+    let policy = Arc::new(StaticForwardPolicy {
+        forward: Forward::new(OutboundTarget::Direct(system)),
+        routed_count: AtomicU64::new(0),
+    });
     let (_id, addr) = engine
-        .create_inbound(InboundSpec::Socks5 {
-            listen,
-            credentials: None,
-            udp_idle_timeout: None,
-        })
+        .create_inbound(
+            InboundSpec::Socks5 {
+                listen,
+                credentials: None,
+                udp_idle_timeout: None,
+            },
+            Handlers::both(policy.clone()),
+        )
         .await?;
     let InboundAddress::Socket(bound) = addr else {
         bail!("unexpected non-socket SOCKS5 inbound address");
@@ -130,33 +128,30 @@ struct NativeTunLauncher {
 }
 
 impl EngineLauncher for NativeTunLauncher {
-    fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
-        let policy = StaticForwardPolicy::new();
-        let setup_policy = policy.clone();
+    fn setup(&self, _ctx: plumbd_core::Context, engine: Arc<Engine>) -> SetupFuture {
         let config = self.config.clone();
         let via_socks5 = self.via_socks5;
-        Ok(PreparedLaunch {
-            policy,
-            setup: Box::new(move |_ctx, engine| {
-                Box::pin(async move {
-                    let system = engine.create_outbound(OutboundSpec::System {
-                        hints: SocketHints::default(),
-                    })?;
-                    let outbound = match via_socks5 {
-                        Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
-                            server: Endpoint::Ip(server),
-                            credentials: None,
-                            carrier: system,
-                        })?,
-                        None => system,
-                    };
-                    setup_policy.set_outbound(OutboundTarget::Direct(outbound));
+        Box::pin(async move {
+            let system = engine.create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })?;
+            let outbound = match via_socks5 {
+                Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
+                    server: Endpoint::Ip(server),
+                    credentials: None,
+                    carrier: system,
+                })?,
+                None => system,
+            };
 
-                    let (_id, address) = engine.create_inbound(InboundSpec::Tun { config }).await?;
-                    tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-                    Ok(None)
-                })
-            }),
+            let (_id, address) = engine
+                .create_inbound(
+                    InboundSpec::Tun { config },
+                    Forward::new(OutboundTarget::Direct(outbound)),
+                )
+                .await?;
+            tracing::info!(event = "inbound_listening", ?address, "inbound listening");
+            Ok(None)
         })
     }
 }

@@ -1204,7 +1204,10 @@ pub(crate) async fn run_server_session<S>(
                         .await;
                     } else {
                         handler
-                            .handle_tcp(&s_ctx, peer, dest, Box::pin(stream) as BoxStream)
+                            .handle_tcp(
+                                &s_ctx,
+                                plumbd_core::IncomingTcp::accepted(peer, dest, Box::pin(stream)),
+                            )
                             .await;
                     }
                 });
@@ -1591,7 +1594,7 @@ mod tests {
     #[cfg(feature = "inbound")]
     #[tokio::test]
     async fn server_enforces_max_streams_after_client_fin() {
-        use plumbd_core::{BoxFuture, BoxStream, UdpFlow};
+        use plumbd_core::{BoxFuture, UdpFlow};
         use std::sync::atomic::AtomicUsize;
 
         struct HoldHandler {
@@ -1603,9 +1606,7 @@ mod tests {
             fn handle_tcp(
                 &self,
                 _ctx: &Context,
-                _source: std::net::SocketAddr,
-                _destination: Endpoint,
-                stream: BoxStream,
+                stream: plumbd_core::IncomingTcp,
             ) -> BoxFuture<'static, ()> {
                 let alive = self.alive.clone();
                 let release = self.release.clone();

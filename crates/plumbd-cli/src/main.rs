@@ -1,21 +1,12 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use plumbd_core::{
-    BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints,
-};
-use plumbd_engine::{
-    InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision, SessionInfo,
-};
-use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, PreparedLaunch};
+use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
+use plumbd_engine::{Forward, InboundSpec, OutboundSpec, OutboundTarget};
+use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture};
 use plumbd_policy::{
     DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
 };
 use std::{
-    io::IsTerminal,
-    net::SocketAddr,
-    path::PathBuf,
-    process::ExitCode,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    io::IsTerminal, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,
 };
 
 #[derive(Parser)]
@@ -112,24 +103,6 @@ fn parse_preopen(raw: &str) -> Result<PreopenedDir, String> {
     })
 }
 
-struct StaticDirectPolicy {
-    outbound: OnceLock<OutboundTarget>,
-}
-
-impl Policy for StaticDirectPolicy {
-    fn route<'a>(
-        &'a self,
-        _ctx: &'a Context,
-        _info: SessionInfo,
-    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-        let decision = match self.outbound.get().copied() {
-            Some(outbound) => RouteDecision::forward(outbound),
-            None => RouteDecision::Reject,
-        };
-        Box::pin(async move { Ok(decision) })
-    }
-}
-
 struct DirectLauncher {
     listen: SocketAddr,
     target: SocketAddr,
@@ -137,35 +110,28 @@ struct DirectLauncher {
 }
 
 impl EngineLauncher for DirectLauncher {
-    fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
-        let policy = Arc::new(StaticDirectPolicy {
-            outbound: OnceLock::new(),
-        });
-        let setup_policy = policy.clone();
+    fn setup(&self, _ctx: plumbd_core::Context, engine: Arc<plumbd_engine::Engine>) -> SetupFuture {
         let listen = self.listen;
         let target = self.target;
         let udp = self.udp;
-        Ok(PreparedLaunch {
-            policy,
-            setup: Box::new(move |_ctx, engine| {
-                Box::pin(async move {
-                    let outbound = engine.create_outbound(OutboundSpec::System {
-                        hints: SocketHints::default(),
-                    })?;
-                    let _ = setup_policy.outbound.set(OutboundTarget::Direct(outbound));
+        Box::pin(async move {
+            let outbound = engine.create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })?;
 
-                    let (_inbound_id, address) = engine
-                        .create_inbound(InboundSpec::Direct {
-                            listen,
-                            destination: Endpoint::Ip(target),
-                            udp,
-                            udp_idle_timeout: None,
-                        })
-                        .await?;
-                    tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-                    Ok(None)
-                })
-            }),
+            let (_inbound_id, address) = engine
+                .create_inbound(
+                    InboundSpec::Direct {
+                        listen,
+                        destination: Endpoint::Ip(target),
+                        udp,
+                        udp_idle_timeout: None,
+                    },
+                    Forward::new(OutboundTarget::Direct(outbound)),
+                )
+                .await?;
+            tracing::info!(event = "inbound_listening", ?address, "inbound listening");
+            Ok(None)
         })
     }
 }

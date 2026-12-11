@@ -108,20 +108,12 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::{
-        BoxStream, Context, Endpoint, Graceful, InboundHandler, TunAddress, UdpFlow,
-    };
+    use plumbd_core::{Context, Endpoint, Graceful, InboundHandler, TunAddress, UdpFlow};
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
     struct NoopHandler;
     impl InboundHandler for NoopHandler {
-        fn handle_tcp(
-            &self,
-            _: &Context,
-            _: SocketAddr,
-            _: Endpoint,
-            _: BoxStream,
-        ) -> BoxFuture<'static, ()> {
+        fn handle_tcp(&self, _: &Context, _: plumbd_core::IncomingTcp) -> BoxFuture<'static, ()> {
             Box::pin(async {})
         }
         fn handle_udp(

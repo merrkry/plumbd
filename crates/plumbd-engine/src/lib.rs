@@ -3,6 +3,8 @@
 //! tracking, and explicit `drain`/`abort` lifecycle.
 
 mod direct;
+mod dispatch;
+mod handler;
 mod proto;
 mod resources;
 mod sessions;
@@ -11,6 +13,9 @@ mod tun;
 #[cfg(target_os = "linux")]
 mod udp_batch;
 
+pub use handler::{
+    Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
+};
 #[cfg(feature = "anytls-outbound")]
 pub use plumbd_anytls::AnyTlsClientConfig;
 #[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
@@ -31,22 +36,19 @@ pub use plumbd_ss2022::CipherMethod as Ss2022Method;
 #[cfg(feature = "ss2022-inbound")]
 pub use plumbd_ss2022::server::{ServerConfig as Ss2022ServerConfig, UserPsk as Ss2022User};
 pub use resources::{
-    DnsResolverId, DnsResolverSpec, InboundAddress, InboundId, InboundSpec, OutboundId,
-    OutboundSpec, OutboundTarget, ResourceId, SlotId,
+    DnsHandlerId, DnsResolverId, DnsResolverSpec, DnsTarget, HandlerId, InboundAddress, InboundId,
+    InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId, SlotId,
 };
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
-use ahash::AHashMap;
-use parking_lot::Mutex;
 #[cfg(feature = "anytls-outbound")]
 use plumbd_anytls::AnyTlsConnector;
 #[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
 use plumbd_anytls::AnyTlsError;
 use plumbd_core::{
-    AnyDialer, BoxFuture, BoxStream, CancelCause, CancelHandle, ConnLease, Context, CoreError,
-    DomainEndpoint, Endpoint, Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController,
-    ShutdownOutcome, TcpConn, TcpDialer, TrafficCounters, TransportProtocol, UdpConn, UdpDialer,
-    UdpFlow, relay_tcp_boxed, relay_udp_flow,
+    AnyDialer, BoxFuture, CancelCause, CancelHandle, Context, CoreError, DomainEndpoint, Endpoint,
+    Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome, TcpConn,
+    TcpDialer, TransportProtocol, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsClient, DnsError};
 #[cfg(feature = "hysteria2-outbound")]
@@ -56,7 +58,7 @@ use plumbd_hysteria2::Hysteria2Error;
 use plumbd_proto::happy_eyeballs::ResolveDialer;
 #[cfg(feature = "http-outbound")]
 use plumbd_proto::http::HttpConnector;
-use plumbd_proto::sniff;
+
 #[cfg(feature = "socks5-outbound")]
 use plumbd_proto::socks5::Socks5Connector;
 #[cfg(feature = "ss2022-outbound")]
@@ -67,12 +69,10 @@ use resources::{ResourceGraph, Tier, cancel_on_drop_guard, link_cancel};
 use sessions::SessionRegistry;
 use std::{
     net::{IpAddr, SocketAddr},
-    num::NonZeroU64,
     sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::{broadcast, watch};
-use tracing::Instrument;
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
@@ -111,58 +111,6 @@ pub struct SessionInfo {
     pub destination: Endpoint,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RouteDecision {
-    Forward {
-        outbound: OutboundTarget,
-        /// Optional target override (supported for both TCP and UDP).
-        destination: Option<Endpoint>,
-    },
-    Reject,
-}
-
-impl RouteDecision {
-    /// Forward a session through `outbound` without overriding destination.
-    pub fn forward(outbound: OutboundTarget) -> Self {
-        Self::Forward {
-            outbound,
-            destination: None,
-        }
-    }
-}
-
-enum PendingTransport {
-    Tcp(BoxStream),
-    Udp(UdpFlow),
-}
-
-struct PendingSniffSlot {
-    route_ctx: Context,
-    transport: tokio::sync::Mutex<Option<PendingTransport>>,
-}
-
-struct PendingSniffGuard<'a> {
-    map: &'a Mutex<AHashMap<SessionId, Arc<PendingSniffSlot>>>,
-    session_id: SessionId,
-    route_cancel: CancelHandle,
-}
-
-impl Drop for PendingSniffGuard<'_> {
-    fn drop(&mut self) {
-        self.map.lock().remove(&self.session_id);
-        self.route_cancel.cancel();
-    }
-}
-
-/// Pure Rust policy interface invoked by the datapath on session admission.
-pub trait Policy: Send + Sync + 'static {
-    fn route<'a>(
-        &'a self,
-        ctx: &'a Context,
-        info: SessionInfo,
-    ) -> BoxFuture<'a, Result<RouteDecision>>;
-}
-
 /// Owns one datapath instance and all of its active network resources.
 /// Holds no behavior-affecting process-global state (thread-local buffer pools
 /// and idempotent read-only caches are internal optimizations only).
@@ -173,29 +121,25 @@ pub struct Engine {
 pub(crate) struct EngineInner {
     root: Context,
     root_cancel: CancelHandle,
-    policy: Arc<dyn Policy>,
     platform: Arc<dyn PlatformHost>,
     phase: watch::Sender<EnginePhase>,
     shutdown: ShutdownController,
     graph: Arc<ResourceGraph>,
     sessions: SessionRegistry,
-    pending_sniff: Mutex<AHashMap<SessionId, Arc<PendingSniffSlot>>>,
 }
 
 impl Engine {
-    pub fn new(policy: Arc<dyn Policy>, platform: Arc<dyn PlatformHost>) -> Self {
+    pub fn new(platform: Arc<dyn PlatformHost>) -> Self {
         let (root, root_cancel) = Context::root();
         let (phase, _) = watch::channel(EnginePhase::Running);
         let inner = Arc::new(EngineInner {
             root,
             root_cancel,
-            policy,
             platform,
             phase,
             shutdown: ShutdownController::new(),
             graph: ResourceGraph::new(),
             sessions: SessionRegistry::new(),
-            pending_sniff: Mutex::new(AHashMap::new()),
         });
         Self { inner }
     }
@@ -236,8 +180,57 @@ impl Engine {
         self.inner.create_dns_resolver(spec)
     }
 
-    pub async fn create_inbound(&self, spec: InboundSpec) -> Result<(InboundId, InboundAddress)> {
-        self.inner.create_inbound(spec).await
+    pub async fn create_dns_inbound(
+        &self,
+        listen: SocketAddr,
+        udp: bool,
+        tcp: bool,
+        handler: DnsTarget,
+    ) -> Result<(InboundId, InboundAddress)> {
+        proto::spawn_dns_inbound(&self.inner, listen, udp, tcp, handler).await
+    }
+
+    pub fn create_handler(&self, handlers: Handlers, uses: Vec<ResourceId>) -> Result<HandlerId> {
+        self.inner
+            .graph
+            .register_callback(
+                &self.inner.root,
+                resources::Callback::Sessions(handlers),
+                uses,
+            )
+            .map(HandlerId::from_raw)
+    }
+
+    pub fn create_dns_handler(
+        &self,
+        handler: Arc<dyn plumbd_dns::DnsHandler>,
+        uses: Vec<ResourceId>,
+    ) -> Result<DnsHandlerId> {
+        self.inner
+            .graph
+            .register_callback(&self.inner.root, resources::Callback::Dns(handler), uses)
+            .map(DnsHandlerId::from_raw)
+    }
+
+    /// Inline handlers live with their inbound. A registered handler can be
+    /// shared by several inbounds and retains its declared dependencies.
+    pub async fn create_inbound(
+        &self,
+        spec: InboundSpec,
+        binding: impl Into<HandlerBinding>,
+    ) -> Result<(InboundId, InboundAddress)> {
+        let (handlers, dependency) = match binding.into() {
+            HandlerBinding::Inline(handlers) => (handlers, None),
+            HandlerBinding::Registered(id) => {
+                let (resources::Callback::Sessions(handlers), _) =
+                    self.inner.graph.callback(id.into())?
+                else {
+                    return Err(EngineError::NotFound(format!("session handler {id}")));
+                };
+                (handlers, Some(id))
+            }
+        };
+        self.inner.create_inbound(spec, handlers, dependency).await
     }
 
     /// Resolve `host` to Happy-Eyeballs-ordered IP addresses through a registered
@@ -361,27 +354,14 @@ impl Engine {
         let _ = self.inner.shutdown(None, true).await;
     }
 
-    /// Losslessly inspect the opening payload of a session currently inside
-    /// [`Policy::route`]. Buffered bytes are preserved in order so forwarding
-    /// (including TUN worker direct takeover) replays them seamlessly.
-    ///
-    /// Returns `Ok(None)` when no configured protocol matched or the timeout
-    /// elapsed. May be called multiple times during routing; returns
-    /// `EngineError::NotFound` once routing has completed.
-    pub async fn sniff_session(
-        &self,
-        ctx: &Context,
-        id: SessionId,
-        config: SniffConfig,
-    ) -> Result<Option<SniffInfo>> {
-        self.inner.sniff_session(ctx, id, &config).await
-    }
-
     /// Return a resource-bound [`AnyDialer`] for an immutable outbound `id`.
     /// Holds only a weak engine reference (so composing carriers never creates
     /// a reference cycle) and checks live admission and tracking on every dial.
     pub fn outbound_dialer(&self, id: OutboundId) -> Result<Arc<dyn AnyDialer>> {
-        Ok(Arc::new(self.inner.bound_outbound(id)?))
+        Ok(Arc::new(BoundOutbound {
+            scope: DialScope::Operation,
+            ..self.inner.bound_outbound(id)?
+        }))
     }
 
     /// Return a resource-bound [`Resolver`] for an immutable DNS resolver `id`.
@@ -391,10 +371,10 @@ impl Engine {
 
     /// Verify that `target` currently resolves to a live, accepting outbound.
     pub fn validate_outbound_target(&self, target: OutboundTarget) -> Result<()> {
-        let acquired = self
-            .inner
-            .graph
-            .acquire_outbound(target, &self.inner.root)?;
+        let acquired =
+            self.inner
+                .graph
+                .acquire_outbound(target, &self.inner.root, DialScope::Operation)?;
         drop(acquired);
         Ok(())
     }
@@ -407,7 +387,9 @@ impl Engine {
         target: OutboundTarget,
         destination: &Endpoint,
     ) -> Result<TcpConn> {
-        self.inner.dial_tcp_via(ctx, target, destination).await
+        self.inner
+            .dial_tcp_via(ctx, target, destination, DialScope::Operation)
+            .await
     }
 
     /// Dial a lazy [`UdpConn`] directly through `target` (a concrete outbound
@@ -418,7 +400,9 @@ impl Engine {
         target: OutboundTarget,
         destination: &Endpoint,
     ) -> Result<UdpConn> {
-        self.inner.dial_udp_via(ctx, target, destination).await
+        self.inner
+            .dial_udp_via(ctx, target, destination, DialScope::Operation)
+            .await
     }
 }
 
@@ -448,6 +432,14 @@ impl DialerCaps {
     }
 }
 
+/// A protocol's carrier belongs to its enclosing transport. A policy call
+/// only bounds the dial itself and can move the result to a relay or pool.
+#[derive(Clone, Copy)]
+enum DialScope {
+    Operation,
+    Carrier,
+}
+
 /// Resource-bound dialer returned by [`Engine::outbound_dialer`] and passed as
 /// a strongly-typed generic carrier into chained outbounds.
 #[derive(Clone)]
@@ -455,6 +447,7 @@ struct BoundOutbound {
     engine: Weak<EngineInner>,
     id: OutboundId,
     caps: DialerCaps,
+    scope: DialScope,
 }
 
 impl BoundOutbound {
@@ -475,7 +468,7 @@ impl TcpDialer<Endpoint> for BoundOutbound {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
             engine
-                .dial_tcp_via(ctx, OutboundTarget::Direct(self.id), target)
+                .dial_tcp_via(ctx, OutboundTarget::Direct(self.id), target, self.scope)
                 .await
                 .map_err(Self::map_err)
         })
@@ -512,7 +505,7 @@ impl UdpDialer<Endpoint> for BoundOutbound {
         Box::pin(async move {
             let engine = self.engine.upgrade().ok_or(CoreError::Closed)?;
             engine
-                .dial_udp_via(ctx, OutboundTarget::Direct(self.id), target)
+                .dial_udp_via(ctx, OutboundTarget::Direct(self.id), target, self.scope)
                 .await
                 .map_err(Self::map_err)
         })
@@ -586,27 +579,12 @@ impl Resolver for BoundResolver {
         if let Some(cause) = acquired.ctx.cause() {
             return ResolveStream::from_error(cause.to_string());
         }
-        let stream = acquired.client.resolve(&acquired.ctx, host);
+        let stream = acquired.client.resolver().resolve(&acquired.ctx, host);
         drop(acquired.work);
         stream
             .with_drop_guard(caller_link)
             .with_drop_guard(cancel_on_drop)
     }
-}
-
-/// Fully admitted and routed session ready for outbound dialing and relaying.
-///
-/// Connection lifetime tracking lives on the dialed [`TcpConn`] / [`UdpConn`]
-/// lease, which drops before `_registration` unregisters the session and
-/// cancels its inbound context.
-struct RoutedSession {
-    transport: PendingTransport,
-    outbound_target: OutboundTarget,
-    target: Endpoint,
-    counters: Arc<TrafficCounters>,
-    session_ctx: Context,
-    registration: sessions::SessionGuard,
-    _session_cancel_on_drop: plumbd_core::context::CancelOnDrop,
 }
 
 macro_rules! impl_protocol_error_map {
@@ -639,23 +617,18 @@ impl EngineInner {
         ctx: &Context,
         target: OutboundTarget,
         destination: &Endpoint,
+        scope: DialScope,
     ) -> Result<TcpConn> {
-        let acquired = self.graph.acquire_outbound(target, ctx)?;
-        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
+        let acquired = self.graph.acquire_outbound(target, ctx, scope)?;
         let conn = acquired
             .ctx
             .run(acquired.dialer.dial_tcp(&acquired.ctx, destination))
             .await
             .map_err(CoreError::Cancelled)??;
-        let lease = ConnLease::from_parts(
-            acquired.ctx,
-            cancel_on_drop,
-            acquired.work,
-            Some(acquired.caller_link),
-        );
+        let id = acquired.id;
         Ok(conn
-            .with_lease(lease)
-            .with_resource_id(acquired.id.get())
+            .with_lease(acquired.into_lease()?)
+            .with_resource_id(id.get())
             .with_target(destination.clone()))
     }
 
@@ -664,30 +637,27 @@ impl EngineInner {
         ctx: &Context,
         target: OutboundTarget,
         destination: &Endpoint,
+        scope: DialScope,
     ) -> Result<UdpConn> {
-        let acquired = self.graph.acquire_outbound(target, ctx)?;
-        let cancel_on_drop = cancel_on_drop_guard(acquired.cancel);
+        let acquired = self.graph.acquire_outbound(target, ctx, scope)?;
         let conn = acquired
             .ctx
             .run(acquired.dialer.dial_udp(&acquired.ctx, destination))
             .await
             .map_err(CoreError::Cancelled)??;
-        let lease = ConnLease::from_parts(
-            acquired.ctx,
-            cancel_on_drop,
-            acquired.work,
-            Some(acquired.caller_link),
-        );
+        let id = acquired.id;
         Ok(conn
-            .with_lease(lease)
-            .with_resource_id(acquired.id.get())
+            .with_lease(acquired.into_lease()?)
+            .with_resource_id(id.get())
             .with_target(destination.clone()))
     }
 
     fn bound_outbound(self: &Arc<Self>, id: OutboundId) -> Result<BoundOutbound> {
-        let acquired = self
-            .graph
-            .acquire_outbound(OutboundTarget::Direct(id), &self.root)?;
+        let acquired = self.graph.acquire_outbound(
+            OutboundTarget::Direct(id),
+            &self.root,
+            DialScope::Operation,
+        )?;
         let caps = DialerCaps::from_dialer(acquired.dialer.as_ref());
         drop(acquired);
 
@@ -695,6 +665,7 @@ impl EngineInner {
             engine: Arc::downgrade(self),
             id,
             caps,
+            scope: DialScope::Carrier,
         })
     }
 
@@ -782,7 +753,7 @@ impl EngineInner {
         host: &str,
     ) -> Result<Vec<IpAddr>> {
         self.with_resolver(ctx, resolver, |client, rctx| async move {
-            client.resolve_ips(&rctx, host).await
+            client.resolver().resolve_ips(&rctx, host).await
         })
         .await
     }
@@ -944,7 +915,27 @@ impl EngineInner {
     async fn create_inbound(
         self: &Arc<Self>,
         spec: InboundSpec,
+        handlers: Handlers,
+        dependency: Option<HandlerId>,
     ) -> Result<(InboundId, InboundAddress)> {
+        let needs_udp = match &spec {
+            InboundSpec::Direct { udp, .. } => *udp,
+            #[cfg(feature = "http-inbound")]
+            InboundSpec::Http { .. } => false,
+            _ => true,
+        };
+        if needs_udp && handlers.udp.is_none() {
+            return Err(EngineError::InvalidConfig(
+                "inbound requires a UDP handler".into(),
+            ));
+        }
+        let binding = Arc::new(proto::EngineInboundHandler {
+            engine: self.clone(),
+            inbound_id: self.graph.alloc_inbound_id()?,
+            handlers,
+            dependency,
+            graceful: Graceful::new(&self.root),
+        });
         match spec {
             InboundSpec::Direct {
                 listen,
@@ -952,361 +943,42 @@ impl EngineInner {
                 udp,
                 udp_idle_timeout,
             } => {
-                direct::spawn_direct_inbound(self, listen, destination, udp, udp_idle_timeout).await
+                direct::spawn_direct_inbound(&binding, listen, destination, udp, udp_idle_timeout)
+                    .await
             }
-            InboundSpec::Tun { config } => tun::spawn_tun_inbound(self, config).await,
-            InboundSpec::CustomTun { tun } => tun::spawn_custom_tun_inbound(self, tun).await,
+            InboundSpec::Tun { config } => tun::spawn_tun_inbound(&binding, config).await,
+            InboundSpec::CustomTun { tun } => tun::spawn_custom_tun_inbound(&binding, tun).await,
             #[cfg(feature = "http-inbound")]
             InboundSpec::Http {
                 listen,
                 credentials,
-            } => proto::spawn_http_inbound(self, listen, credentials).await,
+            } => proto::spawn_http_inbound(&binding, listen, credentials).await,
             #[cfg(feature = "socks5-inbound")]
             InboundSpec::Socks5 {
                 listen,
                 credentials,
                 udp_idle_timeout,
-            } => proto::spawn_socks5_inbound(self, listen, credentials, udp_idle_timeout).await,
-            InboundSpec::Dns {
-                listen,
-                udp,
-                tcp,
-                resolver,
-            } => proto::spawn_dns_inbound(self, listen, udp, tcp, resolver).await,
+            } => proto::spawn_socks5_inbound(&binding, listen, credentials, udp_idle_timeout).await,
             #[cfg(feature = "ss2022-inbound")]
             InboundSpec::Shadowsocks2022 { listen, config } => {
-                proto::spawn_ss2022_inbound(self, listen, config).await
+                proto::spawn_ss2022_inbound(&binding, listen, config).await
             }
             #[cfg(feature = "anytls-inbound")]
             InboundSpec::AnyTls { listen, config } => {
-                proto::spawn_anytls_inbound(self, listen, config).await
+                proto::spawn_anytls_inbound(&binding, listen, config).await
             }
             #[cfg(feature = "hysteria2-inbound")]
             InboundSpec::Hysteria2 { listen, config } => {
-                proto::spawn_hysteria2_inbound(self, listen, config).await
+                proto::spawn_hysteria2_inbound(&binding, listen, config).await
             }
         }
     }
 
-    async fn sniff_session(
-        &self,
-        caller_ctx: &Context,
-        session_id: SessionId,
-        config: &SniffConfig,
-    ) -> Result<Option<SniffInfo>> {
-        let slot = self
-            .pending_sniff
-            .lock()
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::NotFound(format!("session {session_id} is not awaiting routing"))
-            })?;
-        let (sniff_ctx, sniff_cancel) = slot.route_ctx.child();
-        let _caller_link = link_cancel(caller_ctx, sniff_cancel.clone());
-        let _cancel_on_drop = cancel_on_drop_guard(sniff_cancel);
-
-        let mut guard = sniff_ctx
-            .run(slot.transport.lock())
-            .await
-            .map_err(CoreError::Cancelled)?;
-
-        match guard.as_mut().ok_or(EngineError::Closed)? {
-            PendingTransport::Tcp(_) => {
-                // Keep restoration strictly synchronous via Drop so cancelling
-                // `sniff_session` mid-flight never drops the session's TCP stream.
-                struct RestoreTcp<'a> {
-                    transport: &'a mut Option<PendingTransport>,
-                    stream: Option<BoxStream>,
-                }
-                impl Drop for RestoreTcp<'_> {
-                    fn drop(&mut self) {
-                        if let Some(stream) = self.stream.take() {
-                            *self.transport = Some(PendingTransport::Tcp(stream));
-                        }
-                    }
-                }
-                let Some(PendingTransport::Tcp(stream)) = guard.take() else {
-                    unreachable!("matched PendingTransport::Tcp");
-                };
-                let mut restore = RestoreTcp {
-                    transport: &mut guard,
-                    stream: Some(stream),
-                };
-                let res = sniff::tcp(&sniff_ctx, config, &mut restore.stream).await;
-                drop(restore);
-                match res {
-                    Ok(info) => {
-                        if let Some(cause) = sniff_ctx.cause() {
-                            return Err(EngineError::Core(CoreError::Cancelled(cause)));
-                        }
-                        Ok(info)
-                    }
-                    Err(error) => Err(EngineError::Core(CoreError::Io(error))),
-                }
-            }
-            PendingTransport::Udp(flow) => {
-                let info = sniff::udp(&sniff_ctx, config, flow).await;
-                if let Some(cause) = sniff_ctx.cause() {
-                    return Err(EngineError::Core(CoreError::Cancelled(cause)));
-                }
-                Ok(info)
-            }
-        }
-    }
-
-    /// Admit, route, and acquire an outbound lease for a TCP or UDP session.
-    /// Encapsulates session registration, sniff-slot lifetime, outbound cancel
-    /// linking, and work-guard tracking in a single drop-ordered [`RoutedSession`]
-    /// value.
-    async fn admit_and_route_session(
-        self: &Arc<Self>,
-        info: SessionInfo,
-        session_ctx: Context,
-        session_cancel: CancelHandle,
-        transport: PendingTransport,
-    ) -> Option<RoutedSession> {
-        let session_id = info.id;
-        let original_destination = info.destination.clone();
-        let session_cancel_on_drop = session_cancel
-            .clone()
-            .cancel_on_drop(CancelCause::Cancelled);
-        let counters = TrafficCounters::new();
-
-        let registration = self
-            .sessions
-            .register(&info, counters.clone(), session_cancel);
-
-        let (route_ctx, route_cancel) = session_ctx.child();
-        let sniff_slot = Arc::new(PendingSniffSlot {
-            route_ctx: route_ctx.clone(),
-            transport: tokio::sync::Mutex::new(Some(transport)),
-        });
-        self.pending_sniff
-            .lock()
-            .insert(session_id, sniff_slot.clone());
-        let sniff_guard = PendingSniffGuard {
-            map: &self.pending_sniff,
-            session_id,
-            route_cancel,
+    fn dns_handler(&self, id: DnsHandlerId) -> Result<(Arc<dyn plumbd_dns::DnsHandler>, Graceful)> {
+        let (resources::Callback::Dns(handler), graceful) = self.graph.callback(id.into())? else {
+            return Err(EngineError::NotFound(format!("DNS handler {id}")));
         };
-
-        let decision = match self.call_route(&route_ctx, info).await {
-            Ok(decision) => decision,
-            Err(error) => {
-                tracing::debug!(%error, "route failed");
-                return None;
-            }
-        };
-        drop(sniff_guard);
-
-        let (outbound_target, target) = match decision {
-            RouteDecision::Reject => {
-                tracing::debug!("session rejected by policy");
-                return None;
-            }
-            RouteDecision::Forward {
-                outbound,
-                destination: override_dest,
-            } => (outbound, override_dest.unwrap_or(original_destination)),
-        };
-
-        let transport = {
-            let Ok(mut guard) = session_ctx.run(sniff_slot.transport.lock()).await else {
-                return None;
-            };
-            guard.take()?
-        };
-
-        Some(RoutedSession {
-            transport,
-            outbound_target,
-            target,
-            counters,
-            session_ctx,
-            registration,
-            _session_cancel_on_drop: session_cancel_on_drop,
-        })
-    }
-
-    pub(crate) async fn handle_tcp_session(
-        self: &Arc<Self>,
-        inbound_id: InboundId,
-        inbound_work: &Context,
-        source: SocketAddr,
-        destination: Endpoint,
-        inbound_stream: BoxStream,
-    ) {
-        let (session_ctx, session_cancel) = inbound_work.child();
-        let session_id = self.sessions.next_id();
-        let span = tracing::debug_span!(
-            "session",
-            session_id = session_id.get(),
-            inbound_id = inbound_id.get(),
-            protocol = "tcp",
-            %source,
-            %destination,
-        );
-
-        async move {
-            let info = SessionInfo {
-                id: session_id,
-                inbound: inbound_id,
-                source,
-                protocol: TransportProtocol::Tcp,
-                destination,
-            };
-            let Some(routed) = self
-                .admit_and_route_session(
-                    info,
-                    session_ctx,
-                    session_cancel,
-                    PendingTransport::Tcp(inbound_stream),
-                )
-                .await
-            else {
-                return;
-            };
-            let PendingTransport::Tcp(inbound_stream) = routed.transport else {
-                debug_assert!(false, "TCP session returned non-TCP pending transport");
-                return;
-            };
-
-            let conn = match self
-                .dial_tcp_via(&routed.session_ctx, routed.outbound_target, &routed.target)
-                .await
-            {
-                Ok(conn) => conn,
-                Err(error) => {
-                    tracing::debug!(%error, "outbound tcp dial failed");
-                    return;
-                }
-            };
-            if let Some(raw_id) = conn.resource_id().and_then(NonZeroU64::new) {
-                routed
-                    .registration
-                    .set_routed(OutboundId::from_raw(raw_id), routed.target.clone());
-            }
-
-            let (relay_ctx, relay_cancel) = routed.session_ctx.child();
-            let _outbound_cancel_link = conn
-                .lease_ctx()
-                .map(|ctx| link_cancel(ctx, relay_cancel.clone()));
-            let _relay_cancel_on_drop = cancel_on_drop_guard(relay_cancel);
-
-            let outbound_stream = match conn.into_datapath(&routed.session_ctx).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    tracing::debug!(%error, "outbound tcp establish failed");
-                    return;
-                }
-            };
-
-            if let Err(error) = relay_tcp_boxed(
-                &relay_ctx,
-                inbound_stream,
-                outbound_stream,
-                &routed.counters,
-            )
-            .await
-                && !error.is_closed_or_cancelled()
-            {
-                tracing::debug!(%error, "tcp relay ended with error");
-            }
-        }
-        .instrument(span)
-        .await;
-    }
-
-    pub(crate) async fn handle_udp_flow_session(
-        self: &Arc<Self>,
-        inbound_id: InboundId,
-        inbound_work: &Context,
-        source: SocketAddr,
-        destination: Endpoint,
-        inbound_flow: UdpFlow,
-    ) {
-        let (session_ctx, session_cancel) = inbound_work.child();
-        let session_id = self.sessions.next_id();
-        let span = tracing::debug_span!(
-            "session",
-            session_id = session_id.get(),
-            inbound_id = inbound_id.get(),
-            protocol = "udp",
-            %source,
-            %destination,
-        );
-
-        async move {
-            let info = SessionInfo {
-                id: session_id,
-                inbound: inbound_id,
-                source,
-                protocol: TransportProtocol::Udp,
-                destination,
-            };
-            let Some(routed) = self
-                .admit_and_route_session(
-                    info,
-                    session_ctx,
-                    session_cancel,
-                    PendingTransport::Udp(inbound_flow),
-                )
-                .await
-            else {
-                return;
-            };
-            let PendingTransport::Udp(inbound_flow) = routed.transport else {
-                debug_assert!(false, "UDP session returned non-UDP pending transport");
-                return;
-            };
-
-            let conn = match self
-                .dial_udp_via(&routed.session_ctx, routed.outbound_target, &routed.target)
-                .await
-            {
-                Ok(conn) => conn,
-                Err(error) => {
-                    tracing::debug!(%error, "outbound udp dial failed");
-                    return;
-                }
-            };
-            if let Some(raw_id) = conn.resource_id().and_then(NonZeroU64::new) {
-                routed
-                    .registration
-                    .set_routed(OutboundId::from_raw(raw_id), routed.target.clone());
-            }
-
-            let (relay_ctx, relay_cancel) = routed.session_ctx.child();
-            let _outbound_cancel_link = conn
-                .lease_ctx()
-                .map(|ctx| link_cancel(ctx, relay_cancel.clone()));
-            let _relay_cancel_on_drop = cancel_on_drop_guard(relay_cancel);
-
-            let outbound_flow = match conn.into_datapath(&routed.session_ctx).await {
-                Ok(flow) => flow,
-                Err(error) => {
-                    tracing::debug!(%error, "outbound udp establish failed");
-                    return;
-                }
-            };
-
-            if let Err(error) =
-                relay_udp_flow(&relay_ctx, inbound_flow, outbound_flow, &routed.counters).await
-                && !error.is_closed_or_cancelled()
-            {
-                tracing::debug!(%error, "udp relay ended with error");
-            }
-        }
-        .instrument(span)
-        .await;
-    }
-
-    async fn call_route(&self, ctx: &Context, info: SessionInfo) -> Result<RouteDecision> {
-        match ctx.run(self.policy.route(ctx, info)).await {
-            Ok(result) => result,
-            Err(cause) => Err(EngineError::Core(CoreError::Cancelled(cause))),
-        }
+        Ok((handler, graceful))
     }
 
     async fn shutdown(

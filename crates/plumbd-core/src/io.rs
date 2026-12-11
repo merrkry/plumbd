@@ -960,16 +960,10 @@ async fn drive_packet_io(
     .await;
 }
 
-/// Unified callback invoked by inbound servers (socket protocols and TUN) once
-/// a TCP stream or UDP flow has been independently admitted.
+/// Protocol adapters pass pending and accepted TCP requests through the same
+/// entry point. The adapter retains responsibility for encoding any reply.
 pub trait InboundHandler: Send + Sync + 'static {
-    fn handle_tcp(
-        &self,
-        ctx: &Context,
-        source: SocketAddr,
-        destination: Endpoint,
-        stream: BoxStream,
-    ) -> BoxFuture<'static, ()>;
+    fn handle_tcp(&self, ctx: &Context, request: crate::IncomingTcp) -> BoxFuture<'static, ()>;
 
     fn handle_udp(
         &self,
