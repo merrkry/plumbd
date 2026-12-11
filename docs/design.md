@@ -22,9 +22,9 @@ An **inbound** accepts client traffic, such as a proxy listener or a TUN interfa
 
 Policy's networking APIs bind directly to an outbound rather than re-entering inbound routing, preventing bootstrap deadlocks and routing loops, preserving domain targets when supported, and following the outbound's lifecycle. This is a routing design, not a security boundary or sandbox.
 
-### Sessions and associations
+### Sessions
 
-A **session** is the unit of routing: one per stream for TCP (including multiplexed inbounds) and one per original destination within a UDP **association**, routed on its first datagram with sibling sessions kept independent. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
+A **session** is the unit of routing for admitted client traffic, with sibling sessions kept independent. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
 
 ### Independent inbound admission
 
