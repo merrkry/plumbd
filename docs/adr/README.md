@@ -12,3 +12,4 @@ This directory records architectural decisions that are hard to reverse, surpris
 
 - [0001: Use WASI 0.3 and Wasmtime for the policy runtime](0001-use-wasi-for-policy-runtime.md) (`accepted`)
 - [0002: Replace resources instead of hot-reloading policy](0002-replace-resources-not-policy.md) (`accepted`)
+- [0003: Separate protocol-facing boundaries from internal dialing and resolution](0003-separate-protocol-and-internal-boundaries.md) (`accepted`)
