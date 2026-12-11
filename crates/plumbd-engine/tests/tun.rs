@@ -262,7 +262,6 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let actual_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     policy
@@ -461,7 +460,6 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                     Box::pin(async move {
                         let outbound = engine.create_outbound(OutboundSpec::System {
                             hints: SocketHints::default(),
-                            dns: None,
                         })?;
                         setup_policy.set(RouteDecision::Forward {
                             outbound: OutboundTarget::Direct(outbound),
@@ -591,7 +589,6 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         let out_id = engine
             .create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
-                dns: None,
             })
             .unwrap();
         policy.set(RouteDecision::Forward {

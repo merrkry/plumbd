@@ -1,29 +1,38 @@
 //! Core domain types, Go-style structured concurrency (`Context`), datapath I/O
-//! abstractions, and platform hooks shared across Plumbd.
+//! abstractions, orthogonal dialers, internal resolution, and platform hooks
+//! shared across Plumbd.
 
 pub mod activity;
+pub mod conn;
 pub mod context;
+pub mod dial;
 pub mod endpoint;
 pub mod error;
 pub mod io;
 pub mod platform;
 pub mod pool;
 pub mod queue;
+pub mod resolve;
 pub mod util;
 
 pub use activity::Activity;
+pub use conn::{
+    ConnLease, ConnMeta, ConnState, TcpConn, TcpIo, UdpConn, UdpIo, UdpIoReceiver, UdpIoSender,
+};
 pub use context::{
     CancelCause, CancelGuard, CancelHandle, Context, Graceful, ScopedPacketIo, ScopedStream,
     ShutdownController, ShutdownOutcome, WorkGuard,
 };
-pub use endpoint::{Endpoint, TransportProtocol};
+pub use dial::{AnyDialer, NoTransport, TcpDialer, Transport, UdpDialer};
+pub use endpoint::{DomainEndpoint, Endpoint, TransportProtocol};
 pub use error::{CoreError, Result};
 pub use io::{
-    BoxFuture, BoxPacketIo, BoxStream, ChunkBuffer, Connector, InboundHandler, PacketIo,
-    ProxyStream, TrafficCounters, TrafficSnapshot, UdpDirectHandoff, UdpFlow, UdpFlowReceiver,
-    UdpFlowSender, is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
+    BoxFuture, BoxPacketIo, BoxStream, ChunkBuffer, InboundHandler, PacketIo, ProxyStream,
+    TrafficCounters, TrafficSnapshot, UdpDirectHandoff, UdpFlow, UdpFlowReceiver, UdpFlowSender,
+    is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
 };
 pub use platform::{
     DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig, TunCongestionControl,
 };
+pub use resolve::{ResolveEvent, ResolveSender, ResolveStream, Resolver};
 pub use util::ExpiringTable;

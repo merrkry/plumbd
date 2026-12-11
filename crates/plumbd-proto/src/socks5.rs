@@ -8,7 +8,9 @@ use crate::{
 };
 use bytes::Bytes;
 #[cfg(feature = "socks5-outbound")]
-use plumbd_core::{BoxFuture, Connector, Context};
+use plumbd_core::{
+    AnyDialer, ConnMeta, Context, DomainEndpoint, TcpConn, TcpDialer, UdpConn, UdpDialer,
+};
 use plumbd_core::{BoxStream, CancelCause, CoreError, Endpoint, UdpFlow, queue};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -62,222 +64,471 @@ pub fn decode_udp_packet(wire: &Bytes) -> Result<(Endpoint, Bytes)> {
     Ok((target, wire.slice(3 + consumed..)))
 }
 
-/// SOCKS5 outbound client chaining over an underlying [`Connector`].
+/// Marker for a TCP-only [`Socks5Connector`] without a UDP relay carrier.
 #[cfg(feature = "socks5-outbound")]
-pub struct Socks5Connector {
-    server: Endpoint,
-    credentials: Option<Credentials>,
-    carrier: Arc<dyn Connector>,
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoUdp;
+
+/// Typed IP-only UDP relay carrier slot for [`Socks5Connector::new`].
+#[cfg(feature = "socks5-outbound")]
+#[derive(Debug, Clone, Copy)]
+pub struct IpUdp<U>(pub U);
+
+/// General [`Endpoint`]-capable UDP relay carrier slot for [`Socks5Connector::with_endpoint_udp`].
+#[cfg(feature = "socks5-outbound")]
+#[derive(Debug, Clone, Copy)]
+pub struct EndpointUdp<U>(pub U);
 
 #[cfg(feature = "socks5-outbound")]
-impl Socks5Connector {
-    pub fn new(
-        server: Endpoint,
-        credentials: Option<Credentials>,
-        carrier: Arc<dyn Connector>,
-    ) -> Self {
-        Self {
-            server,
-            credentials,
-            carrier,
+mod sealed {
+    use super::*;
+
+    pub trait Socks5UdpCarrier: Send + Sync + 'static {
+        fn dial_relay<'a>(
+            &'a self,
+            ctx: &'a Context,
+            relay: &'a Endpoint,
+        ) -> plumbd_core::BoxFuture<'a, plumbd_core::Result<UdpConn>>;
+    }
+
+    impl<U: UdpDialer<SocketAddr> + 'static> Socks5UdpCarrier for IpUdp<U> {
+        fn dial_relay<'a>(
+            &'a self,
+            ctx: &'a Context,
+            relay: &'a Endpoint,
+        ) -> plumbd_core::BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+            match relay {
+                Endpoint::Ip(addr) => self.0.dial_udp(ctx, addr),
+                Endpoint::Domain { .. } => Box::pin(std::future::ready(Err(
+                    CoreError::InvalidTarget(
+                        "SOCKS5 UDP relay returned a domain address, which this IP-only UDP carrier cannot dial".into(),
+                    ),
+                ))),
+            }
         }
     }
 
-    async fn handshake_command(
-        &self,
-        ctx: &Context,
-        stream: &mut BoxStream,
-        cmd: u8,
-        target: &Endpoint,
-    ) -> Result<Endpoint> {
-        with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
-            if let Some(creds) = &self.credentials {
-                if creds.username.is_empty()
-                    || creds.username.len() > 255
-                    || creds.password.is_empty()
-                    || creds.password.len() > 255
-                {
-                    return Err(ProtoError::InvalidConfig(
-                        "SOCKS5 username and password must be 1..=255 bytes".into(),
-                    ));
-                }
-                stream
-                    .write_all(&[VERSION, 2, AUTH_NONE, AUTH_USERPASS])
-                    .await?;
-            } else {
-                stream.write_all(&[VERSION, 1, AUTH_NONE]).await?;
-            }
-            stream.flush().await?;
-
-            let mut method_reply = [0u8; 2];
-            stream.read_exact(&mut method_reply).await?;
-            if method_reply[0] != VERSION {
-                return Err(ProtoError::Protocol(format!(
-                    "unexpected SOCKS version {}",
-                    method_reply[0]
-                )));
-            }
-            match method_reply[1] {
-                AUTH_NONE => {}
-                AUTH_USERPASS => {
-                    let Some(creds) = &self.credentials else {
-                        return Err(ProtoError::AuthFailed);
-                    };
-                    let mut auth =
-                        Vec::with_capacity(3 + creds.username.len() + creds.password.len());
-                    auth.push(USERPASS_VERSION);
-                    auth.push(creds.username.len() as u8);
-                    auth.extend_from_slice(creds.username.as_bytes());
-                    auth.push(creds.password.len() as u8);
-                    auth.extend_from_slice(creds.password.as_bytes());
-                    stream.write_all(&auth).await?;
-                    stream.flush().await?;
-
-                    let mut auth_reply = [0u8; 2];
-                    stream.read_exact(&mut auth_reply).await?;
-                    if auth_reply[1] != 0 {
-                        return Err(ProtoError::AuthFailed);
-                    }
-                }
-                AUTH_NO_ACCEPTABLE => return Err(ProtoError::AuthFailed),
-                other => {
-                    return Err(ProtoError::Protocol(format!(
-                        "unsupported SOCKS5 auth method {other:#x}"
-                    )));
-                }
-            }
-
-            let mut req = Vec::with_capacity(3 + socks5_addr::encoded_len(target)?);
-            req.extend_from_slice(&[VERSION, cmd, 0x00]);
-            socks5_addr::encode(target, &mut req)?;
-            stream.write_all(&req).await?;
-            stream.flush().await?;
-
-            let mut reply_head = [0u8; 3];
-            stream.read_exact(&mut reply_head).await?;
-            if reply_head[0] != VERSION || reply_head[2] != 0x00 {
-                return Err(ProtoError::Protocol("malformed SOCKS5 reply header".into()));
-            }
-            let bound = socks5_addr::read(stream).await?;
-            if reply_head[1] != REP_SUCCEEDED {
-                return Err(ProtoError::Protocol(format!(
-                    "SOCKS5 command {cmd:#x} failed with reply code {:#x}",
-                    reply_head[1]
-                )));
-            }
-            Ok(bound)
-        })
-        .await
+    impl<U: UdpDialer<Endpoint> + 'static> Socks5UdpCarrier for EndpointUdp<U> {
+        fn dial_relay<'a>(
+            &'a self,
+            ctx: &'a Context,
+            relay: &'a Endpoint,
+        ) -> plumbd_core::BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+            self.0.dial_udp(ctx, relay)
+        }
     }
 }
 
 #[cfg(feature = "socks5-outbound")]
-impl Connector for Socks5Connector {
-    fn connect_tcp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-        Box::pin(async move {
-            let mut stream = self.carrier.connect_tcp(ctx, &self.server).await?;
-            let _bound = self
-                .handshake_command(ctx, &mut stream, CMD_CONNECT, target)
-                .await
-                .map_err(CoreError::from)?;
-            Ok(stream)
-        })
+struct Socks5Inner<S, T, U> {
+    server: S,
+    credentials: Option<Credentials>,
+    tcp_carrier: T,
+    udp_carrier: U,
+}
+
+/// SOCKS5 outbound client chaining over generic TCP (and optional UDP) carriers.
+#[cfg(feature = "socks5-outbound")]
+pub struct Socks5Connector<S, T, U = NoUdp> {
+    inner: Arc<Socks5Inner<S, T, U>>,
+}
+
+#[cfg(feature = "socks5-outbound")]
+impl<S, T, U> Clone for Socks5Connector<S, T, U> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
     }
+}
 
-    fn connect_udp_flow<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-        Box::pin(async move {
-            let (flow_ctx, flow_cancel) = ctx.child();
-            let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+#[cfg(feature = "socks5-outbound")]
+impl<S, T> Socks5Connector<S, T, NoUdp>
+where
+    S: Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+{
+    /// Create a TCP-only SOCKS5 outbound (for example, chained over an HTTP proxy).
+    pub fn tcp_only(server: S, credentials: Option<Credentials>, tcp_carrier: T) -> Self {
+        Self {
+            inner: Arc::new(Socks5Inner {
+                server,
+                credentials,
+                tcp_carrier,
+                udp_carrier: NoUdp,
+            }),
+        }
+    }
+}
 
-            let mut control = self.carrier.connect_tcp(&flow_ctx, &self.server).await?;
-            let unspecified = Endpoint::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-            let relay_raw = self
-                .handshake_command(&flow_ctx, &mut control, CMD_UDP_ASSOCIATE, &unspecified)
-                .await
-                .map_err(CoreError::from)?;
+#[cfg(feature = "socks5-outbound")]
+impl<S, T, U> Socks5Connector<S, T, IpUdp<U>>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: UdpDialer<SocketAddr> + 'static,
+{
+    /// Create a SOCKS5 outbound supporting TCP CONNECT and UDP ASSOCIATE over a
+    /// typed IP UDP relay carrier.
+    pub fn new(
+        server: S,
+        credentials: Option<Credentials>,
+        tcp_carrier: T,
+        udp_carrier: U,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Socks5Inner {
+                server,
+                credentials,
+                tcp_carrier,
+                udp_carrier: IpUdp(udp_carrier),
+            }),
+        }
+    }
+}
 
-            let relay_port = relay_raw.port();
-            if relay_port == 0 {
-                return Err(CoreError::Io(std::io::Error::other(
-                    "SOCKS5 UDP ASSOCIATE returned port 0",
+#[cfg(feature = "socks5-outbound")]
+impl<S, T, U> Socks5Connector<S, T, EndpointUdp<U>>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: UdpDialer<Endpoint> + 'static,
+{
+    /// Create a SOCKS5 outbound whose UDP relay carrier accepts general [`Endpoint`]
+    /// targets (supporting both IP and domain `BND.ADDR` relay replies).
+    pub fn with_endpoint_udp(
+        server: S,
+        credentials: Option<Credentials>,
+        tcp_carrier: T,
+        udp_carrier: U,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Socks5Inner {
+                server,
+                credentials,
+                tcp_carrier,
+                udp_carrier: EndpointUdp(udp_carrier),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "socks5-outbound")]
+async fn socks5_handshake_command(
+    credentials: Option<&Credentials>,
+    ctx: &Context,
+    stream: &mut BoxStream,
+    cmd: u8,
+    target: &Endpoint,
+) -> Result<Endpoint> {
+    with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
+        if let Some(creds) = credentials {
+            if creds.username.is_empty()
+                || creds.username.len() > 255
+                || creds.password.is_empty()
+                || creds.password.len() > 255
+            {
+                return Err(ProtoError::InvalidConfig(
+                    "SOCKS5 username and password must be 1..=255 bytes".into(),
+                ));
+            }
+            stream
+                .write_all(&[VERSION, 2, AUTH_NONE, AUTH_USERPASS])
+                .await?;
+        } else {
+            stream.write_all(&[VERSION, 1, AUTH_NONE]).await?;
+        }
+        stream.flush().await?;
+
+        let mut method_reply = [0u8; 2];
+        stream.read_exact(&mut method_reply).await?;
+        if method_reply[0] != VERSION {
+            return Err(ProtoError::Protocol(format!(
+                "unexpected SOCKS version {}",
+                method_reply[0]
+            )));
+        }
+        match method_reply[1] {
+            AUTH_NONE => {}
+            AUTH_USERPASS => {
+                let Some(creds) = credentials else {
+                    return Err(ProtoError::AuthFailed);
+                };
+                let mut auth = Vec::with_capacity(3 + creds.username.len() + creds.password.len());
+                auth.push(USERPASS_VERSION);
+                auth.push(creds.username.len() as u8);
+                auth.extend_from_slice(creds.username.as_bytes());
+                auth.push(creds.password.len() as u8);
+                auth.extend_from_slice(creds.password.as_bytes());
+                stream.write_all(&auth).await?;
+                stream.flush().await?;
+
+                let mut auth_reply = [0u8; 2];
+                stream.read_exact(&mut auth_reply).await?;
+                if auth_reply[1] != 0 {
+                    return Err(ProtoError::AuthFailed);
+                }
+            }
+            AUTH_NO_ACCEPTABLE => return Err(ProtoError::AuthFailed),
+            other => {
+                return Err(ProtoError::Protocol(format!(
+                    "unsupported SOCKS5 auth method {other:#x}"
                 )));
             }
-            let relay = match relay_raw {
-                Endpoint::Ip(addr) if addr.ip().is_unspecified() => match &self.server {
-                    Endpoint::Ip(server_addr) => {
-                        Endpoint::Ip(SocketAddr::new(server_addr.ip(), relay_port))
-                    }
-                    Endpoint::Domain { host, .. } => Endpoint::Domain {
-                        host: host.clone(),
-                        port: relay_port,
+        }
+
+        let mut req = Vec::with_capacity(3 + socks5_addr::encoded_len(target)?);
+        req.extend_from_slice(&[VERSION, cmd, 0x00]);
+        socks5_addr::encode(target, &mut req)?;
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+
+        let mut reply_head = [0u8; 3];
+        stream.read_exact(&mut reply_head).await?;
+        if reply_head[0] != VERSION || reply_head[2] != 0x00 {
+            return Err(ProtoError::Protocol("malformed SOCKS5 reply header".into()));
+        }
+        let bound = socks5_addr::read(stream).await?;
+        if reply_head[1] != REP_SUCCEEDED {
+            return Err(ProtoError::Protocol(format!(
+                "SOCKS5 command {cmd:#x} failed with reply code {:#x}",
+                reply_head[1]
+            )));
+        }
+        Ok(bound)
+    })
+    .await
+}
+
+#[cfg(feature = "socks5-outbound")]
+impl<S, T, U> Socks5Connector<S, T, U>
+where
+    S: Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: Send + Sync + 'static,
+{
+    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        socks5_addr::encoded_len(&target)
+            .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target.clone()),
+            remote_addr,
+        };
+        Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+            Box::pin(async move {
+                let mut carrier_conn = inner.tcp_carrier.dial_tcp(&conn_ctx, &inner.server).await?;
+                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
+                let mut stream = carrier_conn.into_datapath(&conn_ctx).await?;
+                let _bound = socks5_handshake_command(
+                    inner.credentials.as_ref(),
+                    &dial_ctx,
+                    &mut stream,
+                    CMD_CONNECT,
+                    &target,
+                )
+                .await
+                .map_err(CoreError::from)?;
+                Ok((stream, remote_addr))
+            })
+        }))
+    }
+}
+
+#[cfg(feature = "socks5-outbound")]
+impl<S, T, U> Socks5Connector<S, T, U>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: sealed::Socks5UdpCarrier,
+{
+    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        socks5_addr::encoded_len(&target)
+            .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target.clone()),
+            remote_addr,
+        };
+        Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+            Box::pin(async move {
+                let (flow_ctx, flow_cancel) = conn_ctx.child();
+                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let dial_link = dial_ctx.after_cancel({
+                    let cancel = flow_cancel.clone();
+                    move |cause| cancel.cancel_with(cause)
+                });
+
+                let mut control_conn = inner.tcp_carrier.dial_tcp(&flow_ctx, &inner.server).await?;
+                control_conn.establish(&flow_ctx).await?;
+                let control_remote_addr = control_conn.remote_addr();
+                let mut control = control_conn.into_datapath(&flow_ctx).await?;
+                let unspecified =
+                    Endpoint::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+                let relay_raw = socks5_handshake_command(
+                    inner.credentials.as_ref(),
+                    &flow_ctx,
+                    &mut control,
+                    CMD_UDP_ASSOCIATE,
+                    &unspecified,
+                )
+                .await
+                .map_err(CoreError::from)?;
+
+                let relay_port = relay_raw.port();
+                if relay_port == 0 {
+                    return Err(CoreError::Io(std::io::Error::other(
+                        "SOCKS5 UDP ASSOCIATE returned port 0",
+                    )));
+                }
+                let server_endpoint: Endpoint = inner.server.clone().into();
+                let relay = match relay_raw {
+                    Endpoint::Ip(addr) if addr.ip().is_unspecified() => match control_remote_addr {
+                        Some(server_addr) => {
+                            Endpoint::Ip(SocketAddr::new(server_addr.ip(), relay_port))
+                        }
+                        None => match &server_endpoint {
+                            Endpoint::Ip(server_addr) => {
+                                Endpoint::Ip(SocketAddr::new(server_addr.ip(), relay_port))
+                            }
+                            Endpoint::Domain { host, .. } => Endpoint::Domain {
+                                host: host.clone(),
+                                port: relay_port,
+                            },
+                        },
                     },
-                },
-                other => other,
-            };
+                    other => other,
+                };
 
-            let udp_carrier = self.carrier.connect_udp_flow(&flow_ctx, &relay).await?;
-            let (carrier_tx, mut carrier_rx) = udp_carrier.split();
+                let udp_carrier = inner
+                    .udp_carrier
+                    .dial_relay(&flow_ctx, &relay)
+                    .await?
+                    .into_datapath(&flow_ctx)
+                    .await?;
+                drop(dial_link);
+                let (carrier_tx, mut carrier_rx) = udp_carrier.split();
 
-            let (app_flow, internal_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
-            let (to_app, mut from_app) = internal_flow.split();
-            let target_owned = target.clone();
+                let (app_flow, internal_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
+                let (to_app, mut from_app) = internal_flow.split();
+                let target_owned = target;
 
-            let cancel_for_task = flow_cancel.clone();
-            flow_ctx
-                .spawn(async move {
-                    let _cancel_on_drop = cancel_for_task.cancel_on_drop(CancelCause::Cancelled);
-                    let mut ctrl_buf = [0u8; 1];
-                    let mut up_batch = Vec::with_capacity(32);
-                    let mut down_batch = Vec::with_capacity(32);
+                let cancel_for_task = flow_cancel.clone();
+                flow_ctx
+                    .spawn(async move {
+                        let _cancel_on_drop =
+                            cancel_for_task.cancel_on_drop(CancelCause::Cancelled);
+                        let mut ctrl_buf = [0u8; 1];
+                        let mut up_batch = Vec::with_capacity(32);
+                        let mut down_batch = Vec::with_capacity(32);
 
-                    let up = async {
-                        while from_app.recv_many(&mut up_batch, 32).await != 0 {
-                            for payload in up_batch.drain(..) {
-                                let Ok(wire) = encode_udp_packet(&target_owned, &payload) else {
-                                    continue;
-                                };
-                                if carrier_tx.send(wire).await.is_err() {
-                                    return;
+                        let up = async {
+                            while from_app.recv_many(&mut up_batch, 32).await != 0 {
+                                for payload in up_batch.drain(..) {
+                                    let Ok(wire) = encode_udp_packet(&target_owned, &payload)
+                                    else {
+                                        continue;
+                                    };
+                                    if carrier_tx.send(wire).await.is_err() {
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                    };
-                    let down = async {
-                        while carrier_rx.recv_many(&mut down_batch, 32).await != 0 {
-                            for wire in down_batch.drain(..) {
-                                let Ok((_src, payload)) = decode_udp_packet(&wire) else {
-                                    continue;
-                                };
-                                if to_app.send(payload).await.is_err() {
-                                    return;
+                        };
+                        let down = async {
+                            while carrier_rx.recv_many(&mut down_batch, 32).await != 0 {
+                                for wire in down_batch.drain(..) {
+                                    let Ok((_src, payload)) = decode_udp_packet(&wire) else {
+                                        continue;
+                                    };
+                                    if to_app.send(payload).await.is_err() {
+                                        return;
+                                    }
                                 }
                             }
+                        };
+                        let control_watch = async {
+                            let _ = control.read(&mut ctrl_buf).await;
+                        };
+
+                        tokio::select! {
+                            () = up => {}
+                            () = down => {}
+                            () = control_watch => {}
                         }
-                    };
-                    let control_watch = async {
-                        let _ = control.read(&mut ctrl_buf).await;
-                    };
+                    })
+                    .map_err(CoreError::Cancelled)?;
 
-                    tokio::select! {
-                        () = up => {}
-                        () = down => {}
-                        () = control_watch => {}
-                    }
-                })
-                .map_err(CoreError::Cancelled)?;
+                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                Ok((
+                    app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    remote_addr,
+                ))
+            })
+        }))
+    }
+}
 
-            let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-            Ok(app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
-        })
+#[cfg(feature = "socks5-outbound")]
+plumbd_core::impl_endpoint_dialers!(
+    tcp for [S, T, U] Socks5Connector<S, T, U>
+    where [S: Send + Sync + 'static, T: TcpDialer<S> + 'static, U: Send + Sync + 'static]
+    via dial_tcp_endpoint
+);
+
+#[cfg(feature = "socks5-outbound")]
+plumbd_core::impl_endpoint_dialers!(
+    udp for [S, T, U] Socks5Connector<S, T, U>
+    where [S: Into<Endpoint> + Clone + Send + Sync + 'static, T: TcpDialer<S> + 'static, U: sealed::Socks5UdpCarrier]
+    via dial_udp_endpoint
+);
+
+#[cfg(feature = "socks5-outbound")]
+impl<S, T> AnyDialer for Socks5Connector<S, T, NoUdp>
+where
+    S: Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+{
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "socks5-outbound")]
+impl<S, T, U> AnyDialer for Socks5Connector<S, T, U>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    T: TcpDialer<S> + 'static,
+    U: sealed::Socks5UdpCarrier,
+{
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        Some(self)
+    }
+
+    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
+        Some(self)
     }
 }
 
@@ -646,35 +897,36 @@ pub mod server {
 #[cfg(all(feature = "socks5-inbound", feature = "socks5-outbound"))]
 mod tests {
     use super::*;
-    use plumbd_core::{Graceful, InboundHandler};
+    use plumbd_core::{BoxFuture, Graceful, InboundHandler};
     use tokio::net::{TcpStream, UdpSocket};
 
+    #[derive(Clone, Copy)]
     struct DirectCarrier;
-    impl Connector for DirectCarrier {
-        fn connect_tcp<'a>(
+    impl TcpDialer<SocketAddr> for DirectCarrier {
+        fn dial_tcp<'a>(
             &'a self,
             _ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-            let target = target.clone();
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
             Box::pin(async move {
-                let Endpoint::Ip(addr) = target else {
-                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
-                };
-                Ok(Box::pin(TcpStream::connect(addr).await?) as BoxStream)
+                Ok(TcpConn::established(
+                    Box::pin(TcpStream::connect(addr).await?) as BoxStream,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
+    }
 
-        fn connect_udp_flow<'a>(
+    impl UdpDialer<SocketAddr> for DirectCarrier {
+        fn dial_udp<'a>(
             &'a self,
             ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-            let target = target.clone();
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
             Box::pin(async move {
-                let Endpoint::Ip(addr) = target else {
-                    return Err(CoreError::Io(std::io::Error::other("expected IP")));
-                };
                 let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
                 let (flow_ctx, flow_cancel) = ctx.child();
@@ -709,8 +961,24 @@ mod tests {
                     })
                     .map_err(CoreError::Cancelled)?;
                 let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                Ok(app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None))
+                Ok(UdpConn::established(
+                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
+        }
+    }
+
+    impl AnyDialer for DirectCarrier {
+        fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+            Some(self)
+        }
+
+        fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+            Some(self)
         }
     }
 
@@ -779,18 +1047,14 @@ mod tests {
         .await
         .unwrap();
 
-        let client =
-            Socks5Connector::new(Endpoint::Ip(listen), Some(creds), Arc::new(DirectCarrier));
+        let client = Socks5Connector::new(listen, Some(creds), DirectCarrier, DirectCarrier);
 
         // 1. TCP CONNECT with domain target.
         let mut s = client
-            .connect_tcp(
-                &root,
-                &Endpoint::Domain {
-                    host: "example.net".into(),
-                    port: 443,
-                },
-            )
+            .dial_tcp(&root, &DomainEndpoint::new("example.net", 443))
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         s.write_all(b"hi").await.unwrap();
@@ -800,13 +1064,10 @@ mod tests {
 
         // 2. UDP ASSOCIATE with domain target.
         let mut flow = client
-            .connect_udp_flow(
-                &root,
-                &Endpoint::Domain {
-                    host: "dns.example".into(),
-                    port: 53,
-                },
-            )
+            .dial_udp(&root, &DomainEndpoint::new("dns.example", 53))
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         flow.send(Bytes::from_static(b"q1")).await.unwrap();
@@ -814,12 +1075,21 @@ mod tests {
         drop(flow);
 
         // 3. Wrong credentials rejected.
-        let bad = Socks5Connector::new(Endpoint::Ip(listen), None, Arc::new(DirectCarrier));
-        assert!(
-            bad.connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
-                .await
-                .is_err()
-        );
+        let bad = Socks5Connector::new(listen, None, DirectCarrier, DirectCarrier);
+        let bad_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let mut bad_conn = bad.dial_tcp(&root, &bad_ip).await.unwrap();
+        assert!(bad_conn.establish(&root).await.is_err());
+
+        // 4. Unencodable >255-byte domain rejected immediately on both TCP and UDP.
+        let oversized = DomainEndpoint::new("a".repeat(256), 53);
+        assert!(matches!(
+            client.dial_tcp(&root, &oversized).await,
+            Err(CoreError::InvalidTarget(_))
+        ));
+        assert!(matches!(
+            client.dial_udp(&root, &oversized).await,
+            Err(CoreError::InvalidTarget(_))
+        ));
 
         graceful
             .drain(Some(std::time::Duration::from_secs(2)))
@@ -863,9 +1133,13 @@ mod tests {
         drop(tcp);
 
         // 2. UDP ASSOCIATE reply BND.ADDR must be ATYP=IPv4 and relay works over IPv4.
-        let client = Socks5Connector::new(Endpoint::Ip(v4_target), None, Arc::new(DirectCarrier));
+        let client = Socks5Connector::new(v4_target, None, DirectCarrier, DirectCarrier);
+        let udp_dst: SocketAddr = "127.0.0.1:53".parse().unwrap();
         let mut flow = client
-            .connect_udp_flow(&root, &Endpoint::Ip("127.0.0.1:53".parse().unwrap()))
+            .dial_udp(&root, &udp_dst)
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         flow.send(Bytes::from_static(b"v4-ok")).await.unwrap();
@@ -875,5 +1149,32 @@ mod tests {
         graceful
             .drain(Some(std::time::Duration::from_secs(2)))
             .await;
+    }
+
+    #[tokio::test]
+    async fn socks5_new_accepts_typed_ip_udp_carrier_without_any_dialer() {
+        #[derive(Clone, Copy)]
+        struct TypedOnlyIpUdpCarrier;
+
+        impl UdpDialer<SocketAddr> for TypedOnlyIpUdpCarrier {
+            fn dial_udp<'a>(
+                &'a self,
+                _ctx: &'a Context,
+                _target: &'a SocketAddr,
+            ) -> plumbd_core::BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+                Box::pin(async { Err(CoreError::Closed) })
+            }
+        }
+
+        let server: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+        let connector = Socks5Connector::new(server, None, DirectCarrier, TypedOnlyIpUdpCarrier);
+        let any: &dyn AnyDialer = &connector;
+        assert!(any.as_ip_tcp().is_some() && any.as_domain_tcp().is_some());
+        assert!(any.as_ip_udp().is_some() && any.as_domain_udp().is_some());
+
+        let tcp_only = Socks5Connector::tcp_only(server, None, DirectCarrier);
+        let tcp_any: &dyn AnyDialer = &tcp_only;
+        assert!(tcp_any.as_ip_tcp().is_some() && tcp_any.as_domain_tcp().is_some());
+        assert!(tcp_any.as_ip_udp().is_none() && tcp_any.as_domain_udp().is_none());
     }
 }

@@ -180,6 +180,26 @@ impl<T> Shared<T> {
 
 pub struct Sender<T>(Arc<Shared<T>>);
 
+/// Handle that revokes a channel immediately on abort/cancellation, discarding
+/// queued items and waking both blocked senders and receivers.
+pub struct CloseHandle<T>(Arc<Shared<T>>);
+
+impl<T> Clone for CloseHandle<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> CloseHandle<T> {
+    pub fn close(&self) {
+        self.0.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.0.discard();
+        self.0.readable.wake();
+        self.0.writable.notify_waiters();
+    }
+}
+
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
     #[expect(
@@ -240,6 +260,10 @@ pub struct Permit<'a, T> {
 }
 
 impl<T> Sender<T> {
+    pub fn close_handle(&self) -> CloseHandle<T> {
+        CloseHandle(self.0.clone())
+    }
+
     pub fn is_closed(&self) -> bool {
         self.0.closed.load(Ordering::Acquire)
     }
@@ -357,16 +381,27 @@ impl<T> Receiver<T> {
         self.shared.writable.notify_waiters();
     }
 
+    pub fn close_handle(&self) -> CloseHandle<T> {
+        CloseHandle(self.shared.clone())
+    }
+
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let budget = ready!(coop::poll_proceed(cx));
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.prefix = None;
+            return Poll::Ready(None);
+        }
         if let Some(item) = self.pop_prefix() {
             budget.made_progress();
             return Poll::Ready(Some(item));
         }
         self.shared.readable.register(cx.waker());
-        // Pair with Permit::send's and Sender::drop's SeqCst fence so neither
-        // an item push nor the last sender drop can miss this registered waker.
+        // Pair with Permit::send's, Sender::drop's, and CloseHandle::close's SeqCst fence
+        // so neither an item push nor closure can miss this registered waker.
         fence(Ordering::SeqCst);
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
         if let Some((item, cost)) = self.shared.items.pop() {
             self.complete(cost);
             budget.made_progress();
@@ -389,6 +424,10 @@ impl<T> Receiver<T> {
     }
 
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.prefix = None;
+            return Err(TryRecvError::Closed);
+        }
         if let Some(item) = self.pop_prefix() {
             return Ok(item);
         }

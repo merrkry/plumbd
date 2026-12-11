@@ -505,32 +505,39 @@ mod tests {
     use super::*;
     use crate::Ss2022Connector;
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use plumbd_core::{BoxFuture, Connector, Context, ShutdownOutcome};
+    use plumbd_core::{
+        BoxFuture, ConnMeta, Context, DomainEndpoint, ShutdownOutcome, TcpConn, TcpDialer, UdpConn,
+        UdpDialer,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[derive(Clone, Copy)]
     struct DirectCarrier;
-    impl Connector for DirectCarrier {
-        fn connect_tcp<'a>(
+    impl TcpDialer<SocketAddr> for DirectCarrier {
+        fn dial_tcp<'a>(
             &'a self,
             ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-            let Endpoint::Ip(addr) = *target else {
-                panic!("expected IP endpoint");
-            };
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
             Box::pin(async move {
                 let s = tokio::net::TcpStream::connect(addr).await?;
-                Ok(Box::pin(ScopedStream::new(ctx, s)?) as BoxStream)
+                Ok(TcpConn::established(
+                    Box::pin(ScopedStream::new(ctx, s)?) as BoxStream,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
-        fn connect_udp_flow<'a>(
+    }
+
+    impl UdpDialer<SocketAddr> for DirectCarrier {
+        fn dial_udp<'a>(
             &'a self,
             ctx: &'a Context,
-            target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-            let Endpoint::Ip(addr) = *target else {
-                panic!("expected IP endpoint");
-            };
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
             Box::pin(async move {
                 let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
@@ -555,7 +562,13 @@ mod tests {
                     };
                     tokio::select! { () = up => {} () = down => {} }
                 })?;
-                Ok(app)
+                Ok(UdpConn::established(
+                    app,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
             })
         }
     }
@@ -630,19 +643,14 @@ mod tests {
             .await
             .unwrap();
 
-            let client =
-                Ss2022Connector::new(Endpoint::Ip(addr), method, &psk, Arc::new(DirectCarrier))
-                    .unwrap();
+            let client = Ss2022Connector::new(addr, method, &psk, DirectCarrier).unwrap();
 
             // 1. TCP stream across multi-chunk boundary (> 16 KiB).
             let mut tcp = client
-                .connect_tcp(
-                    &root,
-                    &Endpoint::Domain {
-                        host: "example.com".into(),
-                        port: 443,
-                    },
-                )
+                .dial_tcp(&root, &DomainEndpoint::new("example.com", 443))
+                .await
+                .unwrap()
+                .into_datapath(&root)
                 .await
                 .unwrap();
             let payload = vec![0x5au8; 20_000];
@@ -663,13 +671,10 @@ mod tests {
 
             // 2. UDP flow.
             let mut udp = client
-                .connect_udp_flow(
-                    &root,
-                    &Endpoint::Domain {
-                        host: "dns.example".into(),
-                        port: 53,
-                    },
-                )
+                .dial_udp(&root, &DomainEndpoint::new("dns.example", 53))
+                .await
+                .unwrap()
+                .into_datapath(&root)
                 .await
                 .unwrap();
             udp.send(Bytes::from_static(b"hello-udp")).await.unwrap();
@@ -719,16 +724,15 @@ mod tests {
         .await
         .unwrap();
 
-        let good_client = Ss2022Connector::new(
-            Endpoint::Ip(addr),
-            method,
-            &format!("{ipsk}:{upsk}"),
-            Arc::new(DirectCarrier),
-        )
-        .unwrap();
+        let good_client =
+            Ss2022Connector::new(addr, method, &format!("{ipsk}:{upsk}"), DirectCarrier).unwrap();
 
+        let tcp_target: SocketAddr = "127.0.0.1:80".parse().unwrap();
         let mut tcp = good_client
-            .connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .dial_tcp(&root, &tcp_target)
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         tcp.write_all(b"eih-tcp").await.unwrap();
@@ -737,8 +741,12 @@ mod tests {
         tcp.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"tcp:127.0.0.1:80:eih-tcp");
 
+        let udp_target: SocketAddr = "127.0.0.1:53".parse().unwrap();
         let mut udp = good_client
-            .connect_udp_flow(&root, &Endpoint::Ip("127.0.0.1:53".parse().unwrap()))
+            .dial_udp(&root, &udp_target)
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         udp.send(Bytes::from_static(b"eih-udp")).await.unwrap();
@@ -746,15 +754,14 @@ mod tests {
         drop(udp);
 
         // Wrong uPSK fails authentication.
-        let bad_client = Ss2022Connector::new(
-            Endpoint::Ip(addr),
-            method,
-            &format!("{ipsk}:{wrong_upsk}"),
-            Arc::new(DirectCarrier),
-        )
-        .unwrap();
+        let bad_client =
+            Ss2022Connector::new(addr, method, &format!("{ipsk}:{wrong_upsk}"), DirectCarrier)
+                .unwrap();
         let mut bad_tcp = bad_client
-            .connect_tcp(&root, &Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+            .dial_tcp(&root, &tcp_target)
+            .await
+            .unwrap()
+            .into_datapath(&root)
             .await
             .unwrap();
         let _ = bad_tcp.write_all(b"nope").await;

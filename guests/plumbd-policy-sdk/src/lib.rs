@@ -27,12 +27,12 @@ pub fn default_socket_hints() -> types::SocketHints {
     }
 }
 
-/// Build a `types::SystemOutboundConfig` with default socket hints and no
-/// DNS resolver (domain targets require configuring `dns_resolver_id`).
+/// Build a `types::SystemOutboundConfig` with default socket hints.
+/// System outbounds dial IP targets only; compose with `OutboundConfig::Resolve`
+/// when domain resolution is needed.
 pub fn default_system_outbound() -> types::SystemOutboundConfig {
     types::SystemOutboundConfig {
         hints: default_socket_hints(),
-        dns_resolver_id: None,
     }
 }
 

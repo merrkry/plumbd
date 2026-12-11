@@ -128,6 +128,12 @@ pub(crate) fn map_engine_error(error: EngineError) -> types::EngineError {
         EngineError::HasDependents(_) => types::EngineError::HasDependents(error.to_string()),
         EngineError::Stopped | EngineError::Closed => types::EngineError::Closed(error.to_string()),
         EngineError::Core(plumbd_core::CoreError::Io(io)) => types::EngineError::Io(io.to_string()),
+        EngineError::Core(plumbd_core::CoreError::InvalidTarget(msg)) => {
+            types::EngineError::InvalidConfig(msg)
+        }
+        EngineError::Core(plumbd_core::CoreError::UnsupportedTransport(_)) => {
+            types::EngineError::InvalidConfig(error.to_string())
+        }
         other => types::EngineError::Other(other.to_string()),
     }
 }
@@ -442,16 +448,13 @@ pub(crate) fn outbound_config_from_wit(
     config: types::OutboundConfig,
 ) -> Result<OutboundSpec, types::EngineError> {
     match config {
-        types::OutboundConfig::System(sys) => {
-            let dns = sys
-                .dns_resolver_id
-                .map(dns_resolver_id_from_wit)
-                .transpose()?;
-            Ok(OutboundSpec::System {
-                hints: socket_hints_from_wit(sys.hints),
-                dns,
-            })
-        }
+        types::OutboundConfig::System(sys) => Ok(OutboundSpec::System {
+            hints: socket_hints_from_wit(sys.hints),
+        }),
+        types::OutboundConfig::Resolve(resolve) => Ok(OutboundSpec::Resolve {
+            resolver: dns_resolver_id_from_wit(resolve.resolver_id)?,
+            carrier: outbound_id_from_wit(resolve.carrier_id)?,
+        }),
         #[cfg(feature = "http-outbound")]
         types::OutboundConfig::Http(http) => Ok(OutboundSpec::Http {
             server: endpoint_from_wit(http.server)?,

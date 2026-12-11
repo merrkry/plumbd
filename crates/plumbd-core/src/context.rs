@@ -570,6 +570,10 @@ impl Context {
         Ok(guard)
     }
 
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.node, &other.node)
+    }
+
     pub async fn wait(&self) {
         loop {
             let notified = self.node.idle_notify.notified();
@@ -953,18 +957,25 @@ impl<T: Send> SharedSlot<T> {
     }
 
     fn close(&self, cause: Option<CancelCause>) {
+        struct WakeWaiters<'a, T: Send>(&'a SharedSlot<T>);
+        impl<T: Send> Drop for WakeWaiters<'_, T> {
+            fn drop(&mut self) {
+                self.0.reader.wake();
+                self.0.writer.wake();
+            }
+        }
+
         if let Some(cause) = cause {
             let _ = self.cause.set(cause);
         }
         let closed = Self::closed_ptr();
         let prev = self.value.swap(closed, Ordering::AcqRel);
         fence(Ordering::SeqCst);
+        let _wake = WakeWaiters(self);
         if !prev.is_null() && prev != closed {
             // SAFETY: `swap` transferred sole ownership of the live Box.
             drop(unsafe { Box::from_raw(prev) });
         }
-        self.reader.wake();
-        self.writer.wake();
     }
 
     fn with<R>(&self, op: impl FnOnce(&mut T) -> R) -> Option<R> {
@@ -1060,6 +1071,7 @@ fn attach_slot_cancel<T: Send + 'static>(ctx: &Context, slot: &Arc<SharedSlot<T>
 /// on the hot path, zero parked background tasks, and strict `io`-before-`work`
 /// drop ordering even if an inner poll panics.
 pub struct ScopedStream<T: Send + 'static> {
+    ctx: Context,
     slot: Arc<SharedSlot<T>>,
     _cancel_guard: CancelGuard,
 }
@@ -1070,6 +1082,7 @@ impl<T: Send + 'static> ScopedStream<T> {
         let slot = SharedSlot::new(io, work);
         let cancel_guard = attach_slot_cancel(ctx, &slot);
         Ok(Self {
+            ctx: ctx.clone(),
             slot,
             _cancel_guard: cancel_guard,
         })
@@ -1162,6 +1175,80 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             |io, cx| Pin::new(io).poll_direct(cx),
             |_| Ok(false),
         )
+    }
+
+    fn take_over(
+        self: Pin<&mut Self>,
+        prefix: &mut bytes::Bytes,
+        peer: &mut Option<crate::BoxStream>,
+        counters: &Arc<crate::TrafficCounters>,
+    ) -> Option<crate::BoxFuture<'static, io::Result<()>>> {
+        struct ScopedTakeOver<T: Send + 'static> {
+            // Tuple field order drops `fut` strictly before `io`, and `SlotValue`
+            // drops `(fut, io)` strictly before `_work`, even on panic or unpolled abort.
+            slot: Arc<SharedSlot<(crate::BoxFuture<'static, io::Result<()>>, T)>>,
+            _cancel_guard: CancelGuard,
+        }
+
+        impl<T: Send + 'static> Drop for ScopedTakeOver<T> {
+            fn drop(&mut self) {
+                self.slot.close(None);
+            }
+        }
+
+        impl<T: Send + 'static> Future for ScopedTakeOver<T> {
+            type Output = io::Result<()>;
+
+            fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                let poll = self.slot.poll_checked_out(
+                    true,
+                    cx,
+                    |(fut, _io), cx| fut.as_mut().poll(cx),
+                    |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
+                );
+                if poll.is_ready() {
+                    self.slot.close(None);
+                }
+                poll
+            }
+        }
+
+        struct UnwindClose<'a, T: Send> {
+            slot: &'a SharedSlot<T>,
+            armed: bool,
+        }
+        impl<T: Send> Drop for UnwindClose<'_, T> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.slot.close(None);
+                }
+            }
+        }
+
+        let this = self.get_mut();
+        let mut close_on_unwind = UnwindClose {
+            slot: &this.slot,
+            armed: true,
+        };
+        let Some(mut value) = this.slot.take() else {
+            close_on_unwind.armed = false;
+            return None;
+        };
+        let fut = Pin::new(&mut value.io).take_over(prefix, peer, counters);
+        close_on_unwind.armed = false;
+        let Some(fut) = fut else {
+            this.slot.put(value);
+            return None;
+        };
+        let SlotValue { io, _work: work } = *value;
+        let take_over_slot = SharedSlot::new((fut, io), work);
+        let cancel_guard = attach_slot_cancel(&this.ctx, &take_over_slot);
+        let scoped = ScopedTakeOver {
+            slot: take_over_slot,
+            _cancel_guard: cancel_guard,
+        };
+        this.slot.close(None);
+        Some(Box::pin(scoped))
     }
 
     fn poll_read_chunk(

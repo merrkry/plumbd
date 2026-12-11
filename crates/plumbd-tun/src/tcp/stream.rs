@@ -144,23 +144,23 @@ impl AsyncWrite for Stream {
 }
 
 impl ProxyStream for Stream {
-    fn take_over<'a>(
-        mut self: Pin<&'a mut Self>,
+    fn take_over(
+        mut self: Pin<&mut Self>,
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'a, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, io::Result<()>>> {
         if self.read_eof || self.write_eof {
             return None;
         }
         let peer = peer.take()?;
         let prefix = std::mem::take(prefix);
         let head = std::mem::take(&mut self.head);
+        self.read_eof = true;
+        self.write_eof = true;
         if self.shared.reset.load(Ordering::Acquire) || self.shared.retired.load(Ordering::Acquire)
         {
             drop((peer, prefix, head));
-            self.read_eof = true;
-            self.write_eof = true;
             return Some(Box::pin(async { Err(reset_error()) }));
         }
         let (done, completion) = oneshot::channel();
@@ -186,8 +186,6 @@ impl ProxyStream for Stream {
         Some(Box::pin(async move {
             completion.await.map_err(|_| reset_error())??;
             cancellation.complete();
-            self.read_eof = true;
-            self.write_eof = true;
             Ok(())
         }))
     }

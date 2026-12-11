@@ -9,8 +9,8 @@ use crate::{
 };
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, CancelHandle, Connector, Context, CoreError, Endpoint,
-    UdpFlow,
+    AnyDialer, BoxStream, CancelCause, CancelHandle, ConnMeta, Context, CoreError, DomainEndpoint,
+    Endpoint, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
 use std::{
@@ -25,15 +25,15 @@ use tokio::{sync::watch, time::Instant};
 use tokio_rustls::TlsConnector;
 
 #[derive(Clone)]
-pub struct AnyTlsClientConfig {
-    pub server: Endpoint,
+pub struct AnyTlsClientConfig<S = Endpoint> {
+    pub server: S,
     pub password: String,
     pub server_name: Option<String>,
     pub ca_pem: Option<Vec<u8>>,
     pub idle_session_timeout: Duration,
 }
 
-impl std::fmt::Debug for AnyTlsClientConfig {
+impl<S: std::fmt::Debug> std::fmt::Debug for AnyTlsClientConfig<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnyTlsClientConfig")
             .field("server", &self.server)
@@ -45,8 +45,8 @@ impl std::fmt::Debug for AnyTlsClientConfig {
     }
 }
 
-impl AnyTlsClientConfig {
-    pub fn new(server: Endpoint, password: impl Into<String>) -> Self {
+impl<S> AnyTlsClientConfig<S> {
+    pub fn new(server: S, password: impl Into<String>) -> Self {
         Self {
             server,
             password: password.into(),
@@ -69,14 +69,13 @@ struct PoolState {
     idle: BTreeMap<u64, IdleEntry>,
 }
 
-/// AnyTLS v2 outbound (`Connector`) with LIFO idle session reuse and UoT v2 UDP support.
-pub struct AnyTlsConnector {
-    server: Endpoint,
+struct AnyTlsInner<S, D> {
+    server: S,
     sni: rustls::pki_types::ServerName<'static>,
     tls: TlsConnector,
     password_hash: [u8; 32],
     idle_timeout: Duration,
-    carrier: Arc<dyn Connector>,
+    carrier: D,
     owner_ctx: Context,
     scheme_tx: watch::Sender<Arc<PaddingScheme>>,
     scheme_rx: watch::Receiver<Arc<PaddingScheme>>,
@@ -85,12 +84,25 @@ pub struct AnyTlsConnector {
     cleanup_cancel: CancelHandle,
 }
 
-impl AnyTlsConnector {
-    pub fn new(
-        config: AnyTlsClientConfig,
-        carrier: Arc<dyn Connector>,
-        owner_ctx: Context,
-    ) -> Result<Self> {
+/// AnyTLS v2 outbound with LIFO idle session reuse and UoT v2 UDP support.
+pub struct AnyTlsConnector<S, D> {
+    inner: Arc<AnyTlsInner<S, D>>,
+}
+
+impl<S, D> Clone for AnyTlsConnector<S, D> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<S, D> AnyTlsConnector<S, D>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    D: TcpDialer<S> + 'static,
+{
+    pub fn new(config: AnyTlsClientConfig<S>, carrier: D, owner_ctx: Context) -> Result<Self> {
         if config.password.is_empty() {
             return Err(AnyTlsError::InvalidConfig(
                 "AnyTLS password must not be empty".into(),
@@ -101,7 +113,8 @@ impl AnyTlsConnector {
                 "AnyTLS idle_session_timeout must be positive".into(),
             ));
         }
-        let sni = tls::server_name(config.server_name.as_deref(), &config.server)?;
+        let server_endpoint: Endpoint = config.server.clone().into();
+        let sni = tls::server_name(config.server_name.as_deref(), &server_endpoint)?;
         let tls_cfg = tls::client_config(config.ca_pem.as_deref(), Vec::new())?;
         let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
 
@@ -161,27 +174,29 @@ impl AnyTlsConnector {
         });
 
         Ok(Self {
-            server: config.server,
-            sni,
-            tls: TlsConnector::from(Arc::new(tls_cfg)),
-            password_hash: password_hash(&config.password),
-            idle_timeout,
-            carrier,
-            owner_ctx,
-            scheme_tx,
-            scheme_rx,
-            next_session_id: AtomicU64::new(1),
-            pool,
-            cleanup_cancel,
+            inner: Arc::new(AnyTlsInner {
+                server: config.server,
+                sni,
+                tls: TlsConnector::from(Arc::new(tls_cfg)),
+                password_hash: password_hash(&config.password),
+                idle_timeout,
+                carrier,
+                owner_ctx,
+                scheme_tx,
+                scheme_rx,
+                next_session_id: AtomicU64::new(1),
+                pool,
+                cleanup_cancel,
+            }),
         })
     }
 
     /// One-way drain transition: evicts all idle sessions, stops the idle cleanup
     /// timer, and prevents future idle pooling while allowing active streams to finish.
     pub fn begin_drain(&self) {
-        self.cleanup_cancel.cancel_with(CancelCause::Draining);
+        self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
         let evicted: Vec<Arc<ClientSession>> = {
-            let mut state = self.pool.lock();
+            let mut state = self.inner.pool.lock();
             state.draining = true;
             std::mem::take(&mut state.idle)
                 .into_values()
@@ -197,7 +212,7 @@ impl AnyTlsConnector {
     /// without disabling future pooling (used on mobile network changes).
     pub fn reset_pools(&self) {
         let evicted: Vec<Arc<ClientSession>> = {
-            let mut state = self.pool.lock();
+            let mut state = self.inner.pool.lock();
             state.reset_epoch = state.reset_epoch.wrapping_add(1);
             std::mem::take(&mut state.idle)
                 .into_values()
@@ -209,6 +224,60 @@ impl AnyTlsConnector {
         }
     }
 
+    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target.clone()),
+            remote_addr,
+        };
+        Ok(TcpConn::lazy(meta, move |dial_ctx, _conn_ctx| {
+            Box::pin(async move {
+                let stream = inner
+                    .open_stream(&dial_ctx, &target)
+                    .await
+                    .map_err(CoreError::from)?;
+                Ok((stream, remote_addr))
+            })
+        }))
+    }
+
+    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        let inner = self.inner.clone();
+        let remote_addr = target.as_ip();
+        let meta = ConnMeta {
+            resource_id: None,
+            target: Some(target.clone()),
+            remote_addr,
+        };
+        Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
+            Box::pin(async move {
+                let magic = uot_magic_endpoint();
+                let stream = inner
+                    .open_stream(&dial_ctx, &magic)
+                    .await
+                    .map_err(CoreError::from)?;
+                let flow = start_client_uot(&conn_ctx, stream, &target)
+                    .await
+                    .map_err(CoreError::from)?;
+                Ok((flow, remote_addr))
+            })
+        }))
+    }
+}
+
+impl<S, D> AnyTlsInner<S, D>
+where
+    S: Send + Sync + 'static,
+    D: TcpDialer<S> + 'static,
+{
     fn pop_idle(&self) -> Option<Arc<ClientSession>> {
         let now = Instant::now();
         let mut stale = Vec::new();
@@ -245,8 +314,15 @@ impl AnyTlsConnector {
             move |cause| dial_cancel.cancel_with(cause)
         });
         let raw_tcp = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
-            self.carrier
-                .connect_tcp(&self.owner_ctx, &self.server)
+            let mut conn = self
+                .carrier
+                .dial_tcp(&self.owner_ctx, &self.server)
+                .await
+                .map_err(plumbd_proto::ProtoError::Core)?;
+            conn.establish_with(&dial_ctx, &self.owner_ctx)
+                .await
+                .map_err(plumbd_proto::ProtoError::Core)?;
+            conn.into_datapath(&self.owner_ctx)
                 .await
                 .map_err(plumbd_proto::ProtoError::Core)
         })
@@ -334,29 +410,36 @@ impl AnyTlsConnector {
     }
 }
 
-impl Connector for AnyTlsConnector {
-    fn connect_tcp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
-        Box::pin(async move { self.open_stream(ctx, target).await.map_err(CoreError::from) })
+plumbd_core::impl_endpoint_dialers!(
+    tcp for [S, D] AnyTlsConnector<S, D>
+    where [S: Into<Endpoint> + Clone + Send + Sync + 'static, D: TcpDialer<S> + 'static]
+    via dial_tcp_endpoint
+);
+
+plumbd_core::impl_endpoint_dialers!(
+    udp for [S, D] AnyTlsConnector<S, D>
+    where [S: Into<Endpoint> + Clone + Send + Sync + 'static, D: TcpDialer<S> + 'static]
+    via dial_udp_endpoint
+);
+
+impl<S, D> AnyDialer for AnyTlsConnector<S, D>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    D: TcpDialer<S> + 'static,
+{
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
+        Some(self)
     }
 
-    fn connect_udp_flow<'a>(
-        &'a self,
-        ctx: &'a Context,
-        target: &'a Endpoint,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-        Box::pin(async move {
-            let magic = uot_magic_endpoint();
-            let stream = self
-                .open_stream(ctx, &magic)
-                .await
-                .map_err(CoreError::from)?;
-            start_client_uot(ctx, stream, target)
-                .await
-                .map_err(CoreError::from)
-        })
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
+        Some(self)
+    }
+
+    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
+        Some(self)
+    }
+
+    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
+        Some(self)
     }
 }

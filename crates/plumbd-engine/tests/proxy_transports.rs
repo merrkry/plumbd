@@ -147,7 +147,6 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     let srv_sys = srv_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     srv_policy.set_target(OutboundTarget::Direct(srv_sys));
@@ -186,7 +185,6 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     let cli_sys = cli_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     let cli_socks = cli_engine
@@ -205,12 +203,15 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         })
         .unwrap();
 
-    let conn = cli_engine.outbound_connector(cli_ss).unwrap();
+    let dialers = cli_engine.outbound_dialer(cli_ss).unwrap();
     let (ctx, _cancel) = Context::root();
 
     // TCP through SS2022 -> SOCKS5 -> SS2022 server -> echo.
-    let mut tcp = conn
-        .connect_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+    let mut tcp = dialers
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     tcp.write_all(b"ss2022-chained-tcp").await.unwrap();
@@ -221,8 +222,11 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     drop(tcp);
 
     // UDP through SS2022 -> SOCKS5 -> SS2022 server -> echo.
-    let mut udp = conn
-        .connect_udp_flow(&ctx, &Endpoint::Ip(udp_echo))
+    let mut udp = dialers
+        .dial_udp(&ctx, &Endpoint::Ip(udp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     udp.send(Bytes::from_static(b"ss2022-chained-udp"))
@@ -261,7 +265,6 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let srv_sys = srv_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     srv_policy.set_target(OutboundTarget::Direct(srv_sys));
@@ -290,7 +293,6 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let cli_sys = cli_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     let mut cli_cfg = AnyTlsClientConfig::new(Endpoint::Ip(anytls_addr), "anytls-pass");
@@ -303,13 +305,16 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         })
         .unwrap();
 
-    let conn = cli_engine.outbound_connector(cli_anytls).unwrap();
+    let dialers = cli_engine.outbound_dialer(cli_anytls).unwrap();
     let (ctx, _cancel) = Context::root();
 
     // Send HTTP request so server lossless sniffer extracts Host before routing.
     let http_req = b"GET / HTTP/1.1\r\nHost: sniffed.anytls.test\r\n\r\n";
-    let mut tcp = conn
-        .connect_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+    let mut tcp = dialers
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     tcp.write_all(http_req).await.unwrap();
@@ -321,8 +326,11 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     drop(tcp);
 
     // UoT v2 UDP flow reusing the pooled AnyTLS session.
-    let mut udp = conn
-        .connect_udp_flow(&ctx, &Endpoint::Ip(udp_echo))
+    let mut udp = dialers
+        .dial_udp(&ctx, &Endpoint::Ip(udp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     udp.send(Bytes::from_static(b"anytls-uot-dgram"))
@@ -366,7 +374,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     let srv_sys = srv_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     srv_policy.set_target(OutboundTarget::Direct(srv_sys));
@@ -402,7 +409,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     let cli_sys = cli_engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
-            dns: None,
         })
         .unwrap();
     let cli_socks = cli_engine
@@ -423,12 +429,15 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         })
         .unwrap();
 
-    let conn = cli_engine.outbound_connector(cli_hy2).unwrap();
+    let dialers = cli_engine.outbound_dialer(cli_hy2).unwrap();
     let (ctx, _cancel) = Context::root();
 
     // TCP through Hysteria 2 over SOCKS5 carrier.
-    let mut tcp = conn
-        .connect_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+    let mut tcp = dialers
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     tcp.write_all(b"hy2-over-socks5-tcp").await.unwrap();
@@ -439,8 +448,11 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     drop(tcp);
 
     // Fragmented 3500-byte UDP datagram through Hysteria 2 over SOCKS5 carrier.
-    let mut udp = conn
-        .connect_udp_flow(&ctx, &Endpoint::Ip(udp_echo))
+    let mut udp = dialers
+        .dial_udp(&ctx, &Endpoint::Ip(udp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
         .await
         .unwrap();
     let payload = vec![0x5Au8; 3500];
@@ -454,6 +466,124 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
 
     assert_eq!(
         cli_engine.drain(Some(Duration::from_secs(3))).await,
+        ShutdownOutcome::Drained
+    );
+    assert_eq!(
+        srv_engine.drain(Some(Duration::from_secs(3))).await,
+        ShutdownOutcome::Drained
+    );
+}
+
+#[tokio::test]
+async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() {
+    use plumbd_engine::ResourceId;
+
+    let tcp_echo = spawn_tcp_echo().await;
+    let (cert_pem, key_pem) = self_signed("hy2-drain.local");
+
+    let srv_policy = StaticPolicy::new();
+    let srv_engine = Engine::new(srv_policy.clone(), Arc::new(DefaultPlatformHost));
+    let srv_sys = srv_engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    srv_policy.set_target(OutboundTarget::Direct(srv_sys));
+
+    let hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
+    let (_, InboundAddress::Socket(hy2_addr)) = srv_engine
+        .create_inbound(InboundSpec::Hysteria2 {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            config: hy2_srv_cfg,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected socket");
+    };
+
+    let cli_engine = Engine::new(StaticPolicy::new(), Arc::new(DefaultPlatformHost));
+    let cli_sys = cli_engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let mut hy2_cli_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "hy2-secret");
+    hy2_cli_cfg.server_name = Some("hy2-drain.local".into());
+    hy2_cli_cfg.ca_pem = Some(cert_pem);
+    let cli_hy2 = cli_engine
+        .create_outbound(OutboundSpec::Hysteria2 {
+            config: hy2_cli_cfg,
+            carrier: cli_sys,
+        })
+        .unwrap();
+
+    let (caller, _cancel) = Context::root();
+    let mut conn1 = cli_engine
+        .dial_tcp_via(
+            &caller,
+            OutboundTarget::Direct(cli_hy2),
+            &Endpoint::Ip(tcp_echo),
+        )
+        .await
+        .unwrap();
+    let mut conn2 = cli_engine
+        .dial_tcp_via(
+            &caller,
+            OutboundTarget::Direct(cli_hy2),
+            &Endpoint::Ip(tcp_echo),
+        )
+        .await
+        .unwrap();
+
+    // Begin draining before either admitted lazy handle establishes.
+    let drain = cli_engine.drain_resource(ResourceId::from(cli_hy2), None);
+    tokio::pin!(drain);
+    std::future::poll_fn(|cx| {
+        use std::{future::Future, task::Poll};
+        assert!(drain.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    // Wait until drain has closed new admission and triggered `begin_drain`.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while cli_engine.outbound_dialer(cli_hy2).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Both already-admitted handles establish concurrently; dropping the first
+    // must not close the shared session under the second.
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(conn1.establish(&caller), conn2.establish(&caller))
+    })
+    .await
+    .unwrap();
+    r1.unwrap();
+    r2.unwrap();
+    let mut io1 = conn1.into_io(&caller).await.unwrap();
+    let mut io2 = conn2.into_io(&caller).await.unwrap();
+    io1.write_all(b"first").await.unwrap();
+    io1.shutdown().await.unwrap();
+    let mut reply1 = Vec::new();
+    io1.read_to_end(&mut reply1).await.unwrap();
+    assert_eq!(reply1, b"first");
+    drop(io1);
+
+    io2.write_all(b"second").await.unwrap();
+    io2.shutdown().await.unwrap();
+    let mut reply2 = Vec::new();
+    io2.read_to_end(&mut reply2).await.unwrap();
+    assert_eq!(reply2, b"second");
+    drop(io2);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), drain)
+            .await
+            .unwrap()
+            .unwrap(),
         ShutdownOutcome::Drained
     );
     assert_eq!(

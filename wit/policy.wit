@@ -172,7 +172,11 @@ interface types {
 
     record system-outbound-config {
         hints: socket-hints,
-        dns-resolver-id: option<dns-resolver-id>,
+    }
+
+    record resolve-outbound-config {
+        resolver-id: dns-resolver-id,
+        carrier-id: outbound-id,
     }
 
     record http-outbound-config {
@@ -215,6 +219,7 @@ interface types {
 
     variant outbound-config {
         system(system-outbound-config),
+        resolve(resolve-outbound-config),
         http(http-outbound-config),
         socks5(socks5-outbound-config),
         ss2022(ss2022-outbound-config),

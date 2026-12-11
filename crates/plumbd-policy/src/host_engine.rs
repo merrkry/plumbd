@@ -14,7 +14,7 @@ use bytes::{BufMut, Bytes};
 use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
-use plumbd_core::{BoxStream, ShutdownOutcome};
+use plumbd_core::{ShutdownOutcome, TcpIo};
 use plumbd_engine::{Engine, InboundAddress};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -37,7 +37,7 @@ const MAX_TCP_READ_CHUNK: usize = 256 * 1024;
 const SESSION_EVENT_BUFFER: usize = 256;
 
 struct TcpReader {
-    half: ReadHalf<BoxStream>,
+    half: ReadHalf<TcpIo>,
     scratch: Vec<u8>,
 }
 
@@ -46,12 +46,12 @@ struct TcpReader {
 /// lifetime.
 pub struct HostTcpConnection {
     reader: Arc<Mutex<TcpReader>>,
-    writer: Arc<Mutex<WriteHalf<BoxStream>>>,
+    writer: Arc<Mutex<WriteHalf<TcpIo>>>,
 }
 
 impl HostTcpConnection {
-    pub(crate) fn new(stream: BoxStream) -> Self {
-        let (read_half, write_half) = tokio::io::split(stream);
+    pub(crate) fn new(io: TcpIo) -> Self {
+        let (read_half, write_half) = tokio::io::split(io);
         Self {
             reader: Arc::new(Mutex::new(TcpReader {
                 half: read_half,
@@ -594,15 +594,20 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             let state = store.get();
             Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
         })?;
-        let stream = engine
-            .connect_tcp_via(&driver_ctx, target, &destination)
+        let conn = engine
+            .dial_tcp_via(&driver_ctx, target, &destination)
             .await
+            .map_err(map_engine_error)?;
+        let io = conn
+            .into_io(&driver_ctx)
+            .await
+            .map_err(plumbd_engine::EngineError::Core)
             .map_err(map_engine_error)?;
         accessor.with(|mut store| {
             store
                 .get()
                 .table
-                .push(HostTcpConnection::new(stream))
+                .push(HostTcpConnection::new(io))
                 .map_err(|err| types::EngineError::Other(err.to_string()))
         })
     }

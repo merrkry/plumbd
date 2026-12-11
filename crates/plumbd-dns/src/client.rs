@@ -6,7 +6,7 @@ use hickory_proto::{
     rr::{Name, RData, RecordType},
     serialize::binary::{BinDecodable, BinEncodable},
 };
-use plumbd_core::{Connector, Context, Endpoint};
+use plumbd_core::{AnyDialer, Context, Endpoint, ResolveStream, Resolver};
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -56,14 +56,19 @@ impl DnsConfig {
     }
 }
 
-pub struct DnsClient {
+struct DnsClientInner {
     timeout: Duration,
     cache: ResponseCache,
     transport: Transport,
 }
 
+#[derive(Clone)]
+pub struct DnsClient {
+    inner: Arc<DnsClientInner>,
+}
+
 impl DnsClient {
-    pub fn new(config: DnsConfig, carrier: Arc<dyn Connector>, owner_ctx: Context) -> Result<Self> {
+    pub fn new(config: DnsConfig, carrier: Arc<dyn AnyDialer>, owner_ctx: Context) -> Result<Self> {
         if config.timeout.is_zero() {
             return Err(DnsError::InvalidConfig(
                 "DNS timeout must be positive".into(),
@@ -76,9 +81,11 @@ impl DnsClient {
         }
         let transport = Transport::new(config.upstream, carrier, owner_ctx)?;
         Ok(Self {
-            timeout: config.timeout,
-            cache: ResponseCache::new(config.cache_capacity),
-            transport,
+            inner: Arc::new(DnsClientInner {
+                timeout: config.timeout,
+                cache: ResponseCache::new(config.cache_capacity),
+                transport,
+            }),
         })
     }
 
@@ -86,7 +93,7 @@ impl DnsClient {
     /// detaches cached idle connections and prevents future dials from being
     /// pooled, while allowing already-admitted in-flight queries to finish.
     pub fn begin_drain(&self) {
-        self.transport.begin_drain();
+        self.inner.transport.begin_drain();
     }
 
     /// Evict cached upstream connections and clear the DNS response cache
@@ -95,19 +102,23 @@ impl DnsClient {
         // Clear transport pools before swapping the cache instance so every
         // query snapshotting the new cache is guaranteed to use post-reset
         // connections, while in-flight pre-reset queries cannot populate it.
-        self.transport.reset_pools();
-        self.cache.clear();
+        self.inner.transport.reset_pools();
+        self.inner.cache.clear();
     }
 
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
     pub async fn exchange_message(&self, ctx: &Context, request: Message) -> Result<Message> {
         validate_query(&request)?;
-        let cache = self.cache.snapshot();
+        let cache = self.inner.cache.snapshot();
         if let Some(hit) = cache.get(&request) {
             return Ok(hit);
         }
-        let deadline = Instant::now() + self.timeout;
-        let response = self.transport.exchange(ctx, &request, deadline).await?;
+        let deadline = Instant::now() + self.inner.timeout;
+        let response = self
+            .inner
+            .transport
+            .exchange(ctx, &request, deadline)
+            .await?;
         cache.insert(&request, &response);
         Ok(response)
     }
@@ -122,38 +133,52 @@ impl DnsClient {
             .map_err(|err| DnsError::Protocol(format!("encode DNS response: {err}")))
     }
 
+    async fn query_family(
+        &self,
+        ctx: &Context,
+        fqdn: Name,
+        rtype: RecordType,
+    ) -> Result<Vec<IpAddr>> {
+        let msg = self.exchange_message(ctx, build_query(fqdn, rtype)).await?;
+        if msg.metadata.truncation {
+            return Err(DnsError::Protocol(
+                "DNS response was truncated and TCP fallback is unavailable".into(),
+            ));
+        }
+        if msg.metadata.response_code != ResponseCode::NoError {
+            return Err(DnsError::Protocol(format!(
+                "DNS {rtype} query failed with rcode {}",
+                msg.metadata.response_code
+            )));
+        }
+        Ok(msg
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::A(v4) => Some(IpAddr::V4(v4.0)),
+                RData::AAAA(v6) => Some(IpAddr::V6(v6.0)),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// Resolve `host` to IP addresses via concurrent AAAA and A queries (ordered
     /// for Happy Eyeballs), or return an IP literal directly without network I/O.
     pub async fn resolve_ips(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        let mut fqdn = Name::from_utf8(host)
-            .map_err(|err| DnsError::InvalidConfig(format!("invalid domain '{host}': {err}")))?;
-        fqdn.set_fqdn(true);
-        let q_aaaa = build_query(fqdn.clone(), RecordType::AAAA);
-        let q_a = build_query(fqdn, RecordType::A);
-
+        let fqdn = parse_fqdn(host)?;
         let (res_aaaa, res_a) = tokio::join!(
-            self.exchange_message(ctx, q_aaaa),
-            self.exchange_message(ctx, q_a),
+            self.query_family(ctx, fqdn.clone(), RecordType::AAAA),
+            self.query_family(ctx, fqdn, RecordType::A),
         );
 
         let mut ips = Vec::new();
         let mut first_err = None;
         for res in [res_aaaa, res_a] {
             match res {
-                Ok(msg) => {
-                    if msg.metadata.response_code == ResponseCode::NoError {
-                        for record in &msg.answers {
-                            match &record.data {
-                                RData::A(v4) => ips.push(IpAddr::V4(v4.0)),
-                                RData::AAAA(v6) => ips.push(IpAddr::V6(v6.0)),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+                Ok(batch) => ips.extend(batch),
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -168,6 +193,44 @@ impl DnsClient {
         }
         Ok(plumbd_proto::happy_eyeballs::order_addresses(ips))
     }
+}
+
+impl Resolver for DnsClient {
+    fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return ResolveStream::from_ips(vec![ip]);
+        }
+        let fqdn = match parse_fqdn(host) {
+            Ok(name) => name,
+            Err(err) => return ResolveStream::from_error(err.to_string()),
+        };
+
+        let (query_ctx, tx, stream) = ResolveStream::scoped_channel(ctx, 4);
+        for rtype in [RecordType::AAAA, RecordType::A] {
+            let client = self.clone();
+            let task_ctx = query_ctx.clone();
+            let fqdn = fqdn.clone();
+            let tx = tx.clone();
+            let _ = query_ctx.spawn(async move {
+                match client.query_family(&task_ctx, fqdn, rtype).await {
+                    Ok(ips) => {
+                        let _ = tx.send_addresses(ips).await;
+                    }
+                    Err(err) => {
+                        let _ = tx.send_error(err.to_string()).await;
+                    }
+                }
+            });
+        }
+        stream
+    }
+}
+
+fn parse_fqdn(host: &str) -> Result<Name> {
+    let mut fqdn = Name::from_utf8(host)
+        .map_err(|err| DnsError::InvalidConfig(format!("invalid domain '{host}': {err}")))?;
+    fqdn.set_fqdn(true);
+    Ok(fqdn)
 }
 
 fn build_query(name: Name, rtype: RecordType) -> Message {

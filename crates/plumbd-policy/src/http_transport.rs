@@ -6,7 +6,7 @@ use http::{Request, Response, uri::Scheme};
 use http_body::Body;
 use http_body_util::BodyExt as _;
 use parking_lot::RwLock;
-use plumbd_core::{BoxStream, Context, Endpoint};
+use plumbd_core::{Context, Endpoint, TcpIo};
 use plumbd_engine::{Engine, OutboundTarget};
 use rustls::pki_types::ServerName;
 use std::{
@@ -184,10 +184,13 @@ where
         .unwrap_or(DEFAULT_BETWEEN_BYTES_TIMEOUT);
 
     let connect = async {
-        let stream: BoxStream = engine
-            .connect_tcp_via(driver_ctx, target, &endpoint)
+        let stream: TcpIo = engine
+            .dial_tcp_via(driver_ctx, target, &endpoint)
             .await
-            .map_err(map_dial_error)?;
+            .map_err(map_dial_error)?
+            .into_io(driver_ctx)
+            .await
+            .map_err(|err| map_dial_error(plumbd_engine::EngineError::Core(err)))?;
 
         let stream: Pin<Box<dyn HttpStream>> = if use_tls {
             let server_name = match &endpoint {

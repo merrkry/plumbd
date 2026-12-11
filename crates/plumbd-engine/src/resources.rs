@@ -3,7 +3,7 @@ use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    CancelCause, CancelGuard, CancelHandle, Connector, Context, Graceful, ShutdownOutcome,
+    AnyDialer, CancelCause, CancelGuard, CancelHandle, Context, Graceful, ShutdownOutcome,
     SocketHints, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
@@ -152,11 +152,13 @@ pub enum InboundSpec {
 }
 
 pub enum OutboundSpec {
-    System {
-        hints: SocketHints,
-        /// Optional DNS resolver used for domain targets (Happy Eyeballs).
-        /// Domain targets fail with `CoreError::Unsupported` when `None`.
-        dns: Option<DnsResolverId>,
+    /// Direct IP-only host network outbound (OS sockets).
+    System { hints: SocketHints },
+    /// Composes a registered DNS resolver with an IP-dialing carrier outbound
+    /// to provide domain dialing (incremental RFC 8305 Happy Eyeballs for TCP).
+    Resolve {
+        resolver: DnsResolverId,
+        carrier: OutboundId,
     },
     #[cfg(feature = "http-outbound")]
     Http {
@@ -188,7 +190,7 @@ pub enum OutboundSpec {
         carrier: OutboundId,
     },
     Custom {
-        connector: Arc<dyn Connector>,
+        dialer: Arc<dyn AnyDialer>,
         /// Carrier outbounds this outbound depends on (typed to prevent depending on inbounds).
         uses: Vec<OutboundId>,
     },
@@ -233,7 +235,7 @@ impl ResolverEntry {
 
 pub(crate) struct OutboundEntry {
     pub(crate) id: OutboundId,
-    pub(crate) connector: Arc<dyn Connector>,
+    pub(crate) dialer: Arc<dyn AnyDialer>,
     pub(crate) graceful: Graceful,
     _on_drain: Option<CancelGuard>,
     on_reset_pools: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -241,28 +243,38 @@ pub(crate) struct OutboundEntry {
 
 pub(crate) struct AcquiredOutbound {
     pub(crate) id: OutboundId,
-    pub(crate) connector: Arc<dyn Connector>,
+    pub(crate) dialer: Arc<dyn AnyDialer>,
     pub(crate) ctx: Context,
     pub(crate) cancel: CancelHandle,
     pub(crate) work: WorkGuard,
+    pub(crate) caller_link: CancelGuard,
 }
 
 impl OutboundEntry {
     /// Atomically checks live admission and acquires a tracked child context whose
-    /// work counts toward both the outbound and `caller_ctx`.
+    /// work counts toward both the outbound and `caller_ctx`, and cancels whenever
+    /// either the outbound or `caller_ctx` cancels.
     pub(crate) fn acquire(&self, caller_ctx: &Context) -> Result<AcquiredOutbound> {
         let (ctx, cancel) = self.graceful.work().child_also_tracked_by(caller_ctx);
-        let work = ctx.track().map_err(|_| EngineError::Closed)?;
+        let caller_link = link_cancel(caller_ctx, cancel.clone());
+        let work = ctx.track().map_err(|cause| {
+            if !self.graceful.is_admitting() {
+                EngineError::Closed
+            } else {
+                EngineError::Core(plumbd_core::CoreError::Cancelled(cause))
+            }
+        })?;
         if !self.graceful.is_admitting() {
             drop(work);
             return Err(EngineError::Closed);
         }
         Ok(AcquiredOutbound {
             id: self.id,
-            connector: self.connector.clone(),
+            dialer: self.dialer.clone(),
             ctx,
             cancel,
             work,
+            caller_link,
         })
     }
 }
@@ -409,16 +421,16 @@ impl ResourceGraph {
     pub(crate) fn register_outbound(
         &self,
         root: &Context,
-        connector: Arc<dyn Connector>,
+        dialer: Arc<dyn AnyDialer>,
         uses: Vec<ResourceId>,
     ) -> Result<OutboundId> {
-        self.register_outbound_with_graceful(Graceful::new(root), connector, uses, None, None)
+        self.register_outbound_with_graceful(Graceful::new(root), dialer, uses, None, None)
     }
 
     pub(crate) fn register_outbound_with_graceful(
         &self,
         graceful: Graceful,
-        connector: Arc<dyn Connector>,
+        dialer: Arc<dyn AnyDialer>,
         uses: Vec<ResourceId>,
         on_drain: Option<CancelGuard>,
         on_reset_pools: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -446,7 +458,7 @@ impl ResourceGraph {
 
             let outbound_entry = Arc::new(OutboundEntry {
                 id,
-                connector,
+                dialer,
                 graceful,
                 _on_drain: on_drain,
                 on_reset_pools,
@@ -928,25 +940,22 @@ pub(crate) fn cancel_on_drop_guard(handle: CancelHandle) -> plumbd_core::context
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::{BoxFuture, BoxStream, Endpoint, UdpFlow};
+    use plumbd_core::{AnyDialer, BoxFuture, TcpConn, TcpDialer};
     use std::time::Duration;
 
-    struct NoopConnector;
-    impl Connector for NoopConnector {
-        fn connect_tcp<'a>(
+    struct NoopDialer;
+    impl TcpDialer<SocketAddr> for NoopDialer {
+        fn dial_tcp<'a>(
             &'a self,
             _ctx: &'a Context,
-            _target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<BoxStream>> {
+            _addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
             Box::pin(async { Err(plumbd_core::CoreError::Closed) })
         }
-
-        fn connect_udp_flow<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _target: &'a Endpoint,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpFlow>> {
-            Box::pin(async { Err(plumbd_core::CoreError::Closed) })
+    }
+    impl AnyDialer for NoopDialer {
+        fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+            Some(self)
         }
     }
 
@@ -956,7 +965,7 @@ mod tests {
             let (root, _cancel) = Context::root();
             let graph = ResourceGraph::new();
             let out = graph
-                .register_outbound(&root, Arc::new(NoopConnector), Vec::new())
+                .register_outbound(&root, Arc::new(NoopDialer), Vec::new())
                 .unwrap();
             let slot = graph.create_slot(out).unwrap();
 
