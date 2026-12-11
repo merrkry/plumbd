@@ -4,7 +4,7 @@ Plumbd is a programmable network proxy.
 
 ## Project Status
 
-The project is highly experimental with no compatibility requirements. Aggressively refactor when making changes.
+Plumbd is highly experimental. The latest design takes precedence over backward compatibility. Each change must migrate affected callers, update tests and docs, and remove obsolete code. You must not add or retain compatibility layers, even temporarily.
 
 ### Platform Support
 
@@ -14,7 +14,7 @@ The project is highly experimental with no compatibility requirements. Aggressiv
 
 ## Documentation
 
-- [docs/design.md](docs/design.md): design premise, structure, core concepts, and behavioral contracts.
+- [docs/design.md](docs/design.md) describes Plumbd's high-level mental model. Keep it focused on core concepts, their relationships and observable behavior. Omit API and implementation details.
 - [docs/adr/](docs/adr/README.md): architecture decision records (MADR) for hard-to-reverse trade-offs and explicit non-goals.
 - [docs/conformance/](docs/conformance/README.md): deliberate deviations and interoperability choices relative to external network and protocol specifications.
 
