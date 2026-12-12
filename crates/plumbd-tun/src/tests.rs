@@ -161,13 +161,12 @@ impl plumbd_core::InboundHandler for EchoHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
-        _source: SocketAddr,
-        _destination: Endpoint,
-        mut stream: BoxStream,
+        request: plumbd_core::IncomingTcp,
     ) -> BoxFuture<'static, ()> {
         let active = self.tcp_active.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
+            let mut stream = request.into_datapath(&ctx).await.unwrap();
             active.fetch_add(1, Ordering::SeqCst);
             let _ = ctx
                 .run(async {
@@ -353,12 +352,12 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
     impl plumbd_core::InboundHandler for ImmediateCloseHandler {
         fn handle_tcp(
             &self,
-            _ctx: &Context,
-            _source: SocketAddr,
-            _destination: Endpoint,
-            mut stream: BoxStream,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
             Box::pin(async move {
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
                 let _ = stream.write_all(b"bye").await;
                 let _ = stream.shutdown().await;
                 let mut drain = [0u8; 64];
@@ -831,9 +830,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         fn handle_tcp(
             &self,
             ctx: &Context,
-            _source: SocketAddr,
-            _destination: Endpoint,
-            _stream: BoxStream,
+            _stream: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
             let ctx = ctx.clone();
             let tx = self.captured.try_lock().ok().and_then(|mut g| g.take());
@@ -940,14 +937,13 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
         fn handle_tcp(
             &self,
             ctx: &Context,
-            _source: SocketAddr,
-            _destination: Endpoint,
-            mut stream: BoxStream,
+            request: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
             let backend = self.backend;
             let took_over = self.took_over.clone();
             let ctx = ctx.clone();
             Box::pin(async move {
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
                 // Simulate lossless TCP sniffing by reading the opening bytes and replaying them.
                 let mut sniff_buf = [0u8; 6];
                 stream.read_exact(&mut sniff_buf).await.unwrap();

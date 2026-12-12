@@ -78,10 +78,7 @@ async fn pulley_only_build_executes_precompiled_artifact_under_auto_and_pulley()
                 ..Default::default()
             },
         );
-        let engine = Arc::new(Engine::new(
-            prepared.policy(),
-            Arc::new(DefaultPlatformHost),
-        ));
+        let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
         let (startup_ctx, _startup_cancel) = Context::root();
         let session = prepared.start(startup_ctx, engine.clone()).await.unwrap();
         let listen_addr: SocketAddr = report_rx.recv().await.unwrap().parse().unwrap();

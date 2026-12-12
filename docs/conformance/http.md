@@ -1,3 +1,5 @@
 # HTTP CONNECT
 
-On the server inbound, Plumbd sends `HTTP/1.1 200 Connection Established` immediately after parsing and authenticating the `CONNECT` request, before policy routing and outbound dialing complete (matching Plumbd's SOCKS5 and Hysteria 2 inbounds). [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6) specifies sending `2xx` only after a tunnel to the origin is established, which is not yet known when Plumbd admits connections independently of routing. If policy rejects the session or the outbound dial fails, the connection closes after admission instead of returning a `4xx`/`5xx` response.
+After parsing and authenticating a CONNECT request, Plumbd leaves the success reply pending. Accepting sends `HTTP/1.1 200 Connection Established` once and preserves any tunnel bytes read with the headers. Rejecting a pending request sends `403 Forbidden`.
+
+[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6) calls for establishing the tunnel before sending a successful response. A handler can establish its upstream first and reject on failure. Accepting to inspect payload or handing a lazy connection to the relay can send success before the upstream is ready. A subsequent failure closes the tunnel.

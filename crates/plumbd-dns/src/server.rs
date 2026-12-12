@@ -179,6 +179,94 @@ pub mod listener {
     const MAX_TCP_CONCURRENCY: usize = 512;
     const MAX_TCP_PIPELINED_QUERIES: usize = 64;
 
+    /// Serve DNS over a listener socket or an intercepted TCP stream.
+    pub async fn serve_tcp(
+        parent: &Context,
+        admission: &Context,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+        responder: Arc<Responder>,
+        counters: Option<Arc<plumbd_core::TrafficCounters>>,
+    ) {
+        let (task_ctx, conn_cancel) = parent.child();
+        let write_fail_cancel = conn_cancel.clone();
+        let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (mut reader, writer) = tokio::io::split(stream);
+        let writer = Arc::new(tokio::sync::Mutex::new(writer));
+        let query_permits = Arc::new(Semaphore::new(MAX_TCP_PIPELINED_QUERIES));
+        let (queries_ctx, _queries_cancel) = task_ctx.child();
+        let mut len_buf = [0u8; 2];
+
+        loop {
+            let read_len = tokio::select! {
+                biased;
+                _ = admission.cancelled() => break,
+                _ = task_ctx.cancelled() => break,
+                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut len_buf)) => res,
+            };
+            let Ok(Ok(_)) = read_len else {
+                break;
+            };
+            let len = usize::from(u16::from_be_bytes(len_buf));
+            if len == 0 {
+                break;
+            }
+            let mut query = vec![0u8; len];
+            let read_body = tokio::select! {
+                biased;
+                _ = task_ctx.cancelled() => break,
+                _ = admission.cancelled() => break,
+                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut query)) => res,
+            };
+            let Ok(Ok(_)) = read_body else {
+                break;
+            };
+
+            if let Some(counters) = &counters {
+                counters.add_tx_bytes(len as u64 + 2);
+            }
+            let q_permit = tokio::select! {
+                biased;
+                _ = admission.cancelled() => break,
+                _ = task_ctx.cancelled() => break,
+                res = query_permits.clone().acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+
+            let responder = responder.clone();
+            let writer = writer.clone();
+            let (q_ctx, q_cancel) = queries_ctx.child();
+            let fail_cancel = write_fail_cancel.clone();
+            let counters = counters.clone();
+            let _ = queries_ctx.spawn(async move {
+                let _q_permit = q_permit;
+                let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                if let Some(reply) = responder.respond(&q_ctx, &query, true).await {
+                    let Ok(reply_len) = u16::try_from(reply.len()) else {
+                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                        return;
+                    };
+                    let mut w = writer.lock().await;
+                    if w.write_all(&reply_len.to_be_bytes()).await.is_err()
+                        || w.write_all(&reply).await.is_err()
+                        || w.flush().await.is_err()
+                    {
+                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                    } else if let Some(counters) = counters {
+                        counters.add_rx_bytes(u64::from(reply_len) + 2);
+                    }
+                }
+            });
+        }
+
+        // Wait for already-admitted pipelined queries to finish before closing.
+        let _ = task_ctx.run(queries_ctx.wait()).await;
+        let _ = task_ctx
+            .run(async { writer.lock().await.shutdown().await })
+            .await;
+    }
+
     /// Bind and spawn a standalone UDP and/or TCP DNS listener.
     pub async fn spawn(
         listen: SocketAddr,
@@ -278,74 +366,8 @@ pub mod listener {
                     let task_ctx = conn_ctx.clone();
                     let _ = conn_ctx.spawn(async move {
                         let _permit = permit;
-                        let write_fail_cancel = conn_cancel.clone();
                         let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        let (mut reader, writer) = tokio::io::split(stream);
-                        let writer = Arc::new(tokio::sync::Mutex::new(writer));
-                        let query_permits = Arc::new(Semaphore::new(MAX_TCP_PIPELINED_QUERIES));
-                        let (queries_ctx, _queries_cancel) = task_ctx.child();
-                        let mut len_buf = [0u8; 2];
-
-                        loop {
-                            let read_len = tokio::select! {
-                                biased;
-                                _ = admission.cancelled() => break,
-                                _ = task_ctx.cancelled() => break,
-                                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut len_buf)) => res,
-                            };
-                            let Ok(Ok(_)) = read_len else {
-                                break;
-                            };
-                            let len = usize::from(u16::from_be_bytes(len_buf));
-                            if len == 0 {
-                                break;
-                            }
-                            let mut query = vec![0u8; len];
-                            let read_body = tokio::select! {
-                                biased;
-                                _ = task_ctx.cancelled() => break,
-                                res = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut query)) => res,
-                            };
-                            let Ok(Ok(_)) = read_body else {
-                                break;
-                            };
-
-                            let q_permit = tokio::select! {
-                                biased;
-                                _ = admission.cancelled() => break,
-                                _ = task_ctx.cancelled() => break,
-                                res = query_permits.clone().acquire_owned() => match res {
-                                    Ok(p) => p,
-                                    Err(_) => break,
-                                },
-                            };
-
-                            let responder = responder.clone();
-                            let writer = writer.clone();
-                            let q_ctx = queries_ctx.clone();
-                            let fail_cancel = write_fail_cancel.clone();
-                            let _ = queries_ctx.spawn(async move {
-                                let _q_permit = q_permit;
-                                if let Some(reply) = responder.respond(&q_ctx, &query, true).await {
-                                    let Ok(reply_len) = u16::try_from(reply.len()) else {
-                                        fail_cancel.cancel_with(CancelCause::Cancelled);
-                                        return;
-                                    };
-                                    let mut w = writer.lock().await;
-                                    if w.write_all(&reply_len.to_be_bytes()).await.is_err()
-                                        || w.write_all(&reply).await.is_err()
-                                        || w.flush().await.is_err()
-                                    {
-                                        fail_cancel.cancel_with(CancelCause::Cancelled);
-                                    }
-                                }
-                            });
-                        }
-
-                        // Wait for already-admitted pipelined queries to finish before closing.
-                        let _ = task_ctx.run(queries_ctx.wait()).await;
-                        let mut w = writer.lock().await;
-                        let _ = w.shutdown().await;
+                        serve_tcp(&task_ctx, &admission, stream, responder, None).await;
                     });
                 }
             })
@@ -558,7 +580,11 @@ mod tests {
         .unwrap();
 
         // 1. Concurrent AAAA + A resolution ordered IPv6-first.
-        let ips = client.resolve_ips(&root, "app.example").await.unwrap();
+        let ips = client
+            .resolver()
+            .resolve_ips(&root, "app.example")
+            .await
+            .unwrap();
         assert_eq!(
             ips,
             vec![
@@ -569,10 +595,13 @@ mod tests {
 
         // 1b. Non-NoError rcodes surface as errors on both `resolve_ips` and `Resolver::resolve`.
         assert!(matches!(
-            client.resolve_ips(&root, "nxdomain.example").await,
+            client
+                .resolver()
+                .resolve_ips(&root, "nxdomain.example")
+                .await,
             Err(crate::DnsError::Protocol(_))
         ));
-        let nx_err = plumbd_core::Resolver::resolve(&client, &root, "nxdomain.example")
+        let nx_err = plumbd_core::Resolver::resolve(&client.resolver(), &root, "nxdomain.example")
             .collect_ips(&root)
             .await
             .unwrap_err()
@@ -609,7 +638,10 @@ mod tests {
             let c = tcp_client.clone();
             let ctx = root.clone();
             tasks.push(tokio::spawn(async move {
-                c.resolve_ips(&ctx, &format!("h{i}.example")).await.unwrap()
+                c.resolver()
+                    .resolve_ips(&ctx, &format!("h{i}.example"))
+                    .await
+                    .unwrap()
             }));
         }
         for t in tasks {
@@ -677,11 +709,13 @@ mod tests {
         assert!(wire_resp.metadata.truncation);
         assert!(
             udp_only_client
+                .resolver()
                 .resolve_ips(&root, "trunc.example")
                 .await
                 .is_err()
         );
-        let mut stream = plumbd_core::Resolver::resolve(&udp_only_client, &root, "trunc.example");
+        let mut stream =
+            plumbd_core::Resolver::resolve(&udp_only_client.resolver(), &root, "trunc.example");
         let mut saw_error = false;
         while let Some(ev) = stream.next().await {
             match ev {
@@ -750,7 +784,11 @@ mod tests {
             root.clone(),
         )
         .unwrap();
-        let dot_ips = dot_client.resolve_ips(&root, "dot.example").await.unwrap();
+        let dot_ips = dot_client
+            .resolver()
+            .resolve_ips(&root, "dot.example")
+            .await
+            .unwrap();
         assert_eq!(dot_ips.len(), 2);
         dot_task.abort();
 
@@ -811,7 +849,11 @@ mod tests {
             root.clone(),
         )
         .unwrap();
-        let doh_ips = doh_client.resolve_ips(&root, "doh.example").await.unwrap();
+        let doh_ips = doh_client
+            .resolver()
+            .resolve_ips(&root, "doh.example")
+            .await
+            .unwrap();
         assert_eq!(doh_ips.len(), 2);
         doh_task.abort();
 
@@ -871,7 +913,11 @@ mod tests {
             root.clone(),
         )
         .unwrap();
-        let doq_ips = doq_client.resolve_ips(&root, "doq.example").await.unwrap();
+        let doq_ips = doq_client
+            .resolver()
+            .resolve_ips(&root, "doq.example")
+            .await
+            .unwrap();
         assert_eq!(doq_ips.len(), 2);
 
         // A cancelled caller must NOT evict the healthy pooled DoQ connection.
@@ -879,11 +925,16 @@ mod tests {
         cancel_handle.cancel();
         assert!(
             doq_client
+                .resolver()
                 .resolve_ips(&cancelled_ctx, "cancelled.example")
                 .await
                 .is_err()
         );
-        let doq_ips2 = doq_client.resolve_ips(&root, "doq2.example").await.unwrap();
+        let doq_ips2 = doq_client
+            .resolver()
+            .resolve_ips(&root, "doq2.example")
+            .await
+            .unwrap();
         assert_eq!(doq_ips2.len(), 2);
         assert_eq!(
             doq_accepts.load(std::sync::atomic::Ordering::SeqCst),
@@ -984,7 +1035,11 @@ mod tests {
         )
         .unwrap();
 
-        let ips = doh_client.resolve_ips(&root, "h2.example").await.unwrap();
+        let ips = doh_client
+            .resolver()
+            .resolve_ips(&root, "h2.example")
+            .await
+            .unwrap();
         assert_eq!(ips.len(), 2);
 
         // Verify RFC 8484 section 5.1 HTTP Age subtraction (60s - 25s = 35s).
@@ -997,6 +1052,7 @@ mod tests {
         assert_eq!(aged_resp.answers[0].ttl, 35);
 
         let ips2 = doh_client
+            .resolver()
             .resolve_ips(&root, "h2-second.example")
             .await
             .unwrap();
@@ -1150,12 +1206,14 @@ mod tests {
 
         let (ctx_a, cancel_a) = root.child();
         let c1 = client.clone();
-        let task_a = tokio::spawn(async move { c1.resolve_ips(&ctx_a, "first.example").await });
+        let task_a =
+            tokio::spawn(async move { c1.resolver().resolve_ips(&ctx_a, "first.example").await });
         dial_started.notified().await;
 
         let c2 = client.clone();
         let root_b = root.clone();
-        let task_b = tokio::spawn(async move { c2.resolve_ips(&root_b, "second.example").await });
+        let task_b =
+            tokio::spawn(async move { c2.resolver().resolve_ips(&root_b, "second.example").await });
         tokio::task::yield_now().await;
 
         // Cancel caller A before the dial completes; caller B must still succeed.
@@ -1169,10 +1227,16 @@ mod tests {
         let c_slow = client.clone();
         let root_s = root.clone();
         let slow_task =
-            tokio::spawn(async move { c_slow.resolve_ips(&root_s, "slow.example").await });
+            tokio::spawn(
+                async move { c_slow.resolver().resolve_ips(&root_s, "slow.example").await },
+            );
         slow_entered.notified().await;
 
-        let fast_ips = client.resolve_ips(&root, "fast.example").await.unwrap();
+        let fast_ips = client
+            .resolver()
+            .resolve_ips(&root, "fast.example")
+            .await
+            .unwrap();
         assert_eq!(fast_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
         assert!(fast_answered.load(Ordering::SeqCst));
 
@@ -1183,7 +1247,7 @@ mod tests {
         // An upstream-dropped query times out and leaves an orphaned entry in
         // `inflight`, which must NOT stall `begin_drain()` / graceful drain.
         assert!(matches!(
-            client.resolve_ips(&root, "drop.example").await,
+            client.resolver().resolve_ips(&root, "drop.example").await,
             Err(crate::DnsError::Timeout)
         ));
 

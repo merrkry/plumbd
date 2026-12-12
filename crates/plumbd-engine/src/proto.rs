@@ -4,9 +4,7 @@ use crate::{
     DnsResolverId, EngineError, EngineInner, InboundAddress, InboundId, ResourceId, Result,
     map_dns_error,
 };
-use plumbd_core::{
-    BoxFuture, BoxStream, Context, CoreError, Endpoint, Graceful, InboundHandler, UdpFlow,
-};
+use plumbd_core::{BoxFuture, Context, CoreError, Endpoint, Graceful, InboundHandler, UdpFlow};
 use plumbd_dns::{
     DnsError, DnsHandler, DnsHandlerResult,
     server::{Responder, listener},
@@ -25,27 +23,30 @@ use std::{
 };
 
 /// Unified [`InboundHandler`] shared by TUN and every socket protocol inbound.
+#[derive(Clone)]
 pub(crate) struct EngineInboundHandler {
     pub(crate) engine: Arc<EngineInner>,
     pub(crate) inbound_id: InboundId,
+    pub(crate) handlers: crate::Handlers,
+    pub(crate) graceful: Graceful,
+    pub(crate) dependency: Option<crate::HandlerId>,
+}
+
+impl EngineInboundHandler {
+    pub(crate) fn dependencies(&self) -> Vec<ResourceId> {
+        self.dependency.into_iter().map(ResourceId::from).collect()
+    }
 }
 
 impl InboundHandler for EngineInboundHandler {
     fn handle_tcp(
         &self,
         ctx: &Context,
-        source: SocketAddr,
-        destination: Endpoint,
-        stream: BoxStream,
+        request: plumbd_core::IncomingTcp,
     ) -> BoxFuture<'static, ()> {
-        let engine = self.engine.clone();
-        let inbound_id = self.inbound_id;
+        let handler = self.clone();
         let ctx = ctx.clone();
-        Box::pin(async move {
-            engine
-                .handle_tcp_session(inbound_id, &ctx, source, destination, stream)
-                .await;
-        })
+        Box::pin(async move { handler.handle_tcp_session(&ctx, request).await })
     }
 
     fn handle_udp(
@@ -55,13 +56,12 @@ impl InboundHandler for EngineInboundHandler {
         destination: Endpoint,
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()> {
-        let engine = self.engine.clone();
-        let inbound_id = self.inbound_id;
+        let handler = self.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
-            engine
-                .handle_udp_flow_session(inbound_id, &ctx, source, destination, flow)
-                .await;
+            handler
+                .handle_udp_flow_session(&ctx, source, destination, flow)
+                .await
         })
     }
 }
@@ -103,26 +103,25 @@ impl DnsHandler for EngineDnsHandler {
     feature = "hysteria2-inbound"
 ))]
 async fn spawn_socket_inbound<F, Fut>(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     spawn_fn: F,
 ) -> Result<(InboundId, InboundAddress)>
 where
     F: FnOnce(Graceful, Arc<dyn InboundHandler>) -> Fut,
     Fut: std::future::Future<Output = Result<SocketAddr>>,
 {
-    let inbound_id = engine.graph.alloc_inbound_id()?;
-    let graceful = Graceful::new(&engine.root);
-    let handler: Arc<dyn InboundHandler> = Arc::new(EngineInboundHandler {
-        engine: engine.clone(),
-        inbound_id,
-    });
+    let engine = &binding.engine;
+    let inbound_id = binding.inbound_id;
+    let graceful = binding.graceful.clone();
+    let handler = binding.clone();
     let bound = spawn_fn(graceful.clone(), handler).await?;
     let address = InboundAddress::Socket(bound);
-    if let Err(err) =
-        engine
-            .graph
-            .commit_inbound(inbound_id, graceful.clone(), address.clone(), Vec::new())
-    {
+    if let Err(err) = engine.graph.commit_inbound(
+        inbound_id,
+        graceful.clone(),
+        address.clone(),
+        binding.dependencies(),
+    ) {
         graceful.abort().await;
         return Err(err);
     }
@@ -131,11 +130,11 @@ where
 
 #[cfg(feature = "http-inbound")]
 pub(crate) async fn spawn_http_inbound(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     credentials: Option<Credentials>,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, move |graceful, handler| async move {
+    spawn_socket_inbound(binding, move |graceful, handler| async move {
         http::server::spawn(listen, credentials, graceful, handler)
             .await
             .map_err(map_proto_error)
@@ -145,13 +144,13 @@ pub(crate) async fn spawn_http_inbound(
 
 #[cfg(feature = "socks5-inbound")]
 pub(crate) async fn spawn_socks5_inbound(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     credentials: Option<Credentials>,
     udp_idle_timeout: Option<Duration>,
 ) -> Result<(InboundId, InboundAddress)> {
     let idle = udp_idle_timeout.unwrap_or(socks5::server::DEFAULT_UDP_IDLE_TIMEOUT);
-    spawn_socket_inbound(engine, move |graceful, handler| async move {
+    spawn_socket_inbound(binding, move |graceful, handler| async move {
         socks5::server::spawn(listen, credentials, idle, graceful, handler)
             .await
             .map_err(map_proto_error)
@@ -161,11 +160,11 @@ pub(crate) async fn spawn_socks5_inbound(
 
 #[cfg(feature = "ss2022-inbound")]
 pub(crate) async fn spawn_ss2022_inbound(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     config: plumbd_ss2022::server::ServerConfig,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, move |graceful, handler| async move {
+    spawn_socket_inbound(binding, move |graceful, handler| async move {
         plumbd_ss2022::server::spawn(listen, config, graceful, handler)
             .await
             .map_err(crate::map_ss2022_error)
@@ -175,11 +174,11 @@ pub(crate) async fn spawn_ss2022_inbound(
 
 #[cfg(feature = "anytls-inbound")]
 pub(crate) async fn spawn_anytls_inbound(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     config: plumbd_anytls::server::AnyTlsServerConfig,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, move |graceful, handler| async move {
+    spawn_socket_inbound(binding, move |graceful, handler| async move {
         plumbd_anytls::server::spawn(listen, config, graceful, handler)
             .await
             .map_err(crate::map_anytls_error)
@@ -189,11 +188,11 @@ pub(crate) async fn spawn_anytls_inbound(
 
 #[cfg(feature = "hysteria2-inbound")]
 pub(crate) async fn spawn_hysteria2_inbound(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     config: plumbd_hysteria2::server::Hysteria2ServerConfig,
 ) -> Result<(InboundId, InboundAddress)> {
-    spawn_socket_inbound(engine, move |graceful, handler| async move {
+    spawn_socket_inbound(binding, move |graceful, handler| async move {
         plumbd_hysteria2::server::spawn(listen, config, graceful, handler)
             .await
             .map_err(crate::map_hysteria2_error)
@@ -201,22 +200,37 @@ pub(crate) async fn spawn_hysteria2_inbound(
     .await
 }
 
+pub(crate) fn dns_target(
+    engine: &Arc<EngineInner>,
+    target: crate::DnsTarget,
+) -> Result<(Arc<dyn DnsHandler>, Graceful, ResourceId)> {
+    match target {
+        crate::DnsTarget::Forward(resolver) => Ok((
+            Arc::new(EngineDnsHandler {
+                engine: Arc::downgrade(engine),
+                resolver,
+            }),
+            engine.graph.resolver_lifetime(resolver)?,
+            resolver.into(),
+        )),
+        crate::DnsTarget::Handler(id) => {
+            let (handler, graceful) = engine.dns_handler(id)?;
+            Ok((handler, graceful, id.into()))
+        }
+    }
+}
+
 pub(crate) async fn spawn_dns_inbound(
     engine: &Arc<EngineInner>,
     listen: SocketAddr,
     udp: bool,
     tcp: bool,
-    resolver: DnsResolverId,
+    target: crate::DnsTarget,
 ) -> Result<(InboundId, InboundAddress)> {
-    // Validate the resolver is live before binding listening sockets.
-    let _ = engine.graph.acquire_resolver(resolver, &engine.root)?;
-
+    let (handler, _, dependency) = dns_target(engine, target)?;
     let inbound_id = engine.graph.alloc_inbound_id()?;
     let graceful = Graceful::new(&engine.root);
-    let responder = Arc::new(Responder::new(Arc::new(EngineDnsHandler {
-        engine: Arc::downgrade(engine),
-        resolver,
-    })));
+    let responder = Arc::new(Responder::new(handler));
     let bound = listener::spawn(listen, udp, tcp, graceful.clone(), responder)
         .await
         .map_err(map_dns_error)?;
@@ -225,7 +239,7 @@ pub(crate) async fn spawn_dns_inbound(
         inbound_id,
         graceful.clone(),
         address.clone(),
-        vec![ResourceId::from(resolver)],
+        vec![dependency],
     ) {
         graceful.abort().await;
         return Err(err);

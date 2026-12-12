@@ -4,16 +4,13 @@
 )]
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+
 use plumbd_core::{
-    BoxFuture, Context, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
-    TunAddress, TunConfig,
+    DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints, TunAddress,
+    TunConfig,
 };
-use plumbd_engine::{
-    Engine, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
-    SessionInfo,
-};
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, PreparedLaunch};
+use plumbd_engine::{Engine, Forward, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget};
+use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
     wire::{
@@ -34,37 +31,6 @@ use tokio::{
     net::{TcpListener, UdpSocket},
     sync::mpsc,
 };
-
-struct FixedPolicy {
-    decision: Mutex<Option<RouteDecision>>,
-}
-
-impl FixedPolicy {
-    fn new(decision: Option<RouteDecision>) -> Arc<Self> {
-        Arc::new(Self {
-            decision: Mutex::new(decision),
-        })
-    }
-
-    fn set(&self, decision: RouteDecision) {
-        *self.decision.lock() = Some(decision);
-    }
-}
-
-impl Policy for FixedPolicy {
-    fn route<'a>(
-        &'a self,
-        _ctx: &'a Context,
-        _info: SessionInfo,
-    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-        let decision = self
-            .decision
-            .lock()
-            .clone()
-            .unwrap_or(RouteDecision::Reject);
-        Box::pin(async move { Ok(decision) })
-    }
-}
 
 struct MemRx(mpsc::Receiver<Bytes>);
 impl PacketReceive for MemRx {
@@ -228,59 +194,35 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo().await;
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"tun:").await;
 
-    struct RouteByProtocol {
-        outbound: std::sync::OnceLock<OutboundTarget>,
-        tcp_dest: SocketAddr,
-        udp_dest: SocketAddr,
-    }
-    impl Policy for RouteByProtocol {
-        fn route<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            info: SessionInfo,
-        ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-            let dest = match info.protocol {
-                plumbd_core::TransportProtocol::Tcp => self.tcp_dest,
-                plumbd_core::TransportProtocol::Udp => self.udp_dest,
-            };
-            let outbound = *self.outbound.get().unwrap();
-            Box::pin(async move {
-                Ok(RouteDecision::Forward {
-                    outbound,
-                    destination: Some(Endpoint::Ip(dest)),
-                })
-            })
-        }
-    }
-
-    let policy = Arc::new(RouteByProtocol {
-        outbound: std::sync::OnceLock::new(),
-        tcp_dest: tcp_echo_addr,
-        udp_dest: udp_echo_addr,
-    });
-    let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let actual_out = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
-    policy
-        .outbound
-        .set(OutboundTarget::Direct(actual_out))
-        .unwrap();
-
+    let forward = |addr| {
+        Arc::new(Forward {
+            outbound: OutboundTarget::Direct(actual_out),
+            destination: Some(Endpoint::Ip(addr)),
+        })
+    };
+    let handlers =
+        plumbd_engine::Handlers::tcp(forward(tcp_echo_addr)).with_udp(forward(udp_echo_addr));
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     let (_in_id, addr) = engine
-        .create_inbound(InboundSpec::CustomTun {
-            tun: CustomTun::new(
-                "memtun0",
-                1500,
-                Some(Duration::from_secs(30)),
-                vec![(MemRx(in_rx), MemTx(out_tx))],
-            )
-            .unwrap(),
-        })
+        .create_inbound(
+            InboundSpec::CustomTun {
+                tun: CustomTun::new(
+                    "memtun0",
+                    1500,
+                    Some(Duration::from_secs(30)),
+                    vec![(MemRx(in_rx), MemTx(out_tx))],
+                )
+                .unwrap(),
+            },
+            handlers,
+        )
         .await
         .unwrap();
     assert_eq!(addr, InboundAddress::Tun("memtun0".into()));
@@ -446,43 +388,38 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
 
     struct TunLauncher {
         target: SocketAddr,
-        policy: Arc<FixedPolicy>,
     }
 
     impl EngineLauncher for TunLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
-            let policy = self.policy.clone();
-            let setup_policy = self.policy.clone();
+        fn setup(&self, _startup_ctx: plumbd_core::Context, engine: Arc<Engine>) -> SetupFuture {
             let target = self.target;
-            Ok(PreparedLaunch {
-                policy,
-                setup: Box::new(move |_startup_ctx, engine| {
-                    Box::pin(async move {
-                        let outbound = engine.create_outbound(OutboundSpec::System {
-                            hints: SocketHints::default(),
-                        })?;
-                        setup_policy.set(RouteDecision::Forward {
-                            outbound: OutboundTarget::Direct(outbound),
-                            destination: Some(Endpoint::Ip(target)),
-                        });
-                        let (_id, addr) = engine
-                            .create_inbound(InboundSpec::Tun {
-                                config: TunConfig {
-                                    name: "android-tun0".into(),
-                                    mtu: 1500,
-                                    addresses: vec![TunAddress {
-                                        address: "198.18.0.1".parse().unwrap(),
-                                        prefix: 24,
-                                    }],
-                                    udp_idle_timeout: Some(Duration::from_secs(30)),
-                                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
-                                },
-                            })
-                            .await?;
-                        assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
-                        Ok(None)
-                    })
-                }),
+            Box::pin(async move {
+                let outbound = engine.create_outbound(OutboundSpec::System {
+                    hints: SocketHints::default(),
+                })?;
+                let forward = Forward {
+                    outbound: OutboundTarget::Direct(outbound),
+                    destination: Some(Endpoint::Ip(target)),
+                };
+                let (_id, addr) = engine
+                    .create_inbound(
+                        InboundSpec::Tun {
+                            config: TunConfig {
+                                name: "android-tun0".into(),
+                                mtu: 1500,
+                                addresses: vec![TunAddress {
+                                    address: "198.18.0.1".parse().unwrap(),
+                                    prefix: 24,
+                                }],
+                                udp_idle_timeout: Some(Duration::from_secs(30)),
+                                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                            },
+                        },
+                        forward,
+                    )
+                    .await?;
+                assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
+                Ok(None)
             })
         }
     }
@@ -499,12 +436,9 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
     );
 
     // Generation 1: start engine using the external fd.
-    host.start(Arc::new(TunLauncher {
-        target: echo1_addr,
-        policy: FixedPolicy::new(None),
-    }))
-    .await
-    .unwrap();
+    host.start(Arc::new(TunLauncher { target: echo1_addr }))
+        .await
+        .unwrap();
 
     let src: SocketAddr = "198.18.0.2:55001".parse().unwrap();
     let dst: SocketAddr = "203.0.113.55:9999".parse().unwrap();
@@ -529,10 +463,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
 
     // Restart host with Generation 2: the EXACT same OwnedFd stays open and moves cleanly.
     let (outcome, _engine2) = host
-        .restart(Arc::new(TunLauncher {
-            target: echo2_addr,
-            policy: FixedPolicy::new(None),
-        }))
+        .restart(Arc::new(TunLauncher { target: echo2_addr }))
         .await
         .unwrap();
     assert_eq!(outcome, Some(ShutdownOutcome::Drained));
@@ -584,30 +515,32 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
             std::future::pending::<()>().await;
         });
 
-        let policy = FixedPolicy::new(None);
-        let engine = Arc::new(Engine::new(policy.clone(), Arc::new(DefaultPlatformHost)));
+        let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
         let out_id = engine
             .create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
             })
             .unwrap();
-        policy.set(RouteDecision::Forward {
+        let forward = Forward {
             outbound: OutboundTarget::Direct(out_id),
             destination: Some(Endpoint::Ip(target_addr)),
-        });
+        };
 
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         engine
-            .create_inbound(InboundSpec::CustomTun {
-                tun: CustomTun::new(
-                    "abort-tun",
-                    1500,
-                    Some(Duration::from_secs(30)),
-                    vec![(MemRx(in_rx), MemTx(out_tx))],
-                )
-                .unwrap(),
-            })
+            .create_inbound(
+                InboundSpec::CustomTun {
+                    tun: CustomTun::new(
+                        "abort-tun",
+                        1500,
+                        Some(Duration::from_secs(30)),
+                        vec![(MemRx(in_rx), MemTx(out_tx))],
+                    )
+                    .unwrap(),
+                },
+                forward,
+            )
             .await
             .unwrap();
 
@@ -727,20 +660,30 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
         }
     }
 
-    let engine = Engine::new(FixedPolicy::new(None), Arc::new(DeniedTunPlatform));
+    let engine = Engine::new(Arc::new(DeniedTunPlatform));
+    let handler = Forward::new(OutboundTarget::Direct(
+        engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap(),
+    ));
     let err = engine
-        .create_inbound(InboundSpec::Tun {
-            config: TunConfig {
-                name: "denied-tun".into(),
-                mtu: 1500,
-                addresses: vec![TunAddress {
-                    address: "198.18.0.1".parse().unwrap(),
-                    prefix: 24,
-                }],
-                udp_idle_timeout: None,
-                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+        .create_inbound(
+            InboundSpec::Tun {
+                config: TunConfig {
+                    name: "denied-tun".into(),
+                    mtu: 1500,
+                    addresses: vec![TunAddress {
+                        address: "198.18.0.1".parse().unwrap(),
+                        prefix: 24,
+                    }],
+                    udp_idle_timeout: None,
+                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                },
             },
-        })
+            handler,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -776,25 +719,35 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
         }
     }
 
-    let engine = Engine::new(FixedPolicy::new(None), Arc::new(UnpollableFdPlatform));
+    let engine = Engine::new(Arc::new(UnpollableFdPlatform));
+    let handler = Forward::new(OutboundTarget::Direct(
+        engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap(),
+    ));
     let err = engine
-        .create_inbound(InboundSpec::Tun {
-            config: TunConfig {
-                name: "bad-fd-tun".into(),
-                mtu: 1500,
-                addresses: vec![TunAddress {
-                    address: "198.18.0.1".parse().unwrap(),
-                    prefix: 24,
-                }],
-                udp_idle_timeout: None,
-                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+        .create_inbound(
+            InboundSpec::Tun {
+                config: TunConfig {
+                    name: "bad-fd-tun".into(),
+                    mtu: 1500,
+                    addresses: vec![TunAddress {
+                        address: "198.18.0.1".parse().unwrap(),
+                        prefix: 24,
+                    }],
+                    udp_idle_timeout: None,
+                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                },
             },
-        })
+            handler,
+        )
         .await
         .unwrap_err();
     assert!(
         matches!(err, EngineError::Core(CoreError::Io(_))),
         "expected CoreError::Io from eager AsyncFd registration, got {err:?}"
     );
-    assert_eq!(engine.resource_count(), 0);
+    assert_eq!(engine.resource_count(), 1);
 }

@@ -1,8 +1,4 @@
 //! HTTP/1.1 CONNECT outbound (`http-outbound` feature) and inbound (`http-inbound` feature) proxy.
-//!
-//! Follows `docs/conformance/http.md`: the server sends `200 Connection Established`
-//! once the `CONNECT` request is parsed and authenticated so admission remains
-//! decoupled from routing and outbound dialing.
 
 use crate::{
     Credentials, HANDSHAKE_TIMEOUT, ProtoError, Result, authority, with_handshake_timeout,
@@ -245,10 +241,32 @@ pub mod server {
                         let Ok((destination, trailing)) = handshake else {
                             return;
                         };
-                        let stream = prefix_stream(trailing, stream);
-                        handler
-                            .handle_tcp(&task_ctx, peer, destination, stream)
-                            .await;
+                        let request = plumbd_core::IncomingTcp::pending(
+                            peer,
+                            destination,
+                            stream,
+                            move |mut stream, reply| {
+                                Box::pin(async move {
+                                    match reply {
+                                        plumbd_core::TcpReply::Accept => {
+                                            stream
+                                                .write_all(
+                                                    b"HTTP/1.1 200 Connection Established\r\n\r\n",
+                                                )
+                                                .await?;
+                                            stream.flush().await?;
+                                            Ok(prefix_stream(trailing, stream))
+                                        }
+                                        plumbd_core::TcpReply::Reject => {
+                                            write_error(&mut stream, "403 Forbidden", false)
+                                                .await?;
+                                            Ok(stream)
+                                        }
+                                    }
+                                })
+                            },
+                        );
+                        handler.handle_tcp(&task_ctx, request).await;
                     });
                 }
             })
@@ -271,13 +289,7 @@ pub mod server {
 
         let parsed = parse_connect_request(&head, expected);
         match parsed {
-            Ok(destination) => {
-                stream
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-                stream.flush().await?;
-                Ok((destination, trailing))
-            }
+            Ok(destination) => Ok((destination, trailing)),
             Err(ProtoError::AuthFailed) => {
                 let _ = write_error(stream, "407 Proxy Authentication Required", true).await;
                 Err(ProtoError::AuthFailed)
@@ -401,12 +413,13 @@ mod tests {
     impl InboundHandler for EchoHandler {
         fn handle_tcp(
             &self,
-            _ctx: &Context,
-            _source: SocketAddr,
-            destination: Endpoint,
-            mut stream: BoxStream,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
             Box::pin(async move {
+                let destination = request.destination().clone();
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
                 let _ = stream
                     .write_all(format!("dst={};", authority::format(&destination)).as_bytes())
                     .await;

@@ -167,12 +167,13 @@ mod tests {
     impl InboundHandler for EchoHandler {
         fn handle_tcp(
             &self,
-            _ctx: &Context,
-            _source: SocketAddr,
-            destination: Endpoint,
-            mut stream: BoxStream,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
         ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
             Box::pin(async move {
+                let destination = request.destination().clone();
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = stream.read(&mut buf).await {
                     if n == 0 {
@@ -315,13 +316,13 @@ mod tests {
         impl InboundHandler for OneWayHandler {
             fn handle_tcp(
                 &self,
-                _ctx: &Context,
-                _peer: SocketAddr,
-                _dest: Endpoint,
-                mut stream: BoxStream,
+                ctx: &Context,
+                request: plumbd_core::IncomingTcp,
             ) -> BoxFuture<'static, ()> {
+                let ctx = ctx.clone();
                 let received_tx = self.received_tx.clone();
                 Box::pin(async move {
+                    let mut stream = request.into_datapath(&ctx).await.unwrap();
                     let mut req = Vec::new();
                     let _ = stream.read_to_end(&mut req).await;
                     let write_after_fin_err = stream.write_all(b"late-reply").await.is_err();

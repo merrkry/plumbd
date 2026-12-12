@@ -5,7 +5,7 @@ use crate::{
     packet::{FlowId, FlowKey, Packet, RouteKey},
     tcp,
 };
-use plumbd_core::{BoxStream, CancelCause, Endpoint, WorkGuard};
+use plumbd_core::{CancelCause, Endpoint, WorkGuard};
 use plumbd_netstack::wire::TcpControl;
 use tokio::time::Instant;
 
@@ -28,9 +28,11 @@ fn spawn_tcp_handler(
     let handler = context.handler.clone();
     let fut = handler.handle_tcp(
         &session_ctx,
-        flow.source,
-        Endpoint::Ip(flow.destination),
-        Box::pin(stream) as BoxStream,
+        plumbd_core::IncomingTcp::accepted(
+            flow.source,
+            Endpoint::Ip(flow.destination),
+            Box::pin(stream),
+        ),
     );
     if session_ctx
         .spawn(async move {

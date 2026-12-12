@@ -4,16 +4,12 @@
 )]
 
 use plumbd_core::{
-    BoxFuture, CancelCause, Context, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome,
-    SocketHints,
+    CancelCause, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
 };
 use plumbd_engine::{
-    EnginePhase, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Policy, RouteDecision,
-    SessionInfo,
+    EnginePhase, Forward, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget,
 };
-use plumbd_host::{
-    EngineLauncher, HostConfig, HostError, HostRuntime, PreparedLaunch, ShutdownHook,
-};
+use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture, ShutdownHook};
 use std::{
     net::SocketAddr,
     sync::{
@@ -46,24 +42,6 @@ impl PlatformHost for TrackingPlatformHost {
     }
 }
 
-struct DirectPolicy {
-    outbound: OnceLock<OutboundTarget>,
-}
-
-impl Policy for DirectPolicy {
-    fn route<'a>(
-        &'a self,
-        _ctx: &'a Context,
-        _info: SessionInfo,
-    ) -> BoxFuture<'a, plumbd_engine::Result<RouteDecision>> {
-        let decision = match self.outbound.get().copied() {
-            Some(outbound) => RouteDecision::forward(outbound),
-            None => RouteDecision::Reject,
-        };
-        Box::pin(async move { Ok(decision) })
-    }
-}
-
 struct TestLauncher {
     target: SocketAddr,
     bound: Arc<OnceLock<SocketAddr>>,
@@ -85,45 +63,38 @@ impl TestLauncher {
 }
 
 impl EngineLauncher for TestLauncher {
-    fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
-        let policy = Arc::new(DirectPolicy {
-            outbound: OnceLock::new(),
-        });
-        let setup_policy = policy.clone();
+    fn setup(&self, _ctx: plumbd_core::Context, engine: Arc<plumbd_engine::Engine>) -> SetupFuture {
         let target = self.target;
         let bound = self.bound.clone();
         let shutdown_count = self.shutdown_count.clone();
-        Ok(PreparedLaunch {
-            policy,
-            setup: Box::new(move |_ctx, engine| {
+        Box::pin(async move {
+            let outbound = engine.create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })?;
+
+            let (_in_id, InboundAddress::Socket(addr)) = engine
+                .create_inbound(
+                    InboundSpec::Direct {
+                        listen: "127.0.0.1:0".parse().unwrap(),
+                        destination: Endpoint::Ip(target),
+                        udp: false,
+                        udp_idle_timeout: None,
+                    },
+                    Forward::new(OutboundTarget::Direct(outbound)),
+                )
+                .await?
+            else {
+                panic!("expected socket inbound address");
+            };
+            let _ = bound.set(addr);
+
+            let hook: ShutdownHook = Box::new(move |_hook_ctx| {
                 Box::pin(async move {
-                    let outbound = engine.create_outbound(OutboundSpec::System {
-                        hints: SocketHints::default(),
-                    })?;
-                    let _ = setup_policy.outbound.set(OutboundTarget::Direct(outbound));
-
-                    let (_in_id, InboundAddress::Socket(addr)) = engine
-                        .create_inbound(InboundSpec::Direct {
-                            listen: "127.0.0.1:0".parse().unwrap(),
-                            destination: Endpoint::Ip(target),
-                            udp: false,
-                            udp_idle_timeout: None,
-                        })
-                        .await?
-                    else {
-                        panic!("expected socket inbound address");
-                    };
-                    let _ = bound.set(addr);
-
-                    let hook: ShutdownHook = Box::new(move |_hook_ctx| {
-                        Box::pin(async move {
-                            shutdown_count.fetch_add(1, Ordering::SeqCst);
-                            Ok(())
-                        })
-                    });
-                    Ok(Some(hook))
+                    shutdown_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
                 })
-            }),
+            });
+            Ok(Some(hook))
         })
     }
 }
@@ -220,35 +191,32 @@ async fn cancelled_stop_preserves_single_engine_invariant_and_panicking_hook_rec
         panic_in_hook: bool,
     }
     impl EngineLauncher for HookLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            _engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
             let host = self.host.clone();
             let entered = self.entered.lock().unwrap().take();
             let release = self.release.lock().unwrap().take();
             let panic_in_hook = self.panic_in_hook;
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, _engine| {
+            Box::pin(async move {
+                let hook: ShutdownHook = Box::new(move |_hook_ctx| {
                     Box::pin(async move {
-                        let hook: ShutdownHook = Box::new(move |_hook_ctx| {
-                            Box::pin(async move {
-                                assert!(host.active_engine().is_some());
-                                if let Some(tx) = entered {
-                                    let _ = tx.send(());
-                                }
-                                if let Some(rx) = release {
-                                    let _ = rx.await;
-                                }
-                                if panic_in_hook {
-                                    panic!("shutdown hook exploded");
-                                }
-                                Ok(())
-                            })
-                        });
-                        Ok(Some(hook))
+                        assert!(host.active_engine().is_some());
+                        if let Some(tx) = entered {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release {
+                            let _ = rx.await;
+                        }
+                        if panic_in_hook {
+                            panic!("shutdown hook exploded");
+                        }
+                        Ok(())
                     })
-                }),
+                });
+                Ok(Some(hook))
             })
         }
     }
@@ -315,36 +283,39 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
         stall_after_bind: bool,
     }
     impl EngineLauncher for PartialLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
             let listen = self.listen;
             let bound_tx = self.bound_tx.lock().unwrap().take();
             let stall = self.stall_after_bind;
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, engine| {
-                    Box::pin(async move {
-                        let (_, InboundAddress::Socket(addr)) = engine
-                            .create_inbound(InboundSpec::Direct {
-                                listen,
-                                destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                                udp: false,
-                                udp_idle_timeout: None,
-                            })
-                            .await?
-                        else {
-                            panic!("expected socket inbound address");
-                        };
-                        if let Some(tx) = bound_tx {
-                            let _ = tx.send(addr);
-                        }
-                        if stall {
-                            std::future::pending::<()>().await;
-                        }
-                        Ok(None)
-                    })
-                }),
+            Box::pin(async move {
+                let system = engine.create_outbound(OutboundSpec::System {
+                    hints: SocketHints::default(),
+                })?;
+                let (_, InboundAddress::Socket(addr)) = engine
+                    .create_inbound(
+                        InboundSpec::Direct {
+                            listen,
+                            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+                            udp: false,
+                            udp_idle_timeout: None,
+                        },
+                        Forward::new(OutboundTarget::Direct(system)),
+                    )
+                    .await?
+                else {
+                    panic!("expected socket inbound address");
+                };
+                if let Some(tx) = bound_tx {
+                    let _ = tx.send(addr);
+                }
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                Ok(None)
             })
         }
     }
@@ -384,16 +355,13 @@ async fn panicking_launcher_setup_resets_host_to_idle() {
 
     struct PanickingLauncher;
     impl EngineLauncher for PanickingLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, _engine| {
-                    Box::pin(async move {
-                        panic!("setup boom");
-                    })
-                }),
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            _engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
+            Box::pin(async move {
+                panic!("setup boom");
             })
         }
     }
@@ -440,33 +408,30 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
         hook_ran: Arc<AtomicBool>,
     }
     impl EngineLauncher for RaceCancelLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            _engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
             let entered = self.entered.lock().unwrap().take();
             let release = self.release.lock().unwrap().take();
             let setup_returned = self.setup_returned.clone();
             let hook_ran = self.hook_ran.clone();
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, _engine| {
+            Box::pin(async move {
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                let hook: ShutdownHook = Box::new(move |_hook_ctx| {
                     Box::pin(async move {
-                        if let Some(tx) = entered {
-                            let _ = tx.send(());
-                        }
-                        if let Some(rx) = release {
-                            let _ = rx.await;
-                        }
-                        let hook: ShutdownHook = Box::new(move |_hook_ctx| {
-                            Box::pin(async move {
-                                hook_ran.store(true, Ordering::SeqCst);
-                                Ok(())
-                            })
-                        });
-                        setup_returned.store(true, Ordering::SeqCst);
-                        Ok(Some(hook))
+                        hook_ran.store(true, Ordering::SeqCst);
+                        Ok(())
                     })
-                }),
+                });
+                setup_returned.store(true, Ordering::SeqCst);
+                Ok(Some(hook))
             })
         }
     }
@@ -517,24 +482,21 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
         dropped: Arc<AtomicBool>,
     }
     impl EngineLauncher for HangingHookLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            _engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
             let dropped = self.dropped.clone();
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, _engine| {
+            Box::pin(async move {
+                let hook: ShutdownHook = Box::new(move |_hook_ctx| {
                     Box::pin(async move {
-                        let hook: ShutdownHook = Box::new(move |_hook_ctx| {
-                            Box::pin(async move {
-                                let _guard = DropFlag(dropped);
-                                std::future::pending::<()>().await;
-                                Ok(())
-                            })
-                        });
-                        Ok(Some(hook))
+                        let _guard = DropFlag(dropped);
+                        std::future::pending::<()>().await;
+                        Ok(())
                     })
-                }),
+                });
+                Ok(Some(hook))
             })
         }
     }
@@ -559,32 +521,29 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
         bg_joined: Arc<AtomicBool>,
     }
     impl EngineLauncher for CooperativeHookLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            _engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
             let bg_joined = self.bg_joined.clone();
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, _engine| {
+            Box::pin(async move {
+                let (cancel_bg_tx, cancel_bg_rx) = oneshot::channel();
+                let bg_done = bg_joined.clone();
+                let bg = tokio::spawn(async move {
+                    let _ = cancel_bg_rx.await;
+                    bg_done.store(true, Ordering::SeqCst);
+                });
+                let hook: ShutdownHook = Box::new(move |hook_ctx| {
                     Box::pin(async move {
-                        let (cancel_bg_tx, cancel_bg_rx) = oneshot::channel();
-                        let bg_done = bg_joined.clone();
-                        let bg = tokio::spawn(async move {
-                            let _ = cancel_bg_rx.await;
-                            bg_done.store(true, Ordering::SeqCst);
-                        });
-                        let hook: ShutdownHook = Box::new(move |hook_ctx| {
-                            Box::pin(async move {
-                                hook_ctx.cancelled().await;
-                                assert_eq!(hook_ctx.cause(), Some(CancelCause::Aborted));
-                                let _ = cancel_bg_tx.send(());
-                                let _ = bg.await;
-                                Ok(())
-                            })
-                        });
-                        Ok(Some(hook))
+                        hook_ctx.cancelled().await;
+                        assert_eq!(hook_ctx.cause(), Some(CancelCause::Aborted));
+                        let _ = cancel_bg_tx.send(());
+                        let _ = bg.await;
+                        Ok(())
                     })
-                }),
+                });
+                Ok(Some(hook))
             })
         }
     }
@@ -616,28 +575,25 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
         escalated: Arc<AtomicBool>,
     }
     impl EngineLauncher for EscalateLauncher {
-        fn prepare(&self) -> plumbd_host::Result<PreparedLaunch> {
+        fn setup(
+            &self,
+            _ctx: plumbd_core::Context,
+            _engine: Arc<plumbd_engine::Engine>,
+        ) -> SetupFuture {
             let started = self.started.lock().unwrap().take();
             let escalated = self.escalated.clone();
-            Ok(PreparedLaunch {
-                policy: Arc::new(DirectPolicy {
-                    outbound: OnceLock::new(),
-                }),
-                setup: Box::new(move |_ctx, _engine| {
+            Box::pin(async move {
+                let hook: ShutdownHook = Box::new(move |hook_ctx| {
                     Box::pin(async move {
-                        let hook: ShutdownHook = Box::new(move |hook_ctx| {
-                            Box::pin(async move {
-                                if let Some(tx) = started {
-                                    let _ = tx.send(());
-                                }
-                                hook_ctx.cancelled().await;
-                                escalated.store(true, Ordering::SeqCst);
-                                Ok(())
-                            })
-                        });
-                        Ok(Some(hook))
+                        if let Some(tx) = started {
+                            let _ = tx.send(());
+                        }
+                        hook_ctx.cancelled().await;
+                        escalated.store(true, Ordering::SeqCst);
+                        Ok(())
                     })
-                }),
+                });
+                Ok(Some(hook))
             })
         }
     }

@@ -17,8 +17,8 @@ use plumbd_engine::Ss2022Method;
 #[cfg(feature = "anytls-inbound")]
 use plumbd_engine::{AnyTlsServerConfig, PaddingScheme};
 use plumbd_engine::{
-    DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream, EngineError, EngineEvent, InboundId,
-    InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId, RouteDecision, SessionId,
+    DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream, EngineError, EngineEvent, Forward,
+    InboundId, InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId, SessionId,
     SessionInfo, SessionSnapshot, SlotId, SniffConfig, SniffInfo, SniffProtocol,
 };
 #[cfg(feature = "ss2022-inbound")]
@@ -263,9 +263,19 @@ fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
     }
 }
 
+pub(crate) enum Inbound {
+    Session(InboundSpec),
+    Dns {
+        listen: std::net::SocketAddr,
+        udp: bool,
+        tcp: bool,
+        resolver: DnsResolverId,
+    },
+}
+
 pub(crate) fn inbound_config_from_wit(
     config: types::InboundConfig,
-) -> Result<InboundSpec, types::EngineError> {
+) -> Result<Inbound, types::EngineError> {
     match config {
         types::InboundConfig::Direct(direct) => {
             let listen = direct.listen.parse().map_err(|err| {
@@ -320,13 +330,12 @@ pub(crate) fn inbound_config_from_wit(
                     dns.listen
                 ))
             })?;
-            let resolver = dns_resolver_id_from_wit(dns.resolver_id)?;
-            Ok(InboundSpec::Dns {
+            return Ok(Inbound::Dns {
                 listen,
                 udp: dns.udp,
                 tcp: dns.tcp,
-                resolver,
-            })
+                resolver: dns_resolver_id_from_wit(dns.resolver_id)?,
+            });
         }
         #[cfg(feature = "http-inbound")]
         types::InboundConfig::Http(http) => {
@@ -442,6 +451,7 @@ pub(crate) fn inbound_config_from_wit(
             "Hysteria 2 inbound requires the `hysteria2-inbound` feature".into(),
         )),
     }
+    .map(Inbound::Session)
 }
 
 pub(crate) fn outbound_config_from_wit(
@@ -601,9 +611,9 @@ pub(crate) fn session_event_to_wit(event: &EngineEvent) -> types::SessionEvent {
 
 pub(crate) fn route_decision_from_wit(
     decision: types::RouteDecision,
-) -> Result<RouteDecision, EngineError> {
+) -> Result<Option<Forward>, EngineError> {
     match decision {
-        types::RouteDecision::Reject => Ok(RouteDecision::Reject),
+        types::RouteDecision::Reject => Ok(None),
         types::RouteDecision::Forward(target) => {
             let outbound = outbound_target_from_wit(target.outbound)
                 .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
@@ -612,10 +622,10 @@ pub(crate) fn route_decision_from_wit(
                 .map(endpoint_from_wit)
                 .transpose()
                 .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
-            Ok(RouteDecision::Forward {
+            Ok(Some(Forward {
                 outbound,
                 destination,
-            })
+            }))
         }
     }
 }
@@ -681,10 +691,10 @@ mod tests {
             }))
             .unwrap();
         match decision {
-            RouteDecision::Forward {
+            Some(Forward {
                 outbound,
                 destination,
-            } => {
+            }) => {
                 assert_eq!(
                     outbound,
                     OutboundTarget::Slot(SlotId::from_raw(NonZeroU64::new(7).unwrap()))
@@ -697,7 +707,7 @@ mod tests {
                     })
                 );
             }
-            RouteDecision::Reject => panic!("expected forward decision"),
+            None => panic!("expected forward decision"),
         }
     }
 
@@ -715,7 +725,7 @@ mod tests {
                 congestion_control: None,
             }))
             .unwrap();
-        let InboundSpec::Tun { config } = default_spec else {
+        let Inbound::Session(InboundSpec::Tun { config }) = default_spec else {
             panic!("expected Tun inbound spec");
         };
         assert_eq!(
@@ -735,7 +745,7 @@ mod tests {
                 congestion_control: Some(types::TunCongestionControl::None),
             }))
             .unwrap();
-        let InboundSpec::Tun { config } = none_spec else {
+        let Inbound::Session(InboundSpec::Tun { config }) = none_spec else {
             panic!("expected Tun inbound spec");
         };
         assert_eq!(

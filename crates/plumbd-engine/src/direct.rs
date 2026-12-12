@@ -1,4 +1,4 @@
-use crate::{EngineError, EngineInner, InboundAddress, InboundId, Result};
+use crate::{EngineError, InboundAddress, InboundId, Result, proto::EngineInboundHandler};
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, ScopedStream,
@@ -34,10 +34,9 @@ enum UdpEvent {
     },
 }
 
-/// Direct TCP (+ optional UDP) port-forwarding inbound that admits sessions
-/// independently and routes each session through the engine policy.
+/// Direct TCP port forwarding with optional UDP on the same address.
 pub(crate) async fn spawn_direct_inbound(
-    engine: &Arc<EngineInner>,
+    binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     destination: Endpoint,
     udp: bool,
@@ -62,11 +61,16 @@ pub(crate) async fn spawn_direct_inbound(
         None
     };
 
-    let (inbound_id, graceful) = engine
-        .graph
-        .register_inbound(&engine.root, InboundAddress::Socket(bound_addr))?;
+    let inbound_id = binding.inbound_id;
+    let graceful = binding.graceful.clone();
+    binding.engine.graph.commit_inbound(
+        inbound_id,
+        graceful.clone(),
+        InboundAddress::Socket(bound_addr),
+        binding.dependencies(),
+    )?;
 
-    let tcp_engine = engine.clone();
+    let tcp_engine = binding.clone();
     let tcp_dest = destination.clone();
     let tcp_admission = graceful.admission().clone();
     let tcp_work = graceful.work().clone();
@@ -97,11 +101,12 @@ pub(crate) async fn spawn_direct_inbound(
                 let _ = tcp_work.spawn(async move {
                     engine
                         .handle_tcp_session(
-                            inbound_id,
                             &work,
-                            peer,
-                            dest,
-                            Box::pin(scoped) as BoxStream,
+                            plumbd_core::IncomingTcp::accepted(
+                                peer,
+                                dest,
+                                Box::pin(scoped) as BoxStream,
+                            ),
                         )
                         .await;
                 });
@@ -119,7 +124,7 @@ pub(crate) async fn spawn_direct_inbound(
     //   requests. On graceful drain (`udp_admission` cancelled), close active
     //   connectionless UDP peer sessions promptly.
     if let Some(socket) = udp_socket {
-        let udp_engine = engine.clone();
+        let udp_engine = binding.clone();
         let udp_admission = graceful.admission().clone();
         let udp_work = graceful.work().clone();
         let udp_dest = destination;
@@ -239,7 +244,6 @@ pub(crate) async fn spawn_direct_inbound(
                                     peer_cancel.cancel_on_drop(CancelCause::Cancelled);
                                 engine
                                     .handle_udp_flow_session(
-                                        inbound_id,
                                         &session_parent,
                                         peer,
                                         dest,

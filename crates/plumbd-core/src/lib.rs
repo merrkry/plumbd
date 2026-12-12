@@ -17,7 +17,8 @@ pub mod util;
 
 pub use activity::Activity;
 pub use conn::{
-    ConnLease, ConnMeta, ConnState, TcpConn, TcpIo, UdpConn, UdpIo, UdpIoReceiver, UdpIoSender,
+    Client, ConnLease, ConnMeta, ConnState, IncomingTcp, Server, TcpConn, TcpIo, TcpReply, UdpConn,
+    UdpIo, UdpIoReceiver, UdpIoSender,
 };
 pub use context::{
     CancelCause, CancelGuard, CancelHandle, Context, Graceful, ScopedPacketIo, ScopedStream,

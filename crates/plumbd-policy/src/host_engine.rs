@@ -1,7 +1,7 @@
 use crate::{
     PolicyState,
     bindings::{
-        dns_resolver_config_from_wit, dns_resolver_id_from_wit, dns_resolver_id_to_wit,
+        Inbound, dns_resolver_config_from_wit, dns_resolver_id_from_wit, dns_resolver_id_to_wit,
         endpoint_from_wit, inbound_config_from_wit, inbound_id_to_wit, map_engine_error,
         outbound_config_from_wit, outbound_id_from_wit, outbound_id_to_wit,
         outbound_target_from_wit, resource_id_from_wit, session_event_to_wit, session_id_from_wit,
@@ -349,12 +349,33 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         config: types::InboundConfig,
     ) -> Result<types::InboundCreated, types::EngineError> {
-        let spec = inbound_config_from_wit(config)?;
-        let engine = accessor.with(|mut store| upgrade_engine(store.get()))?;
-        let (id, addr) = engine
-            .create_inbound(spec)
-            .await
-            .map_err(map_engine_error)?;
+        let (engine, policy) = accessor.with(|mut store| {
+            let state = store.get();
+            Ok::<_, types::EngineError>((upgrade_engine(state)?, state.policy.clone()))
+        })?;
+        let (id, addr) = match inbound_config_from_wit(config)? {
+            Inbound::Dns {
+                listen,
+                udp,
+                tcp,
+                resolver,
+            } => {
+                engine
+                    .create_dns_inbound(
+                        listen,
+                        udp,
+                        tcp,
+                        plumbd_engine::DnsTarget::Forward(resolver),
+                    )
+                    .await
+            }
+            Inbound::Session(spec) => {
+                engine
+                    .create_inbound(spec, plumbd_engine::Handlers::both(policy))
+                    .await
+            }
+        }
+        .map_err(map_engine_error)?;
         let address = match addr {
             InboundAddress::Socket(sock) => types::InboundAddress::Socket(sock.to_string()),
             InboundAddress::Tun(name) => types::InboundAddress::Tun(name),
@@ -427,14 +448,19 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         config: types::SniffConfig,
     ) -> Result<Option<types::SniffInfo>, types::EngineError> {
         let session = session_id_from_wit(session_id)?;
-        let cfg = sniff_config_from_wit(config);
-        let (engine, driver_ctx) = accessor.with(|mut store| {
-            let state = store.get();
-            Ok::<_, types::EngineError>((upgrade_engine(state)?, state.driver_ctx.clone()))
-        })?;
-        let sniffed = engine
-            .sniff_session(&driver_ctx, session, cfg)
+        let config = sniff_config_from_wit(config);
+        let tx = accessor
+            .with(|mut store| store.get().policy.sniffers.lock().get(&session).cloned())
+            .ok_or_else(|| {
+                types::EngineError::NotFound(format!("session {session} is not awaiting routing"))
+            })?;
+        let (reply, result) = oneshot::channel();
+        tx.send(crate::SniffRequest { config, reply })
             .await
+            .map_err(|_| types::EngineError::Closed("route finished".into()))?;
+        let sniffed = result
+            .await
+            .map_err(|_| types::EngineError::Closed("route finished".into()))?
             .map_err(map_engine_error)?;
         Ok(sniffed.as_ref().map(sniff_info_to_wit))
     }

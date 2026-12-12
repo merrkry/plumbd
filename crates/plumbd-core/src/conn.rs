@@ -14,7 +14,7 @@
 //! Cancellation flows strictly top-down:
 //! - Dropping a handle (or its unwrapped datapath/I/O) cancels its owned
 //!   connection context and releases its resource lease.
-//! - Aborting or cancelling an owning resource or caller context immediately
+//! - Aborting or cancelling an owning resource immediately
 //!   revokes the underlying transport and releases work accounting even while a
 //!   caller retains a closed handle or split half.
 //! - Graceful drain waits for callers to finish and drop admitted handles,
@@ -489,8 +489,159 @@ impl ProxyStream for LeasedStream {
 
 /// Opaque, lazy-by-default TCP connection handle carrying resource leases and
 /// read-only metadata.
-pub struct TcpConn {
+pub struct TcpConn<Role = Client> {
     core: ConnCore<BoxStream>,
+    role: Role,
+}
+
+pub struct Client;
+pub struct Server {
+    reply: Option<Reply>,
+}
+pub type IncomingTcp = TcpConn<Server>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpReply {
+    Accept,
+    Reject,
+}
+
+type Reply = Box<dyn FnOnce(BoxStream, TcpReply) -> BoxFuture<'static, Result<BoxStream>> + Send>;
+
+impl TcpConn<Server> {
+    /// The adapter owns wire framing. It must return the original stream,
+    /// including any data read ahead while parsing the request.
+    pub fn pending<F>(
+        source: SocketAddr,
+        destination: Endpoint,
+        stream: BoxStream,
+        reply: F,
+    ) -> Self
+    where
+        F: FnOnce(BoxStream, TcpReply) -> BoxFuture<'static, Result<BoxStream>> + Send + 'static,
+    {
+        let mut request = Self::accepted(source, destination, stream);
+        request.role.reply = Some(Box::new(reply));
+        request
+    }
+
+    pub fn accepted(source: SocketAddr, destination: Endpoint, stream: BoxStream) -> Self {
+        let meta = ConnMeta {
+            remote_addr: Some(source),
+            target: Some(destination),
+            resource_id: None,
+        };
+        Self {
+            core: ConnCore::established(stream, meta),
+            role: Server { reply: None },
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "both server constructors populate immutable peer metadata"
+    )]
+    pub fn source(&self) -> SocketAddr {
+        self.core
+            .meta
+            .remote_addr
+            .expect("incoming connections have a source")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "both server constructors populate immutable peer metadata"
+    )]
+    pub fn destination(&self) -> &Endpoint {
+        self.core
+            .meta
+            .target
+            .as_ref()
+            .expect("incoming connections have a destination")
+    }
+
+    pub fn state(&self) -> ConnState {
+        if self.role.reply.is_some() {
+            ConnState::Lazy
+        } else {
+            self.core.state(|_| false)
+        }
+    }
+
+    /// Commit the success reply once. Cancellation during a partial write
+    /// leaves the request closed so a second reply can never be sent.
+    pub async fn accept(&mut self, ctx: &Context) -> Result<()> {
+        if let Some(reply) = self.role.reply.take() {
+            let stream = self.take_stream()?;
+            let stream = ctx.run(reply(stream, TcpReply::Accept)).await??;
+            self.core.inner = ConnInner::Established(stream);
+        }
+        match self.state() {
+            ConnState::Established => Ok(()),
+            _ => Err(CoreError::Closed),
+        }
+    }
+
+    /// Send a protocol refusal while pending, or close an accepted stream.
+    pub async fn reject(mut self, ctx: &Context) -> Result<()> {
+        let stream = self.take_stream()?;
+        if let Some(reply) = self.role.reply.take() {
+            ctx.run(reply(stream, TcpReply::Reject)).await??;
+        }
+        Ok(())
+    }
+
+    /// Consume input silently until the peer closes or the owner stops accepting.
+    /// Dropping an established socket immediately could signal rejection to the peer.
+    pub async fn discard(mut self, ctx: &Context) -> Result<()> {
+        let mut stream = self.take_stream()?;
+        ctx.run(tokio::io::copy(&mut stream, &mut tokio::io::sink()))
+            .await??;
+        Ok(())
+    }
+
+    fn take_stream(&mut self) -> Result<BoxStream> {
+        match std::mem::replace(&mut self.core.inner, ConnInner::Closed) {
+            ConnInner::Established(stream) => Ok(stream),
+            _ => Err(CoreError::Closed),
+        }
+    }
+
+    /// Borrow the native stream for lossless, cancellation-safe sniffing.
+    pub fn inspect(&mut self) -> Result<Inspection<'_>> {
+        if self.state() != ConnState::Established {
+            return Err(CoreError::Closed);
+        }
+        let stream = self.take_stream()?;
+        Ok(Inspection {
+            inner: &mut self.core.inner,
+            stream: Some(stream),
+        })
+    }
+
+    pub async fn into_datapath(mut self, ctx: &Context) -> Result<BoxStream> {
+        self.accept(ctx).await?;
+        self.take_stream()
+    }
+
+    pub async fn into_io(self, ctx: &Context) -> Result<TcpIo> {
+        Ok(TcpIo {
+            inner: self.into_datapath(ctx).await?,
+        })
+    }
+}
+
+pub struct Inspection<'a> {
+    inner: &'a mut ConnInner<BoxStream>,
+    pub stream: Option<BoxStream>,
+}
+
+impl Drop for Inspection<'_> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            *self.inner = ConnInner::Established(stream);
+        }
+    }
 }
 
 impl TcpConn {
@@ -508,6 +659,7 @@ impl TcpConn {
             + 'static,
     {
         Self {
+            role: Client,
             core: ConnCore::lazy(meta, opener),
         }
     }
@@ -515,6 +667,7 @@ impl TcpConn {
     /// Construct an already-established TCP connection handle.
     pub fn established(stream: BoxStream, meta: ConnMeta) -> Self {
         Self {
+            role: Client,
             core: ConnCore::established(stream, meta),
         }
     }
@@ -523,6 +676,7 @@ impl TcpConn {
     /// carrier leases.
     pub fn with_lease(self, lease: ConnLease) -> Self {
         Self {
+            role: Client,
             core: self.core.with_lease(lease, attach_tcp_lease),
         }
     }
@@ -541,7 +695,9 @@ impl TcpConn {
     pub fn state(&self) -> ConnState {
         self.core.state(|_| false)
     }
+}
 
+impl<R> TcpConn<R> {
     pub fn meta(&self) -> &ConnMeta {
         &self.core.meta
     }
@@ -562,7 +718,9 @@ impl TcpConn {
     pub fn lease_ctx(&self) -> Option<&Context> {
         self.core.lease_ctxs.first()
     }
+}
 
+impl TcpConn {
     /// Explicitly establish the underlying transport now without sending
     /// synthetic application payload. Idempotent once established.
     ///
@@ -573,7 +731,9 @@ impl TcpConn {
     pub async fn establish(&mut self, ctx: &Context) -> Result<()> {
         self.establish_with(ctx, ctx).await
     }
+}
 
+impl TcpConn {
     /// Explicitly establish the underlying transport using `dial_ctx` to bound
     /// the establishment attempt and `conn_ctx` as the persistent connection
     /// lifetime when no resource lease is attached.
@@ -820,6 +980,38 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn interrupted_accept_cannot_emit_a_second_reply() {
+        let (ctx, _cancel) = Context::root();
+        let addr = "127.0.0.1:8000".parse().unwrap();
+        let (mut client, stream) = tokio::io::duplex(1);
+        let mut request = IncomingTcp::pending(
+            addr,
+            Endpoint::Ip(addr),
+            Box::pin(stream),
+            |mut stream, reply| {
+                Box::pin(async move {
+                    assert_eq!(reply, TcpReply::Accept);
+                    stream.write_all(b"ok").await?;
+                    Ok(stream)
+                })
+            },
+        );
+        // Only the first byte fits. Drop the accept future while it is
+        // waiting for space for the second byte.
+        let mut first = [0];
+        tokio::select! {
+            biased;
+            result = request.accept(&ctx) => panic!("unexpected completion {result:?}"),
+            result = client.read_exact(&mut first) => { result.unwrap(); }
+        }
+        assert_eq!(&first, b"o");
+        assert_eq!(request.state(), ConnState::Closed);
+        assert!(matches!(request.accept(&ctx).await, Err(CoreError::Closed)));
+        assert!(matches!(request.reject(&ctx).await, Err(CoreError::Closed)));
+        assert_eq!(client.read(&mut first).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn tcp_conn_stays_lazy_until_explicit_establish_and_supports_io() {
