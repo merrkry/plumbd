@@ -9,22 +9,37 @@ interface types {
         raw: u64,
     }
 
-    record dns-resolver-id {
-        raw: u64,
+    /// Duplicates share one lifetime. Dropping the last handle starts a drain.
+    /// Explicit drain and abort apply to all duplicates. Drain returns true
+    /// when accepted work finishes without an abort.
+    resource outbound {
+        id: func() -> outbound-id;
+        duplicate: func() -> outbound;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
     }
 
-    record slot-id {
-        raw: u64,
+    resource inbound {
+        id: func() -> inbound-id;
+        duplicate: func() -> inbound;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
+    }
+
+    resource dns-client {
+        duplicate: func() -> dns-client;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
+    }
+
+    resource resolver {
+        duplicate: func() -> resolver;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
     }
 
     record session-id {
         raw: u64,
-    }
-
-    variant resource-id {
-        inbound(inbound-id),
-        outbound(outbound-id),
-        dns-resolver(dns-resolver-id),
     }
 
     enum log-level {
@@ -80,10 +95,16 @@ interface types {
         password: string,
     }
 
+    enum transports {
+        tcp,
+        udp,
+        both,
+    }
+
     record direct-inbound-config {
         listen: string,
         destination: endpoint,
-        udp: bool,
+        transports: transports,
         udp-idle-timeout-ms: option<u64>,
     }
 
@@ -120,7 +141,7 @@ interface types {
         listen: string,
         udp: bool,
         tcp: bool,
-        resolver-id: dns-resolver-id,
+        client: borrow<dns-client>,
     }
 
     enum ss2022-method {
@@ -175,27 +196,27 @@ interface types {
     }
 
     record resolve-outbound-config {
-        resolver-id: dns-resolver-id,
-        carrier-id: outbound-id,
+        resolver: borrow<resolver>,
+        carrier: borrow<outbound>,
     }
 
     record http-outbound-config {
         server: endpoint,
         credentials: option<credentials>,
-        carrier-id: outbound-id,
+        carrier: borrow<outbound>,
     }
 
     record socks5-outbound-config {
         server: endpoint,
         credentials: option<credentials>,
-        carrier-id: outbound-id,
+        carrier: borrow<outbound>,
     }
 
     record ss2022-outbound-config {
         server: endpoint,
         method: ss2022-method,
         password: string,
-        carrier-id: outbound-id,
+        carrier: borrow<outbound>,
     }
 
     record anytls-outbound-config {
@@ -204,7 +225,7 @@ interface types {
         server-name: option<string>,
         ca-pem: option<list<u8>>,
         idle-session-timeout-ms: option<u64>,
-        carrier-id: outbound-id,
+        carrier: borrow<outbound>,
     }
 
     record hysteria2-outbound-config {
@@ -214,7 +235,7 @@ interface types {
         ca-pem: option<list<u8>>,
         obfs-password: option<string>,
         idle-session-timeout-ms: option<u64>,
-        carrier-id: outbound-id,
+        carrier: borrow<outbound>,
     }
 
     variant outbound-config {
@@ -248,9 +269,9 @@ interface types {
         doq(dns-tls-upstream),
     }
 
-    record dns-resolver-config {
+    record dns-client-config {
         upstream: dns-upstream,
-        carrier-id: outbound-id,
+        carrier: borrow<outbound>,
         timeout-ms: option<u64>,
         cache-capacity: option<u64>,
     }
@@ -261,13 +282,8 @@ interface types {
     }
 
     record inbound-created {
-        id: inbound-id,
+        handle: inbound,
         address: inbound-address,
-    }
-
-    variant outbound-target {
-        direct(outbound-id),
-        slot(slot-id),
     }
 
     record session-info {
@@ -290,7 +306,7 @@ interface types {
     }
 
     record forward-target {
-        outbound: outbound-target,
+        outbound: outbound,
         destination: option<endpoint>,
     }
 
@@ -308,7 +324,6 @@ interface types {
     variant engine-error {
         invalid-config(string),
         not-found(string),
-        has-dependents(string),
         closed(string),
         io(string),
         other(string),
@@ -317,9 +332,9 @@ interface types {
 
 interface engine {
     use types.{
-        dns-resolver-config, dns-resolver-id, endpoint, engine-error, inbound-config,
-        inbound-created, log-level, outbound-config, outbound-id, outbound-target, resource-id,
-        session-event, session-id, session-snapshot, slot-id, sniff-config, sniff-info,
+        dns-client-config, dns-client, resolver, endpoint, engine-error, inbound-config,
+        inbound-created, log-level, outbound-config, outbound,
+        session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
         error-code as http-error-code, request as http-request, response as http-response,
@@ -332,18 +347,11 @@ interface engine {
     }
 
     create-inbound: async func(config: inbound-config) -> result<inbound-created, engine-error>;
-    create-outbound: func(config: outbound-config) -> result<outbound-id, engine-error>;
-    create-dns-resolver: func(config: dns-resolver-config) -> result<dns-resolver-id, engine-error>;
-    resolve-host: async func(resolver-id: dns-resolver-id, host: string) -> result<list<string>, engine-error>;
-    exchange-dns: async func(resolver-id: dns-resolver-id, query: list<u8>) -> result<list<u8>, engine-error>;
-    create-slot: func(initial: outbound-id) -> result<slot-id, engine-error>;
-    replace-slot: func(slot-id: slot-id, next-outbound: outbound-id) -> result<outbound-id, engine-error>;
-    delete-slot: func(slot-id: slot-id) -> result<outbound-id, engine-error>;
-
-    /// Drain or abort an inbound, outbound, or DNS resolver resource.
-    /// Outbound slots are not resources and must be removed with `delete-slot`.
-    drain-resource: async func(resource-id: resource-id, timeout-ms: option<u64>) -> result<bool, engine-error>;
-    abort-resource: async func(resource-id: resource-id) -> result<_, engine-error>;
+    create-outbound: func(config: outbound-config) -> result<outbound, engine-error>;
+    create-dns-client: func(config: dns-client-config) -> result<dns-client, engine-error>;
+    create-resolver: func(client: borrow<dns-client>) -> result<resolver, engine-error>;
+    resolve-host: async func(resolver: borrow<resolver>, host: string) -> result<list<string>, engine-error>;
+    exchange-dns: async func(client: borrow<dns-client>, query: list<u8>) -> result<list<u8>, engine-error>;
 
     /// Peek initial payload bytes of a session currently being routed in
     /// `handler.route` to detect protocol metadata (such as TLS/QUIC SNI or HTTP
@@ -357,13 +365,13 @@ interface engine {
     /// Configure the default outbound used by standard `wasi:http/client@0.3.0.send`.
     /// Passing `none` clears it so standard `wasi:http` calls fail with `configuration-error`
     /// instead of bypassing Plumbd's outbounds.
-    set-default-http-outbound: func(target: option<outbound-target>) -> result<_, engine-error>;
+    set-default-http-outbound: func(target: option<borrow<outbound>>) -> result<_, engine-error>;
 
-    /// Send an HTTP request explicitly through a chosen outbound or slot.
-    send-http: async func(target: outbound-target, req: http-request) -> result<http-response, http-error-code>;
+    /// Send an HTTP request explicitly through a chosen outbound.
+    send-http: async func(target: borrow<outbound>, req: http-request) -> result<http-response, http-error-code>;
 
     /// Open a TCP stream bound to the chosen outbound's lifecycle.
-    connect-tcp: async func(target: outbound-target, destination: endpoint) -> result<tcp-connection, engine-error>;
+    connect-tcp: async func(target: borrow<outbound>, destination: endpoint) -> result<tcp-connection, engine-error>;
 
     /// Snapshot active sessions or actively cancel one by id.
     sessions: func() -> list<session-snapshot>;
@@ -435,6 +443,7 @@ interface handler {
 }
 
 world policy {
+    import types;
     import engine;
     import process;
     import wasi:http/types@0.3.0;

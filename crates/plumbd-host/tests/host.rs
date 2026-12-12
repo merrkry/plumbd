@@ -6,9 +6,7 @@
 use plumbd_core::{
     CancelCause, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
 };
-use plumbd_engine::{
-    EnginePhase, Forward, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget,
-};
+use plumbd_engine::{EnginePhase, Forward, InboundAddress, InboundSpec, OutboundSpec, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture, ShutdownHook};
 use std::{
     net::SocketAddr,
@@ -72,15 +70,15 @@ impl EngineLauncher for TestLauncher {
                 hints: SocketHints::default(),
             })?;
 
-            let (_in_id, InboundAddress::Socket(addr)) = engine
+            let (inbound, InboundAddress::Socket(addr)) = engine
                 .create_inbound(
                     InboundSpec::Direct {
                         listen: "127.0.0.1:0".parse().unwrap(),
                         destination: Endpoint::Ip(target),
-                        udp: false,
+                        transports: Transports::Tcp,
                         udp_idle_timeout: None,
                     },
-                    Forward::new(OutboundTarget::Direct(outbound)),
+                    Forward::new(outbound),
                 )
                 .await?
             else {
@@ -90,6 +88,7 @@ impl EngineLauncher for TestLauncher {
 
             let hook: ShutdownHook = Box::new(move |_hook_ctx| {
                 Box::pin(async move {
+                    drop(inbound);
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
@@ -295,15 +294,15 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                 let system = engine.create_outbound(OutboundSpec::System {
                     hints: SocketHints::default(),
                 })?;
-                let (_, InboundAddress::Socket(addr)) = engine
+                let (inbound, InboundAddress::Socket(addr)) = engine
                     .create_inbound(
                         InboundSpec::Direct {
                             listen,
                             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                            udp: false,
+                            transports: Transports::Tcp,
                             udp_idle_timeout: None,
                         },
-                        Forward::new(OutboundTarget::Direct(system)),
+                        Forward::new(system),
                     )
                     .await?
                 else {
@@ -315,7 +314,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                 if stall {
                     std::future::pending::<()>().await;
                 }
-                Ok(None)
+                Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
             })
         }
     }

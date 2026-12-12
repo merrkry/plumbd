@@ -8,8 +8,8 @@ use plumbd_core::{
     BoxFuture, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress, TunConfig,
 };
 use plumbd_engine::{
-    Engine, Forward, Handlers, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Outcome,
-    TcpHandler, TcpSession, UdpHandler, UdpSession,
+    Engine, Forward, Handlers, InboundAddress, InboundSpec, OutboundSpec, Outcome, TcpHandler,
+    TcpSession, UdpHandler, UdpSession,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use std::{
@@ -97,29 +97,34 @@ impl UdpHandler for StaticForwardPolicy {
 /// forwarded directly via `OutboundSpec::System` (zero WASI overhead).
 pub async fn start_in_process_socks5(
     listen: SocketAddr,
-) -> Result<(Arc<Engine>, SocketAddr, Arc<StaticForwardPolicy>)> {
+) -> Result<(
+    Arc<Engine>,
+    plumbd_engine::Inbound,
+    SocketAddr,
+    Arc<StaticForwardPolicy>,
+)> {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let system = engine.create_outbound(OutboundSpec::System {
         hints: SocketHints::default(),
     })?;
     let policy = Arc::new(StaticForwardPolicy {
-        forward: Forward::new(OutboundTarget::Direct(system)),
+        forward: Forward::new(system),
         routed_count: AtomicU64::new(0),
     });
-    let (_id, addr) = engine
+    let (inbound, addr) = engine
         .create_inbound(
             InboundSpec::Socks5 {
                 listen,
                 credentials: None,
                 udp_idle_timeout: None,
             },
-            Handlers::both(policy.clone()),
+            Handlers::shared(policy.clone()),
         )
         .await?;
     let InboundAddress::Socket(bound) = addr else {
         bail!("unexpected non-socket SOCKS5 inbound address");
     };
-    Ok((engine, bound, policy))
+    Ok((engine, inbound, bound, policy))
 }
 
 struct NativeTunLauncher {
@@ -144,14 +149,11 @@ impl EngineLauncher for NativeTunLauncher {
                 None => system,
             };
 
-            let (_id, address) = engine
-                .create_inbound(
-                    InboundSpec::Tun { config },
-                    Forward::new(OutboundTarget::Direct(outbound)),
-                )
+            let (inbound, address) = engine
+                .create_inbound(InboundSpec::Tun { config }, Forward::new(outbound))
                 .await?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(None)
+            Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
         })
     }
 }

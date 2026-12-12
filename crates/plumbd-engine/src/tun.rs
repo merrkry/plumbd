@@ -1,4 +1,4 @@
-use crate::{EngineError, InboundAddress, InboundId, Result, proto::EngineInboundHandler};
+use crate::{EngineError, Inbound, InboundAddress, Result, proto::EngineInboundHandler};
 use plumbd_core::{CoreError, TunConfig, TunCongestionControl};
 use plumbd_tun::{CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, TunContext, TunError};
 use std::sync::Arc;
@@ -31,16 +31,15 @@ fn commit_and_spawn_tun(
     binding: &Arc<EngineInboundHandler>,
     name: String,
     run: plumbd_core::BoxFuture<'static, plumbd_tun::Result<()>>,
-) -> Result<(InboundId, InboundAddress)> {
+) -> Result<(Inbound, InboundAddress)> {
     let inbound_id = binding.inbound_id;
     let graceful = &binding.graceful;
     let address = InboundAddress::Tun(name);
-    binding.engine.graph.commit_inbound(
-        inbound_id,
-        graceful.clone(),
-        address.clone(),
-        binding.dependencies(),
-    )?;
+    let inbound =
+        binding
+            .engine
+            .registry
+            .commit_inbound(inbound_id, graceful.clone(), address.clone())?;
     graceful
         .work()
         .spawn_unaborted(async move {
@@ -49,13 +48,13 @@ fn commit_and_spawn_tun(
             }
         })
         .map_err(|_| EngineError::Stopped)?;
-    Ok((inbound_id, address))
+    Ok((inbound, address))
 }
 
 pub(crate) async fn spawn_tun_inbound(
     binding: &Arc<EngineInboundHandler>,
     config: TunConfig,
-) -> Result<(InboundId, InboundAddress)> {
+) -> Result<(Inbound, InboundAddress)> {
     let udp_idle_timeout = config.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
     let tun_ctx = prepare_tun_inbound(binding, udp_idle_timeout, config.congestion_control);
     let bound =
@@ -66,7 +65,7 @@ pub(crate) async fn spawn_tun_inbound(
 pub(crate) async fn spawn_custom_tun_inbound(
     binding: &Arc<EngineInboundHandler>,
     custom: CustomTun,
-) -> Result<(InboundId, InboundAddress)> {
+) -> Result<(Inbound, InboundAddress)> {
     let udp_idle_timeout = custom
         .udp_idle_timeout()
         .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);

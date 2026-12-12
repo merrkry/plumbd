@@ -5,8 +5,8 @@ use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{Name, RData, RecordType},
 };
-use plumbd_core::{Context, ResolveStream, Resolver};
-use std::net::IpAddr;
+use plumbd_core::{ConnectionPool, Context, ResolveStream, Resolver};
+use std::{net::IpAddr, sync::Arc};
 
 #[derive(Clone)]
 pub struct DnsResolver(pub(crate) DnsClient);
@@ -78,6 +78,10 @@ impl DnsResolver {
 }
 
 impl Resolver for DnsResolver {
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        Some(Arc::new(self.0.clone()))
+    }
+
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return ResolveStream::from_ips(vec![ip]);

@@ -9,7 +9,7 @@ use plumbd_core::{
     DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints, TunAddress,
     TunConfig,
 };
-use plumbd_engine::{Engine, Forward, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget};
+use plumbd_engine::{Engine, Forward, InboundAddress, InboundSpec, OutboundSpec};
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
@@ -202,15 +202,17 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
         .unwrap();
     let forward = |addr| {
         Arc::new(Forward {
-            outbound: OutboundTarget::Direct(actual_out),
+            outbound: actual_out.clone(),
             destination: Some(Endpoint::Ip(addr)),
         })
     };
-    let handlers =
-        plumbd_engine::Handlers::tcp(forward(tcp_echo_addr)).with_udp(forward(udp_echo_addr));
+    let handlers = plumbd_engine::Handlers::Both {
+        tcp: forward(tcp_echo_addr),
+        udp: forward(udp_echo_addr),
+    };
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let (_in_id, addr) = engine
+    let (_inbound, addr) = engine
         .create_inbound(
             InboundSpec::CustomTun {
                 tun: CustomTun::new(
@@ -398,10 +400,10 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                     hints: SocketHints::default(),
                 })?;
                 let forward = Forward {
-                    outbound: OutboundTarget::Direct(outbound),
+                    outbound,
                     destination: Some(Endpoint::Ip(target)),
                 };
-                let (_id, addr) = engine
+                let (inbound, addr) = engine
                     .create_inbound(
                         InboundSpec::Tun {
                             config: TunConfig {
@@ -419,7 +421,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                     )
                     .await?;
                 assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
-                Ok(None)
+                Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
             })
         }
     }
@@ -516,19 +518,19 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         });
 
         let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-        let out_id = engine
+        let outbound = engine
             .create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
             })
             .unwrap();
         let forward = Forward {
-            outbound: OutboundTarget::Direct(out_id),
+            outbound: outbound.clone(),
             destination: Some(Endpoint::Ip(target_addr)),
         };
 
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-        engine
+        let (_inbound, _) = engine
             .create_inbound(
                 InboundSpec::CustomTun {
                     tun: CustomTun::new(
@@ -605,7 +607,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         if abort_whole_engine {
             engine.abort().await;
         } else {
-            engine.abort_resource(out_id.into()).await.unwrap();
+            outbound.abort().await;
         }
 
         // Client MUST observe RST and MUST NEVER observe a clean FIN.
@@ -661,13 +663,13 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
     }
 
     let engine = Engine::new(Arc::new(DeniedTunPlatform));
-    let handler = Forward::new(OutboundTarget::Direct(
+    let handler = Forward::new(
         engine
             .create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
             })
             .unwrap(),
-    ));
+    );
     let err = engine
         .create_inbound(
             InboundSpec::Tun {
@@ -720,13 +722,13 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
     }
 
     let engine = Engine::new(Arc::new(UnpollableFdPlatform));
-    let handler = Forward::new(OutboundTarget::Direct(
+    let handler = Forward::new(
         engine
             .create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
             })
             .unwrap(),
-    ));
+    );
     let err = engine
         .create_inbound(
             InboundSpec::Tun {
@@ -749,5 +751,5 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
         matches!(err, EngineError::Core(CoreError::Io(_))),
         "expected CoreError::Io from eager AsyncFd registration, got {err:?}"
     );
-    assert_eq!(engine.resource_count(), 1);
+    assert_eq!(engine.resource_count(), 0);
 }

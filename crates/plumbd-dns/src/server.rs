@@ -388,6 +388,7 @@ mod tests {
         rdata::{A, AAAA, TXT},
     };
     use http_body_util::{BodyExt, Full};
+    use plumbd_core::ConnectionPool;
     use plumbd_core::{
         AnyDialer, BoxStream, CancelCause, ConnMeta, CoreError, Endpoint, Graceful, TcpConn,
         TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,

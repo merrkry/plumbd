@@ -136,6 +136,7 @@ mod tests {
     use super::*;
     use crate::{AnyTlsClientConfig, AnyTlsConnector};
     use bytes::Bytes;
+    use plumbd_core::ConnectionPool;
     use plumbd_core::{
         BoxFuture, BoxStream, ConnMeta, Context, DomainEndpoint, Endpoint, ShutdownOutcome,
         TcpConn, TcpDialer, UdpDialer, UdpFlow,

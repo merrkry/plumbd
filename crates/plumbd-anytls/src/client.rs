@@ -191,39 +191,6 @@ where
         })
     }
 
-    /// One-way drain transition: evicts all idle sessions, stops the idle cleanup
-    /// timer, and prevents future idle pooling while allowing active streams to finish.
-    pub fn begin_drain(&self) {
-        self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
-        let evicted: Vec<Arc<ClientSession>> = {
-            let mut state = self.inner.pool.lock();
-            state.draining = true;
-            std::mem::take(&mut state.idle)
-                .into_values()
-                .map(|e| e.session)
-                .collect()
-        };
-        for sess in evicted {
-            sess.close();
-        }
-    }
-
-    /// Evict all cached idle sessions and mark in-flight sessions non-poolable
-    /// without disabling future pooling (used on mobile network changes).
-    pub fn reset_pools(&self) {
-        let evicted: Vec<Arc<ClientSession>> = {
-            let mut state = self.inner.pool.lock();
-            state.reset_epoch = state.reset_epoch.wrapping_add(1);
-            std::mem::take(&mut state.idle)
-                .into_values()
-                .map(|e| e.session)
-                .collect()
-        };
-        for sess in evicted {
-            sess.close();
-        }
-    }
-
     fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         if let Some(cause) = ctx.cause() {
             return Err(CoreError::Cancelled(cause));
@@ -422,11 +389,54 @@ plumbd_core::impl_endpoint_dialers!(
     via dial_udp_endpoint
 );
 
+impl<S, D> plumbd_core::ConnectionPool for AnyTlsConnector<S, D>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    D: TcpDialer<S> + 'static,
+{
+    /// One-way drain transition: evicts all idle sessions, stops the idle cleanup
+    /// timer, and prevents future idle pooling while allowing active streams to finish.
+    fn begin_drain(&self) {
+        self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
+        let evicted: Vec<Arc<ClientSession>> = {
+            let mut state = self.inner.pool.lock();
+            state.draining = true;
+            std::mem::take(&mut state.idle)
+                .into_values()
+                .map(|e| e.session)
+                .collect()
+        };
+        for sess in evicted {
+            sess.close();
+        }
+    }
+
+    /// Evict all cached idle sessions and mark in-flight sessions non-poolable
+    /// without disabling future pooling (used on mobile network changes).
+    fn reset_pools(&self) {
+        let evicted: Vec<Arc<ClientSession>> = {
+            let mut state = self.inner.pool.lock();
+            state.reset_epoch = state.reset_epoch.wrapping_add(1);
+            std::mem::take(&mut state.idle)
+                .into_values()
+                .map(|e| e.session)
+                .collect()
+        };
+        for sess in evicted {
+            sess.close();
+        }
+    }
+}
+
 impl<S, D> AnyDialer for AnyTlsConnector<S, D>
 where
     S: Into<Endpoint> + Clone + Send + Sync + 'static,
     D: TcpDialer<S> + 'static,
 {
+    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
         Some(self)
     }

@@ -28,6 +28,14 @@ pub type Result<T> = std::result::Result<T, HostError>;
 /// `Idle`.
 pub type ShutdownHook = Box<dyn FnOnce(Context) -> BoxFuture<'static, Result<()>> + Send>;
 
+/// Keep a launcher's resources alive until the host stops the engine.
+pub fn hold_until_shutdown(resources: impl Send + 'static) -> ShutdownHook {
+    Box::new(move |_| {
+        drop(resources);
+        Box::pin(async { Ok(()) })
+    })
+}
+
 /// Setup completes when the engine is ready and may install a shutdown hook.
 pub type SetupFuture = BoxFuture<'static, Result<Option<ShutdownHook>>>;
 

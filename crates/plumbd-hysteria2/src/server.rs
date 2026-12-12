@@ -690,6 +690,7 @@ async fn serve_udp_datagrams(
 mod tests {
     use super::*;
     use crate::{Hysteria2ClientConfig, Hysteria2Connector};
+    use plumbd_core::ConnectionPool;
     use plumbd_core::{
         BoxFuture, ConnMeta, DomainEndpoint, ShutdownOutcome, TcpDialer, UdpConn, UdpDialer,
     };

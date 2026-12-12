@@ -5,12 +5,10 @@ use plumbd_policy_sdk::{
     PolicyHandler, credentials, default_system_outbound, domain_endpoint, engine, export_policy,
     forward, ip_endpoint, reject, types,
 };
-use std::{
-    env,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{env, sync::OnceLock};
 
-static OUTBOUND_ID: AtomicU64 = AtomicU64::new(0);
+static OUTBOUND: OnceLock<types::Outbound> = OnceLock::new();
+static INBOUND: OnceLock<types::Inbound> = OnceLock::new();
 
 struct E2ePolicy;
 
@@ -111,18 +109,18 @@ fn parse_ss2022_users(raw: &str) -> Result<Vec<types::Ss2022User>, types::Engine
     Ok(users)
 }
 
-fn setup_outbound() -> Result<types::OutboundId, types::EngineError> {
-    let system_id =
+fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
+    let system =
         engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
     let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
     match kind.as_str() {
-        "system" => Ok(system_id),
+        "system" => Ok(system),
         "http" => {
             let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
             engine::create_outbound(&types::OutboundConfig::Http(types::HttpOutboundConfig {
                 server,
                 credentials: parse_credentials("OUTBOUND_USER", "OUTBOUND_PASS"),
-                carrier_id: system_id,
+                carrier: &system,
             }))
         }
         "socks5" => {
@@ -131,7 +129,7 @@ fn setup_outbound() -> Result<types::OutboundId, types::EngineError> {
                 types::Socks5OutboundConfig {
                     server,
                     credentials: parse_credentials("OUTBOUND_USER", "OUTBOUND_PASS"),
-                    carrier_id: system_id,
+                    carrier: &system,
                 },
             ))
         }
@@ -144,7 +142,7 @@ fn setup_outbound() -> Result<types::OutboundId, types::EngineError> {
                     server,
                     method,
                     password,
-                    carrier_id: system_id,
+                    carrier: &system,
                 },
             ))
         }
@@ -159,7 +157,7 @@ fn setup_outbound() -> Result<types::OutboundId, types::EngineError> {
                     ca_pem: env_var("OUTBOUND_CA_PEM").map(String::into_bytes),
                     idle_session_timeout_ms: env_var("OUTBOUND_IDLE_TIMEOUT_MS")
                         .and_then(|v| v.parse().ok()),
-                    carrier_id: system_id,
+                    carrier: &system,
                 },
             ))
         }
@@ -175,7 +173,7 @@ fn setup_outbound() -> Result<types::OutboundId, types::EngineError> {
                     obfs_password: env_var("OUTBOUND_OBFS_PASSWORD"),
                     idle_session_timeout_ms: env_var("OUTBOUND_IDLE_TIMEOUT_MS")
                         .and_then(|v| v.parse().ok()),
-                    carrier_id: system_id,
+                    carrier: &system,
                 },
             ))
         }
@@ -218,11 +216,20 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
         "direct" => {
             let listen = require_env("INBOUND_LISTEN")?;
             let destination = parse_endpoint(&require_env("INBOUND_TARGET")?)?;
-            let udp = env_var("INBOUND_UDP").is_some_and(|v| v == "1" || v == "true");
+            let transports = match env_var("INBOUND_TRANSPORTS").as_deref() {
+                None | Some("tcp") => types::Transports::Tcp,
+                Some("udp") => types::Transports::Udp,
+                Some("both") => types::Transports::Both,
+                Some(other) => {
+                    return Err(types::EngineError::InvalidConfig(format!(
+                        "unsupported INBOUND_TRANSPORTS `{other}`"
+                    )));
+                }
+            };
             types::InboundConfig::Direct(types::DirectInboundConfig {
                 listen,
                 destination,
-                udp,
+                transports,
                 udp_idle_timeout_ms: None,
             })
         }
@@ -269,25 +276,19 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
             )));
         }
     };
-    let _ = engine::create_inbound(cfg).await?;
+    let _ = INBOUND.set(engine::create_inbound(cfg).await?.handle);
     Ok(())
 }
 
 impl PolicyHandler for E2ePolicy {
     async fn init() -> Result<(), types::EngineError> {
         let outbound = setup_outbound()?;
-        OUTBOUND_ID.store(outbound.raw, Ordering::Release);
+        let _ = OUTBOUND.set(outbound);
         setup_inbound().await
     }
 
     async fn route(_info: types::SessionInfo) -> Result<types::RouteDecision, types::EngineError> {
-        let outbound = OUTBOUND_ID.load(Ordering::Acquire);
-        if outbound == 0 {
-            return Ok(reject());
-        }
-        Ok(forward(types::OutboundTarget::Direct(types::OutboundId {
-            raw: outbound,
-        })))
+        Ok(OUTBOUND.get().cloned().map_or_else(reject, forward))
     }
 }
 

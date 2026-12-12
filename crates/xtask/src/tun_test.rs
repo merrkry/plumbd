@@ -427,7 +427,7 @@ fn run_generic_relay_test(
         .enable_all()
         .build()?;
 
-    let (socks_engine, socks_addr, socks_policy) =
+    let (socks_engine, _socks_inbound, socks_addr, socks_policy) =
         rt.block_on(fixture::start_in_process_socks5("127.0.0.1:0".parse()?))?;
 
     let mut daemon = PlumbdDaemon::spawn_tun(

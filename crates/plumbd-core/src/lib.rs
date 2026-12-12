@@ -24,7 +24,7 @@ pub use context::{
     CancelCause, CancelGuard, CancelHandle, Context, Graceful, ScopedPacketIo, ScopedStream,
     ShutdownController, ShutdownOutcome, WorkGuard,
 };
-pub use dial::{AnyDialer, NoTransport, TcpDialer, Transport, UdpDialer};
+pub use dial::{AnyDialer, ConnectionPool, NoTransport, TcpDialer, Transport, UdpDialer};
 pub use endpoint::{DomainEndpoint, Endpoint, TransportProtocol};
 pub use error::{CoreError, Result};
 pub use io::{

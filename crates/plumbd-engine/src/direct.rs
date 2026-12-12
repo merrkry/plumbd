@@ -1,4 +1,6 @@
-use crate::{EngineError, InboundAddress, InboundId, Result, proto::EngineInboundHandler};
+use crate::{
+    EngineError, Inbound, InboundAddress, Result, Transports, proto::EngineInboundHandler,
+};
 use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, ScopedStream,
@@ -34,14 +36,14 @@ enum UdpEvent {
     },
 }
 
-/// Direct TCP port forwarding with optional UDP on the same address.
+/// When both transports are enabled, share the port even for an ephemeral bind.
 pub(crate) async fn spawn_direct_inbound(
     binding: &Arc<EngineInboundHandler>,
     listen: SocketAddr,
     destination: Endpoint,
-    udp: bool,
+    transports: Transports,
     udp_idle_timeout: Option<Duration>,
-) -> Result<(InboundId, InboundAddress)> {
+) -> Result<(Inbound, InboundAddress)> {
     let idle_timeout = udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
     if idle_timeout.is_zero() {
         return Err(EngineError::InvalidConfig(
@@ -50,71 +52,77 @@ pub(crate) async fn spawn_direct_inbound(
     }
     let idle_timeout = idle_timeout.min(MAX_IDLE_TIMEOUT);
 
-    let tcp_listener = TcpListener::bind(listen).await.map_err(CoreError::Io)?;
-    let bound_addr = tcp_listener.local_addr().map_err(CoreError::Io)?;
-
-    let udp_socket = if udp {
-        Some(Arc::new(
-            UdpSocket::bind(bound_addr).await.map_err(CoreError::Io)?,
-        ))
+    let mut bound_addr = listen;
+    let tcp_listener = if transports.tcp() {
+        let listener = TcpListener::bind(bound_addr).await.map_err(CoreError::Io)?;
+        bound_addr = listener.local_addr().map_err(CoreError::Io)?;
+        Some(listener)
+    } else {
+        None
+    };
+    let udp_socket = if transports.udp() {
+        let socket = UdpSocket::bind(bound_addr).await.map_err(CoreError::Io)?;
+        bound_addr = socket.local_addr().map_err(CoreError::Io)?;
+        Some(Arc::new(socket))
     } else {
         None
     };
 
     let inbound_id = binding.inbound_id;
     let graceful = binding.graceful.clone();
-    binding.engine.graph.commit_inbound(
+    let inbound = binding.engine.registry.commit_inbound(
         inbound_id,
         graceful.clone(),
         InboundAddress::Socket(bound_addr),
-        binding.dependencies(),
     )?;
 
-    let tcp_engine = binding.clone();
-    let tcp_dest = destination.clone();
-    let tcp_admission = graceful.admission().clone();
-    let tcp_work = graceful.work().clone();
+    if let Some(tcp_listener) = tcp_listener {
+        let tcp_engine = binding.clone();
+        let tcp_dest = destination.clone();
+        let tcp_admission = graceful.admission().clone();
+        let tcp_work = graceful.work().clone();
 
-    graceful
-        .work()
-        .spawn_unaborted(async move {
-            loop {
-                let accepted = tokio::select! {
-                    biased;
-                    _ = tcp_admission.cancelled() => break,
-                    res = tcp_listener.accept() => res,
-                };
-                let (stream, peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        tracing::warn!(%error, inbound_id = inbound_id.get(), "tcp accept error");
-                        continue;
-                    }
-                };
-                let _ = stream.set_nodelay(true);
-                let Ok(scoped) = ScopedStream::new(&tcp_work, stream) else {
-                    break;
-                };
-                let engine = tcp_engine.clone();
-                let dest = tcp_dest.clone();
-                let work = tcp_work.clone();
-                let _ = tcp_work.spawn(async move {
-                    engine
-                        .handle_tcp_session(
-                            &work,
-                            plumbd_core::IncomingTcp::accepted(
-                                peer,
-                                dest,
-                                Box::pin(scoped) as BoxStream,
-                            ),
-                        )
-                        .await;
-                });
-            }
-        })
-        .map_err(|_| EngineError::Stopped)?;
+        graceful
+            .work()
+            .spawn_unaborted(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = tcp_admission.cancelled() => break,
+                        res = tcp_listener.accept() => res,
+                    };
+                    let (stream, peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            tracing::warn!(%error, inbound_id = inbound_id.get(), "TCP accept error");
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let Ok(scoped) = ScopedStream::new(&tcp_work, stream) else {
+                        break;
+                    };
+                    let engine = tcp_engine.clone();
+                    let dest = tcp_dest.clone();
+                    let work = tcp_work.clone();
+                    let _ = tcp_work.spawn(async move {
+                        engine
+                            .handle_tcp_session(
+                                &work,
+                                plumbd_core::IncomingTcp::accepted(
+                                    peer,
+                                    dest,
+                                    Box::pin(scoped) as BoxStream,
+                                ),
+                            )
+                            .await;
+                    });
+                }
+            })
+            .map_err(|_| EngineError::Stopped)?;
+    }
 
-    // Optional UDP ingress loop:
+    // UDP ingress loop:
     // - During normal operation, each peer session is bounded by `idle_timeout`
     //   via `ExpiringTable`, preventing unbounded growth under churn.
     // - Connectionless UDP has no peer-close signal or request/reply framing
@@ -264,7 +272,7 @@ pub(crate) async fn spawn_direct_inbound(
             .map_err(|_| EngineError::Stopped)?;
     }
 
-    Ok((inbound_id, InboundAddress::Socket(bound_addr)))
+    Ok((inbound, InboundAddress::Socket(bound_addr)))
 }
 
 fn handle_udp_event(

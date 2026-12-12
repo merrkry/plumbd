@@ -5,13 +5,12 @@ use core::task::{Context as TaskContext, Poll, ready};
 use http::{Request, Response, uri::Scheme};
 use http_body::Body;
 use http_body_util::BodyExt as _;
-use parking_lot::RwLock;
 use plumbd_core::{Context, Endpoint, TcpIo};
-use plumbd_engine::{Engine, OutboundTarget};
+use plumbd_engine::Outbound;
 use rustls::pki_types::ServerName;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -48,9 +47,8 @@ fn tls_client_config() -> Arc<rustls::ClientConfig> {
 /// When no default outbound is configured, requests fail with
 /// `Error::ConfigurationError` instead of bypassing Plumbd onto OS sockets.
 pub(crate) struct PlumbdHttpHooks {
-    pub(crate) engine: Weak<Engine>,
     pub(crate) driver_ctx: Context,
-    pub(crate) default_outbound: Arc<RwLock<Option<OutboundTarget>>>,
+    pub(crate) default_outbound: Option<Outbound>,
 }
 
 impl WasiHttpHooks for PlumbdHttpHooks {
@@ -71,17 +69,14 @@ impl WasiHttpHooks for PlumbdHttpHooks {
             > + Send,
     > {
         let _ = fut;
-        let engine = self.engine.clone();
         let driver_ctx = self.driver_ctx.clone();
-        let target = *self.default_outbound.read();
+        let target = self.default_outbound.clone();
 
         Box::new(async move {
             let Some(target) = target else {
                 return Err(Error::ConfigurationError);
             };
-            let engine = engine.upgrade().ok_or(Error::ConnectionTerminated)?;
-            let (res, io) =
-                send_http_via_outbound(&driver_ctx, &engine, target, request, options).await?;
+            let (res, io) = send_http_via_outbound(&driver_ctx, target, request, options).await?;
             Ok((
                 res.map(|body| body.boxed_unsync()),
                 Box::new(io) as Box<dyn Future<Output = Result<(), Error>> + Send>,
@@ -134,13 +129,12 @@ impl Body for OutboundResponseBody {
     }
 }
 
-/// Execute an outgoing HTTP/1.1 (or HTTPS) request over a Plumbd outbound or slot.
+/// Execute an outgoing HTTP/1.1 (or HTTPS) request over a Plumbd outbound.
 /// Preserves domain names in `Endpoint::Domain` for remote-DNS outbounds and binds
 /// the underlying TCP stream to both `driver_ctx` and the resolved outbound's lifecycle.
 pub(crate) async fn send_http_via_outbound<B>(
     driver_ctx: &Context,
-    engine: &Engine,
-    target: OutboundTarget,
+    target: Outbound,
     mut req: Request<B>,
     options: Option<RequestOptions>,
 ) -> Result<
@@ -184,8 +178,8 @@ where
         .unwrap_or(DEFAULT_BETWEEN_BYTES_TIMEOUT);
 
     let connect = async {
-        let stream: TcpIo = engine
-            .dial_tcp_via(driver_ctx, target, &endpoint)
+        let stream: TcpIo = target
+            .dial_tcp(driver_ctx, &endpoint)
             .await
             .map_err(map_dial_error)?
             .into_io(driver_ctx)
@@ -279,7 +273,6 @@ where
 
 fn map_dial_error(err: plumbd_engine::EngineError) -> Error {
     match err {
-        plumbd_engine::EngineError::NotFound(_) => Error::ConfigurationError,
         plumbd_engine::EngineError::Stopped | plumbd_engine::EngineError::Closed => {
             Error::ConnectionTerminated
         }

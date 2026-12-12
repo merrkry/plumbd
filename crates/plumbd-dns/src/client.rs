@@ -67,6 +67,25 @@ pub struct DnsClient {
     inner: Arc<DnsClientInner>,
 }
 
+impl plumbd_core::ConnectionPool for DnsClient {
+    /// Transition upstream connection pools into a one-way draining state:
+    /// detaches cached idle connections and prevents future dials from being
+    /// pooled, while allowing already-admitted in-flight queries to finish.
+    fn begin_drain(&self) {
+        self.inner.transport.begin_drain();
+    }
+
+    /// Evict cached upstream connections and clear the DNS response cache
+    /// without disabling future pooling (used on mobile network changes).
+    fn reset_pools(&self) {
+        // Clear transport pools before swapping the cache instance so every
+        // query snapshotting the new cache is guaranteed to use post-reset
+        // connections, while in-flight pre-reset queries cannot populate it.
+        self.inner.transport.reset_pools();
+        self.inner.cache.clear();
+    }
+}
+
 impl DnsClient {
     pub fn new(config: DnsConfig, carrier: Arc<dyn AnyDialer>, owner_ctx: Context) -> Result<Self> {
         if config.timeout.is_zero() {
@@ -87,23 +106,6 @@ impl DnsClient {
                 transport,
             }),
         })
-    }
-
-    /// Transition upstream connection pools into a one-way draining state:
-    /// detaches cached idle connections and prevents future dials from being
-    /// pooled, while allowing already-admitted in-flight queries to finish.
-    pub fn begin_drain(&self) {
-        self.inner.transport.begin_drain();
-    }
-
-    /// Evict cached upstream connections and clear the DNS response cache
-    /// without disabling future pooling (used on mobile network changes).
-    pub fn reset_pools(&self) {
-        // Clear transport pools before swapping the cache instance so every
-        // query snapshotting the new cache is guaranteed to use post-reset
-        // connections, while in-flight pre-reset queries cannot populate it.
-        self.inner.transport.reset_pools();
-        self.inner.cache.clear();
     }
 
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
