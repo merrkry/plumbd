@@ -826,7 +826,7 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
 
 #[cfg(feature = "http-inbound")]
 #[tokio::test]
-async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
+async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
     use hickory_proto::{
         op::Message,
         rr::{RData, Record, RecordType, rdata::A},
@@ -870,6 +870,41 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
     let (target_addr, target_task) = spawn_tagged_echo(b"WASM-SNIFF:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
+    let rules_dir = std::env::temp_dir().join(format!("plumbd-rules-{}", std::process::id()));
+    std::fs::create_dir(&rules_dir).unwrap();
+    // TEST contains 203.0.113.0/24.
+    std::fs::write(
+        rules_dir.join("geoip.dat"),
+        b"\x0a\x10\x0a\x04TEST\x12\x08\x0a\x04\xcb\0\x71\0\x10\x18",
+    )
+    .unwrap();
+    let rules_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rules_addr = rules_server.local_addr().unwrap();
+    let serve_rules = tokio::spawn(async move {
+        let data = [
+            &b"\x0a\x12\x0a\x03ONE\x12\x0b\x08\x03\x12\x07a.local"[..],
+            b"\x0a\x18\x0a\x03TWO\x12\x11\x08\x03\x12\x0dsniffed.local",
+        ]
+        .concat();
+        for path in ["/geosite.dat", "/truncated"] {
+            let (mut stream, _) = rules_server.accept().await.unwrap();
+            let (_, actual, _) = read_http_request_head_and_body(&mut stream).await;
+            assert_eq!(actual, path);
+            if path == "/geosite.dat" {
+                write_http_response(&mut stream, &data).await;
+            } else {
+                // A download can end on a valid protobuf boundary but still fail.
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    data.len() + 1
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&data).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        }
+    });
+
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let host = HostRuntime::new(
         Arc::new(DefaultPlatformHost),
@@ -886,13 +921,18 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
                 ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
                 ("PLUMBD_UPSTREAM_DNS".into(), dns_addr.to_string()),
                 ("PLUMBD_INBOUND_KIND".into(), "http".into()),
-                ("PLUMBD_REQUIRE_SNIFF_HOST".into(), "sniffed.local".into()),
+                ("PLUMBD_RULES_AUTHORITY".into(), rules_addr.to_string()),
             ],
+            preopened_dirs: vec![PreopenedDir::read_only(&rules_dir, "/rules")],
             ..Default::default()
         },
     );
 
-    let _engine = host.start(launcher).await.unwrap();
+    let started = host.start(launcher).await;
+    std::fs::remove_file(rules_dir.join("geoip.dat")).unwrap();
+    std::fs::remove_dir(&rules_dir).unwrap();
+    let _engine = started.unwrap();
+    serve_rules.await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let proxy_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
     assert_eq!(
@@ -901,47 +941,38 @@ async fn wasi_policy_http_inbound_sniff_and_dns_resolver() {
         "expected 2 upstream A queries (first lookup and post-reset_pools lookup); cached lookup must not reach upstream"
     );
 
-    // Connect through HTTP CONNECT inbound and send an HTTP/1.1 request with matching Host.
-    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
-    client
-        .write_all(b"CONNECT 203.0.113.10:80 HTTP/1.1\r\nHost: 203.0.113.10:80\r\n\r\n")
-        .await
-        .unwrap();
-    let mut connect_resp = [0u8; 128];
-    let n = client.read(&mut connect_resp).await.unwrap();
-    assert!(
-        std::str::from_utf8(&connect_resp[..n])
-            .unwrap()
-            .contains("200")
-    );
-
-    let inner_req = b"GET /ok HTTP/1.1\r\nHost: sniffed.local\r\n\r\n";
-    client.write_all(inner_req).await.unwrap();
-    let mut echoed = vec![0u8; b"WASM-SNIFF:".len() + inner_req.len()];
-    client.read_exact(&mut echoed).await.unwrap();
-    assert_eq!(&echoed[..b"WASM-SNIFF:".len()], b"WASM-SNIFF:");
-    assert_eq!(&echoed[b"WASM-SNIFF:".len()..], inner_req);
-    drop(client);
-
-    // Mismatched sniffed Host must be rejected by the Wasm policy.
-    let mut rejected = TcpStream::connect(proxy_addr).await.unwrap();
-    rejected
-        .write_all(b"CONNECT 203.0.113.10:80 HTTP/1.1\r\nHost: 203.0.113.10:80\r\n\r\n")
-        .await
-        .unwrap();
-    let n = rejected.read(&mut connect_resp).await.unwrap();
-    assert!(
-        std::str::from_utf8(&connect_resp[..n])
-            .unwrap()
-            .contains("200")
-    );
-    rejected
-        .write_all(b"GET /nope HTTP/1.1\r\nHost: other.local\r\n\r\n")
-        .await
-        .unwrap();
-    let mut eof_buf = [0u8; 16];
-    let n = rejected.read(&mut eof_buf).await.unwrap_or(0);
-    assert_eq!(n, 0, "expected policy rejection to close stream");
+    for (ip, domain, accepted) in [
+        ("203.0.113.10", "sniffed.local", true),
+        ("203.0.113.10", "a.local", true),
+        ("203.0.113.10", "other.local", false),
+        ("203.0.114.10", "sniffed.local", false),
+    ] {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT {ip}:80 HTTP/1.1\r\nHost: {ip}:80\r\n\r\n");
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let mut connect_resp = [0u8; 128];
+        let n = client.read(&mut connect_resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&connect_resp[..n])
+                .unwrap()
+                .contains("200")
+        );
+        let request = format!("GET / HTTP/1.1\r\nHost: {domain}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        if accepted {
+            let expected = format!("WASM-SNIFF:{request}");
+            let mut echoed = vec![0u8; expected.len()];
+            client.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, expected.as_bytes());
+        } else {
+            let mut byte = [0];
+            assert_eq!(
+                client.read(&mut byte).await.unwrap_or(0),
+                0,
+                "{ip} {domain}"
+            );
+        }
+    }
 
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
     dns_task.abort();

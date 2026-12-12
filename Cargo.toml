@@ -63,6 +63,7 @@ plumbd-hysteria2 = { path = "crates/plumbd-hysteria2" }
 plumbd-netstack = { path = "crates/plumbd-netstack" }
 plumbd-policy = { path = "crates/plumbd-policy" }
 plumbd-proto = { path = "crates/plumbd-proto" }
+plumbd-rules = { path = "crates/plumbd-rules" }
 plumbd-ss2022 = { path = "crates/plumbd-ss2022" }
 plumbd-tun = { path = "crates/plumbd-tun" }
 prost = "0.14.6"

@@ -1,0 +1,50 @@
+package plumbd:policy@0.1.0;
+
+/// Loaders consume the stream. Check the producer's completion future before
+/// using the result, since a closed stream can also indicate a read error.
+interface rules {
+    enum format { mrs, srs }
+
+    variant load-error {
+        invalid-data(string),
+        unsupported(string),
+        limit-exceeded(string),
+        not-found(string),
+        io(string),
+    }
+
+    record selector {
+        category: string,
+        /// Match entries with all of these attribute keys.
+        attributes: list<string>,
+    }
+
+    /// Integers in network order, with the most significant half first.
+    variant ip-address {
+        v4(u32),
+        v6(tuple<u64, u64>),
+    }
+
+    resource geosite {
+        select: async func(categories: list<selector>) -> result<domain-set, load-error>;
+    }
+
+    resource geoip {
+        select: async func(categories: list<string>) -> result<ip-set, load-error>;
+    }
+
+    resource domain-set {
+        matches: func(domain: string) -> bool;
+        union: static async func(sets: list<borrow<domain-set>>) -> result<domain-set, load-error>;
+    }
+
+    resource ip-set {
+        matches: func(ip: ip-address) -> bool;
+        union: static async func(sets: list<borrow<ip-set>>) -> result<ip-set, load-error>;
+    }
+
+    load-geosite: async func(data: stream<u8>) -> result<geosite, load-error>;
+    load-geoip: async func(data: stream<u8>) -> result<geoip, load-error>;
+    load-domains: async func(encoding: format, data: stream<u8>) -> result<domain-set, load-error>;
+    load-ips: async func(encoding: format, data: stream<u8>) -> result<ip-set, load-error>;
+}

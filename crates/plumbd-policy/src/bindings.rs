@@ -62,6 +62,16 @@ mod generated {
             "plumbd:policy/engine.[method]tcp-connection.write": store,
             "plumbd:policy/engine.[method]tcp-connection.shutdown": store,
             "plumbd:policy/process.spawn": store,
+            "plumbd:policy/rules.load-geosite": store,
+            "plumbd:policy/rules.load-geoip": store,
+            "plumbd:policy/rules.load-domains": store,
+            "plumbd:policy/rules.load-ips": store,
+            "plumbd:policy/rules.[method]geosite.select": store,
+            "plumbd:policy/rules.[method]geoip.select": store,
+            "plumbd:policy/rules.[method]domain-set.matches": trappable,
+            "plumbd:policy/rules.[method]ip-set.matches": trappable,
+            "plumbd:policy/rules.[static]domain-set.union": store,
+            "plumbd:policy/rules.[static]ip-set.union": store,
         },
         exports: {
             default: async | store,
@@ -75,12 +85,18 @@ mod generated {
             "wasi:http/client@0.3.0": wasmtime_wasi_http::p3::bindings::http::client,
             "plumbd:policy/engine.tcp-connection": crate::host_engine::HostTcpConnection,
             "plumbd:policy/process.child": crate::host_process::HostChild,
+            "plumbd:policy/rules.geosite": plumbd_rules::GeoSite,
+            "plumbd:policy/rules.geoip": plumbd_rules::GeoIp,
+            "plumbd:policy/rules.domain-set": plumbd_rules::DomainSet,
+            "plumbd:policy/rules.ip-set": plumbd_rules::IpSet,
         },
     });
 }
 
 pub(crate) use generated::Policy as PolicyBindings;
-pub(crate) use generated::plumbd::policy::{engine as wit_engine, process as wit_process, types};
+pub(crate) use generated::plumbd::policy::{
+    engine as wit_engine, process as wit_process, rules, types,
+};
 
 fn nonzero_id(raw: u64, kind: &str) -> Result<NonZeroU64, types::EngineError> {
     NonZeroU64::new(raw)
