@@ -3,6 +3,8 @@
 //! Pass a descriptor from an authorized directory or a response obtained
 //! through the policy's outbound. Both loaders wait for the transfer result.
 //! Selections and unions own their indexes independently of the inputs.
+//! Each set caches recent positive and negative answers in guest memory.
+//! Misses go to the host, which handles all normalization and matching.
 //!
 //! ```no_run
 //! # use plumbd_policy_sdk::{filesystem::Descriptor, http_types::Response, rules::*};
@@ -15,8 +17,12 @@
 //! # Ok(())
 //! # }
 //! ```
-pub use crate::bindings::plumbd::policy::rules::*;
+mod cache;
+
+use crate::bindings::plumbd::policy::rules as raw;
 use crate::{filesystem::Descriptor, http_types::Response, wit_future};
+use cache::Cache;
+pub use raw::{Format, IpAddress, LoadError, Selector};
 use std::net::IpAddr;
 use wit_bindgen::StreamReader;
 
@@ -78,9 +84,48 @@ impl Source<'_> {
     }
 }
 
+#[derive(Debug)]
+pub struct Geosite(raw::Geosite);
+
+#[derive(Debug)]
+pub struct Geoip(raw::Geoip);
+
+#[derive(Debug)]
+pub struct DomainSet {
+    raw: raw::DomainSet,
+    // Keep each entry within 64 bytes. Longer names always go to the host.
+    cache: Cache<62>,
+}
+
+#[derive(Debug)]
+pub struct IpSet {
+    raw: raw::IpSet,
+    cache: Cache<16>,
+}
+
+pub async fn load_geosite(data: StreamReader<u8>) -> Result<Geosite, LoadError> {
+    raw::load_geosite(data).await.map(Geosite)
+}
+
+pub async fn load_geoip(data: StreamReader<u8>) -> Result<Geoip, LoadError> {
+    raw::load_geoip(data).await.map(Geoip)
+}
+
+pub async fn load_domains(format: Format, data: StreamReader<u8>) -> Result<DomainSet, LoadError> {
+    raw::load_domains(format, data).await.map(DomainSet::new)
+}
+
+pub async fn load_ips(format: Format, data: StreamReader<u8>) -> Result<IpSet, LoadError> {
+    raw::load_ips(format, data).await.map(IpSet::new)
+}
+
 impl Geosite {
     pub async fn load(source: Source<'_>) -> Result<Self, LoadError> {
         source.load(load_geosite).await
+    }
+
+    pub async fn select(&self, categories: Vec<Selector>) -> Result<DomainSet, LoadError> {
+        self.0.select(categories).await.map(DomainSet::new)
     }
 }
 
@@ -88,20 +133,64 @@ impl Geoip {
     pub async fn load(source: Source<'_>) -> Result<Self, LoadError> {
         source.load(load_geoip).await
     }
+
+    pub async fn select(&self, categories: Vec<String>) -> Result<IpSet, LoadError> {
+        self.0.select(categories).await.map(IpSet::new)
+    }
 }
 
 impl DomainSet {
+    fn new(raw: raw::DomainSet) -> Self {
+        Self {
+            raw,
+            cache: Cache::default(),
+        }
+    }
+
     pub async fn load(format: Format, source: Source<'_>) -> Result<Self, LoadError> {
         source
             .load(async |stream| load_domains(format, stream).await)
             .await
     }
+
+    pub async fn union(sets: Vec<&Self>) -> Result<Self, LoadError> {
+        let inputs = sets.into_iter().map(|set| &set.raw).collect();
+        raw::DomainSet::union(inputs).await.map(Self::new)
+    }
+
+    pub fn matches(&self, domain: &str) -> bool {
+        self.cache
+            .lookup(domain.as_bytes(), || self.raw.matches(domain))
+    }
 }
 
 impl IpSet {
+    fn new(raw: raw::IpSet) -> Self {
+        Self {
+            raw,
+            cache: Cache::default(),
+        }
+    }
+
     pub async fn load(format: Format, source: Source<'_>) -> Result<Self, LoadError> {
         source
             .load(async |stream| load_ips(format, stream).await)
             .await
+    }
+
+    pub async fn union(sets: Vec<&Self>) -> Result<Self, LoadError> {
+        let inputs = sets.into_iter().map(|set| &set.raw).collect();
+        raw::IpSet::union(inputs).await.map(Self::new)
+    }
+
+    pub fn matches(&self, ip: IpAddress) -> bool {
+        let query = || self.raw.matches(ip);
+        match ip {
+            IpAddress::V4(bits) => self.cache.lookup(&bits.to_be_bytes(), query),
+            IpAddress::V6((hi, lo)) => {
+                let bits = (u128::from(hi) << 64) | u128::from(lo);
+                self.cache.lookup(&bits.to_be_bytes(), query)
+            }
+        }
     }
 }

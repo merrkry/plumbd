@@ -37,7 +37,10 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, LoadErr
     }
     let first = db.select(vec!["one".into()]).await?;
     let second = db.select(vec!["two".into()]).await?;
+    assert!(first.matches("a.local"));
+    assert!(!second.matches("a.local"));
     let domains = DomainSet::union(vec![&first, &second]).await?;
+    assert!(domains.matches("a.local"));
     Ok(Allow { domains, ips })
 }
 

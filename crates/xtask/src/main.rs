@@ -139,6 +139,18 @@ fn check_all(root: &Path) -> Result<()> {
         root,
         "cargo",
         &[
+            "test",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--locked",
+            "-p",
+            "plumbd-policy-sdk",
+        ],
+    )?;
+    exec(
+        root,
+        "cargo",
+        &[
             "clippy",
             "--manifest-path",
             "guests/Cargo.toml",
