@@ -1,4 +1,4 @@
-use super::{parse_ip_port, types};
+use super::types;
 use plumbd_policy_sdk::{
     Connection, IncomingRequest, Outcome, build_http_request, dns::record_type, engine, forward,
     http_types, read_http_response, spawn_local, tcp_handler,
@@ -43,7 +43,7 @@ pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
     })?;
     let server = engine::create_server(
         &types::ProtocolConfig::Direct(types::DirectInboundConfig {
-            destination: parse_ip_port(target)?,
+            destination: target.parse()?,
             transports: types::Transports::Tcp,
             udp_idle_timeout_ms: None,
         }),
@@ -65,7 +65,7 @@ pub async fn pending<C: Connection>(
     index: u64,
     request: IncomingRequest<'_>,
 ) -> Result<Outcome<C>> {
-    let endpoint = parse_ip_port(peer)?;
+    let endpoint: types::Endpoint = peer.parse()?;
     match index {
         1 => {
             let saved = outbound
@@ -98,11 +98,11 @@ pub async fn pending<C: Connection>(
                 cache_capacity: None,
             })?;
             if index == 3 {
-                let resolver = engine::create_resolver(&client)?;
-                engine::resolve_host(&resolver, "pending.test".into()).await?;
+                let resolver = client.resolver()?;
+                resolver.resolve("pending.test").await?;
             } else {
                 let query = engine::new_query("pending.test", record_type::A)?;
-                engine::exchange_dns(&client, &query).await?;
+                client.exchange(&query).await?;
             }
         }
         _ => return forward(outbound, request).await,

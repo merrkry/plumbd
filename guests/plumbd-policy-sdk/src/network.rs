@@ -1,4 +1,4 @@
-use crate::{engine, spawn_local, types};
+use crate::{DomainEndpoint, engine, spawn_local, types};
 use std::{future::poll_fn, net::SocketAddr, pin::pin, rc::Rc, task::Poll};
 use wit_bindgen::StreamReader;
 type Result<T> = std::result::Result<T, types::EngineError>;
@@ -35,40 +35,6 @@ pub(crate) async fn until_cancelled<T>(
 
 pub use engine::{TcpConnection, UdpConnection};
 
-pub fn dns_handler(
-    callback: impl AsyncFn(engine::DnsQuery) -> Result<Option<engine::DnsResponse>> + 'static,
-) -> Result<types::DnsHandler> {
-    let registration = engine::register_dns_handler()?;
-    dispatch(
-        registration.requests,
-        async move |engine::DnsCall { query, request }| {
-            if let Some(result) = until_cancelled(callback(query), request.cancelled()).await {
-                engine::finish_dns(request, result);
-            }
-        },
-    );
-    Ok(registration.handle)
-}
-
-pub fn resolver(
-    callback: impl AsyncFn(String, &engine::Lookup) -> Result<()> + 'static,
-) -> Result<types::Resolver> {
-    let registration = engine::register_resolver()?;
-    dispatch(
-        registration.requests,
-        async move |engine::ResolveRequest { host, request }| {
-            if let Some(Err(e)) =
-                until_cancelled(callback(host, &request), request.cancelled()).await
-            {
-                let _ = request
-                    .emit(engine::ResolveEvent::Error(format!("{e:?}")))
-                    .await;
-            }
-        },
-    );
-    Ok(registration.handle)
-}
-
 type Dial<T, C> = Box<dyn Fn(T) -> std::pin::Pin<Box<dyn Future<Output = Result<C>>>>>;
 
 fn callback<T: 'static, C: 'static>(f: impl AsyncFn(T) -> Result<C> + 'static) -> Dial<T, C> {
@@ -77,24 +43,6 @@ fn callback<T: 'static, C: 'static>(f: impl AsyncFn(T) -> Result<C> + 'static) -
         let f = f.clone();
         Box::pin(async move { f(target).await })
     })
-}
-
-#[derive(Clone, Debug)]
-pub struct DomainEndpoint {
-    pub host: String,
-    pub port: u16,
-}
-
-impl From<DomainEndpoint> for types::Endpoint {
-    fn from(target: DomainEndpoint) -> Self {
-        crate::domain_endpoint(target.host, target.port)
-    }
-}
-
-impl From<std::net::SocketAddr> for types::Endpoint {
-    fn from(target: std::net::SocketAddr) -> Self {
-        crate::ip_endpoint(target.ip().to_string(), target.port())
-    }
 }
 
 /// Register the supported target and transport combinations as one outbound.
@@ -167,7 +115,7 @@ impl Dialer {
         let port = destination.port;
         match destination.host {
             HostAddr::Ip(ip) => {
-                let addr = std::net::SocketAddr::new(ip.parse().map_err(|_| unsupported())?, port);
+                let addr = SocketAddr::new(ip.into(), port);
                 match protocol {
                     TransportProtocol::Tcp => self.ip_tcp.as_ref().ok_or_else(unsupported)?(addr)
                         .await
@@ -215,6 +163,14 @@ fn opener<T: 'static>(
 }
 
 impl types::Outbound {
+    /// Create a system outbound with default socket hints. Use
+    /// [`Self::with_resolver`] to dial domain targets as well.
+    pub fn system() -> Result<Self> {
+        engine::create_outbound(&types::OutboundConfig::System(
+            crate::default_system_outbound(),
+        ))
+    }
+
     /// Return a handle which may defer establishing the transport.
     pub async fn prepare_tcp(&self, destination: types::Endpoint) -> Result<TcpConnection> {
         engine::prepare_tcp(self, destination).await

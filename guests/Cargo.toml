@@ -8,6 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 plumbd-policy-sdk = { path = "plumbd-policy-sdk" }
 wit-bindgen = { version = "0.64.0", features = ["async-spawn"] }
 

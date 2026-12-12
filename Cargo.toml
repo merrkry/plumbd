@@ -6,6 +6,7 @@ members = [
   "crates/plumbd-proto",
   "crates/plumbd-rules",
   "crates/plumbd-dns",
+  "crates/plumbd-address",
   "crates/plumbd-ss2022",
   "crates/plumbd-anytls",
   "crates/plumbd-hysteria2",
@@ -57,6 +58,7 @@ parking_lot = "0.13.0"
 plumbd-anytls = { path = "crates/plumbd-anytls" }
 plumbd-core = { path = "crates/plumbd-core" }
 plumbd-dns = { path = "crates/plumbd-dns" }
+plumbd-address = { path = "crates/plumbd-address" }
 plumbd-engine = { path = "crates/plumbd-engine" }
 plumbd-host = { path = "crates/plumbd-host" }
 plumbd-hysteria2 = { path = "crates/plumbd-hysteria2" }

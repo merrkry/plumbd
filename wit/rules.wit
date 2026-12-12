@@ -3,6 +3,8 @@ package plumbd:policy@0.1.0;
 /// Loaders consume the stream. Check the producer's completion future before
 /// using the result, since a closed stream can also indicate a read error.
 interface rules {
+    use types.{ip-address};
+
     enum format { mrs, srs }
 
     variant load-error {
@@ -17,12 +19,6 @@ interface rules {
         category: string,
         /// Match entries with all of these attribute keys.
         attributes: list<string>,
-    }
-
-    /// Integers in network order, with the most significant half first.
-    variant ip-address {
-        v4(u32),
-        v6(tuple<u64, u64>),
     }
 
     resource geosite {

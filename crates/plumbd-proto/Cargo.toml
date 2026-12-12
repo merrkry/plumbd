@@ -20,6 +20,7 @@ futures-util.workspace = true
 http.workspace = true
 httparse.workspace = true
 parking_lot = { workspace = true, optional = true }
+plumbd-address.workspace = true
 plumbd-core.workspace = true
 quinn = { workspace = true, optional = true }
 rustls.workspace = true

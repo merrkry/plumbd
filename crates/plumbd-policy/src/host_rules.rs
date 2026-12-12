@@ -4,7 +4,6 @@ use crate::{
 };
 use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, MAX_INPUT, Selector};
 use std::{
-    net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -203,13 +202,7 @@ impl rules::HostIpSet for PolicyState {
     }
 
     fn matches(&mut self, r: Resource<IpSet>, ip: rules::IpAddress) -> wasmtime::Result<bool> {
-        let ip = match ip {
-            rules::IpAddress::V4(v) => Ipv4Addr::from_bits(v).into(),
-            rules::IpAddress::V6((hi, lo)) => {
-                Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo)).into()
-            }
-        };
-        Ok(self.table.get(&r)?.matches(ip))
+        Ok(self.table.get(&r)?.matches(ip.into()))
     }
 }
 

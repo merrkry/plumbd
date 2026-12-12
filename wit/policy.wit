@@ -69,8 +69,14 @@ interface types {
         udp,
     }
 
+    /// Integers in network order, with the most significant half first.
+    variant ip-address {
+        v4(u32),
+        v6(tuple<u64, u64>),
+    }
+
     variant host-addr {
-        ip(string),
+        ip(ip-address),
         domain(string),
     }
 
@@ -322,7 +328,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-inbound-config,
-        transports, transport-protocol, session-handler, dns-handler, socket-address,
+        transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, inbound-address, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
@@ -372,7 +378,7 @@ interface engine {
     lazy-tcp: func(target: endpoint) -> result<lazy-tcp-connection, engine-error>;
     lazy-udp: func(target: endpoint) -> result<lazy-udp-connection, engine-error>;
 
-    variant resolve-event { addresses(list<string>), error(string) }
+    variant resolve-event { addresses(list<ip-address>), error(string) }
     /// Each emission is one incremental result. Drop the lookup to end the
     /// stream. Dropping the resolution on the consumer side cancels the lookup.
     resource lookup {
@@ -388,7 +394,7 @@ interface engine {
     record question { name: string, record-type: u16, dns-class: u16 }
     resource dns-query {
         question: func() -> question;
-        addresses: func(ips: list<string>, ttl: u32) -> result<dns-response, engine-error>;
+        addresses: func(ips: list<ip-address>, ttl: u32) -> result<dns-response, engine-error>;
         cname: func(name: string, ttl: u32) -> result<dns-response, engine-error>;
         reply: func(code: u16) -> result<dns-response, engine-error>;
     }
@@ -469,7 +475,7 @@ interface engine {
     create-outbound: func(config: outbound-config) -> result<outbound, engine-error>;
     create-dns-client: func(config: dns-client-config) -> result<dns-client, engine-error>;
     create-resolver: func(client: borrow<dns-client>) -> result<resolver, engine-error>;
-    resolve-host: async func(resolver: borrow<resolver>, host: string) -> result<list<string>, engine-error>;
+    resolve-host: async func(resolver: borrow<resolver>, host: string) -> result<list<ip-address>, engine-error>;
 
     /// Emit a structured log record through the host tracing sink.
     log: func(level: log-level, message: string);

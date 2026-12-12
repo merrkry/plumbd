@@ -2,8 +2,7 @@
 //! interoperability suites via `plumbd run --policy`.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, credentials, default_system_outbound, domain_endpoint, engine, export_policy,
-    forwarder, ip_endpoint, listen, types,
+    PolicyHandler, credentials, engine, export_policy, forwarder, listen, types,
 };
 use std::env;
 
@@ -17,38 +16,6 @@ fn require_env(key: &str) -> Result<String, types::EngineError> {
     env_var(key).ok_or_else(|| {
         types::EngineError::InvalidConfig(format!("missing required env var `{key}`"))
     })
-}
-
-fn parse_endpoint(raw: &str) -> Result<types::Endpoint, types::EngineError> {
-    let (host, port_str) = if let Some(rest) = raw.strip_prefix('[') {
-        let (ip, after) = rest.split_once("]:").ok_or_else(|| {
-            types::EngineError::InvalidConfig(format!("invalid bracketed endpoint `{raw}`"))
-        })?;
-        return Ok(ip_endpoint(ip, parse_port(port_str_or(after, raw)?)?));
-    } else {
-        raw.rsplit_once(':')
-            .ok_or_else(|| types::EngineError::InvalidConfig(format!("invalid endpoint `{raw}`")))?
-    };
-    let port = parse_port(port_str)?;
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        Ok(ip_endpoint(host, port))
-    } else {
-        Ok(domain_endpoint(host, port))
-    }
-}
-
-fn port_str_or<'a>(s: &'a str, raw: &str) -> Result<&'a str, types::EngineError> {
-    if s.is_empty() {
-        return Err(types::EngineError::InvalidConfig(format!(
-            "missing port in endpoint `{raw}`"
-        )));
-    }
-    Ok(s)
-}
-
-fn parse_port(raw: &str) -> Result<u16, types::EngineError> {
-    raw.parse::<u16>()
-        .map_err(|e| types::EngineError::InvalidConfig(format!("invalid port `{raw}`: {e}")))
 }
 
 fn parse_ss2022_method(raw: &str) -> Result<types::Ss2022Method, types::EngineError> {
@@ -107,13 +74,12 @@ fn parse_ss2022_users(raw: &str) -> Result<Vec<types::Ss2022User>, types::Engine
 }
 
 fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
-    let system =
-        engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
+    let system = types::Outbound::system()?;
     let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
     match kind.as_str() {
         "system" => Ok(system),
         "http" => {
-            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let server = require_env("OUTBOUND_SERVER")?.parse()?;
             engine::create_outbound(&types::OutboundConfig::Http(types::HttpOutboundConfig {
                 server,
                 credentials: parse_credentials("OUTBOUND_USER", "OUTBOUND_PASS"),
@@ -121,7 +87,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
             }))
         }
         "socks5" => {
-            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let server = require_env("OUTBOUND_SERVER")?.parse()?;
             engine::create_outbound(&types::OutboundConfig::Socks5(
                 types::Socks5OutboundConfig {
                     server,
@@ -131,7 +97,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
             ))
         }
         "ss2022" => {
-            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let server = require_env("OUTBOUND_SERVER")?.parse()?;
             let method = parse_ss2022_method(&require_env("OUTBOUND_METHOD")?)?;
             let password = require_env("OUTBOUND_PASSWORD")?;
             engine::create_outbound(&types::OutboundConfig::Ss2022(
@@ -144,7 +110,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
             ))
         }
         "anytls" => {
-            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let server = require_env("OUTBOUND_SERVER")?.parse()?;
             let password = require_env("OUTBOUND_PASSWORD")?;
             engine::create_outbound(&types::OutboundConfig::Anytls(
                 types::AnytlsOutboundConfig {
@@ -159,7 +125,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
             ))
         }
         "hysteria2" => {
-            let server = parse_endpoint(&require_env("OUTBOUND_SERVER")?)?;
+            let server = require_env("OUTBOUND_SERVER")?.parse()?;
             let password = require_env("OUTBOUND_PASSWORD")?;
             engine::create_outbound(&types::OutboundConfig::Hysteria2(
                 types::Hysteria2OutboundConfig {
@@ -215,7 +181,7 @@ async fn setup_inbound(
             return Ok(input.handle);
         }
         "direct" => {
-            let destination = parse_endpoint(&require_env("INBOUND_TARGET")?)?;
+            let destination = require_env("INBOUND_TARGET")?.parse()?;
             let transports = match env_var("INBOUND_TRANSPORTS").as_deref() {
                 None | Some("tcp") => types::Transports::Tcp,
                 Some("udp") => types::Transports::Udp,
