@@ -17,9 +17,9 @@ use plumbd_engine::Ss2022Method;
 #[cfg(feature = "anytls-inbound")]
 use plumbd_engine::{AnyTlsServerConfig, PaddingScheme};
 use plumbd_engine::{
-    DnsClientHandle, DnsClientSpec, DnsConfig, DnsUpstream, EngineError, EngineEvent, Forward,
-    InboundId, OutboundId, OutboundSpec, Protocol, SessionId, SessionInfo, SessionSnapshot,
-    SniffConfig, SniffInfo, SniffProtocol, Transports,
+    DnsClientSpec, DnsConfig, DnsUpstream, EngineError, EngineEvent, InboundId, OutboundId,
+    OutboundSpec, Protocol, SessionId, SessionInfo, SessionSnapshot, SniffConfig, SniffInfo,
+    SniffProtocol,
 };
 #[cfg(feature = "ss2022-inbound")]
 use plumbd_engine::{Ss2022ServerConfig, Ss2022User};
@@ -37,9 +37,37 @@ mod generated {
         path: "../../wit",
         world: "plumbd:policy/policy",
         imports: {
-            "plumbd:policy/engine.create-inbound": store,
-            "plumbd:policy/engine.resolve-host": store,
+            "plumbd:policy/engine.[method]dial-request.cancelled": store | trappable,
+            "plumbd:policy/engine.[method]lookup.cancelled": store | trappable,
+            "plumbd:policy/engine.[method]dns-request.cancelled": store | trappable,
+            "plumbd:policy/engine.[method]tcp-connection.info": trappable,
+            "plumbd:policy/engine.[method]udp-connection.info": trappable,
+            "plumbd:policy/engine.[method]dns-query.question": trappable,
+            "plumbd:policy/engine.[method]incoming.state": trappable,
+            "plumbd:policy/engine.finish-dial": trappable,
+            "plumbd:policy/engine.finish-dns": trappable,
+            "plumbd:policy/engine.[method]server.transports": trappable,
+            "plumbd:policy/engine.bind-socket": store,
+            "plumbd:policy/engine.bind-datagrams": store,
+            "plumbd:policy/engine.handle-dns": store,
+            "plumbd:policy/engine.serve-stream": store,
+            "plumbd:policy/engine.decide": store,
+            "plumbd:policy/engine.prepare-tcp": store,
+            "plumbd:policy/engine.prepare-udp": store,
+            "plumbd:policy/engine.establish-tcp": store,
+            "plumbd:policy/engine.establish-udp": store,
+            "plumbd:policy/engine.into-tcp-io": store,
+            "plumbd:policy/engine.register-handler": store,
+            "plumbd:policy/engine.register-dialer": store,
+            "plumbd:policy/engine.register-resolver": store,
+            "plumbd:policy/engine.register-dns-handler": store,
+            "plumbd:policy/engine.lazy-tcp": store,
+            "plumbd:policy/engine.lazy-udp": store,
             "plumbd:policy/engine.exchange-dns": store,
+            "plumbd:policy/engine.[method]incoming.accept": store,
+            "plumbd:policy/engine.[method]lookup.emit": store,
+            "plumbd:policy/engine.[method]resolution.next": store,
+            "plumbd:policy/engine.resolve-host": store,
             "plumbd:policy/types.[method]outbound.id": trappable,
             "plumbd:policy/types.[method]outbound.duplicate": trappable,
             "plumbd:policy/types.[method]outbound.drain": store | trappable,
@@ -51,6 +79,12 @@ mod generated {
             "plumbd:policy/types.[method]dns-client.duplicate": trappable,
             "plumbd:policy/types.[method]dns-client.drain": store | trappable,
             "plumbd:policy/types.[method]dns-client.abort": store | trappable,
+            "plumbd:policy/types.[method]session-handler.duplicate": trappable,
+            "plumbd:policy/types.[method]session-handler.drain": store | trappable,
+            "plumbd:policy/types.[method]session-handler.abort": store | trappable,
+            "plumbd:policy/types.[method]dns-handler.duplicate": trappable,
+            "plumbd:policy/types.[method]dns-handler.drain": store | trappable,
+            "plumbd:policy/types.[method]dns-handler.abort": store | trappable,
             "plumbd:policy/types.[method]resolver.duplicate": trappable,
             "plumbd:policy/types.[method]resolver.drain": store | trappable,
             "plumbd:policy/types.[method]resolver.abort": store | trappable,
@@ -59,11 +93,10 @@ mod generated {
             "plumbd:policy/engine.respond": trappable,
             "plumbd:policy/engine.shutdown-requested": store,
             "plumbd:policy/engine.send-http": store,
-            "plumbd:policy/engine.connect-tcp": store,
             "plumbd:policy/engine.session-events": store | trappable,
-            "plumbd:policy/engine.[method]tcp-connection.read": store,
-            "plumbd:policy/engine.[method]tcp-connection.write": store,
-            "plumbd:policy/engine.[method]tcp-connection.shutdown": store,
+            "plumbd:policy/engine.[method]tcp-io.read": store,
+            "plumbd:policy/engine.[method]tcp-io.write": store,
+            "plumbd:policy/engine.[method]tcp-io.shutdown": store,
             "plumbd:policy/process.spawn": store,
             "plumbd:policy/rules.load-geosite": store,
             "plumbd:policy/rules.load-geoip": store,
@@ -80,6 +113,17 @@ mod generated {
             default: async | store,
         },
         with: {
+            "plumbd:policy/types.session-handler": plumbd_engine::Handler,
+            "plumbd:policy/types.dns-handler": plumbd_engine::DnsHandler,
+            "plumbd:policy/engine.tcp-connection": crate::network::StoredTcp,
+            "plumbd:policy/engine.udp-connection": crate::network::StoredUdp,
+            "plumbd:policy/engine.server": plumbd_engine::Server,
+            "plumbd:policy/engine.dial-request": crate::network::DialRequest,
+            "plumbd:policy/engine.lookup": crate::network::Lookup,
+            "plumbd:policy/engine.resolution": crate::network::Resolution,
+            "plumbd:policy/engine.dns-request": crate::dns::DnsRequest,
+            "plumbd:policy/engine.dns-query": crate::dns::Query,
+            "plumbd:policy/engine.dns-response": crate::dns::Response,
             "plumbd:policy/types.outbound": plumbd_engine::Outbound,
             "plumbd:policy/types.inbound": plumbd_engine::Inbound,
             "plumbd:policy/types.dns-client": plumbd_engine::DnsClientHandle,
@@ -87,7 +131,7 @@ mod generated {
             "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,
             "wasi:http/client@0.3.0": wasmtime_wasi_http::p3::bindings::http::client,
             "plumbd:policy/engine.incoming": crate::dispatch::Request,
-            "plumbd:policy/engine.tcp-connection": crate::host_engine::HostTcpConnection,
+            "plumbd:policy/engine.tcp-io": crate::host_engine::HostTcpIo,
             "plumbd:policy/process.child": crate::host_process::HostChild,
             "plumbd:policy/rules.geosite": plumbd_rules::GeoSite,
             "plumbd:policy/rules.geoip": plumbd_rules::GeoIp,
@@ -136,6 +180,7 @@ pub(crate) fn borrow_handle<T: Clone + Send + 'static>(
 pub(crate) fn map_engine_error(error: EngineError) -> types::EngineError {
     match error {
         EngineError::InvalidConfig(msg) => types::EngineError::InvalidConfig(msg),
+        EngineError::NotAccepted => types::EngineError::NotAccepted,
         EngineError::Stopped | EngineError::Closed => types::EngineError::Closed(error.to_string()),
         EngineError::Core(plumbd_core::CoreError::Io(io)) => types::EngineError::Io(io.to_string()),
         EngineError::Core(plumbd_core::CoreError::InvalidTarget(msg)) => {
@@ -161,10 +206,40 @@ fn format_ip(ip: IpAddr) -> String {
     out
 }
 
-fn format_socket_addr(addr: SocketAddr) -> String {
-    let mut out = String::with_capacity(if addr.is_ipv4() { 21 } else { 48 });
-    let _ = write!(out, "{addr}");
-    out
+impl From<SocketAddr> for types::SocketAddress {
+    fn from(addr: SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(a) => Self::Ipv4((u32::from(*a.ip()), a.port())),
+            SocketAddr::V6(a) => {
+                let ip = u128::from(*a.ip());
+                Self::Ipv6(types::Ipv6SocketAddress {
+                    address: ((ip >> 64) as u64, ip as u64),
+                    port: a.port(),
+                    flow_info: a.flowinfo(),
+                    scope_id: a.scope_id(),
+                })
+            }
+        }
+    }
+}
+
+impl From<types::SocketAddress> for SocketAddr {
+    fn from(addr: types::SocketAddress) -> Self {
+        match addr {
+            types::SocketAddress::Ipv4((ip, port)) => {
+                Self::new(std::net::Ipv4Addr::from(ip).into(), port)
+            }
+            types::SocketAddress::Ipv6(a) => {
+                let ip = u128::from(a.address.0) << 64 | u128::from(a.address.1);
+                Self::V6(std::net::SocketAddrV6::new(
+                    ip.into(),
+                    a.port,
+                    a.flow_info,
+                    a.scope_id,
+                ))
+            }
+        }
+    }
 }
 
 pub(crate) fn endpoint_to_wit(endpoint: &Endpoint) -> types::Endpoint {
@@ -264,140 +339,67 @@ fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
     }
 }
 
-pub(crate) enum Inbound {
-    Session(std::net::SocketAddr, Protocol),
-    Tun(plumbd_core::TunConfig),
-    Dns {
-        listen: std::net::SocketAddr,
-        transports: Transports,
-        client: DnsClientHandle,
-    },
+pub(crate) fn tun_from_wit(
+    tun: types::TunInboundConfig,
+) -> Result<plumbd_core::TunConfig, types::EngineError> {
+    let mut addresses = Vec::with_capacity(tun.addresses.len());
+    for addr in tun.addresses {
+        let ip = addr.address.parse().map_err(|err| {
+            types::EngineError::InvalidConfig(format!(
+                "invalid TUN address '{}': {err}",
+                addr.address
+            ))
+        })?;
+        addresses.push(plumbd_core::TunAddress {
+            address: ip,
+            prefix: addr.prefix,
+        });
+    }
+    Ok(plumbd_core::TunConfig {
+        name: tun.name,
+        mtu: tun.mtu,
+        addresses,
+        udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
+        congestion_control: match tun.congestion_control {
+            Some(types::TunCongestionControl::None) => plumbd_core::TunCongestionControl::None,
+            None | Some(types::TunCongestionControl::Cubic) => {
+                plumbd_core::TunCongestionControl::Cubic
+            }
+        },
+    })
 }
 
-pub(crate) fn inbound_config_from_wit(
-    table: &ResourceTable,
-    config: types::InboundConfig,
-) -> Result<Inbound, types::EngineError> {
+pub(crate) fn protocol_from_wit(
+    config: types::ProtocolConfig,
+) -> Result<Protocol, types::EngineError> {
     match config {
-        types::InboundConfig::Direct(direct) => {
-            let listen = direct.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid listen address '{}': {err}",
-                    direct.listen
-                ))
-            })?;
+        types::ProtocolConfig::Direct(direct) => {
             let destination = endpoint_from_wit(direct.destination)?;
-            Ok(Inbound::Session(
-                listen,
-                Protocol::Direct {
-                    destination,
-                    transports: match direct.transports {
-                        types::Transports::Tcp => Transports::Tcp,
-                        types::Transports::Udp => Transports::Udp,
-                        types::Transports::Both => Transports::Both,
-                    },
-                    udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
-                },
-            ))
-        }
-        types::InboundConfig::Tun(tun) => {
-            let mut addresses = Vec::with_capacity(tun.addresses.len());
-            for addr in tun.addresses {
-                let ip = addr.address.parse().map_err(|err| {
-                    types::EngineError::InvalidConfig(format!(
-                        "invalid TUN address '{}': {err}",
-                        addr.address
-                    ))
-                })?;
-                addresses.push(plumbd_core::TunAddress {
-                    address: ip,
-                    prefix: addr.prefix,
-                });
-            }
-            Ok(Inbound::Tun(plumbd_core::TunConfig {
-                name: tun.name,
-                mtu: tun.mtu,
-                addresses,
-                udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
-                congestion_control: match tun.congestion_control {
-                    Some(types::TunCongestionControl::None) => {
-                        plumbd_core::TunCongestionControl::None
-                    }
-                    None | Some(types::TunCongestionControl::Cubic) => {
-                        plumbd_core::TunCongestionControl::Cubic
-                    }
-                },
-            }))
-        }
-        types::InboundConfig::Dns(dns) => {
-            let listen = dns.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid DNS listen address '{}': {err}",
-                    dns.listen
-                ))
-            })?;
-            Ok(Inbound::Dns {
-                listen,
-                transports: match (dns.tcp, dns.udp) {
-                    (true, true) => Transports::Both,
-                    (true, false) => Transports::Tcp,
-                    (false, true) => Transports::Udp,
-                    (false, false) => {
-                        return Err(types::EngineError::InvalidConfig(
-                            "DNS requires TCP or UDP".into(),
-                        ));
-                    }
-                },
-                client: borrow_handle(table, &dns.client)?,
+            Ok(Protocol::Direct {
+                destination,
+                transports: crate::network::transports(direct.transports),
+                udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
             })
         }
         #[cfg(feature = "http-inbound")]
-        types::InboundConfig::Http(http) => {
-            let listen = http.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid HTTP listen address '{}': {err}",
-                    http.listen
-                ))
-            })?;
-            Ok(Inbound::Session(
-                listen,
-                Protocol::Http {
-                    credentials: http.credentials.map(credentials_from_wit),
-                },
-            ))
-        }
+        types::ProtocolConfig::Http(http) => Ok(Protocol::Http {
+            credentials: http.credentials.map(credentials_from_wit),
+        }),
         #[cfg(not(feature = "http-inbound"))]
-        types::InboundConfig::Http(_) => Err(types::EngineError::Other(
+        types::ProtocolConfig::Http(_) => Err(types::EngineError::Other(
             "HTTP inbound requires the `http-inbound` feature".into(),
         )),
         #[cfg(feature = "socks5-inbound")]
-        types::InboundConfig::Socks5(socks) => {
-            let listen = socks.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid SOCKS5 listen address '{}': {err}",
-                    socks.listen
-                ))
-            })?;
-            Ok(Inbound::Session(
-                listen,
-                Protocol::Socks5 {
-                    credentials: socks.credentials.map(credentials_from_wit),
-                    udp_idle_timeout: socks.udp_idle_timeout_ms.map(Duration::from_millis),
-                },
-            ))
-        }
+        types::ProtocolConfig::Socks5(socks) => Ok(Protocol::Socks5 {
+            credentials: socks.credentials.map(credentials_from_wit),
+            udp_idle_timeout: socks.udp_idle_timeout_ms.map(Duration::from_millis),
+        }),
         #[cfg(not(feature = "socks5-inbound"))]
-        types::InboundConfig::Socks5(_) => Err(types::EngineError::Other(
+        types::ProtocolConfig::Socks5(_) => Err(types::EngineError::Other(
             "SOCKS5 inbound requires the `socks5-inbound` feature".into(),
         )),
         #[cfg(feature = "ss2022-inbound")]
-        types::InboundConfig::Ss2022(ss) => {
-            let listen = ss.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid Shadowsocks 2022 listen address '{}': {err}",
-                    ss.listen
-                ))
-            })?;
+        types::ProtocolConfig::Ss2022(ss) => {
             let mut cfg =
                 Ss2022ServerConfig::single_user(ss2022_method_from_wit(ss.method), ss.password);
             cfg.users = ss
@@ -411,23 +413,14 @@ pub(crate) fn inbound_config_from_wit(
             if let Some(ms) = ss.udp_idle_timeout_ms {
                 cfg.udp_idle_timeout = Duration::from_millis(ms);
             }
-            Ok(Inbound::Session(
-                listen,
-                Protocol::Shadowsocks2022 { config: cfg },
-            ))
+            Ok(Protocol::Shadowsocks2022 { config: cfg })
         }
         #[cfg(not(feature = "ss2022-inbound"))]
-        types::InboundConfig::Ss2022(_) => Err(types::EngineError::Other(
+        types::ProtocolConfig::Ss2022(_) => Err(types::EngineError::Other(
             "Shadowsocks 2022 inbound requires the `ss2022-inbound` feature".into(),
         )),
         #[cfg(feature = "anytls-inbound")]
-        types::InboundConfig::Anytls(any) => {
-            let listen = any.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid AnyTLS listen address '{}': {err}",
-                    any.listen
-                ))
-            })?;
+        types::ProtocolConfig::Anytls(any) => {
             let mut cfg = AnyTlsServerConfig::new(any.password, any.cert_pem, any.key_pem);
             if let Some(scheme_str) = any.padding_scheme {
                 cfg.padding_scheme =
@@ -437,32 +430,23 @@ pub(crate) fn inbound_config_from_wit(
                         ))
                     })?;
             }
-            Ok(Inbound::Session(listen, Protocol::AnyTls { config: cfg }))
+            Ok(Protocol::AnyTls { config: cfg })
         }
         #[cfg(not(feature = "anytls-inbound"))]
-        types::InboundConfig::Anytls(_) => Err(types::EngineError::Other(
+        types::ProtocolConfig::Anytls(_) => Err(types::EngineError::Other(
             "AnyTLS inbound requires the `anytls-inbound` feature".into(),
         )),
         #[cfg(feature = "hysteria2-inbound")]
-        types::InboundConfig::Hysteria2(hy2) => {
-            let listen = hy2.listen.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!(
-                    "invalid Hysteria 2 listen address '{}': {err}",
-                    hy2.listen
-                ))
-            })?;
+        types::ProtocolConfig::Hysteria2(hy2) => {
             let mut cfg = Hysteria2ServerConfig::new(hy2.password, hy2.cert_pem, hy2.key_pem);
             cfg.obfs_password = hy2.obfs_password;
             if let Some(ms) = hy2.udp_idle_timeout_ms {
                 cfg.udp_idle_timeout = Duration::from_millis(ms);
             }
-            Ok(Inbound::Session(
-                listen,
-                Protocol::Hysteria2 { config: cfg },
-            ))
+            Ok(Protocol::Hysteria2 { config: cfg })
         }
         #[cfg(not(feature = "hysteria2-inbound"))]
-        types::InboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
+        types::ProtocolConfig::Hysteria2(_) => Err(types::EngineError::Other(
             "Hysteria 2 inbound requires the `hysteria2-inbound` feature".into(),
         )),
     }
@@ -475,10 +459,6 @@ pub(crate) fn outbound_config_from_wit(
     match config {
         types::OutboundConfig::System(sys) => Ok(OutboundSpec::System {
             hints: socket_hints_from_wit(sys.hints),
-        }),
-        types::OutboundConfig::Resolve(resolve) => Ok(OutboundSpec::Resolve {
-            resolver: borrow_handle(table, &resolve.resolver)?,
-            carrier: borrow_handle(table, &resolve.carrier)?,
         }),
         #[cfg(feature = "http-outbound")]
         types::OutboundConfig::Http(http) => Ok(OutboundSpec::Http {
@@ -596,8 +576,6 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
         id: session_id_to_wit(info.id),
         inbound_id: info.inbound.map(inbound_id_to_wit),
         protocol: protocol_to_wit(info.protocol),
-        source: format_socket_addr(info.source),
-        destination: endpoint_to_wit(&info.destination),
     }
 }
 
@@ -607,7 +585,7 @@ pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::Sess
         inbound_id: snapshot.inbound.map(inbound_id_to_wit),
         outbound_id: snapshot.outbound.map(outbound_id_to_wit),
         protocol: protocol_to_wit(snapshot.protocol),
-        source: format_socket_addr(snapshot.source),
+        source: snapshot.source.map(Into::into),
         destination: endpoint_to_wit(&snapshot.destination),
         tx_bytes: snapshot.traffic.tx_bytes,
         rx_bytes: snapshot.traffic.rx_bytes,
@@ -625,29 +603,6 @@ pub(crate) fn session_event_to_wit(event: &EngineEvent) -> types::SessionEvent {
     }
 }
 
-pub(crate) fn route_decision_from_wit(
-    table: &mut ResourceTable,
-    decision: types::RouteDecision,
-) -> Result<Option<Forward>, EngineError> {
-    match decision {
-        types::RouteDecision::Reject => Ok(None),
-        types::RouteDecision::Forward(target) => {
-            let outbound = table
-                .delete(target.outbound)
-                .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
-            let destination = target
-                .destination
-                .map(endpoint_from_wit)
-                .transpose()
-                .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
-            Ok(Some(Forward {
-                outbound,
-                destination,
-            }))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_and_route_decision_conversions_validate_inputs() {
+    fn endpoint_conversion_validates_inputs() {
         assert!(matches!(
             endpoint_from_wit(types::Endpoint {
                 host: types::HostAddr::Domain(String::new()),
@@ -676,87 +631,37 @@ mod tests {
             }),
             Err(types::EngineError::InvalidConfig(_))
         ));
-
-        let engine =
-            plumbd_engine::Engine::new(std::sync::Arc::new(plumbd_core::DefaultPlatformHost));
-        let handle = engine
-            .create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })
-            .unwrap();
-        let id = handle.id();
-        let mut table = ResourceTable::new();
-        let resource = table.push(handle).unwrap();
-        let decision = route_decision_from_wit(
-            &mut table,
-            types::RouteDecision::Forward(types::ForwardTarget {
-                outbound: resource,
-                destination: Some(types::Endpoint {
-                    host: types::HostAddr::Domain("example.com".into()),
-                    port: 443,
-                }),
-            }),
-        )
-        .unwrap();
-        match decision {
-            Some(Forward {
-                outbound,
-                destination,
-            }) => {
-                assert_eq!(outbound.id(), id);
-                assert_eq!(
-                    destination,
-                    Some(Endpoint::Domain {
-                        host: "example.com".into(),
-                        port: 443,
-                    })
-                );
-            }
-            None => panic!("expected forward decision"),
-        }
     }
 
     #[test]
     fn tun_inbound_config_defaults_to_cubic_and_accepts_none() {
-        let default_spec = inbound_config_from_wit(
-            &ResourceTable::new(),
-            types::InboundConfig::Tun(types::TunInboundConfig {
-                name: "tun0".into(),
-                mtu: 1500,
-                addresses: vec![types::TunAddress {
-                    address: "198.18.0.1".into(),
-                    prefix: 24,
-                }],
-                udp_idle_timeout_ms: None,
-                congestion_control: None,
-            }),
-        )
+        let config = tun_from_wit(types::TunInboundConfig {
+            name: "tun0".into(),
+            mtu: 1500,
+            addresses: vec![types::TunAddress {
+                address: "198.18.0.1".into(),
+                prefix: 24,
+            }],
+            udp_idle_timeout_ms: None,
+            congestion_control: None,
+        })
         .unwrap();
-        let Inbound::Tun(config) = default_spec else {
-            panic!("expected Tun inbound spec");
-        };
         assert_eq!(
             config.congestion_control,
             plumbd_core::TunCongestionControl::Cubic
         );
 
-        let none_spec = inbound_config_from_wit(
-            &ResourceTable::new(),
-            types::InboundConfig::Tun(types::TunInboundConfig {
-                name: "tun1".into(),
-                mtu: 1500,
-                addresses: vec![types::TunAddress {
-                    address: "198.18.0.1".into(),
-                    prefix: 24,
-                }],
-                udp_idle_timeout_ms: Some(15_000),
-                congestion_control: Some(types::TunCongestionControl::None),
-            }),
-        )
+        let config = tun_from_wit(types::TunInboundConfig {
+            name: "tun1".into(),
+            mtu: 1500,
+            addresses: vec![types::TunAddress {
+                address: "198.18.0.1".into(),
+                prefix: 24,
+            }],
+            udp_idle_timeout_ms: Some(15_000),
+            congestion_control: Some(types::TunCongestionControl::None),
+        })
         .unwrap();
-        let Inbound::Tun(config) = none_spec else {
-            panic!("expected Tun inbound spec");
-        };
         assert_eq!(
             config.congestion_control,
             plumbd_core::TunCongestionControl::None

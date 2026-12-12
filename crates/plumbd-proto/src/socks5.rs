@@ -591,8 +591,10 @@ pub mod server {
                 return;
             };
             let mut stream = input.stream;
-            let peer = canonical_addr(input.peer);
-            let tcp_local = canonical_addr(input.local);
+            let peer = input.peer.map(canonical_addr);
+            let local = input.local.map(canonical_addr);
+            // SOCKS replies require a BND.ADDR even on an in-memory stream.
+            let reply_addr = local.unwrap_or_else(|| SocketAddr::from(([0; 4], 0)));
             let cmd = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
                 handshake(&mut stream, self.credentials.as_ref()).await
             })
@@ -613,7 +615,7 @@ pub mod server {
                                     plumbd_core::TcpReply::Accept => REP_SUCCEEDED,
                                     plumbd_core::TcpReply::Reject => 0x02,
                                 };
-                                write_reply(&mut stream, rep, tcp_local).await?;
+                                write_reply(&mut stream, rep, reply_addr).await?;
                                 Ok(stream)
                             })
                         },
@@ -622,20 +624,21 @@ pub mod server {
                 }
                 Command::UdpAssociate(advertised) => {
                     let setup = async {
-                        let Some(bind) = input.bind_udp else {
-                            let _ = write_reply(&mut stream, REP_COMMAND_NOT_SUPPORTED, tcp_local)
+                        let (Some(bind), Some(peer), Some(local)) = (input.bind_udp, peer, local)
+                        else {
+                            let _ = write_reply(&mut stream, REP_COMMAND_NOT_SUPPORTED, reply_addr)
                                 .await;
                             return None;
                         };
-                        let Ok(socket) = bind(SocketAddr::new(tcp_local.ip(), 0)).await else {
-                            let _ = write_reply(&mut stream, 0x01, tcp_local).await;
+                        let Ok(socket) = bind(SocketAddr::new(local.ip(), 0)).await else {
+                            let _ = write_reply(&mut stream, 0x01, reply_addr).await;
                             return None;
                         };
                         let local = canonical_addr(socket.local_addr().ok()?);
                         write_reply(&mut stream, REP_SUCCEEDED, local).await.ok()?;
-                        Some(socket)
+                        Some((socket, peer))
                     };
-                    let Ok(Some(socket)) = admission.run(setup).await else {
+                    let Ok(Some((socket, peer))) = admission.run(setup).await else {
                         return;
                     };
                     run_udp_associate(
@@ -839,7 +842,7 @@ pub mod server {
                     let (flow_ctx, flow_cancel) = session_ctx.child();
                     let handler_fut = handler.handle_udp(
                         &flow_ctx,
-                        raw_from,
+                        Some(raw_from),
                         destination.clone(),
                         UdpFlow::new(out_tx, in_rx),
                     );
@@ -998,7 +1001,7 @@ mod tests {
         fn handle_udp(
             &self,
             ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             destination: Endpoint,
             mut flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {

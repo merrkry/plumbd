@@ -1,12 +1,14 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
 mod lifecycle;
+mod network;
 mod rules;
 
 use plumbd_policy_sdk::{
-    PolicyHandler, build_http_request, default_sniff_config, default_system_outbound, engine,
-    export_policy, http_client, http_types, ip_endpoint, process, read_http_response, serve,
-    spawn_local, types, wit_stream,
+    Connection, IncomingRequest, Outcome, PolicyHandler, SessionInfo, build_http_request,
+    default_sniff_config, default_system_outbound, engine, export_policy, forward, forwarder,
+    handler, http_client, http_types, ip_endpoint, process, read_http_response, spawn_local, types,
+    wit_stream,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -15,7 +17,6 @@ use std::{
 
 struct PolicyConfig {
     outbound: RefCell<types::Outbound>,
-    ss2022_loopback: Option<(types::InboundId, types::Outbound)>,
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
@@ -58,6 +59,12 @@ impl PolicyHandler for TestPolicy {
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }
+        if env_var("PLUMBD_WITH_RESOLVER").is_some() {
+            return network::with_resolver().await;
+        }
+        if env_var("PLUMBD_BORROW_INPUT").is_some() {
+            return network::borrow_input().await;
+        }
         let listen = env_var("PLUMBD_LISTEN").unwrap_or_else(|| "127.0.0.1:0".to_owned());
         let target_raw = env_var("PLUMBD_TARGET").unwrap_or_else(|| "127.0.0.1:9".to_owned());
         let target = parse_ip_port(&target_raw)?;
@@ -68,6 +75,13 @@ impl PolicyHandler for TestPolicy {
 
         let outbound =
             engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
+        if let Some(report) = env_var("PLUMBD_DNS_REPORT") {
+            return network::dns(outbound, report).await;
+        }
+        if let Some(gate) = env_var("PLUMBD_RACE_GATE") {
+            network::udp(outbound.clone()).await?;
+            return network::happy_eyeballs(outbound, gate, target.port).await;
+        }
         if let Some(target) = env_var("PLUMBD_CALLBACK_TARGET") {
             return lifecycle::callbacks(outbound, &target).await;
         }
@@ -234,7 +248,7 @@ impl PolicyHandler for TestPolicy {
         // Exercise raw outbound TCP connection bound to outbound lifecycle.
         if let Some(tcp_echo_raw) = env_var("PLUMBD_TCP_ECHO") {
             let echo_ep = parse_ip_port(&tcp_echo_raw)?;
-            let conn = engine::connect_tcp(&outbound, echo_ep).await?;
+            let conn = outbound.prepare_tcp(echo_ep).await?.into_io().await?;
             conn.write(b"ping-from-wasm".to_vec()).await?;
             conn.shutdown().await?;
             let mut received = Vec::new();
@@ -359,7 +373,6 @@ impl PolicyHandler for TestPolicy {
 
         let mut default_destination = None;
         let mut inbounds = Vec::new();
-        let mut ss2022_loopback = None;
         let allow = match env_var("PLUMBD_RULES_AUTHORITY") {
             Some(authority) => Some(
                 rules::load(&outbound, &authority)
@@ -368,24 +381,22 @@ impl PolicyHandler for TestPolicy {
             ),
             None => None,
         };
-        let created = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
+        let (created, protocol) = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
             let raw_addr = env_var("PLUMBD_TUN_ADDR").unwrap_or_else(|| "198.18.0.1/24".to_owned());
             let (addr, prefix) = match raw_addr.split_once('/') {
                 Some((addr, prefix)) => (addr.to_owned(), prefix.parse::<u8>().unwrap_or(255)),
                 None => (raw_addr, 24),
             };
-            let result =
-                engine::create_inbound(types::InboundConfig::Tun(types::TunInboundConfig {
-                    name: tun_name.clone(),
-                    mtu: 1500,
-                    addresses: vec![types::TunAddress {
-                        address: addr,
-                        prefix,
-                    }],
-                    udp_idle_timeout_ms: Some(30_000),
-                    congestion_control: None,
-                }))
-                .await;
+            let result = engine::bind_tun(&types::TunInboundConfig {
+                name: tun_name.clone(),
+                mtu: 1500,
+                addresses: vec![types::TunAddress {
+                    address: addr,
+                    prefix,
+                }],
+                udp_idle_timeout_ms: Some(30_000),
+                congestion_control: None,
+            });
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
                 match (expect_err.as_str(), result) {
                     ("io", Err(types::EngineError::Io(_)))
@@ -409,61 +420,49 @@ impl PolicyHandler for TestPolicy {
                 }
             }
             default_destination = Some(target);
-            created
-        } else if env_var("PLUMBD_INBOUND_KIND").as_deref() == Some("http") {
-            default_destination = Some(target);
-            engine::create_inbound(types::InboundConfig::Http(types::HttpInboundConfig {
-                listen,
-                credentials: None,
-            }))
-            .await?
-        } else if let Some(ss_psk) = env_var("PLUMBD_SS2022_LOOPBACK_PSK") {
-            let ss_in =
-                engine::create_inbound(types::InboundConfig::Ss2022(types::Ss2022InboundConfig {
-                    listen: "127.0.0.1:0".to_owned(),
+            (created, None)
+        } else {
+            let binding = engine::bind_socket(listen, types::Transports::Tcp).await?;
+            let protocol = if env_var("PLUMBD_INBOUND_KIND").as_deref() == Some("http") {
+                default_destination = Some(target);
+                types::ProtocolConfig::Http(types::HttpInboundConfig { credentials: None })
+            } else {
+                types::ProtocolConfig::Direct(types::DirectInboundConfig {
+                    destination: target,
+                    transports: types::Transports::Tcp,
+                    udp_idle_timeout_ms: None,
+                })
+            };
+            (binding, Some(protocol))
+        };
+
+        let mut outbound = outbound;
+        if let Some(ss_psk) = env_var("PLUMBD_SS2022_LOOPBACK_PSK") {
+            let carrier = outbound.clone();
+            let route = forwarder(carrier)?;
+            let server = engine::create_server(
+                &types::ProtocolConfig::Ss2022(types::Ss2022InboundConfig {
                     method: types::Ss2022Method::Aes128Gcm,
                     password: ss_psk.clone(),
                     users: Vec::new(),
                     udp_idle_timeout_ms: None,
-                }))
-                .await?;
-
-            let ss_addr = match &ss_in.address {
-                types::InboundAddress::Socket(addr) => parse_ip_port(addr)?,
-                types::InboundAddress::Tun(_) => {
-                    return Err(types::EngineError::Other(
-                        "expected socket address for ss2022 inbound".to_owned(),
-                    ));
-                }
+                }),
+                &route,
+            )?;
+            let ss_in = plumbd_policy_sdk::listen("127.0.0.1:0".into(), &server).await?;
+            let types::InboundAddress::Socket(addr) = ss_in.address else {
+                unreachable!()
             };
-            inbounds.push(ss_in);
-            let ss_out = engine::create_outbound(&types::OutboundConfig::Ss2022(
+            outbound = engine::create_outbound(&types::OutboundConfig::Ss2022(
                 types::Ss2022OutboundConfig {
-                    server: ss_addr,
+                    server: parse_ip_port(&addr)?,
                     method: types::Ss2022Method::Aes128Gcm,
                     password: ss_psk,
                     carrier: &outbound,
                 },
             ))?;
-            let direct =
-                engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
-                    listen,
-                    destination: target,
-                    transports: types::Transports::Tcp,
-                    udp_idle_timeout_ms: None,
-                }))
-                .await?;
-            ss2022_loopback = Some((direct.handle.id(), ss_out));
-            direct
-        } else {
-            engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
-                listen,
-                destination: target,
-                transports: types::Transports::Tcp,
-                udp_idle_timeout_ms: None,
-            }))
-            .await?
-        };
+            inbounds.push(ss_in.handle);
+        }
 
         let concurrent_http_authority = env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY");
         let swap_on_second_route = env_var("PLUMBD_SWAP_ON_SECOND_ROUTE").as_deref() == Some("1");
@@ -471,7 +470,6 @@ impl PolicyHandler for TestPolicy {
 
         let cfg = Rc::new(PolicyConfig {
             outbound: RefCell::new(outbound),
-            ss2022_loopback,
             default_destination,
             target_2,
             concurrent_http_authority,
@@ -484,17 +482,19 @@ impl PolicyHandler for TestPolicy {
         let reported_address = match &created.address {
             types::InboundAddress::Socket(addr) | types::InboundAddress::Tun(addr) => addr.clone(),
         };
-        inbounds.push(created);
-        let handles: Vec<_> = inbounds
-            .into_iter()
-            .rev()
-            .map(|inbound| {
-                let cfg = cfg.clone();
-                serve(inbound, async move |info, request| {
-                    cfg.route(info, request).await
-                })
-            })
-            .collect();
+        let tcp = cfg.clone();
+        let udp = cfg.clone();
+        let route = handler(
+            async move |info, request| tcp.route(info, request).await,
+            async move |info, request| udp.route(info, request).await,
+        )?;
+        if let Some(protocol) = protocol {
+            let server = engine::create_server(&protocol, &route)?;
+            engine::serve(&created.handle, &server)?;
+        } else {
+            engine::serve_tun(&created.handle, &route)?;
+        }
+        inbounds.push(created.handle);
 
         // Optionally watch session events in a background guest task and report
         // each event to the test server.
@@ -548,7 +548,7 @@ impl PolicyHandler for TestPolicy {
             let outbound = cfg.outbound.borrow().clone();
             lifecycle::get(&outbound, &authority, "/shutdown").await?;
         }
-        for inbound in handles {
+        for inbound in inbounds.into_iter().rev() {
             inbound.drain(None).await;
         }
         Ok(())
@@ -556,11 +556,11 @@ impl PolicyHandler for TestPolicy {
 }
 
 impl PolicyConfig {
-    async fn route(
+    async fn route<C: Connection>(
         &self,
-        info: types::SessionInfo,
-        request: &engine::Incoming,
-    ) -> Result<types::RouteDecision, types::EngineError> {
+        info: SessionInfo,
+        mut request: IncomingRequest<'_>,
+    ) -> Result<Outcome<C>, types::EngineError> {
         if self.panic_in_route {
             panic!("intentional guest trap in route");
         }
@@ -568,7 +568,7 @@ impl PolicyConfig {
         self.route_count.set(n);
         if let Some(peer) = env_var("PLUMBD_PENDING_TARGET") {
             let outbound = self.outbound.borrow().clone();
-            return lifecycle::pending(&outbound, &peer, n).await;
+            return lifecycle::pending(&outbound, &peer, n, request).await;
         }
 
         // If configured, hit an HTTP barrier inside `route()` so the test can
@@ -589,9 +589,19 @@ impl PolicyConfig {
         }
 
         if let Some(allow) = &self.allow {
-            let sniffed = request.sniff(default_sniff_config()).await?;
-            let types::HostAddr::Ip(ip) = &info.destination.host else {
-                return Ok(types::RouteDecision::Reject);
+            if request.input.state() == engine::ConnectionState::Lazy {
+                assert!(matches!(
+                    request.input.sniff(default_sniff_config()).await,
+                    Err(types::EngineError::NotAccepted)
+                ));
+                assert_eq!(request.input.state(), engine::ConnectionState::Lazy);
+            }
+            let sniffed = request
+                .input
+                .accept_and_sniff(default_sniff_config())
+                .await?;
+            let types::HostAddr::Ip(ip) = &request.destination.host else {
+                return Ok(Outcome::Reject);
             };
             let matched = sniffed
                 .as_ref()
@@ -601,7 +611,7 @@ impl PolicyConfig {
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|addr| allow.ips.matches(addr.into()));
             if !matched {
-                return Ok(types::RouteDecision::Reject);
+                return Ok(Outcome::Reject);
             }
         }
 
@@ -623,19 +633,11 @@ impl PolicyConfig {
             destination = self.target_2.clone();
         }
 
-        if let Some((direct_in_id, ss_out)) = &self.ss2022_loopback
-            && info.inbound_id.is_some_and(|id| id.raw == direct_in_id.raw)
-        {
-            return Ok(types::RouteDecision::Forward(types::ForwardTarget {
-                outbound: ss_out.clone(),
-                destination: None,
-            }));
+        if let Some(destination) = destination {
+            request.destination = destination;
         }
-
-        Ok(types::RouteDecision::Forward(types::ForwardTarget {
-            outbound: self.outbound.borrow().clone(),
-            destination,
-        }))
+        let outbound = self.outbound.borrow().clone();
+        forward(&outbound, request).await
     }
 }
 

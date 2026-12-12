@@ -26,7 +26,7 @@ impl InboundHandler for EngineInboundHandler {
     fn handle_udp(
         &self,
         ctx: &Context,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         destination: Endpoint,
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()> {

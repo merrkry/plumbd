@@ -418,7 +418,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             _destination: Endpoint,
             _flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {

@@ -148,7 +148,7 @@ pub(crate) fn serve_udp(
                             engine
                                 .handle_udp_flow_session(
                                     &session_parent,
-                                    peer,
+                                    Some(peer),
                                     dest,
                                     flow,
                                 )

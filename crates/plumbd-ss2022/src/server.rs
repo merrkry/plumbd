@@ -188,7 +188,7 @@ impl StreamServer for Server {
         input: StreamInput,
         handler: Arc<dyn InboundHandler>,
     ) {
-        let Some(permit) = self.limiter.try_acquire(input.peer.ip()) else {
+        let Some(permit) = self.limiter.try_acquire(input.peer.map(|addr| addr.ip())) else {
             return;
         };
         let handshake = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
@@ -452,7 +452,7 @@ pub fn serve_udp(
                             let _cancel_on_drop =
                                 flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                             handler
-                                .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
+                                .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)
                                 .await;
                             let _ = finish_events
                                 .send(UdpEvent::FlowFinished {
@@ -598,7 +598,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             destination: Endpoint,
             mut flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {

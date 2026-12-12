@@ -14,6 +14,8 @@ interface types {
     /// when accepted work finishes without an abort.
     resource outbound {
         id: func() -> outbound-id;
+        /// Create a new outbound that resolves domains and passes IP targets to this carrier.
+        with-resolver: func(names: borrow<resolver>) -> result<outbound, engine-error>;
         duplicate: func() -> outbound;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
@@ -34,6 +36,18 @@ interface types {
 
     resource resolver {
         duplicate: func() -> resolver;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
+    }
+
+    resource session-handler {
+        duplicate: func() -> session-handler;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
+    }
+
+    resource dns-handler {
+        duplicate: func() -> dns-handler;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
     }
@@ -102,7 +116,6 @@ interface types {
     }
 
     record direct-inbound-config {
-        listen: string,
         destination: endpoint,
         transports: transports,
         udp-idle-timeout-ms: option<u64>,
@@ -127,21 +140,12 @@ interface types {
     }
 
     record http-inbound-config {
-        listen: string,
         credentials: option<credentials>,
     }
 
     record socks5-inbound-config {
-        listen: string,
         credentials: option<credentials>,
         udp-idle-timeout-ms: option<u64>,
-    }
-
-    record dns-inbound-config {
-        listen: string,
-        udp: bool,
-        tcp: bool,
-        client: borrow<dns-client>,
     }
 
     enum ss2022-method {
@@ -156,7 +160,6 @@ interface types {
     }
 
     record ss2022-inbound-config {
-        listen: string,
         method: ss2022-method,
         password: string,
         users: list<ss2022-user>,
@@ -164,7 +167,6 @@ interface types {
     }
 
     record anytls-inbound-config {
-        listen: string,
         password: string,
         cert-pem: list<u8>,
         key-pem: list<u8>,
@@ -172,7 +174,6 @@ interface types {
     }
 
     record hysteria2-inbound-config {
-        listen: string,
         password: string,
         cert-pem: list<u8>,
         key-pem: list<u8>,
@@ -180,12 +181,10 @@ interface types {
         udp-idle-timeout-ms: option<u64>,
     }
 
-    variant inbound-config {
+    variant protocol-config {
         direct(direct-inbound-config),
-        tun(tun-inbound-config),
         http(http-inbound-config),
         socks5(socks5-inbound-config),
-        dns(dns-inbound-config),
         ss2022(ss2022-inbound-config),
         anytls(anytls-inbound-config),
         hysteria2(hysteria2-inbound-config),
@@ -193,11 +192,6 @@ interface types {
 
     record system-outbound-config {
         hints: socket-hints,
-    }
-
-    record resolve-outbound-config {
-        resolver: borrow<resolver>,
-        carrier: borrow<outbound>,
     }
 
     record http-outbound-config {
@@ -240,7 +234,6 @@ interface types {
 
     variant outbound-config {
         system(system-outbound-config),
-        resolve(resolve-outbound-config),
         http(http-outbound-config),
         socks5(socks5-outbound-config),
         ss2022(ss2022-outbound-config),
@@ -281,12 +274,22 @@ interface types {
         tun(string),
     }
 
+    /// IP addresses are unsigned integers in network order, high half first.
+    record ipv6-socket-address {
+        address: tuple<u64, u64>,
+        port: u16,
+        flow-info: u32,
+        scope-id: u32,
+    }
+    variant socket-address {
+        ipv4(tuple<u32, u16>),
+        ipv6(ipv6-socket-address),
+    }
+
     record session-info {
         id: session-id,
         inbound-id: option<inbound-id>,
         protocol: transport-protocol,
-        source: string,
-        destination: endpoint,
     }
 
     record session-snapshot {
@@ -294,20 +297,10 @@ interface types {
         inbound-id: option<inbound-id>,
         outbound-id: option<outbound-id>,
         protocol: transport-protocol,
-        source: string,
+        source: option<socket-address>,
         destination: endpoint,
         tx-bytes: u64,
         rx-bytes: u64,
-    }
-
-    record forward-target {
-        outbound: outbound,
-        destination: option<endpoint>,
-    }
-
-    variant route-decision {
-        forward(forward-target),
-        reject,
     }
 
     variant session-event {
@@ -320,6 +313,7 @@ interface types {
         invalid-config(string),
         not-found(string),
         closed(string),
+        not-accepted,
         io(string),
         other(string),
     }
@@ -327,51 +321,155 @@ interface types {
 
 interface engine {
     use types.{
-        dns-client-config, dns-client, resolver, endpoint, engine-error, inbound-config,
-        inbound, inbound-address, session-info, route-decision, log-level, outbound-config, outbound,
+        dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-inbound-config,
+        transports, transport-protocol, session-handler, dns-handler, socket-address,
+        inbound, inbound-address, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
         error-code as http-error-code, request as http-request, response as http-response,
     };
 
-    resource tcp-connection {
+    resource tcp-io {
         read: async func(max-bytes: u32) -> result<list<u8>, engine-error>;
         write: async func(data: list<u8>) -> result<_, engine-error>;
         shutdown: async func() -> result<_, engine-error>;
     }
 
-    /// The caller has stopped waiting when cancelled completes. Dropping
-    /// the request without replying abandons the decision.
+    enum connection-state { lazy, established, closed }
+    /// During an exclusive handler call, info reports the state on entry.
+    record connection-info {
+        state: connection-state,
+        outbound-id: option<outbound-id>,
+        target: option<endpoint>,
+        remote-address: option<socket-address>,
+    }
+    resource tcp-connection { info: func() -> connection-info; }
+    resource udp-connection { info: func() -> connection-info; }
+    variant connection { tcp(tcp-connection), udp(udp-connection) }
+    /// Preparation returns a handle. The outbound may defer establishment.
+    prepare-tcp: async func(target: borrow<outbound>, destination: endpoint) -> result<tcp-connection, engine-error>;
+    prepare-udp: async func(target: borrow<outbound>, destination: endpoint) -> result<udp-connection, engine-error>;
+    /// Establish consumes the handle. On success it returns the same connection
+    /// with updated metadata. Dropping the operation cancels establishment.
+    establish-tcp: async func(conn: tcp-connection) -> result<tcp-connection, engine-error>;
+    establish-udp: async func(conn: udp-connection) -> result<udp-connection, engine-error>;
+    into-tcp-io: async func(conn: tcp-connection) -> result<tcp-io, engine-error>;
+
+    flags capabilities { ip-tcp, domain-tcp, ip-udp, domain-udp }
+    resource dial-request { cancelled: async func(); }
+    record dial {
+        protocol: transport-protocol,
+        destination: endpoint,
+        request: dial-request,
+    }
+    record dialer-registration { handle: outbound, requests: stream<dial> }
+    register-dialer: func(caps: capabilities) -> result<dialer-registration, engine-error>;
+    finish-dial: func(request: dial-request, answer: result<connection, engine-error>);
+    /// A lazy connection requests one dial on first establishment.
+    record lazy-tcp-connection { conn: tcp-connection, requests: stream<dial> }
+    record lazy-udp-connection { conn: udp-connection, requests: stream<dial> }
+    lazy-tcp: func(target: endpoint) -> result<lazy-tcp-connection, engine-error>;
+    lazy-udp: func(target: endpoint) -> result<lazy-udp-connection, engine-error>;
+
+    variant resolve-event { addresses(list<string>), error(string) }
+    /// Each emission is one incremental result. Drop the lookup to end the
+    /// stream. Dropping the resolution on the consumer side cancels the lookup.
+    resource lookup {
+        cancelled: async func();
+        emit: async func(event: resolve-event) -> result<_, engine-error>;
+    }
+    record resolve-request { host: string, request: lookup }
+    record resolver-registration { handle: resolver, requests: stream<resolve-request> }
+    register-resolver: func() -> result<resolver-registration, engine-error>;
+    resource resolution { next: async func() -> option<resolve-event>; }
+    resolve: func(source: borrow<resolver>, host: string) -> result<resolution, engine-error>;
+
+    record question { name: string, record-type: u16, dns-class: u16 }
+    resource dns-query {
+        question: func() -> question;
+        addresses: func(ips: list<string>, ttl: u32) -> result<dns-response, engine-error>;
+        cname: func(name: string, ttl: u32) -> result<dns-response, engine-error>;
+        reply: func(code: u16) -> result<dns-response, engine-error>;
+    }
+    resource dns-response;
+    new-query: func(name: string, record-type: u16) -> result<dns-query, engine-error>;
+    exchange-dns: async func(client: borrow<dns-client>, query: borrow<dns-query>) -> result<dns-response, engine-error>;
+    handle-dns: async func(handler: borrow<dns-handler>, query: borrow<dns-query>) -> result<option<dns-response>, engine-error>;
+    resource dns-request { cancelled: async func(); }
+    record dns-call { query: dns-query, request: dns-request }
+    record dns-registration { handle: dns-handler, requests: stream<dns-call> }
+    register-dns-handler: func() -> result<dns-registration, engine-error>;
+    /// None silently drops the query. An error produces SERVFAIL.
+    finish-dns: func(request: dns-request, answer: result<option<dns-response>, engine-error>);
+
+    /// Accept confirms a pending TCP request. Sniff only inspects an already
+    /// accepted stream or a UDP flow. Neither operation dials a peer.
     resource incoming {
         cancelled: async func();
+        state: func() -> connection-state;
+        accept: async func() -> result<_, engine-error>;
+        /// A pending TCP request returns not-accepted without sending a reply.
         sniff: async func(config: sniff-config) -> result<option<sniff-info>, engine-error>;
     }
-
     record route-request {
         info: session-info,
-        request: incoming,
+        input: incoming,
+        source: option<socket-address>,
+        destination: endpoint,
     }
+    variant dns-target { forward(dns-client), handler(dns-handler) }
+    variant outcome { relay(connection), hijack-dns(dns-target), reject, drop }
+    record handler-registration { handle: session-handler, requests: stream<route-request> }
+    register-handler: func(protocols: transports) -> result<handler-registration, engine-error>;
+    respond: func(request: incoming, decision: result<outcome, engine-error>);
 
-    /// Consume the request and transfer ownership of the routing decision.
-    respond: func(request: incoming, decision: result<route-decision, engine-error>);
+    resource server { transports: func() -> transports; }
+    create-server: func(config: protocol-config, handler: borrow<session-handler>) -> result<server, engine-error>;
+    create-dns-server: func(protocols: transports, target: dns-target) -> result<server, engine-error>;
+    record binding { handle: inbound, address: inbound-address }
+    /// Binding reserves the source. Serve starts processing or replaces the
+    /// server for new traffic while existing sessions keep their service.
+    bind-socket: async func(address: string, protocols: transports) -> result<binding, engine-error>;
+    bind-tun: func(config: tun-inbound-config) -> result<binding, engine-error>;
+    serve: func(input: borrow<inbound>, service: borrow<server>) -> result<_, engine-error>;
+    serve-tun: func(input: borrow<inbound>, handler: borrow<session-handler>) -> result<_, engine-error>;
 
-    record inbound-created {
-        handle: inbound,
-        address: inbound-address,
-        /// Each stream serves one inbound. Native DNS forwarding has no callbacks.
-        requests: stream<route-request>,
+    tcp-pair: func() -> result<tuple<tcp-connection, tcp-connection>, engine-error>;
+    udp-pair: func() -> result<tuple<udp-connection, udp-connection>, engine-error>;
+    /// A supplied UDP flow represents one peer. The addresses describe the
+    /// flow to the server and do not bind an OS socket.
+    bind-datagrams: async func(input: udp-connection, peer: socket-address, local: socket-address) -> result<binding, engine-error>;
+
+    record stream-input {
+        %stream: tcp-connection,
+        peer: option<socket-address>,
+        local: option<socket-address>,
     }
+    /// Run the protocol on one supplied stream. Its destination comes from
+    /// the protocol. Memory streams can omit either transport address.
+    serve-stream: async func(service: borrow<server>, input: stream-input) -> result<_, engine-error>;
+
+    variant request-input {
+        tcp(borrow<tcp-connection>),
+        udp(borrow<udp-connection>),
+    }
+    record request {
+        input: request-input,
+        source: option<socket-address>,
+        destination: endpoint,
+    }
+    /// Borrow the established input exclusively for this call. The caller
+    /// retains the request on cancellation and applies any returned decision.
+    decide: async func(handler: borrow<session-handler>, request: request) -> result<outcome, engine-error>;
 
     /// Resolves on graceful shutdown. The program can still use host services.
     shutdown-requested: async func();
 
-    create-inbound: async func(config: inbound-config) -> result<inbound-created, engine-error>;
     create-outbound: func(config: outbound-config) -> result<outbound, engine-error>;
     create-dns-client: func(config: dns-client-config) -> result<dns-client, engine-error>;
     create-resolver: func(client: borrow<dns-client>) -> result<resolver, engine-error>;
     resolve-host: async func(resolver: borrow<resolver>, host: string) -> result<list<string>, engine-error>;
-    exchange-dns: async func(client: borrow<dns-client>, query: list<u8>) -> result<list<u8>, engine-error>;
 
     /// Emit a structured log record through the host tracing sink.
     log: func(level: log-level, message: string);
@@ -383,9 +481,6 @@ interface engine {
 
     /// Send an HTTP request explicitly through a chosen outbound.
     send-http: async func(target: borrow<outbound>, req: http-request) -> result<http-response, http-error-code>;
-
-    /// Open a TCP stream bound to the chosen outbound's lifecycle.
-    connect-tcp: async func(target: borrow<outbound>, destination: endpoint) -> result<tcp-connection, engine-error>;
 
     /// Snapshot active sessions or actively cancel one by id.
     sessions: func() -> list<session-snapshot>;

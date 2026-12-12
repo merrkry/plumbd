@@ -46,7 +46,7 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
     let mut events = engine.subscribe_events();
     let (ctx, _cancel) = Context::root();
     let (mut client, stream) = duplex(1);
-    let mut incoming = IncomingTcp::accepted(peer(), Endpoint::Ip(local()), Box::pin(stream));
+    let mut incoming = IncomingTcp::accepted(Some(peer()), Endpoint::Ip(local()), Box::pin(stream));
     let outcome = engine
         .handle_tcp(&ctx, handler.clone(), &mut incoming)
         .await
@@ -60,7 +60,7 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
         .handle_udp(
             &ctx,
             handler.clone(),
-            peer(),
+            Some(peer()),
             Endpoint::Ip(local()),
             &mut flow,
         )
@@ -74,14 +74,20 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
             panic!()
         };
         assert_eq!(open.inbound, None);
-        assert_eq!(open.source, peer());
+        assert_eq!(open.source, Some(peer()));
         assert_eq!(open.destination, Endpoint::Ip(local()));
         assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
     }
     handler.drain(None).await;
     assert!(matches!(
         engine
-            .handle_udp(&ctx, handler, peer(), Endpoint::Ip(local()), &mut flow)
+            .handle_udp(
+                &ctx,
+                handler,
+                Some(peer()),
+                Endpoint::Ip(local()),
+                &mut flow
+            )
             .await,
         Err(plumbd_engine::EngineError::Closed)
     ));
@@ -110,11 +116,8 @@ async fn cancel_socks_during_partial_read_and_blocked_write() {
     for greeting in [&[5][..], &[5, 1, 0]] {
         let (ctx, cancel) = Context::root();
         let (mut client, stream) = duplex(1);
-        let mut serving = std::pin::pin!(engine.serve_stream(
-            &ctx,
-            &server,
-            StreamInput::new(Box::pin(stream), peer(), local())
-        ));
+        let mut serving =
+            std::pin::pin!(engine.serve_stream(&ctx, &server, StreamInput::new(Box::pin(stream))));
         // A single poll consumes the queued byte, then blocks on the next
         // read or on writing the second byte of the method selection.
         for byte in greeting {
@@ -147,6 +150,32 @@ async fn cancel_socks_during_partial_read_and_blocked_write() {
 
 #[cfg(feature = "socks5-inbound")]
 #[tokio::test]
+async fn memory_socks_without_addresses_has_no_source_and_replies_with_unspecified_bind() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let mut events = engine.subscribe_events();
+    let (ctx, _cancel) = Context::root();
+    let (mut client, stream) = duplex(64);
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    client.write_all(CONNECT).await.unwrap();
+    engine
+        .serve_stream(&ctx, &socks(), StreamInput::new(Box::pin(stream)))
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0, 5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let EngineEvent::SessionOpened(open) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(open.source, None);
+    assert_eq!(
+        open.destination,
+        Endpoint::Ip("192.0.2.3:80".parse().unwrap())
+    );
+}
+
+#[cfg(feature = "socks5-inbound")]
+#[tokio::test]
 async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_source() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let mut events = engine.subscribe_events();
@@ -154,7 +183,9 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
     let server = socks();
     for (command, expected) in [(1, 2), (3, 7)] {
         let (mut client, stream) = duplex(1);
-        let input = StreamInput::new(Box::pin(stream), peer(), local());
+        let mut input = StreamInput::new(Box::pin(stream));
+        input.peer = Some(peer());
+        input.local = Some(local());
         let client_io = async {
             client.write_all(&[5, 1, 0]).await.unwrap();
             assert_eq!(client.read_u16().await.unwrap(), 0x0500);
@@ -171,7 +202,7 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
     let EngineEvent::SessionOpened(open) = events.try_recv().unwrap() else {
         panic!()
     };
-    assert_eq!(open.source, peer());
+    assert_eq!(open.source, Some(peer()));
     assert_eq!(
         open.destination,
         Endpoint::Ip("192.0.2.3:80".parse().unwrap())
@@ -331,7 +362,9 @@ async fn drain_interrupts_a_pending_socks_udp_endpoint_request() {
     let server = socks();
     let (ctx, _cancel) = Context::root();
     let (mut client, stream) = duplex(32);
-    let mut input = StreamInput::new(Box::pin(stream), peer(), local());
+    let mut input = StreamInput::new(Box::pin(stream));
+    input.peer = Some(peer());
+    input.local = Some(local());
     let (started, binding) = tokio::sync::oneshot::channel();
     input.bind_udp = Some(Box::new(move |addr| {
         Box::pin(async move {

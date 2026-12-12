@@ -49,7 +49,7 @@ impl EngineInboundHandler {
     fn begin(
         &self,
         parent: &Context,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         destination: Endpoint,
         protocol: TransportProtocol,
     ) -> Active {
@@ -95,7 +95,7 @@ impl EngineInboundHandler {
         let source = incoming.source();
         let destination = incoming.destination().clone();
         let session = self.begin(parent, source, destination, TransportProtocol::Tcp);
-        let span = tracing::debug_span!("session", session_id = session.info.id.get(), inbound_id = self.inbound_id.map(crate::InboundId::get), protocol = "tcp", %source, destination = %session.info.destination);
+        let span = tracing::debug_span!("session", session_id = session.info.id.get(), inbound_id = self.inbound_id.map(crate::InboundId::get), protocol = "tcp", ?source, destination = %session.info.destination);
         async {
             if let Err(error) = self.tcp(&session, incoming).await {
                 tracing::debug!(%error, "TCP session ended");
@@ -161,12 +161,12 @@ impl EngineInboundHandler {
     pub(crate) async fn handle_udp_flow_session(
         &self,
         parent: &Context,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         destination: Endpoint,
         flow: UdpFlow,
     ) {
         let session = self.begin(parent, source, destination, TransportProtocol::Udp);
-        let span = tracing::debug_span!("session", session_id = session.info.id.get(), inbound_id = self.inbound_id.map(crate::InboundId::get), protocol = "udp", %source, destination = %session.info.destination);
+        let span = tracing::debug_span!("session", session_id = session.info.id.get(), inbound_id = self.inbound_id.map(crate::InboundId::get), protocol = "udp", ?source, destination = %session.info.destination);
         async {
             if let Err(error) = self.udp(&session, flow).await {
                 tracing::debug!(%error, "UDP session ended");
@@ -256,7 +256,7 @@ impl crate::Engine {
         &self,
         ctx: &Context,
         handlers: impl Into<crate::HandlerBinding>,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         destination: Endpoint,
         flow: &mut UdpFlow,
     ) -> Result<Outcome<plumbd_core::UdpConn>> {

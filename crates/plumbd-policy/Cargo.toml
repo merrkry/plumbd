@@ -37,11 +37,13 @@ hysteria2-outbound = ["plumbd-engine/hysteria2-outbound"]
 
 [dependencies]
 bytes.workspace = true
+hickory-proto.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 plumbd-core.workspace = true
+plumbd-dns.workspace = true
 plumbd-engine = { workspace = true, default-features = false }
 plumbd-host = { workspace = true, optional = true }
 plumbd-proto = { workspace = true, default-features = false }
@@ -56,7 +58,6 @@ wasmtime-wasi.workspace = true
 wasmtime-wasi-http.workspace = true
 
 [dev-dependencies]
-hickory-proto.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [lints]
