@@ -28,6 +28,8 @@ A **session** is the unit of routing for incoming client traffic. The inbound's 
 
 Inbound and outbound connections are independent. Policy controls how and when each side proceeds within the constraints of its protocol. When policy pairs them to form a relay, the datapath treats the two sides symmetrically, forwarding traffic in both directions.
 
+Resource lifetimes follow ownership. Policy can retain the resources it acquires across handler calls or transfer ownership to the datapath.
+
 ### Abort and drain
 
 Termination follows two distinct intents: **abort** stops immediately and discards pending work, while **drain** stops accepting new work and finishes already accepted work gracefully, falling back to abort if completion fails.
