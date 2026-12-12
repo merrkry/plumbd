@@ -154,7 +154,7 @@ impl EngineLauncher for NativeTunLauncher {
                 Forward::new(outbound),
             )?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
+            Ok(plumbd_host::hold_until_shutdown(inbound))
         })
     }
 }
@@ -181,7 +181,7 @@ fn install_shutdown_signal() -> Result<impl Future<Output = ()>> {
 }
 
 /// Run the standalone native Rust TUN fixture, emitting the same JSON lifecycle
-/// events (`engine_ready`, `engine_stopping`, `engine_stopped`) as `plumbd`.
+/// events (`inbound_listening`, `engine_stopping`, `engine_stopped`) as `plumbd`.
 pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
@@ -219,7 +219,7 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
                 shutdown_timeout: Duration::from_secs(args.shutdown_timeout),
             },
         );
-        let engine = tokio::select! {
+        let instance = tokio::select! {
             biased;
             () = &mut shutdown_signal => {
                 tracing::info!(event = "engine_stopping", "fixture stopping during startup");
@@ -232,30 +232,13 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
             }
             started = host.start(launcher) => started.context("start native TUN fixture")?,
         };
-        tracing::info!(
-            event = "engine_ready",
-            resources = engine.resource_count(),
-            "fixture ready"
-        );
-
-        let mut phase_rx = engine.phase_subscribe();
-        let engine_stopped = async {
-            let _ = phase_rx
-                .wait_for(|phase| *phase == plumbd_engine::EnginePhase::Stopped)
-                .await;
-        };
-
-        tokio::select! {
-            biased;
+        let outcome = tokio::select! {
+            result = instance.wait() => result.context("native TUN fixture exited")?,
             () = &mut shutdown_signal => {
                 tracing::info!(event = "engine_stopping", "fixture stopping");
+                instance.stop().await.context("stop native TUN fixture")?
             }
-            () = engine_stopped => {
-                tracing::warn!(event = "engine_stopping", "fixture stopped unexpectedly");
-            }
-        }
-
-        let outcome = host.stop().await.context("stop native TUN fixture")?;
+        };
         if outcome == ShutdownOutcome::Aborted {
             bail!("shutdown deadline exceeded; remaining work was aborted");
         }

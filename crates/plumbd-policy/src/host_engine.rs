@@ -3,9 +3,10 @@ use crate::{
     bindings::{
         Inbound, borrow_handle, dns_client_config_from_wit, endpoint_from_wit,
         inbound_config_from_wit, inbound_id_to_wit, map_engine_error, outbound_config_from_wit,
-        outbound_id_to_wit, session_event_to_wit, session_id_from_wit, session_snapshot_to_wit,
-        sniff_config_from_wit, sniff_info_to_wit, types, wit_engine,
+        outbound_id_to_wit, route_decision_from_wit, session_event_to_wit, session_id_from_wit,
+        session_snapshot_to_wit, types, wit_engine,
     },
+    dispatch::{self, Request},
     http_transport::{http_error_to_code, send_http_via_outbound},
 };
 use bytes::{BufMut, Bytes};
@@ -13,7 +14,7 @@ use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
 use plumbd_core::{ShutdownOutcome, TcpIo};
-use plumbd_engine::{DnsClientHandle, Engine, InboundAddress, Outbound, ResolverHandle};
+use plumbd_engine::{DnsClientHandle, InboundAddress, Outbound, ResolverHandle};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
@@ -135,13 +136,6 @@ where
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
     }
-}
-
-fn upgrade_engine(state: &PolicyState) -> Result<Arc<Engine>, types::EngineError> {
-    state
-        .engine
-        .upgrade()
-        .ok_or_else(|| types::EngineError::Closed("engine has stopped".into()))
 }
 
 impl wit_engine::HostTcpConnection for PolicyState {
@@ -316,12 +310,27 @@ impl PolicyState {
 }
 
 impl wit_engine::Host for PolicyState {
+    fn respond(
+        &mut self,
+        request: Resource<Request>,
+        decision: Result<types::RouteDecision, types::EngineError>,
+    ) -> wasmtime::Result<()> {
+        let request = self.table.delete(request)?;
+        let result = match decision {
+            Ok(decision) => route_decision_from_wit(&mut self.table, decision),
+            Err(err) => Err(plumbd_engine::EngineError::Policy(format!("{err:?}"))),
+        };
+        request.respond(result);
+        Ok(())
+    }
+
     fn create_outbound(
         &mut self,
         config: types::OutboundConfig,
     ) -> Result<Resource<Outbound>, types::EngineError> {
         let spec = outbound_config_from_wit(&self.table, config)?;
-        let outbound = upgrade_engine(self)?
+        let outbound = self
+            .engine
             .create_outbound(spec)
             .map_err(map_engine_error)?;
         self.push(outbound)
@@ -332,7 +341,8 @@ impl wit_engine::Host for PolicyState {
         config: types::DnsClientConfig,
     ) -> Result<Resource<DnsClientHandle>, types::EngineError> {
         let spec = dns_client_config_from_wit(&self.table, config)?;
-        let client = upgrade_engine(self)?
+        let client = self
+            .engine
             .create_dns_client(spec)
             .map_err(map_engine_error)?;
         self.push(client)
@@ -343,7 +353,8 @@ impl wit_engine::Host for PolicyState {
         client: Resource<DnsClientHandle>,
     ) -> Result<Resource<ResolverHandle>, types::EngineError> {
         let client = borrow_handle(&self.table, &client)?;
-        let resolver = upgrade_engine(self)?
+        let resolver = self
+            .engine
             .create_resolver(Arc::new(client))
             .map_err(map_engine_error)?;
         self.push(resolver)
@@ -378,10 +389,7 @@ impl wit_engine::Host for PolicyState {
     }
 
     fn sessions(&mut self) -> Vec<types::SessionSnapshot> {
-        let Ok(engine) = upgrade_engine(self) else {
-            return Vec::new();
-        };
-        engine
+        self.engine
             .sessions()
             .iter()
             .map(session_snapshot_to_wit)
@@ -389,35 +397,32 @@ impl wit_engine::Host for PolicyState {
     }
 
     fn close_session(&mut self, session_id: types::SessionId) -> bool {
-        let Ok(engine) = upgrade_engine(self) else {
-            return false;
-        };
-        let Ok(id) = session_id_from_wit(session_id) else {
-            return false;
-        };
-        engine.close_session(id)
+        session_id_from_wit(session_id).is_ok_and(|id| self.engine.close_session(id))
     }
 
     fn reset_pools(&mut self) {
-        if let Ok(engine) = upgrade_engine(self) {
-            engine.reset_pools();
-        }
+        self.engine.reset_pools();
     }
 }
 
 impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
+    async fn shutdown_requested(accessor: &Accessor<PolicyState, Self>) {
+        let shutdown = accessor.with(|mut store| store.get().shutdown_requested.clone());
+        shutdown.cancelled().await;
+    }
+
     async fn create_inbound(
         accessor: &Accessor<PolicyState, Self>,
         config: types::InboundConfig,
-    ) -> Result<types::InboundCreated, types::EngineError> {
-        let (engine, policy, config) = accessor.with(|mut store| {
+    ) -> Result<wit_engine::InboundCreated, types::EngineError> {
+        let (engine, config) = accessor.with(|mut store| {
             let state = store.get();
             Ok::<_, types::EngineError>((
-                upgrade_engine(state)?,
-                state.policy.clone(),
+                state.engine.clone(),
                 inbound_config_from_wit(&state.table, config)?,
             ))
         })?;
+        let (handlers, requests) = dispatch::channel();
         let (inbound, addr) = match config {
             Inbound::Dns {
                 listen,
@@ -432,24 +437,22 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
                     )
                     .await
             }
-            Inbound::Tun(config) => engine.open_tun(
-                plumbd_engine::TunSource::System(config),
-                plumbd_engine::Handlers::shared(policy),
-            ),
-            Inbound::Session(listen, spec) => {
-                engine
-                    .listen(listen, spec, plumbd_engine::Handlers::shared(policy))
-                    .await
+            Inbound::Tun(config) => {
+                engine.open_tun(plumbd_engine::TunSource::System(config), handlers)
             }
+            Inbound::Session(listen, spec) => engine.listen(listen, spec, handlers).await,
         }
         .map_err(map_engine_error)?;
         let address = match addr {
             InboundAddress::Socket(sock) => types::InboundAddress::Socket(sock.to_string()),
             InboundAddress::Tun(name) => types::InboundAddress::Tun(name),
         };
-        Ok(types::InboundCreated {
-            handle: accessor.with(|mut store| store.get().push(inbound))?,
-            address,
+        accessor.with(|mut store| {
+            let requests = StreamReader::new(&mut store, requests)
+                .map_err(|e| types::EngineError::Other(e.to_string()))?;
+            let handle = store.get().push(inbound)?;
+            tracing::info!(target: "plumbd::policy", event = "inbound_listening", ?address, "inbound listening");
+            Ok(wit_engine::InboundCreated { handle, address, requests })
         })
     }
 
@@ -476,29 +479,6 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             .exchange_dns(&ctx, &query)
             .await
             .map_err(map_engine_error)
-    }
-
-    async fn sniff_session(
-        accessor: &Accessor<PolicyState, Self>,
-        session_id: types::SessionId,
-        config: types::SniffConfig,
-    ) -> Result<Option<types::SniffInfo>, types::EngineError> {
-        let session = session_id_from_wit(session_id)?;
-        let config = sniff_config_from_wit(config);
-        let tx = accessor
-            .with(|mut store| store.get().policy.sniffers.lock().get(&session).cloned())
-            .ok_or_else(|| {
-                types::EngineError::NotFound(format!("session {session} is not awaiting routing"))
-            })?;
-        let (reply, result) = oneshot::channel();
-        tx.send(crate::SniffRequest { config, reply })
-            .await
-            .map_err(|_| types::EngineError::Closed("route finished".into()))?;
-        let sniffed = result
-            .await
-            .map_err(|_| types::EngineError::Closed("route finished".into()))?
-            .map_err(map_engine_error)?;
-        Ok(sniffed.as_ref().map(sniff_info_to_wit))
     }
 
     async fn send_http(
@@ -660,14 +640,12 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     fn session_events(
         mut store: Access<'_, PolicyState, Self>,
     ) -> wasmtime::Result<StreamReader<types::SessionEvent>> {
-        let rx = if let Ok(engine) = upgrade_engine(store.get()) {
-            let sub = engine.subscribe_events();
-            let driver_ctx = store.get().driver_ctx.clone();
-            spawn_session_event_bridge(&driver_ctx, sub, SESSION_EVENT_BUFFER)
-        } else {
-            let (_tx, rx) = mpsc::channel(1);
-            rx
-        };
+        let state = store.get();
+        let rx = spawn_session_event_bridge(
+            &state.driver_ctx,
+            state.engine.subscribe_events(),
+            SESSION_EVENT_BUFFER,
+        );
         StreamReader::new(&mut store, SessionEventProducer { rx })
     }
 }

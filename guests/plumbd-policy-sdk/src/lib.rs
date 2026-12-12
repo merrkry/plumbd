@@ -155,3 +155,40 @@ pub async fn read_http_response(
     let _ = trailers.await?;
     Ok((status, body))
 }
+
+/// Dispatch each request concurrently until the inbound closes. If the caller
+/// leaves, drop the handler future and its pending imports. Tasks started with
+/// [`spawn_local`] can own resources independently of the request.
+pub fn serve(
+    inbound: engine::InboundCreated,
+    handler: impl AsyncFn(
+        types::SessionInfo,
+        &engine::Incoming,
+    ) -> Result<types::RouteDecision, types::EngineError>
+    + 'static,
+) -> types::Inbound {
+    let handler = std::rc::Rc::new(handler);
+    let mut requests = inbound.requests;
+    spawn_local(async move {
+        while let Some(engine::RouteRequest { info, request }) = requests.next().await {
+            let handler = handler.clone();
+            spawn_local(async move {
+                let decision = {
+                    let mut work = std::pin::pin!(handler(info, &request));
+                    let mut cancelled = std::pin::pin!(request.cancelled());
+                    std::future::poll_fn(|cx| {
+                        if let std::task::Poll::Ready(result) = work.as_mut().poll(cx) {
+                            return std::task::Poll::Ready(Some(result));
+                        }
+                        cancelled.as_mut().poll(cx).map(|()| None)
+                    })
+                    .await
+                };
+                if let Some(decision) = decision {
+                    engine::respond(request, decision);
+                }
+            });
+        }
+    });
+    inbound.handle
+}

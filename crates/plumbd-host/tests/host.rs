@@ -93,7 +93,7 @@ impl EngineLauncher for TestLauncher {
                     Ok(())
                 })
             });
-            Ok(Some(hook))
+            Ok(plumbd_host::Lifetime::Native(hook))
         })
     }
 }
@@ -215,7 +215,7 @@ async fn cancelled_stop_preserves_single_engine_invariant_and_panicking_hook_rec
                         Ok(())
                     })
                 });
-                Ok(Some(hook))
+                Ok(plumbd_host::Lifetime::Native(hook))
             })
         }
     }
@@ -249,12 +249,12 @@ async fn cancelled_stop_preserves_single_engine_invariant_and_panicking_hook_rec
 
     hook_release_tx.send(()).unwrap();
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
-    assert_eq!(engine1.phase(), EnginePhase::Stopped);
+    assert_eq!(engine1.engine.phase(), EnginePhase::Stopped);
 
     // A panicking shutdown hook must return Err(Shutdown), abort the engine, and reset to Idle.
     let engine2 = host.start(launcher2).await.unwrap();
     assert!(matches!(host.stop().await, Err(HostError::Shutdown(_))));
-    assert_eq!(engine2.phase(), EnginePhase::Stopped);
+    assert_eq!(engine2.engine.phase(), EnginePhase::Stopped);
 
     let launcher3 = Arc::new(HookLauncher {
         host: host.clone(),
@@ -314,7 +314,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                 if stall {
                     std::future::pending::<()>().await;
                 }
-                Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
+                Ok(plumbd_host::hold_until_shutdown(inbound))
             })
         }
     }
@@ -339,7 +339,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
         bound_tx: std::sync::Mutex::new(None),
         stall_after_bind: false,
     });
-    let _engine = host.start(replacement).await.unwrap();
+    let _instance = host.start(replacement).await.unwrap();
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
 }
 
@@ -374,7 +374,7 @@ async fn panicking_launcher_setup_resets_host_to_idle() {
     let (target, task) = spawn_tagged_echo(b"ok:").await;
     let bound = Arc::new(OnceLock::new());
     let shutdown_count = Arc::new(AtomicUsize::new(0));
-    let _engine = host
+    let _instance = host
         .start(TestLauncher::new(target, bound, shutdown_count))
         .await
         .unwrap();
@@ -387,8 +387,7 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
     use std::sync::atomic::AtomicBool;
 
     // 1. Setup completes with a shutdown hook right as startup is cancelled:
-    //    if setup returned Ok(Some(hook)) and start() did not commit, the host
-    //    must still execute that hook before returning to Idle.
+    //    the host must still execute the hook before returning to Idle.
     let host = Arc::new(HostRuntime::new(
         Arc::new(DefaultPlatformHost),
         HostConfig {
@@ -430,7 +429,7 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
                     })
                 });
                 setup_returned.store(true, Ordering::SeqCst);
-                Ok(Some(hook))
+                Ok(plumbd_host::Lifetime::Native(hook))
             })
         }
     }
@@ -447,7 +446,7 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
     });
     entered_rx.await.unwrap();
     // Queue setup completion right before aborting start_task so setup_task
-    // finishes with Ok(Some(hook)) while start_ctx is cancelled on drop.
+    // can return the hook while dropping start_task cancels its context.
     release_tx.send(()).unwrap();
     start_task.abort();
     let _ = start_task.await;
@@ -495,12 +494,12 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
                         Ok(())
                     })
                 });
-                Ok(Some(hook))
+                Ok(plumbd_host::Lifetime::Native(hook))
             })
         }
     }
 
-    let _engine = short_host
+    let _instance = short_host
         .start(Arc::new(HangingHookLauncher {
             dropped: hook_dropped.clone(),
         }))
@@ -542,12 +541,12 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
                         Ok(())
                     })
                 });
-                Ok(Some(hook))
+                Ok(plumbd_host::Lifetime::Native(hook))
             })
         }
     }
 
-    let _engine = short_host
+    let _instance = short_host
         .start(Arc::new(CooperativeHookLauncher {
             bg_joined: bg_joined.clone(),
         }))
@@ -592,12 +591,12 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
                         Ok(())
                     })
                 });
-                Ok(Some(hook))
+                Ok(plumbd_host::Lifetime::Native(hook))
             })
         }
     }
 
-    let _engine = long_host
+    let _instance = long_host
         .start(Arc::new(EscalateLauncher {
             started: std::sync::Mutex::new(Some(hook_started_tx)),
             escalated: escalated.clone(),
@@ -617,29 +616,19 @@ async fn cancelled_start_runs_completed_setup_hook_and_timed_out_hook_joins_befo
     assert_eq!(stop_task.await.unwrap().unwrap(), ShutdownOutcome::Aborted);
     assert!(escalated.load(Ordering::SeqCst));
 
-    // 5. Calling `HostRuntime::abort` while `stop()` is running a shutdown hook
-    //    in the already-aborted / drain-timed-out branch must also escalate immediately.
+    // 5. An external engine abort must run and cancel the hook without a host stop.
     let (post_abort_started_tx, post_abort_started_rx) = oneshot::channel();
     let post_abort_escalated = Arc::new(AtomicBool::new(false));
-    let engine = long_host
+    let instance = long_host
         .start(Arc::new(EscalateLauncher {
             started: std::sync::Mutex::new(Some(post_abort_started_tx)),
             escalated: post_abort_escalated.clone(),
         }))
         .await
         .unwrap();
-    // Pre-abort the engine so `stop()` takes the non-drained (`else`) hook path.
-    engine.abort().await;
-    let stop_task2 = tokio::spawn({
-        let host = long_host.clone();
-        async move { host.stop().await }
-    });
+    instance.engine.abort().await;
     post_abort_started_rx.await.unwrap();
-    let abort_outcome2 = tokio::time::timeout(Duration::from_secs(2), long_host.abort())
-        .await
-        .expect("host.abort() must escalate post-abort shutdown hook immediately")
-        .unwrap();
-    assert_eq!(abort_outcome2, ShutdownOutcome::Aborted);
-    assert_eq!(stop_task2.await.unwrap().unwrap(), ShutdownOutcome::Aborted);
+    assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Aborted);
+    assert!(long_host.active_engine().is_none());
     assert!(post_abort_escalated.load(Ordering::SeqCst));
 }
