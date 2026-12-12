@@ -139,6 +139,18 @@ fn check_all(root: &Path) -> Result<()> {
         root,
         "cargo",
         &[
+            "test",
+            "--manifest-path",
+            "guests/Cargo.toml",
+            "--locked",
+            "-p",
+            "plumbd-policy-sdk",
+        ],
+    )?;
+    exec(
+        root,
+        "cargo",
+        &[
             "clippy",
             "--manifest-path",
             "guests/Cargo.toml",
@@ -181,6 +193,7 @@ fn check_all(root: &Path) -> Result<()> {
     )?;
     for lib_crate in [
         "plumbd-core",
+        "plumbd-rules",
         "plumbd-netstack",
         "plumbd-tun",
         "plumbd-proto",

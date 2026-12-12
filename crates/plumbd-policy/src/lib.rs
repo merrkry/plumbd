@@ -1,6 +1,7 @@
 mod bindings;
 mod host_engine;
 mod host_process;
+mod host_rules;
 mod http_transport;
 
 use crate::{
@@ -602,6 +603,8 @@ impl PreparedPolicy {
         bindings::types::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        bindings::rules::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;

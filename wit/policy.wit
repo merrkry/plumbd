@@ -446,6 +446,9 @@ world policy {
     import types;
     import engine;
     import process;
+    import rules;
+    import wasi:filesystem/types@0.3.0;
+    import wasi:filesystem/preopens@0.3.0;
     import wasi:http/types@0.3.0;
     import wasi:http/client@0.3.0;
 

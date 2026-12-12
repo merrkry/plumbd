@@ -12,7 +12,9 @@ pub mod bindings {
 
 pub use bindings::export as export_policy;
 pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
+pub mod rules;
 pub use bindings::plumbd::policy::{engine, process, types};
+pub use bindings::wasi::filesystem::{preopens, types as filesystem};
 pub use bindings::wasi::http::{client as http_client, types as http_types};
 pub use bindings::{wit_future, wit_stream};
 pub use wit_bindgen::{self, spawn_local};

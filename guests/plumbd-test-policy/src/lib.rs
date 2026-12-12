@@ -1,5 +1,7 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
+mod rules;
+
 use plumbd_policy_sdk::{
     PolicyHandler, build_http_request, default_sniff_config, default_system_outbound, engine,
     export_policy, http_client, http_types, ip_endpoint, process, read_http_response, spawn_local,
@@ -17,7 +19,7 @@ struct PolicyConfig {
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
-    require_sniff_host: Option<String>,
+    allow: Option<rules::Allow>,
     swap_on_second_route: bool,
     panic_in_route: bool,
     route_count: AtomicU64,
@@ -363,7 +365,14 @@ impl PolicyHandler for TestPolicy {
         let mut default_destination = None;
         let mut inbounds = Vec::new();
         let mut ss2022_loopback = None;
-        let require_sniff_host = env_var("PLUMBD_REQUIRE_SNIFF_HOST");
+        let allow = match env_var("PLUMBD_RULES_AUTHORITY") {
+            Some(authority) => Some(
+                rules::load(&outbound, &authority)
+                    .await
+                    .map_err(|e| types::EngineError::Other(format!("{e:?}")))?,
+            ),
+            None => None,
+        };
         let created = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
             let raw_addr = env_var("PLUMBD_TUN_ADDR").unwrap_or_else(|| "198.18.0.1/24".to_owned());
             let (addr, prefix) = match raw_addr.split_once('/') {
@@ -472,7 +481,7 @@ impl PolicyHandler for TestPolicy {
             default_destination,
             target_2,
             concurrent_http_authority,
-            require_sniff_host,
+            allow,
             swap_on_second_route,
             panic_in_route,
             route_count: AtomicU64::new(0),
@@ -556,10 +565,18 @@ impl PolicyHandler for TestPolicy {
             let _ = read_http_response(resp).await;
         }
 
-        if let Some(expected_host) = &cfg.require_sniff_host {
+        if let Some(allow) = &cfg.allow {
             let sniffed = engine::sniff_session(info.id, default_sniff_config()).await?;
-            let matched =
-                sniffed.as_ref().and_then(|s| s.domain.as_deref()) == Some(expected_host.as_str());
+            let types::HostAddr::Ip(ip) = &info.destination.host else {
+                return Ok(types::RouteDecision::Reject);
+            };
+            let matched = sniffed
+                .as_ref()
+                .and_then(|s| s.domain.as_deref())
+                .is_some_and(|host| allow.domains.matches(host))
+                && ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|addr| allow.ips.matches(addr.into()));
             if !matched {
                 return Ok(types::RouteDecision::Reject);
             }
