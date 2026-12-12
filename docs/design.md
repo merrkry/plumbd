@@ -12,15 +12,13 @@ Plumbd avoids a configuration DSL by drawing a single boundary between policy an
 
 Ordinary Rust code should be able to drive and exercise the full native datapath directly, without going through the policy runtime, to keep development and testing straightforward. The datapath therefore has no dependency on the policy runtime.
 
-A running **engine** binds policy handlers to individual inbounds, holds no behavior-affecting process-global state, and is the single owner of its active network resources. A platform-specific **host shell** wraps the engine, owning process lifecycle, restarts, and OS resources that outlive an engine instance.
+Each **engine** manages its own network resources and runs independently of other engines in the same process. The platform-specific **host shell** manages the process, restarts the engine and retains OS resources that outlive it.
 
 ## Core concepts and semantics
 
 ### Inbounds and outbounds
 
-An **inbound**, such as a proxy listener or a TUN interface, accepts client traffic. An **outbound** sends traffic either directly over the host network with explicit socket settings or through another outbound as its carrier. A carrier must exist before, and outlive, any resource that depends on it, keeping carrier chains acyclic and rooted at the host network.
-
-Policy's networking APIs bind directly to an outbound rather than re-entering inbound routing, preventing bootstrap deadlocks and routing loops, preserving domain targets when supported, and following the outbound's lifecycle. This is a routing design, not a security boundary or sandbox.
+An **inbound** accepts client traffic. Policy chooses an **outbound** for each connection it opens, whether on behalf of a client or for its own use. An outbound can use the host network directly or another outbound as its carrier.
 
 ### Sessions
 
