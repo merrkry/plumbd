@@ -81,13 +81,22 @@ impl Trie {
                     }
                 }
                 Format::Mrs if next.is_some() => {
-                    if edges.contains(&b'+') {
-                        return true;
-                    }
-                    if let Some(i) = edges.iter().position(|&b| b == b'*') {
-                        let remaining = key.iter().rposition(|&b| b == b'.').map_or(0, |j| j + 1);
-                        if remaining < key.len() && self.walk(start + i + 1, &key[..remaining]) {
+                    // Edges are sorted. Ordinary domain characters follow both
+                    // wildcard markers, so most nodes need only one comparison.
+                    for (i, &label) in edges.iter().enumerate() {
+                        if label > b'+' {
+                            break;
+                        }
+                        if label == b'+' {
                             return true;
+                        }
+                        if label == b'*' {
+                            let remaining =
+                                key.iter().rposition(|&b| b == b'.').map_or(0, |j| j + 1);
+                            if remaining < key.len() && self.walk(start + i + 1, &key[..remaining])
+                            {
+                                return true;
+                            }
                         }
                     }
                 }
