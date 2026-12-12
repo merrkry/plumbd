@@ -2138,6 +2138,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "plumbd-core",
+ "plumbd-dns",
  "plumbd-engine",
  "plumbd-host",
  "plumbd-proto",

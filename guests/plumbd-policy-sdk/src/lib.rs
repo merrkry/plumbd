@@ -12,6 +12,7 @@ pub mod bindings {
 
 pub use bindings::export as export_policy;
 pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
+pub mod dns;
 pub mod rules;
 pub use bindings::plumbd::policy::{engine, process, types};
 pub use bindings::wasi::filesystem::{preopens, types as filesystem};
@@ -30,7 +31,7 @@ pub fn default_socket_hints() -> types::SocketHints {
 }
 
 /// Build a `types::SystemOutboundConfig` with default socket hints.
-/// System outbounds dial IP targets only; compose with `OutboundConfig::Resolve`
+/// System outbounds dial IP targets only; compose with [`types::Outbound::with_resolver`]
 /// when domain resolution is needed.
 pub fn default_system_outbound() -> types::SystemOutboundConfig {
     types::SystemOutboundConfig {
@@ -74,19 +75,6 @@ pub fn credentials(username: impl Into<String>, password: impl Into<String>) -> 
     }
 }
 
-/// Build a [`types::RouteDecision::Forward`] keeping the session's original destination.
-pub fn forward(outbound: types::Outbound) -> types::RouteDecision {
-    types::RouteDecision::Forward(types::ForwardTarget {
-        outbound,
-        destination: None,
-    })
-}
-
-/// Build a [`types::RouteDecision::Reject`].
-pub fn reject() -> types::RouteDecision {
-    types::RouteDecision::Reject
-}
-
 /// Evict cached upstream connection pools and DNS caches without disabling
 /// future pooling (for example, on mobile network changes).
 pub fn reset_pools() {
@@ -103,7 +91,18 @@ macro_rules! clone_handle {
     };
 }
 
-clone_handle!(Inbound, Outbound, DnsClient, Resolver);
+clone_handle!(
+    Inbound,
+    Outbound,
+    DnsClient,
+    Resolver,
+    SessionHandler,
+    DnsHandler
+);
+mod network;
+mod session;
+pub use network::*;
+pub use session::*;
 
 /// Build an HTTP/1.1 `wasi:http/types@0.3.0.request` from method, scheme,
 /// authority (`host:port`), path-and-query, and optional body bytes.
@@ -154,41 +153,4 @@ pub async fn read_http_response(
     let body = body_stream.collect().await;
     let _ = trailers.await?;
     Ok((status, body))
-}
-
-/// Dispatch each request concurrently until the inbound closes. If the caller
-/// leaves, drop the handler future and its pending imports. Tasks started with
-/// [`spawn_local`] can own resources independently of the request.
-pub fn serve(
-    inbound: engine::InboundCreated,
-    handler: impl AsyncFn(
-        types::SessionInfo,
-        &engine::Incoming,
-    ) -> Result<types::RouteDecision, types::EngineError>
-    + 'static,
-) -> types::Inbound {
-    let handler = std::rc::Rc::new(handler);
-    let mut requests = inbound.requests;
-    spawn_local(async move {
-        while let Some(engine::RouteRequest { info, request }) = requests.next().await {
-            let handler = handler.clone();
-            spawn_local(async move {
-                let decision = {
-                    let mut work = std::pin::pin!(handler(info, &request));
-                    let mut cancelled = std::pin::pin!(request.cancelled());
-                    std::future::poll_fn(|cx| {
-                        if let std::task::Poll::Ready(result) = work.as_mut().poll(cx) {
-                            return std::task::Poll::Ready(Some(result));
-                        }
-                        cancelled.as_mut().poll(cx).map(|()| None)
-                    })
-                    .await
-                };
-                if let Some(decision) = decision {
-                    engine::respond(request, decision);
-                }
-            });
-        }
-    });
-    inbound.handle
 }

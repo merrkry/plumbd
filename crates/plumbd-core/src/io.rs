@@ -968,7 +968,7 @@ pub trait InboundHandler: Send + Sync + 'static {
     fn handle_udp(
         &self,
         ctx: &Context,
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         destination: Endpoint,
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()>;

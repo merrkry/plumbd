@@ -84,6 +84,8 @@ pub enum EngineError {
     Stopped,
     #[error("resource is closed")]
     Closed,
+    #[error("cannot sniff a TCP request that has not been accepted")]
+    NotAccepted,
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("policy error: {0}")]
@@ -105,7 +107,7 @@ pub struct SessionInfo {
     pub id: SessionId,
     /// Present for a registered input, absent for direct calls and individual streams.
     pub inbound: Option<InboundId>,
-    pub source: SocketAddr,
+    pub source: Option<SocketAddr>,
     pub protocol: TransportProtocol,
     pub destination: Endpoint,
 }
@@ -461,10 +463,14 @@ impl ResolverHandle {
 }
 
 impl DnsClientHandle {
-    pub async fn exchange_dns(&self, ctx: &Context, wire: &[u8]) -> Result<Vec<u8>> {
+    pub async fn exchange_dns(
+        &self,
+        ctx: &Context,
+        query: plumbd_dns::Message,
+    ) -> Result<plumbd_dns::Message> {
         let (client, call) = self.call(ctx)?;
         call.ctx
-            .run(client.exchange_wire(&call.ctx, wire))
+            .run(client.exchange_message(&call.ctx, query))
             .await
             .map_err(CoreError::Cancelled)?
             .map_err(map_dns_error)

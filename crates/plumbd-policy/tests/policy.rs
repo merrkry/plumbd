@@ -1295,3 +1295,174 @@ async fn immediate_exit_and_setup_failure_survive_restart_and_external_stop() {
     let _rebound = TcpListener::bind(listen).await.unwrap();
     server.abort();
 }
+
+#[cfg(feature = "http-outbound")]
+#[tokio::test]
+async fn typed_lazy_guest_race_closes_losing_handshake_before_shutdown() {
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let winner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = winner.local_addr().unwrap();
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![
+                (
+                    "PLUMBD_RACE_GATE".into(),
+                    gate.local_addr().unwrap().to_string(),
+                ),
+                ("PLUMBD_TARGET".into(), target.to_string()),
+            ],
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let probe = async {
+        let mut loser = None;
+        let mut release = None;
+        for _ in 0..2 {
+            let (mut socket, _) = gate.accept().await.unwrap();
+            let (method, path, _) = read_http_request_head_and_body(&mut socket).await;
+            match method.as_str() {
+                "GET" => {
+                    assert_eq!(path, "/release-v4");
+                    release = Some(socket);
+                }
+                "CONNECT" => {
+                    assert_eq!(path, format!("[::1]:{}", target.port()));
+                    loser = Some(socket);
+                }
+                _ => panic!("unexpected request {method} {path}"),
+            }
+        }
+        write_http_response(&mut release.unwrap(), b"ok").await;
+        let (mut connected, _) = winner.accept().await.unwrap();
+        assert_eq!(connected.read_u8().await.unwrap(), 42);
+        assert_eq!(loser.unwrap().read(&mut [0]).await.unwrap(), 0);
+        connected.write_u8(42).await.unwrap();
+    };
+    tokio::select! {
+        result=instance.wait()=>panic!("guest exited during race: {result:?}"),
+        result=tokio::time::timeout(Duration::from_secs(15),probe)=>result.unwrap(),
+    }
+    assert_eq!(instance.stop().await.unwrap(), ShutdownOutcome::Drained);
+}
+
+#[tokio::test]
+async fn typed_guest_dns_interception_and_standalone_share_policy() {
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query, ResponseCode},
+        rr::{Name, RData, RecordType},
+        serialize::binary::{BinDecodable, BinEncodable},
+    };
+    fn query(id: u16, name: &str, kind: RecordType) -> Vec<u8> {
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+        msg.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        msg.edns = Some(Default::default());
+        msg.to_bytes().unwrap()
+    }
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let (report, mut addresses, task) = spawn_control_http_server().await;
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![("PLUMBD_DNS_REPORT".into(), report.to_string())],
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let probe = async {
+        for _ in 0..2 {
+            let (path, _) = addresses.recv().await.unwrap();
+            let addr = path[1..].parse::<SocketAddr>().unwrap();
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(addr).await.unwrap();
+            for (kind, ip) in [
+                (RecordType::A, "192.0.2.3"),
+                (RecordType::AAAA, "2001:db8::3"),
+            ] {
+                socket.send(&query(10, "local.test.", kind)).await.unwrap();
+                let mut buf = [0; 512];
+                let n = socket.recv(&mut buf).await.unwrap();
+                let msg = Message::from_bytes(&buf[..n]).unwrap();
+                assert_eq!(msg.metadata.id, 10);
+                assert!(msg.edns.is_some());
+                assert_eq!(msg.answers.len(), 1);
+                assert_eq!(msg.answers[0].ttl, 23);
+                assert_eq!(
+                    msg.answers[0].data,
+                    RData::from(ip.parse::<std::net::IpAddr>().unwrap())
+                );
+            }
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            for (id, name) in [
+                (11, "drop.test."),
+                (12, "upstream.test."),
+                (13, "absent.test."),
+            ] {
+                let wire = query(id, name, RecordType::A);
+                socket
+                    .write_u16(wire.len().try_into().unwrap())
+                    .await
+                    .unwrap();
+                socket.write_all(&wire).await.unwrap();
+            }
+            socket.shutdown().await.unwrap();
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let size = socket.read_u16().await.unwrap();
+                let mut wire = vec![0; size.into()];
+                socket.read_exact(&mut wire).await.unwrap();
+                let msg = Message::from_bytes(&wire).unwrap();
+                ids.push(msg.metadata.id);
+                assert!(msg.edns.is_some());
+                match msg.metadata.id {
+                    12 => {
+                        assert_eq!(msg.answers[0].ttl, 37);
+                        assert_eq!(msg.answers[0].data.to_string(), "origin.test.");
+                    }
+                    13 => assert_eq!(msg.metadata.response_code, ResponseCode::NXDomain),
+                    id => panic!("unexpected answer to {id}"),
+                }
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, [12, 13]);
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        }
+    };
+    tokio::select! {
+        result=instance.wait()=>panic!("guest exited during DNS test: {result:?}"),
+        result=tokio::time::timeout(Duration::from_secs(15),probe)=>result.unwrap(),
+    }
+    assert_eq!(instance.stop().await.unwrap(), ShutdownOutcome::Drained);
+    task.abort();
+}
+
+#[tokio::test]
+async fn typed_handler_retains_sniffed_input_across_cancellation_and_error() {
+    run_network_example("PLUMBD_BORROW_INPUT").await;
+}
+
+#[tokio::test]
+async fn typed_outbound_with_resolver_is_lazy_and_preserves_ip_dials() {
+    run_network_example("PLUMBD_WITH_RESOLVER").await;
+}
+
+async fn run_network_example(example: &str) {
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![(example.into(), "1".into())],
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), instance.wait())
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap(), ShutdownOutcome::Drained);
+}

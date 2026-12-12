@@ -944,7 +944,7 @@ async fn send_alert_and_flush(ctx: &Context, ctrl_tx: &mpsc::Sender<CtrlItem>, m
 pub(crate) async fn run_server_session<S>(
     admission: &Context,
     session_ctx: &Context,
-    peer: std::net::SocketAddr,
+    peer: Option<std::net::SocketAddr>,
     tls_stream: S,
     server_scheme: Arc<PaddingScheme>,
     handler: Arc<dyn plumbd_core::InboundHandler>,
@@ -1620,7 +1620,7 @@ mod tests {
             fn handle_udp(
                 &self,
                 _ctx: &Context,
-                _source: std::net::SocketAddr,
+                _source: Option<std::net::SocketAddr>,
                 _destination: Endpoint,
                 _flow: UdpFlow,
             ) -> BoxFuture<'static, ()> {
@@ -1643,7 +1643,7 @@ mod tests {
             run_server_session(
                 &adm_ctx,
                 &srv_ctx,
-                "127.0.0.1:12345".parse().unwrap(),
+                Some("127.0.0.1:12345".parse().unwrap()),
                 server_io,
                 Arc::new(PaddingScheme::default()),
                 handler,

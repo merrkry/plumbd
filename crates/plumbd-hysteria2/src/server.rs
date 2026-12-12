@@ -189,7 +189,7 @@ pub fn serve(
                     }
                 };
 
-                let Some(permit) = limiter.try_acquire(incoming.remote_address().ip()) else {
+                let Some(permit) = limiter.try_acquire(Some(incoming.remote_address().ip())) else {
                     incoming.refuse();
                     continue;
                 };
@@ -353,7 +353,7 @@ async fn serve_connection(
                     return;
                 };
                 let request = plumbd_core::IncomingTcp::pending(
-                    peer,
+                    Some(peer),
                     destination,
                     Box::pin(stream) as BoxStream,
                     |mut stream, reply| {
@@ -694,7 +694,7 @@ async fn serve_udp_datagrams(
                 let _ = flow_ctx.spawn(async move {
                     let _cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                     handler
-                        .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
+                        .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)
                         .await;
                     let _ = finish_events
                         .send(UdpServerEvent::Finished {
@@ -806,7 +806,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             destination: Endpoint,
             mut flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {

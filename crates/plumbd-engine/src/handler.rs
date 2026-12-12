@@ -145,9 +145,7 @@ impl TcpSession<'_> {
     pub async fn sniff(&mut self, config: &SniffConfig) -> Result<Option<SniffInfo>> {
         let ctx = self.ctx;
         if self.state() == ConnState::Lazy {
-            return Err(EngineError::Policy(
-                "accept the TCP request before sniffing".into(),
-            ));
+            return Err(EngineError::NotAccepted);
         }
         sniff::tcp(ctx, config, &mut self.incoming.inspect()?.stream)
             .await

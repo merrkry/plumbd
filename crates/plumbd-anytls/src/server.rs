@@ -78,7 +78,7 @@ impl StreamServer for Server {
         input: StreamInput,
         handler: Arc<dyn InboundHandler>,
     ) {
-        let Some(permit) = self.limiter.try_acquire(input.peer.ip()) else {
+        let Some(permit) = self.limiter.try_acquire(input.peer.map(|addr| addr.ip())) else {
             return;
         };
         let authed = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
@@ -174,7 +174,7 @@ mod tests {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             destination: Endpoint,
             mut flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {
@@ -313,7 +313,7 @@ mod tests {
             fn handle_udp(
                 &self,
                 _ctx: &Context,
-                _peer: SocketAddr,
+                _peer: Option<SocketAddr>,
                 _dest: Endpoint,
                 _flow: UdpFlow,
             ) -> BoxFuture<'static, ()> {

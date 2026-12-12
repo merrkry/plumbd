@@ -74,18 +74,18 @@ pub type BindDatagram =
 /// Caller-supplied transport addresses are used for protocol replies and session metadata.
 pub struct StreamInput {
     pub stream: BoxStream,
-    pub peer: SocketAddr,
-    pub local: SocketAddr,
+    pub peer: Option<SocketAddr>,
+    pub local: Option<SocketAddr>,
     pub bind_udp: Option<BindDatagram>,
 }
 
 impl StreamInput {
     /// A stream alone grants no permission to bind a UDP relay.
-    pub fn new(stream: BoxStream, peer: SocketAddr, local: SocketAddr) -> Self {
+    pub fn new(stream: BoxStream) -> Self {
         Self {
             stream,
-            peer,
-            local,
+            peer: None,
+            local: None,
             bind_udp: None,
         }
     }
@@ -113,16 +113,16 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
                     continue;
                 }
             };
-            let Ok(local) = tcp.local_addr() else {
-                continue;
-            };
+            let local = tcp.local_addr().ok();
             let _ = tcp.set_nodelay(true);
             let (ctx, cancel) = work.child();
             let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
             let Ok(stream) = ScopedStream::new(&ctx, tcp) else {
                 break;
             };
-            let mut input = StreamInput::new(Box::pin(stream), peer, local);
+            let mut input = StreamInput::new(Box::pin(stream));
+            input.peer = Some(peer);
+            input.local = local;
             input.bind_udp = Some(Box::new(|addr| {
                 Box::pin(async move {
                     Ok(Arc::new(UdpSocket::bind(addr).await?) as Arc<dyn DatagramSocket>)

@@ -44,6 +44,18 @@ pub enum ConnState {
     Closed,
 }
 
+impl ConnState {
+    fn require_established(self) -> Result<()> {
+        match self {
+            Self::Lazy => Err(CoreError::InvalidTarget(
+                "handler input must be established".into(),
+            )),
+            Self::Closed => Err(CoreError::Closed),
+            Self::Established => Ok(()),
+        }
+    }
+}
+
 /// Read-only observability metadata attached to a [`TcpConn`] or [`UdpConn`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConnMeta {
@@ -512,7 +524,7 @@ impl TcpConn<Server> {
     /// The adapter owns wire framing. It must return the original stream,
     /// including any data read ahead while parsing the request.
     pub fn pending<F>(
-        source: SocketAddr,
+        source: Option<SocketAddr>,
         destination: Endpoint,
         stream: BoxStream,
         reply: F,
@@ -525,9 +537,9 @@ impl TcpConn<Server> {
         request
     }
 
-    pub fn accepted(source: SocketAddr, destination: Endpoint, stream: BoxStream) -> Self {
+    pub fn accepted(source: Option<SocketAddr>, destination: Endpoint, stream: BoxStream) -> Self {
         let meta = ConnMeta {
-            remote_addr: Some(source),
+            remote_addr: source,
             target: Some(destination),
             resource_id: None,
         };
@@ -537,15 +549,8 @@ impl TcpConn<Server> {
         }
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "both server constructors populate immutable peer metadata"
-    )]
-    pub fn source(&self) -> SocketAddr {
-        self.core
-            .meta
-            .remote_addr
-            .expect("incoming connections have a source")
+    pub fn source(&self) -> Option<SocketAddr> {
+        self.core.meta.remote_addr
     }
 
     #[expect(
@@ -644,7 +649,39 @@ impl Drop for Inspection<'_> {
     }
 }
 
+/// Temporarily present a connected stream to a handler as accepted input.
+/// Sniffing may replace the stream with a replay buffer. Always put that
+/// stream back, including when the handler future is dropped.
+pub struct BorrowedIncoming<'a> {
+    slot: &'a mut ConnInner<BoxStream>,
+    pub incoming: IncomingTcp,
+}
+
+impl Drop for BorrowedIncoming<'_> {
+    fn drop(&mut self) {
+        debug_assert!(matches!(self.slot, ConnInner::Closed));
+        std::mem::swap(self.slot, &mut self.incoming.core.inner);
+    }
+}
+
 impl TcpConn {
+    pub fn borrow_incoming(
+        &mut self,
+        source: Option<SocketAddr>,
+        destination: Endpoint,
+    ) -> Result<BorrowedIncoming<'_>> {
+        self.state().require_established()?;
+        let ConnInner::Established(stream) =
+            std::mem::replace(&mut self.core.inner, ConnInner::Closed)
+        else {
+            unreachable!()
+        };
+        Ok(BorrowedIncoming {
+            slot: &mut self.core.inner,
+            incoming: IncomingTcp::accepted(source, destination, stream),
+        })
+    }
+
     /// Construct a lazy TCP connection that defers on-wire establishment until
     /// [`Self::establish`], [`Self::into_datapath`], or [`Self::into_io`].
     ///
@@ -868,6 +905,15 @@ impl UdpConn {
         self.core.state(UdpFlow::is_closed)
     }
 
+    /// Borrow an established flow without disturbing its leases or metadata.
+    pub fn borrow_flow(&mut self) -> Result<&mut UdpFlow> {
+        self.state().require_established()?;
+        let ConnInner::Established(flow) = &mut self.core.inner else {
+            unreachable!()
+        };
+        Ok(flow)
+    }
+
     pub fn meta(&self) -> &ConnMeta {
         &self.core.meta
     }
@@ -987,7 +1033,7 @@ mod tests {
         let addr = "127.0.0.1:8000".parse().unwrap();
         let (mut client, stream) = tokio::io::duplex(1);
         let mut request = IncomingTcp::pending(
-            addr,
+            Some(addr),
             Endpoint::Ip(addr),
             Box::pin(stream),
             |mut stream, reply| {

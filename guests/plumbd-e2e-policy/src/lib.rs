@@ -3,7 +3,7 @@
 
 use plumbd_policy_sdk::{
     PolicyHandler, credentials, default_system_outbound, domain_endpoint, engine, export_policy,
-    forward, ip_endpoint, serve, types,
+    forwarder, ip_endpoint, listen, types,
 };
 use std::env;
 
@@ -180,7 +180,9 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
     }
 }
 
-async fn setup_inbound() -> Result<engine::InboundCreated, types::EngineError> {
+async fn setup_inbound(
+    handler: &types::SessionHandler,
+) -> Result<types::Inbound, types::EngineError> {
     let kind = require_env("INBOUND_KIND")?;
     let cfg = match kind.as_str() {
         "tun" => {
@@ -202,16 +204,17 @@ async fn setup_inbound() -> Result<engine::InboundCreated, types::EngineError> {
                     )));
                 }
             };
-            types::InboundConfig::Tun(types::TunInboundConfig {
+            let input = engine::bind_tun(&types::TunInboundConfig {
                 name,
                 mtu,
                 addresses,
                 udp_idle_timeout_ms,
                 congestion_control,
-            })
+            })?;
+            engine::serve_tun(&input.handle, handler)?;
+            return Ok(input.handle);
         }
         "direct" => {
-            let listen = require_env("INBOUND_LISTEN")?;
             let destination = parse_endpoint(&require_env("INBOUND_TARGET")?)?;
             let transports = match env_var("INBOUND_TRANSPORTS").as_deref() {
                 None | Some("tcp") => types::Transports::Tcp,
@@ -223,19 +226,16 @@ async fn setup_inbound() -> Result<engine::InboundCreated, types::EngineError> {
                     )));
                 }
             };
-            types::InboundConfig::Direct(types::DirectInboundConfig {
-                listen,
+            types::ProtocolConfig::Direct(types::DirectInboundConfig {
                 destination,
                 transports,
                 udp_idle_timeout_ms: None,
             })
         }
-        "http" => types::InboundConfig::Http(types::HttpInboundConfig {
-            listen: require_env("INBOUND_LISTEN")?,
+        "http" => types::ProtocolConfig::Http(types::HttpInboundConfig {
             credentials: parse_credentials("INBOUND_USER", "INBOUND_PASS"),
         }),
-        "socks5" => types::InboundConfig::Socks5(types::Socks5InboundConfig {
-            listen: require_env("INBOUND_LISTEN")?,
+        "socks5" => types::ProtocolConfig::Socks5(types::Socks5InboundConfig {
             credentials: parse_credentials("INBOUND_USER", "INBOUND_PASS"),
             udp_idle_timeout_ms: None,
         }),
@@ -244,23 +244,20 @@ async fn setup_inbound() -> Result<engine::InboundCreated, types::EngineError> {
                 Some(raw) => parse_ss2022_users(&raw)?,
                 None => Vec::new(),
             };
-            types::InboundConfig::Ss2022(types::Ss2022InboundConfig {
-                listen: require_env("INBOUND_LISTEN")?,
+            types::ProtocolConfig::Ss2022(types::Ss2022InboundConfig {
                 method: parse_ss2022_method(&require_env("INBOUND_METHOD")?)?,
                 password: require_env("INBOUND_PASSWORD")?,
                 users,
                 udp_idle_timeout_ms: None,
             })
         }
-        "anytls" => types::InboundConfig::Anytls(types::AnytlsInboundConfig {
-            listen: require_env("INBOUND_LISTEN")?,
+        "anytls" => types::ProtocolConfig::Anytls(types::AnytlsInboundConfig {
             password: require_env("INBOUND_PASSWORD")?,
             cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),
             key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
             padding_scheme: env_var("INBOUND_PADDING_SCHEME"),
         }),
-        "hysteria2" => types::InboundConfig::Hysteria2(types::Hysteria2InboundConfig {
-            listen: require_env("INBOUND_LISTEN")?,
+        "hysteria2" => types::ProtocolConfig::Hysteria2(types::Hysteria2InboundConfig {
             password: require_env("INBOUND_PASSWORD")?,
             cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),
             key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
@@ -273,15 +270,17 @@ async fn setup_inbound() -> Result<engine::InboundCreated, types::EngineError> {
             )));
         }
     };
-    engine::create_inbound(cfg).await
+    let server = engine::create_server(&cfg, handler)?;
+    Ok(listen(require_env("INBOUND_LISTEN")?, &server)
+        .await?
+        .handle)
 }
 
 impl PolicyHandler for E2ePolicy {
     async fn run() -> Result<(), types::EngineError> {
         let outbound = setup_outbound()?;
-        let inbound = serve(setup_inbound().await?, async move |_, _| {
-            Ok(forward(outbound.clone()))
-        });
+        let route = forwarder(outbound)?;
+        let inbound = setup_inbound(&route).await?;
         engine::shutdown_requested().await;
         inbound.drain(None).await;
         Ok(())

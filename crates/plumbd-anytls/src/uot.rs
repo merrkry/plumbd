@@ -113,7 +113,7 @@ pub(crate) async fn start_client_uot(
 #[cfg(feature = "inbound")]
 pub(crate) async fn handle_server_uot(
     ctx: &Context,
-    source: SocketAddr,
+    source: Option<SocketAddr>,
     mut stream: BoxStream,
     handler: std::sync::Arc<dyn plumbd_core::InboundHandler>,
 ) {

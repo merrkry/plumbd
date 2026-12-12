@@ -1,9 +1,11 @@
 mod bindings;
 mod dispatch;
+mod dns;
 mod host_engine;
 mod host_process;
 mod host_rules;
 mod http_transport;
+mod network;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
 use plumbd_core::{CancelCause, CancelHandle, Context, ShutdownOutcome};

@@ -1,0 +1,211 @@
+use crate::{
+    TcpConnection, UdpConnection, engine,
+    network::{dispatch, until_cancelled},
+    types,
+};
+use std::net::SocketAddr;
+
+pub use types::SessionInfo;
+type Result<T> = std::result::Result<T, types::EngineError>;
+
+pub enum Outcome<C> {
+    Relay(C),
+    HijackDns(engine::DnsTarget),
+    Reject,
+    Drop,
+}
+
+impl<C> Outcome<C> {
+    fn into_wire(self, wrap: fn(C) -> engine::Connection) -> engine::Outcome {
+        match self {
+            Self::Relay(c) => engine::Outcome::Relay(wrap(c)),
+            Self::HijackDns(dns) => engine::Outcome::HijackDns(dns),
+            Self::Reject => engine::Outcome::Reject,
+            Self::Drop => engine::Outcome::Drop,
+        }
+    }
+}
+
+/// A transport and the destination requested over it. The source is only
+/// present when the caller has transport metadata.
+pub struct Request<C> {
+    pub input: C,
+    pub destination: types::Endpoint,
+    pub source: Option<SocketAddr>,
+}
+
+impl<C> Request<C> {
+    pub fn new(input: C, destination: types::Endpoint) -> Self {
+        Self {
+            input,
+            destination,
+            source: None,
+        }
+    }
+}
+
+/// A callback can inspect the input for the duration of this invocation.
+pub type IncomingRequest<'a> = Request<&'a engine::Incoming>;
+
+/// The transport determines the type of connection a handler can relay.
+pub trait Connection: wire::Transport {
+    fn prepare(
+        outbound: &types::Outbound,
+        destination: types::Endpoint,
+    ) -> impl Future<Output = Result<Self>>;
+}
+
+impl Connection for TcpConnection {
+    async fn prepare(outbound: &types::Outbound, destination: types::Endpoint) -> Result<Self> {
+        outbound.prepare_tcp(destination).await
+    }
+}
+
+impl Connection for UdpConnection {
+    async fn prepare(outbound: &types::Outbound, destination: types::Endpoint) -> Result<Self> {
+        outbound.prepare_udp(destination).await
+    }
+}
+
+mod wire {
+    use super::{Result, TcpConnection, UdpConnection, engine, types};
+
+    pub trait Transport: Sized {
+        fn as_input(&self) -> engine::RequestInput<'_>;
+        fn from_relay(conn: engine::Connection) -> Result<Self>;
+    }
+
+    impl Transport for TcpConnection {
+        fn as_input(&self) -> engine::RequestInput<'_> {
+            engine::RequestInput::Tcp(self)
+        }
+
+        fn from_relay(conn: engine::Connection) -> Result<Self> {
+            match conn {
+                engine::Connection::Tcp(c) => Ok(c),
+                _ => Err(types::EngineError::Other("expected TCP relay".into())),
+            }
+        }
+    }
+
+    impl Transport for UdpConnection {
+        fn as_input(&self) -> engine::RequestInput<'_> {
+            engine::RequestInput::Udp(self)
+        }
+
+        fn from_relay(conn: engine::Connection) -> Result<Self> {
+            match conn {
+                engine::Connection::Udp(c) => Ok(c),
+                _ => Err(types::EngineError::Other("expected UDP relay".into())),
+            }
+        }
+    }
+}
+
+impl types::SessionHandler {
+    /// Borrow an established input for one decision. On return or cancellation,
+    /// the request still owns the input, including any bytes replayed by sniffing.
+    pub async fn decide<C: Connection>(&self, request: &mut Request<C>) -> Result<Outcome<C>> {
+        let wire = engine::Request {
+            input: request.input.as_input(),
+            source: request.source.map(Into::into),
+            destination: request.destination.clone(),
+        };
+        Ok(match engine::decide(self, wire).await? {
+            engine::Outcome::Relay(c) => Outcome::Relay(C::from_relay(c)?),
+            engine::Outcome::HijackDns(dns) => Outcome::HijackDns(dns),
+            engine::Outcome::Reject => Outcome::Reject,
+            engine::Outcome::Drop => Outcome::Drop,
+        })
+    }
+}
+
+pub async fn forward<C: Connection>(
+    outbound: &types::Outbound,
+    request: IncomingRequest<'_>,
+) -> Result<Outcome<C>> {
+    C::prepare(outbound, request.destination)
+        .await
+        .map(Outcome::Relay)
+}
+
+impl engine::Incoming {
+    /// Accept a pending TCP request before inspecting its payload. Once the
+    /// success reply is sent, rejection can only close the stream. Accepted
+    /// streams and UDP flows are inspected directly.
+    pub async fn accept_and_sniff(
+        &self,
+        config: types::SniffConfig,
+    ) -> Result<Option<types::SniffInfo>> {
+        if self.state() == engine::ConnectionState::Lazy {
+            self.accept().await?;
+        }
+        self.sniff(config).await
+    }
+}
+
+fn register_handler(
+    protocols: types::Transports,
+    callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<engine::Outcome> + 'static,
+) -> Result<types::SessionHandler> {
+    let registration = engine::register_handler(protocols)?;
+    dispatch(registration.requests, async move |call| {
+        let request = Request {
+            input: &call.input,
+            destination: call.destination,
+            source: call.source.map(Into::into),
+        };
+        let decision = callback(call.info, request);
+        if let Some(result) = until_cancelled(decision, call.input.cancelled()).await {
+            engine::respond(call.input, result);
+        }
+    });
+    Ok(registration.handle)
+}
+
+pub fn tcp_handler(
+    callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<Outcome<TcpConnection>> + 'static,
+) -> Result<types::SessionHandler> {
+    register_handler(types::Transports::Tcp, async move |info, request| {
+        Ok(callback(info, request)
+            .await?
+            .into_wire(engine::Connection::Tcp))
+    })
+}
+
+pub fn udp_handler(
+    callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<Outcome<UdpConnection>> + 'static,
+) -> Result<types::SessionHandler> {
+    register_handler(types::Transports::Udp, async move |info, request| {
+        Ok(callback(info, request)
+            .await?
+            .into_wire(engine::Connection::Udp))
+    })
+}
+
+/// Register both transports under a single handler lifetime.
+pub fn handler(
+    tcp: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<Outcome<TcpConnection>> + 'static,
+    udp: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<Outcome<UdpConnection>> + 'static,
+) -> Result<types::SessionHandler> {
+    register_handler(
+        types::Transports::Both,
+        async move |info, request| match info.protocol {
+            types::TransportProtocol::Tcp => {
+                Ok(tcp(info, request).await?.into_wire(engine::Connection::Tcp))
+            }
+            types::TransportProtocol::Udp => {
+                Ok(udp(info, request).await?.into_wire(engine::Connection::Udp))
+            }
+        },
+    )
+}
+
+/// Forward TCP and UDP sessions to their original destinations.
+pub fn forwarder(outbound: types::Outbound) -> Result<types::SessionHandler> {
+    let tcp = outbound.clone();
+    handler(
+        async move |_, request| forward(&tcp, request).await,
+        async move |_, request| forward(&outbound, request).await,
+    )
+}

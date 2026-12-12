@@ -1,6 +1,7 @@
 use super::{parse_ip_port, types};
 use plumbd_policy_sdk::{
-    build_http_request, engine, forward, http_types, read_http_response, serve, spawn_local,
+    Connection, IncomingRequest, Outcome, build_http_request, dns::record_type, engine, forward,
+    http_types, read_http_response, spawn_local, tcp_handler,
 };
 use std::cell::Cell;
 
@@ -26,14 +27,7 @@ pub(super) async fn get(outbound: &types::Outbound, authority: &str, path: &str)
 }
 
 pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
-    let inbound =
-        engine::create_inbound(types::InboundConfig::Direct(types::DirectInboundConfig {
-            listen: "127.0.0.1:0".into(),
-            destination: parse_ip_port(target)?,
-            transports: types::Transports::Tcp,
-            udp_idle_timeout_ms: None,
-        }))
-        .await?;
+    let inbound = engine::bind_socket("127.0.0.1:0".into(), types::Transports::Tcp).await?;
     let types::InboundAddress::Socket(address) = &inbound.address else {
         unreachable!()
     };
@@ -41,30 +35,44 @@ pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
     let nested = address.clone();
     let carrier = outbound.clone();
     let outer = Cell::new(true);
-    let handle = serve(inbound, async move |_, _| {
+    let route = tcp_handler(async move |_, request| {
         if outer.replace(!outer.get()) {
             get(&carrier, &nested, "/nested").await?;
         }
-        Ok(forward(carrier.clone()))
-    });
+        forward(&carrier, request).await
+    })?;
+    let server = engine::create_server(
+        &types::ProtocolConfig::Direct(types::DirectInboundConfig {
+            destination: parse_ip_port(target)?,
+            transports: types::Transports::Tcp,
+            udp_idle_timeout_ms: None,
+        }),
+        &route,
+    )?;
+    engine::serve(&inbound.handle, &server)?;
     get(&outbound, &address, "/setup").await?;
     engine::shutdown_requested().await;
     get(&outbound, &address, "/shutdown").await?;
-    handle.drain(None).await;
+    inbound.handle.drain(None).await;
     Ok(())
 }
 
 /// Each operation blocks on a peer controlled by the test. The first call
 /// also hands an established connection to an independent task.
-pub async fn pending(
+pub async fn pending<C: Connection>(
     outbound: &types::Outbound,
     peer: &str,
     index: u64,
-) -> Result<types::RouteDecision> {
+    request: IncomingRequest<'_>,
+) -> Result<Outcome<C>> {
     let endpoint = parse_ip_port(peer)?;
     match index {
         1 => {
-            let saved = engine::connect_tcp(outbound, endpoint.clone()).await?;
+            let saved = outbound
+                .prepare_tcp(endpoint.clone())
+                .await?
+                .into_io()
+                .await?;
             saved.write(b"saved".to_vec()).await?;
             spawn_local(async move {
                 if let Ok(data) = saved.read(1).await {
@@ -77,7 +85,9 @@ pub async fn pending(
                     credentials: None,
                     carrier: outbound,
                 }))?;
-            let _ = engine::connect_tcp(&proxy, endpoint).await?;
+            let conn = proxy.prepare_tcp(endpoint).await?;
+            assert_eq!(conn.info().state, engine::ConnectionState::Lazy);
+            let _ = conn.establish().await?;
         }
         2 => get(outbound, peer, "/pending").await?,
         3 | 4 => {
@@ -91,11 +101,11 @@ pub async fn pending(
                 let resolver = engine::create_resolver(&client)?;
                 engine::resolve_host(&resolver, "pending.test".into()).await?;
             } else {
-                let query = b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07pending\x04test\x00\x00\x01\x00\x01";
-                engine::exchange_dns(&client, query.to_vec()).await?;
+                let query = engine::new_query("pending.test", record_type::A)?;
+                engine::exchange_dns(&client, &query).await?;
             }
         }
-        _ => return Ok(forward(outbound.clone())),
+        _ => return forward(outbound, request).await,
     }
     panic!("pending operation completed before cancellation")
 }

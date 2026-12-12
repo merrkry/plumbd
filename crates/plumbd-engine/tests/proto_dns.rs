@@ -732,7 +732,11 @@ impl TcpHandler for Deny {
     ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
         Box::pin(async move {
             assert_eq!(session.state(), plumbd_core::ConnState::Lazy);
-            assert!(session.sniff(&SniffConfig::default()).await.is_err());
+            assert!(matches!(
+                session.sniff(&SniffConfig::default()).await,
+                Err(EngineError::NotAccepted)
+            ));
+            assert_eq!(session.state(), plumbd_core::ConnState::Lazy);
             Ok(Outcome::Reject)
         })
     }

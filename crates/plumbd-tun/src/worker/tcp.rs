@@ -29,7 +29,7 @@ fn spawn_tcp_handler(
     let fut = handler.handle_tcp(
         &session_ctx,
         plumbd_core::IncomingTcp::accepted(
-            flow.source,
+            Some(flow.source),
             Endpoint::Ip(flow.destination),
             Box::pin(stream),
         ),

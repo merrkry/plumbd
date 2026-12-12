@@ -90,12 +90,12 @@ pub struct HandshakeLimiter {
 
 struct HandshakeLimiterState {
     total: usize,
-    per_ip: AHashMap<IpAddr, usize>,
+    per_ip: AHashMap<Option<IpAddr>, usize>,
 }
 
 pub struct HandshakePermit {
     inner: Arc<Mutex<HandshakeLimiterState>>,
-    ip: IpAddr,
+    ip: Option<IpAddr>,
 }
 
 impl Drop for HandshakePermit {
@@ -128,8 +128,9 @@ impl HandshakeLimiter {
         }
     }
 
-    pub fn try_acquire(&self, ip: IpAddr) -> Option<HandshakePermit> {
-        let ip = ip.to_canonical();
+    /// Streams without peer metadata share one anonymous source quota.
+    pub fn try_acquire(&self, ip: Option<IpAddr>) -> Option<HandshakePermit> {
+        let ip = ip.map(|ip| ip.to_canonical());
         let mut state = self
             .inner
             .lock()
@@ -178,6 +179,18 @@ pub async fn with_handshake_timeout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addressless_handshakes_share_a_quota_distinct_from_ip_sources() {
+        let limiter = HandshakeLimiter::new(2, 1);
+        let anonymous = limiter.try_acquire(None);
+        assert!(anonymous.is_some());
+        assert!(limiter.try_acquire(None).is_none());
+        let local = limiter.try_acquire(Some(IpAddr::from([127, 0, 0, 1])));
+        assert!(local.is_some());
+        drop(anonymous);
+        assert!(limiter.try_acquire(None).is_some());
+    }
 
     #[test]
     fn credentials_debug_redacts_password() {

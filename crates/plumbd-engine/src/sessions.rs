@@ -23,7 +23,7 @@ pub struct SessionSnapshot {
     /// `None` while policy routing is in flight; `Some` once assigned to an outbound.
     pub outbound: Option<OutboundId>,
     pub protocol: TransportProtocol,
-    pub source: SocketAddr,
+    pub source: Option<SocketAddr>,
     pub destination: Endpoint,
     pub traffic: TrafficSnapshot,
 }
@@ -38,7 +38,7 @@ struct ActiveSession {
     inbound: Option<InboundId>,
     outbound: Option<OutboundId>,
     protocol: TransportProtocol,
-    source: SocketAddr,
+    source: Option<SocketAddr>,
     destination: Endpoint,
     counters: Arc<TrafficCounters>,
     cancel: CancelHandle,
@@ -218,7 +218,7 @@ mod tests {
             id,
             inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
             protocol: TransportProtocol::Tcp,
-            source: "127.0.0.1:1000".parse().unwrap(),
+            source: Some("127.0.0.1:1000".parse().unwrap()),
             destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
         };
         let guard = registry.register(&info, TrafficCounters::new(), cancel);
@@ -248,7 +248,7 @@ mod tests {
                     id,
                     inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
                     protocol: TransportProtocol::Tcp,
-                    source: "127.0.0.1:1000".parse().unwrap(),
+                    source: Some("127.0.0.1:1000".parse().unwrap()),
                     destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
                 };
                 let guard = writer_reg.register(&info, TrafficCounters::new(), cancel.clone());

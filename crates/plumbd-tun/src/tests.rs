@@ -189,7 +189,7 @@ impl plumbd_core::InboundHandler for EchoHandler {
     fn handle_udp(
         &self,
         ctx: &Context,
-        _source: SocketAddr,
+        _source: Option<SocketAddr>,
         _destination: Endpoint,
         mut flow: UdpFlow,
     ) -> BoxFuture<'static, ()> {
@@ -372,7 +372,7 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             _destination: Endpoint,
             _flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {
@@ -844,7 +844,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             _destination: Endpoint,
             _flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {
@@ -968,7 +968,7 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
         fn handle_udp(
             &self,
             _ctx: &Context,
-            _source: SocketAddr,
+            _source: Option<SocketAddr>,
             _destination: Endpoint,
             _flow: UdpFlow,
         ) -> BoxFuture<'static, ()> {
