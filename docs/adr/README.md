@@ -13,3 +13,6 @@ This directory records architectural decisions that are hard to reverse, surpris
 - [0001: Use WASI 0.3 and Wasmtime for the policy runtime](0001-use-wasi-for-policy-runtime.md) (`accepted`)
 - [0002: Replace resources instead of hot-reloading policy](0002-replace-resources-not-policy.md) (`accepted`)
 - [0003: Separate protocol-facing boundaries from internal dialing and resolution](0003-separate-protocol-and-internal-boundaries.md) (`accepted`)
+- [0004: Manage resource lifetimes through ownership](0004-manage-resource-lifetimes-through-ownership.md) (`accepted`)
+- [0005: Separate external I/O from protocol serving and session handling](0005-separate-external-io-from-protocol-serving.md) (`accepted`)
+- [0006: Run policy as a long-lived program](0006-run-policy-as-a-long-lived-program.md) (`accepted`)
