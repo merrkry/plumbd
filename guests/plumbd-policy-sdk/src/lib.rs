@@ -13,11 +13,13 @@ pub mod bindings {
 pub use bindings::export as export_policy;
 pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
 pub mod dns;
+pub use dns::{dns_handler, resolver};
 pub mod rules;
 pub use bindings::plumbd::policy::{engine, process, types};
 pub use bindings::wasi::filesystem::{preopens, types as filesystem};
 pub use bindings::wasi::http::{client as http_client, types as http_types};
 pub use bindings::{wit_future, wit_stream};
+pub use types::{DnsClient, DnsHandler, EngineError, Outbound, Resolver};
 pub use wit_bindgen::{self, spawn_local};
 
 /// Build a `types::SocketHints` matching `plumbd_core::SocketHints::default()`
@@ -48,22 +50,6 @@ pub fn default_sniff_config() -> types::SniffConfig {
             types::SniffProtocol::Quic,
         ],
         timeout_ms: None,
-    }
-}
-
-/// Build an IP [`types::Endpoint`].
-pub fn ip_endpoint(ip: impl Into<String>, port: u16) -> types::Endpoint {
-    types::Endpoint {
-        host: types::HostAddr::Ip(ip.into()),
-        port,
-    }
-}
-
-/// Build a domain [`types::Endpoint`].
-pub fn domain_endpoint(host: impl Into<String>, port: u16) -> types::Endpoint {
-    types::Endpoint {
-        host: types::HostAddr::Domain(host.into()),
-        port,
     }
 }
 
@@ -99,6 +85,8 @@ clone_handle!(
     SessionHandler,
     DnsHandler
 );
+mod address;
+pub use address::*;
 mod network;
 mod session;
 pub use network::*;

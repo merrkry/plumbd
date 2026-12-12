@@ -6,9 +6,8 @@ mod rules;
 
 use plumbd_policy_sdk::{
     Connection, IncomingRequest, Outcome, PolicyHandler, SessionInfo, build_http_request,
-    default_sniff_config, default_system_outbound, engine, export_policy, forward, forwarder,
-    handler, http_client, http_types, ip_endpoint, process, read_http_response, spawn_local, types,
-    wit_stream,
+    default_sniff_config, engine, export_policy, forward, forwarder, handler, http_client,
+    http_types, process, read_http_response, spawn_local, types, wit_stream,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -24,20 +23,6 @@ struct PolicyConfig {
     swap_on_second_route: bool,
     panic_in_route: bool,
     route_count: Cell<u64>,
-}
-
-fn parse_ip_port(raw: &str) -> Result<types::Endpoint, types::EngineError> {
-    let (host, port_str) = raw.rsplit_once(':').ok_or_else(|| {
-        types::EngineError::InvalidConfig(format!("expected ip:port, got '{raw}'"))
-    })?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let port: u16 = port_str.parse().map_err(|err| {
-        types::EngineError::InvalidConfig(format!("invalid port in '{raw}': {err}"))
-    })?;
-    Ok(ip_endpoint(host, port))
 }
 
 fn env_var(key: &str) -> Option<String> {
@@ -59,6 +44,9 @@ impl PolicyHandler for TestPolicy {
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }
+        if env_var("PLUMBD_RESOLUTION").is_some() {
+            return network::resolution().await;
+        }
         if env_var("PLUMBD_WITH_RESOLVER").is_some() {
             return network::with_resolver().await;
         }
@@ -67,14 +55,13 @@ impl PolicyHandler for TestPolicy {
         }
         let listen = env_var("PLUMBD_LISTEN").unwrap_or_else(|| "127.0.0.1:0".to_owned());
         let target_raw = env_var("PLUMBD_TARGET").unwrap_or_else(|| "127.0.0.1:9".to_owned());
-        let target = parse_ip_port(&target_raw)?;
+        let target: types::Endpoint = target_raw.parse()?;
         let target_2 = env_var("PLUMBD_TARGET_2")
             .as_deref()
-            .map(parse_ip_port)
+            .map(str::parse)
             .transpose()?;
 
-        let outbound =
-            engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
+        let outbound = types::Outbound::system()?;
         if let Some(report) = env_var("PLUMBD_DNS_REPORT") {
             return network::dns(outbound, report).await;
         }
@@ -103,36 +90,36 @@ impl PolicyHandler for TestPolicy {
             }
         }
 
-        // Exercise DNS resolver creation + async `resolve_host` from Wasm.
+        // Exercise DNS resolver creation + async `resolve` from Wasm.
         if let Some(upstream_dns_raw) = env_var("PLUMBD_UPSTREAM_DNS") {
-            let dns_ep = parse_ip_port(&upstream_dns_raw)?;
+            let dns_ep = upstream_dns_raw.parse::<types::Endpoint>()?;
             let client = engine::create_dns_client(&types::DnsClientConfig {
                 upstream: types::DnsUpstream::Udp(dns_ep),
                 carrier: &outbound,
                 timeout_ms: Some(5_000),
                 cache_capacity: Some(64),
             })?;
-            let resolver = engine::create_resolver(&client)?;
+            let resolver = client.resolver()?;
             drop(client);
-            let resolved = engine::resolve_host(&resolver, "wasm.local".to_owned()).await?;
-            if resolved != vec!["127.0.0.1".to_owned()] {
+            let resolved = resolver.resolve("wasm.local").await?;
+            if resolved != [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)] {
                 return Err(types::EngineError::Other(format!(
-                    "unexpected resolve_host result: {resolved:?}"
+                    "unexpected resolve result: {resolved:?}"
                 )));
             }
             // Second lookup should hit the DNS response cache.
-            let cached = engine::resolve_host(&resolver, "wasm.local".to_owned()).await?;
+            let cached = resolver.resolve("wasm.local").await?;
             if cached != resolved {
                 return Err(types::EngineError::Other(format!(
-                    "unexpected cached resolve_host result: {cached:?}"
+                    "unexpected cached resolve result: {cached:?}"
                 )));
             }
             // Resetting pools clears the DNS cache so the third lookup re-queries upstream.
             plumbd_policy_sdk::reset_pools();
-            let refreshed = engine::resolve_host(&resolver, "wasm.local".to_owned()).await?;
+            let refreshed = resolver.resolve("wasm.local").await?;
             if refreshed != resolved {
                 return Err(types::EngineError::Other(format!(
-                    "unexpected post-reset resolve_host result: {refreshed:?}"
+                    "unexpected post-reset resolve result: {refreshed:?}"
                 )));
             }
         }
@@ -220,8 +207,7 @@ impl PolicyHandler for TestPolicy {
             invalid_req
                 .set_path_with_query(Some("/invalid-target"))
                 .map_err(|()| types::EngineError::Other("set_path_with_query failed".to_owned()))?;
-            let closed =
-                engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
+            let closed = types::Outbound::system()?;
             closed.clone().abort().await;
             if !matches!(
                 engine::send_http(&closed, invalid_req).await,
@@ -247,7 +233,7 @@ impl PolicyHandler for TestPolicy {
 
         // Exercise raw outbound TCP connection bound to outbound lifecycle.
         if let Some(tcp_echo_raw) = env_var("PLUMBD_TCP_ECHO") {
-            let echo_ep = parse_ip_port(&tcp_echo_raw)?;
+            let echo_ep = tcp_echo_raw.parse::<types::Endpoint>()?;
             let conn = outbound.prepare_tcp(echo_ep).await?.into_io().await?;
             conn.write(b"ping-from-wasm".to_vec()).await?;
             conn.shutdown().await?;
@@ -455,7 +441,7 @@ impl PolicyHandler for TestPolicy {
             };
             outbound = engine::create_outbound(&types::OutboundConfig::Ss2022(
                 types::Ss2022OutboundConfig {
-                    server: parse_ip_port(&addr)?,
+                    server: addr.parse::<types::Endpoint>()?,
                     method: types::Ss2022Method::Aes128Gcm,
                     password: ss_psk,
                     carrier: &outbound,
@@ -600,16 +586,14 @@ impl PolicyConfig {
                 .input
                 .accept_and_sniff(default_sniff_config())
                 .await?;
-            let types::HostAddr::Ip(ip) = &request.destination.host else {
+            let Some(ip) = request.destination.ip() else {
                 return Ok(Outcome::Reject);
             };
             let matched = sniffed
                 .as_ref()
                 .and_then(|s| s.domain.as_deref())
                 .is_some_and(|host| allow.domains.matches(host))
-                && ip
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|addr| allow.ips.matches(addr.into()));
+                && allow.ips.matches(ip);
             if !matched {
                 return Ok(Outcome::Reject);
             }
@@ -619,9 +603,7 @@ impl PolicyConfig {
         let mut destination = self.default_destination.clone();
         if self.swap_on_second_route && n >= 2 {
             if n == 2 {
-                let next_out = engine::create_outbound(&types::OutboundConfig::System(
-                    default_system_outbound(),
-                ))?;
+                let next_out = types::Outbound::system()?;
                 engine::set_default_http_outbound(Some(&next_out))?;
                 let previous = self.outbound.replace(next_out);
                 if !previous.drain(Some(5_000)).await {

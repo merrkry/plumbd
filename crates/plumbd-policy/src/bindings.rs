@@ -24,7 +24,6 @@ use plumbd_engine::{
 #[cfg(feature = "ss2022-inbound")]
 use plumbd_engine::{Ss2022ServerConfig, Ss2022User};
 use std::{
-    fmt::Write as _,
     net::{IpAddr, SocketAddr},
     num::NonZeroU64,
     time::Duration,
@@ -200,10 +199,27 @@ pub(crate) fn protocol_to_wit(protocol: TransportProtocol) -> types::TransportPr
     }
 }
 
-fn format_ip(ip: IpAddr) -> String {
-    let mut out = String::with_capacity(if ip.is_ipv4() { 15 } else { 39 });
-    let _ = write!(out, "{ip}");
-    out
+impl From<IpAddr> for types::IpAddress {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => Self::V4(ip.to_bits()),
+            IpAddr::V6(ip) => {
+                let bits = ip.to_bits();
+                Self::V6(((bits >> 64) as u64, bits as u64))
+            }
+        }
+    }
+}
+
+impl From<types::IpAddress> for IpAddr {
+    fn from(ip: types::IpAddress) -> Self {
+        match ip {
+            types::IpAddress::V4(bits) => std::net::Ipv4Addr::from_bits(bits).into(),
+            types::IpAddress::V6((hi, lo)) => {
+                std::net::Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo)).into()
+            }
+        }
+    }
 }
 
 impl From<SocketAddr> for types::SocketAddress {
@@ -245,7 +261,7 @@ impl From<types::SocketAddress> for SocketAddr {
 pub(crate) fn endpoint_to_wit(endpoint: &Endpoint) -> types::Endpoint {
     match endpoint {
         Endpoint::Ip(addr) => types::Endpoint {
-            host: types::HostAddr::Ip(format_ip(addr.ip())),
+            host: types::HostAddr::Ip(addr.ip().into()),
             port: addr.port(),
         },
         Endpoint::Domain { host, port } => types::Endpoint {
@@ -257,15 +273,7 @@ pub(crate) fn endpoint_to_wit(endpoint: &Endpoint) -> types::Endpoint {
 
 pub(crate) fn endpoint_from_wit(endpoint: types::Endpoint) -> Result<Endpoint, types::EngineError> {
     match endpoint.host {
-        types::HostAddr::Ip(ip) => {
-            let parsed: IpAddr = ip.parse().map_err(|err| {
-                types::EngineError::InvalidConfig(format!("invalid ip '{ip}': {err}"))
-            })?;
-            Ok(Endpoint::Ip(std::net::SocketAddr::new(
-                parsed,
-                endpoint.port,
-            )))
-        }
+        types::HostAddr::Ip(ip) => Ok(Endpoint::Ip(SocketAddr::new(ip.into(), endpoint.port))),
         types::HostAddr::Domain(host) => {
             if host.is_empty() {
                 return Err(types::EngineError::InvalidConfig(
@@ -453,7 +461,7 @@ pub(crate) fn protocol_from_wit(
 }
 
 pub(crate) fn outbound_config_from_wit(
-    table: &ResourceTable,
+    _table: &ResourceTable,
     config: types::OutboundConfig,
 ) -> Result<OutboundSpec, types::EngineError> {
     match config {
@@ -464,7 +472,7 @@ pub(crate) fn outbound_config_from_wit(
         types::OutboundConfig::Http(http) => Ok(OutboundSpec::Http {
             server: endpoint_from_wit(http.server)?,
             credentials: http.credentials.map(credentials_from_wit),
-            carrier: borrow_handle(table, &http.carrier)?,
+            carrier: borrow_handle(_table, &http.carrier)?,
         }),
         #[cfg(not(feature = "http-outbound"))]
         types::OutboundConfig::Http(_) => Err(types::EngineError::Other(
@@ -474,7 +482,7 @@ pub(crate) fn outbound_config_from_wit(
         types::OutboundConfig::Socks5(socks) => Ok(OutboundSpec::Socks5 {
             server: endpoint_from_wit(socks.server)?,
             credentials: socks.credentials.map(credentials_from_wit),
-            carrier: borrow_handle(table, &socks.carrier)?,
+            carrier: borrow_handle(_table, &socks.carrier)?,
         }),
         #[cfg(not(feature = "socks5-outbound"))]
         types::OutboundConfig::Socks5(_) => Err(types::EngineError::Other(
@@ -485,7 +493,7 @@ pub(crate) fn outbound_config_from_wit(
             server: endpoint_from_wit(ss.server)?,
             method: ss2022_method_from_wit(ss.method),
             password: ss.password,
-            carrier: borrow_handle(table, &ss.carrier)?,
+            carrier: borrow_handle(_table, &ss.carrier)?,
         }),
         #[cfg(not(feature = "ss2022-outbound"))]
         types::OutboundConfig::Ss2022(_) => Err(types::EngineError::Other(
@@ -501,7 +509,7 @@ pub(crate) fn outbound_config_from_wit(
             }
             Ok(OutboundSpec::AnyTls {
                 config: cfg,
-                carrier: borrow_handle(table, &any.carrier)?,
+                carrier: borrow_handle(_table, &any.carrier)?,
             })
         }
         #[cfg(not(feature = "anytls-outbound"))]
@@ -519,7 +527,7 @@ pub(crate) fn outbound_config_from_wit(
             }
             Ok(OutboundSpec::Hysteria2 {
                 config: cfg,
-                carrier: borrow_handle(table, &hy2.carrier)?,
+                carrier: borrow_handle(_table, &hy2.carrier)?,
             })
         }
         #[cfg(not(feature = "hysteria2-outbound"))]
@@ -624,13 +632,10 @@ mod tests {
             }),
             Err(types::EngineError::InvalidConfig(_))
         ));
-        assert!(matches!(
-            endpoint_from_wit(types::Endpoint {
-                host: types::HostAddr::Ip("not-an-ip".into()),
-                port: 443,
-            }),
-            Err(types::EngineError::InvalidConfig(_))
-        ));
+        for address in ["127.0.0.1:53", "[2001:db8:1::1234]:443"] {
+            let ep = Endpoint::Ip(address.parse().unwrap());
+            assert_eq!(endpoint_from_wit(endpoint_to_wit(&ep)).unwrap(), ep);
+        }
     }
 
     #[test]

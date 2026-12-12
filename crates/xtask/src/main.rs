@@ -193,6 +193,7 @@ fn check_all(root: &Path) -> Result<()> {
     )?;
     for lib_crate in [
         "plumbd-core",
+        "plumbd-address",
         "plumbd-rules",
         "plumbd-netstack",
         "plumbd-tun",

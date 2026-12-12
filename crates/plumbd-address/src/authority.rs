@@ -1,0 +1,89 @@
+use crate::Endpoint;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::FromStr,
+};
+
+/// Validate a DNS hostname (optional trailing dot, 1..=253 chars, labels 1..=63).
+pub fn is_valid_hostname(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        let is_edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let is_inner = |b: u8| is_edge(b) || b == b'-';
+        if !is_edge(bytes[0]) || !is_edge(bytes[bytes.len() - 1]) {
+            return false;
+        }
+        if !bytes.iter().copied().all(is_inner) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse a strict `host:port` or `[ipv6]:port` authority (rejecting userinfo,
+/// zone IDs, whitespace, control characters, and port 0).
+impl FromStr for Endpoint {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.is_empty()
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'@')
+        {
+            return Err(format!("invalid authority '{raw}'"));
+        }
+
+        if let Some(rest) = raw.strip_prefix('[') {
+            let Some((ip_str, port_str)) = rest.split_once("]:") else {
+                return Err(format!("invalid bracketed authority '{raw}'"));
+            };
+            if ip_str.contains('%') {
+                return Err(format!("zone identifier not allowed in authority '{raw}'"));
+            }
+            let ip: Ipv6Addr = ip_str
+                .parse()
+                .map_err(|_| format!("invalid IPv6 literal '{ip_str}'"))?;
+            let port = parse_port(port_str, raw)?;
+            return Ok(Endpoint::Ip(SocketAddr::new(IpAddr::V6(ip), port)));
+        }
+
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
+            return Err(format!("authority missing port '{raw}'"));
+        };
+        if host.contains(':') || host.contains('[') || host.contains(']') {
+            return Err(format!("unbracketed IPv6 or malformed host in '{raw}'"));
+        }
+        let port = parse_port(port_str, raw)?;
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            return Ok(Endpoint::Ip(SocketAddr::new(IpAddr::V4(ip), port)));
+        }
+        if !is_valid_hostname(host) {
+            return Err(format!("invalid hostname '{host}' in authority '{raw}'"));
+        }
+        Ok(Endpoint::Domain {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+}
+
+fn parse_port(port_str: &str, raw: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid port in authority '{raw}'"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("port out of range in '{raw}'"))?;
+    if port == 0 {
+        return Err(format!("port 0 not allowed in authority '{raw}'"));
+    }
+    Ok(port)
+}

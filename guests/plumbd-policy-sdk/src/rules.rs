@@ -1,4 +1,14 @@
-//! Load native rule sets without copying the file through guest memory.
+//! Match individual domains locally or load native rule sets without
+//! copying the file through guest memory.
+//!
+//! ```
+//! use plumbd_policy_sdk::rules::{is_subdomain, is_strict_subdomain};
+//!
+//! assert!(is_subdomain("example.org", "example.org"));
+//! assert!(!is_strict_subdomain("example.org", "example.org"));
+//! assert!(is_strict_subdomain("Api.Example.org.", "example.org"));
+//! assert!(!is_subdomain("notexample.org", "example.org"));
+//! ```
 //!
 //! Pass a descriptor from an authorized directory or a response obtained
 //! through the policy's outbound. Both loaders wait for the transfer result.
@@ -22,21 +32,16 @@ mod cache;
 use crate::bindings::plumbd::policy::rules as raw;
 use crate::{filesystem::Descriptor, http_types::Response, wit_future};
 use cache::Cache;
-pub use raw::{Format, IpAddress, LoadError, Selector};
+pub use plumbd_address::{
+    domain::{is_strict_subdomain, is_subdomain},
+    ip::{
+        is_cgnat, is_lan, is_link_local, is_loopback, is_private_use, is_special_purpose,
+        is_unique_local,
+    },
+};
+pub use raw::{Format, LoadError, Selector};
 use std::net::IpAddr;
 use wit_bindgen::StreamReader;
-
-impl From<IpAddr> for IpAddress {
-    fn from(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(ip) => Self::V4(ip.to_bits()),
-            IpAddr::V6(ip) => {
-                let bits = ip.to_bits();
-                Self::V6(((bits >> 64) as u64, bits as u64))
-            }
-        }
-    }
-}
 
 impl From<&str> for Selector {
     fn from(category: &str) -> Self {
@@ -183,14 +188,11 @@ impl IpSet {
         raw::IpSet::union(inputs).await.map(Self::new)
     }
 
-    pub fn matches(&self, ip: IpAddress) -> bool {
-        let query = || self.raw.matches(ip);
+    pub fn matches(&self, ip: IpAddr) -> bool {
+        let query = || self.raw.matches(ip.into());
         match ip {
-            IpAddress::V4(bits) => self.cache.lookup(&bits.to_be_bytes(), query),
-            IpAddress::V6((hi, lo)) => {
-                let bits = (u128::from(hi) << 64) | u128::from(lo);
-                self.cache.lookup(&bits.to_be_bytes(), query)
-            }
+            IpAddr::V4(addr) => self.cache.lookup(&addr.octets(), query),
+            IpAddr::V6(addr) => self.cache.lookup(&addr.octets(), query),
         }
     }
 }

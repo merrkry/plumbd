@@ -757,13 +757,13 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         resolver: Resource<ResolverHandle>,
         host: String,
-    ) -> Result<Vec<String>, types::EngineError> {
+    ) -> Result<Vec<types::IpAddress>, types::EngineError> {
         let (resolver, ctx) = accessor.with(|mut store| store.get().operation(&resolver))?;
         let ips = resolver
             .resolve_ips(&ctx, &host)
             .await
             .map_err(map_engine_error)?;
-        Ok(ips.into_iter().map(|ip| ip.to_string()).collect())
+        Ok(ips.into_iter().map(Into::into).collect())
     }
 
     async fn handle_dns(

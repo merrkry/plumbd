@@ -73,15 +73,13 @@ impl wit::HostDnsQuery for PolicyState {
     fn addresses(
         &mut self,
         r: Resource<Query>,
-        ips: Vec<String>,
+        ips: Vec<wit::IpAddress>,
         ttl: u32,
     ) -> Result<Resource<Response>> {
         let mut msg = self.dns_reply(&r, 0)?;
         let q = msg.queries[0].clone();
         for ip in ips {
-            let addr = ip
-                .parse::<IpAddr>()
-                .map_err(|_| EngineError::InvalidConfig(format!("invalid address {ip}")))?;
+            let addr = IpAddr::from(ip);
             if matches!(
                 (q.query_type(), addr),
                 (RecordType::A, IpAddr::V4(_))

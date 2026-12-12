@@ -16,6 +16,11 @@ pub enum Outcome<C> {
 }
 
 impl<C> Outcome<C> {
+    /// Dispatch this session to a DNS handler, retaining the caller's handle.
+    pub fn hijack_dns(handler: &types::DnsHandler) -> Self {
+        Self::HijackDns(engine::DnsTarget::Handler(handler.clone()))
+    }
+
     fn into_wire(self, wrap: fn(C) -> engine::Connection) -> engine::Outcome {
         match self {
             Self::Relay(c) => engine::Outcome::Relay(wrap(c)),

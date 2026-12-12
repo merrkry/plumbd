@@ -7,6 +7,13 @@ mod trie;
 use ahash::AHashSet;
 use aho_corasick::AhoCorasick;
 pub use geo::{GeoIp, GeoSite, Selector};
+pub use plumbd_address::{
+    domain::{is_strict_subdomain, is_subdomain},
+    ip::{
+        is_cgnat, is_lan, is_link_local, is_loopback, is_private_use, is_special_purpose,
+        is_unique_local,
+    },
+};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 use std::{net::IpAddr, sync::Arc};
 use trie::Trie;
@@ -58,26 +65,8 @@ impl DomainSet {
 
     /// Accepts DNS names with an optional final dot. No DNS or IDNA conversion.
     pub fn matches(&self, domain: &str) -> bool {
-        let domain = domain.strip_suffix('.').unwrap_or(domain);
-        if domain.is_empty()
-            || domain.len() > 253
-            || domain.starts_with('.')
-            || domain.ends_with('.')
-            || domain.contains("..")
-        {
-            return false;
-        }
-        let lower;
-        let name = if domain
-            .bytes()
-            .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
-        {
-            lower = domain.to_lowercase();
-            &lower
-        } else {
-            domain
-        };
-        self.0.matches(|index| index.matches(name))
+        plumbd_address::domain::normalize(domain)
+            .is_some_and(|name| self.0.matches(|index| index.matches(&name)))
     }
 }
 

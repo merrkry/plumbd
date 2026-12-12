@@ -1,14 +1,20 @@
-use super::{lifecycle::get, parse_ip_port};
+use super::lifecycle::get;
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt, future::select_ok};
 use plumbd_policy_sdk::{
     Dialer, Outcome, Request, TcpConnection, UdpConnection,
     dns::{class, rcode, record_type},
     dns_handler, domain_endpoint,
-    engine::{self, ConnectionState, DnsTarget, ResolveEvent},
+    engine::{self, ConnectionState, DnsTarget},
     handler, ip_endpoint, listen, resolver, spawn_local, tcp_handler,
     types::{self, Transports},
     udp_handler,
 };
-use std::{future::poll_fn, pin::pin, rc::Rc, task::Poll};
+use std::{
+    future::poll_fn,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    pin::pin,
+    rc::Rc,
+};
 
 type Result<T> = std::result::Result<T, types::EngineError>;
 
@@ -33,7 +39,7 @@ fn upstream() -> Result<types::DnsClient> {
         })
         .register()?;
     engine::create_dns_client(&types::DnsClientConfig {
-        upstream: types::DnsUpstream::Tcp(ip_endpoint("192.0.2.2", 53)),
+        upstream: types::DnsUpstream::Tcp(ip_endpoint([192, 0, 2, 2], 53)),
         carrier: &carrier,
         timeout_ms: None,
         cache_capacity: Some(0),
@@ -47,20 +53,22 @@ async fn cancellation() -> Result<()> {
     let writer = std::cell::Cell::new(Some(writer));
     let source = resolver(async move |_, request| {
         let _owned = writer.take();
-        request
-            .emit(ResolveEvent::Error("first family failed".into()))
-            .await?;
+        request.send_error("first family failed").await?;
         std::future::pending().await
     })?;
-    let stream = engine::resolve(&source, "cancel.test")?;
-    assert!(matches!(stream.next().await, Some(ResolveEvent::Error(_))));
-    drop(stream);
+    {
+        let mut stream = pin!(source.resolve_stream("cancel.test")?);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(types::EngineError::Io(_)))
+        ));
+    }
     assert!(eof.next().await.is_none());
     assert!(source.drain(None).await);
 
     // An unused opener releases its captures without ever running.
     let (writer, mut eof) = plumbd_policy_sdk::wit_stream::new::<u8>();
-    let target = ip_endpoint("192.0.2.1", 443);
+    let target = ip_endpoint([192, 0, 2, 1], 443);
     let conn = TcpConnection::lazy(target.clone(), async move |_| {
         drop(writer);
         panic!("unused opener invoked")
@@ -82,10 +90,14 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
         assert_eq!(question.dns_class, class::IN);
         Ok(match question.name.as_str() {
             "drop.test." => None,
-            "upstream.test." => Some(engine::exchange_dns(&client, &query).await?),
-            "local.test." => {
-                Some(query.addresses(&["192.0.2.3".into(), "2001:db8::3".into()], 23)?)
-            }
+            "upstream.test." => Some(client.exchange(&query).await?),
+            "local.test." => Some(query.reply_ips(
+                [
+                    [192, 0, 2, 3].into(),
+                    [0x2001, 0xdb8, 0, 0, 0, 0, 0, 3].into(),
+                ],
+                23,
+            )?),
             _ => Some(query.reply(rcode::NXDOMAIN)?),
         })
     })?;
@@ -98,12 +110,12 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     let standalone = listen("127.0.0.1:0".into(), &server).await?;
     let tcp = dns.clone();
     let intercept = handler(
-        async move |_, _| Ok(Outcome::HijackDns(DnsTarget::Handler(tcp.clone()))),
-        async move |_, _| Ok(Outcome::HijackDns(DnsTarget::Handler(dns.clone()))),
+        async move |_, _| Ok(Outcome::hijack_dns(&tcp)),
+        async move |_, _| Ok(Outcome::hijack_dns(&dns)),
     )?;
     let direct = engine::create_server(
         &types::ProtocolConfig::Direct(types::DirectInboundConfig {
-            destination: ip_endpoint("192.0.2.53", 53),
+            destination: ip_endpoint([192, 0, 2, 53], 53),
             transports: Transports::Both,
             udp_idle_timeout_ms: None,
         }),
@@ -143,21 +155,26 @@ async fn internal_udp(dns: &types::DnsHandler, query: &engine::DnsQuery) -> Resu
         .ip_tcp(async |_| Err(types::EngineError::Other("unexpected TCP fallback".into())))
         .register()?;
     let client = engine::create_dns_client(&types::DnsClientConfig {
-        upstream: types::DnsUpstream::Udp(ip_endpoint("192.0.2.2", 53)),
+        upstream: types::DnsUpstream::Udp(ip_endpoint([192, 0, 2, 2], 53)),
         carrier: &carrier,
         timeout_ms: None,
         cache_capacity: Some(0),
     })?;
-    engine::exchange_dns(&client, query).await?;
+    client.exchange(query).await?;
     assert!(binding.handle.drain(None).await);
     Ok(())
 }
 
-async fn address(stream: &engine::Resolution, port: u16) -> Result<types::Endpoint> {
-    let Some(ResolveEvent::Addresses(batch)) = stream.next().await else {
-        return Err(types::EngineError::Other("expected address batch".into()));
-    };
-    Ok(ip_endpoint(batch[0].clone(), port))
+async fn address(
+    stream: &mut (impl Stream<Item = Result<Vec<IpAddr>>> + Unpin),
+    port: u16,
+) -> Result<types::Endpoint> {
+    let ip = stream
+        .try_next()
+        .await?
+        .and_then(|batch| batch.into_iter().next())
+        .ok_or_else(|| types::EngineError::Io("expected address batch".into()))?;
+    Ok((ip, port).into())
 }
 
 /// The test peer withholds the second family until the first CONNECT arrives.
@@ -168,41 +185,25 @@ async fn race(
     system: types::Outbound,
     target: types::Endpoint,
 ) -> Result<engine::TcpConnection> {
-    let types::HostAddr::Domain(host) = target.host else {
+    let Some(host) = target.domain() else {
         unreachable!()
     };
-    let stream = engine::resolve(&resolver, &host)?;
-    let mut v6 = pin!(proxy.connect_tcp(address(&stream, target.port).await?));
-    let mut v4 = pin!(async {
-        let addr = address(&stream, target.port).await?;
+    let mut stream = pin!(resolver.resolve_stream(host)?);
+    let v6 = proxy
+        .connect_tcp(address(&mut stream, target.port).await?)
+        .boxed_local();
+    let v4 = async {
+        let addr = address(&mut stream, target.port).await?;
         system.connect_tcp(addr).await
-    });
-    let mut failed = None;
-    poll_fn(|cx| {
-        if failed != Some(6)
-            && let Poll::Ready(result) = v6.as_mut().poll(cx)
-        {
-            if result.is_ok() || failed.is_some() {
-                return Poll::Ready(result);
-            }
-            failed = Some(6);
-        }
-        if failed != Some(4)
-            && let Poll::Ready(result) = v4.as_mut().poll(cx)
-        {
-            if result.is_ok() || failed.is_some() {
-                return Poll::Ready(result);
-            }
-            failed = Some(4);
-        }
-        Poll::Pending
-    })
-    .await
+    }
+    .boxed_local();
+    let (conn, _) = select_ok([v6, v4]).await?;
+    Ok(conn)
 }
 
 pub async fn happy_eyeballs(system: types::Outbound, gate: String, port: u16) -> Result<()> {
     let proxy = engine::create_outbound(&types::OutboundConfig::Http(types::HttpOutboundConfig {
-        server: parse_ip_port(&gate)?,
+        server: gate.parse()?,
         credentials: None,
         carrier: &system,
     }))?;
@@ -214,13 +215,9 @@ pub async fn happy_eyeballs(system: types::Outbound, gate: String, port: u16) ->
     let carrier = system.clone();
     let resolver = resolver(async move |host, request| {
         assert_eq!(host, "race.test");
-        request
-            .emit(ResolveEvent::Addresses(vec!["::1".into()]))
-            .await?;
+        request.send_addresses([Ipv6Addr::LOCALHOST.into()]).await?;
         get(&carrier, &gate, "/release-v4").await?;
-        request
-            .emit(ResolveEvent::Addresses(vec!["127.0.0.1".into()]))
-            .await
+        request.send_addresses([Ipv4Addr::LOCALHOST.into()]).await
     })?;
     let outbound = Dialer::default()
         .domain_tcp(async move |target| {
@@ -281,7 +278,7 @@ pub async fn udp(system: types::Outbound) -> Result<()> {
         plumbd_policy_sdk::forward(&dial, request).await
     })?;
     let (input, _other) = engine::udp_pair()?;
-    let mut request = Request::new(input, ip_endpoint("127.0.0.1", 9));
+    let mut request = Request::new(input, ip_endpoint([127, 0, 0, 1], 9));
     request.source = Some(std::net::SocketAddr::from(([192, 0, 2, 1], 5000)));
     let first = route.decide(&mut request).await?;
     assert!(matches!(first, Outcome::Relay(_)));
@@ -323,7 +320,7 @@ pub async fn borrow_input() -> Result<()> {
     let client = client.into_io().await?;
     let payload = b"GET / HTTP/1.1\r\nHost: replay.test\r\n\r\n";
     client.write(payload.to_vec()).await?;
-    let mut request = Request::new(input, ip_endpoint("192.0.2.1", 80));
+    let mut request = Request::new(input, ip_endpoint([192, 0, 2, 1], 80));
     request.source = Some(source);
     {
         // Use the raw WIT borrow here: unlike the SDK it permits re-entry.
@@ -356,15 +353,45 @@ pub async fn borrow_input() -> Result<()> {
     Ok(())
 }
 
+pub async fn resolution() -> Result<()> {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let source = resolver(async move |host, lookup| match host.as_str() {
+        "empty.test" => Ok(()),
+        "failed.test" => Err(types::EngineError::Io("upstream failed".into())),
+        "partial.test" => {
+            lookup.send_error("first upstream failed").await?;
+            lookup.send_addresses([v4, v4]).await?;
+            lookup.send_addresses([v6]).await
+        }
+        _ => unreachable!(),
+    })?;
+    let mut stream = pin!(source.resolve_stream("partial.test")?);
+    assert!(
+        matches!(stream.next().await, Some(Err(types::EngineError::Io(msg))) if msg == "first upstream failed")
+    );
+    assert_eq!(stream.try_next().await?, Some(vec![v4, v4]));
+    assert_eq!(stream.try_next().await?, Some(vec![v6]));
+    assert!(stream.next().await.is_none());
+
+    assert_eq!(source.resolve("partial.test").await?, [v6, v4]);
+    assert!(
+        matches!(source.resolve("failed.test").await, Err(types::EngineError::Io(msg)) if msg == "upstream failed")
+    );
+    assert!(matches!(
+        source.resolve("empty.test").await,
+        Err(types::EngineError::Io(_))
+    ));
+    Ok(())
+}
+
 pub async fn with_resolver() -> Result<()> {
     let calls = Rc::new(std::cell::Cell::new(0));
     let count = calls.clone();
     let names = resolver(async move |host, lookup| {
         assert_eq!(host, "echo.test");
         count.set(count.get() + 1);
-        lookup
-            .emit(ResolveEvent::Addresses(vec!["::1".into()]))
-            .await
+        lookup.send_addresses([Ipv6Addr::LOCALHOST.into()]).await
     })?;
     let direct = Dialer::default()
         .ip_tcp(async |addr| {
@@ -383,7 +410,9 @@ pub async fn with_resolver() -> Result<()> {
     assert_eq!(conn.info().state, ConnectionState::Lazy);
     drop(names);
     drop(direct);
-    let ip = resolved.connect_tcp(ip_endpoint("::1", 7)).await?;
+    let ip = resolved
+        .connect_tcp(ip_endpoint(Ipv6Addr::LOCALHOST, 7))
+        .await?;
     assert_eq!(ip.into_io().await?.read(1).await?, [42]);
     assert_eq!(calls.get(), 0);
     assert_eq!(conn.into_io().await?.read(1).await?, [42]);

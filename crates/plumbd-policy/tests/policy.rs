@@ -1446,6 +1446,11 @@ async fn typed_handler_retains_sniffed_input_across_cancellation_and_error() {
 }
 
 #[tokio::test]
+async fn typed_resolution_distinguishes_partial_failures_and_empty_results() {
+    run_network_example("PLUMBD_RESOLUTION").await;
+}
+
+#[tokio::test]
 async fn typed_outbound_with_resolver_is_lazy_and_preserves_ip_dials() {
     run_network_example("PLUMBD_WITH_RESOLVER").await;
 }

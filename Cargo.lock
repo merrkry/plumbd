@@ -1985,6 +1985,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plumbd-address"
+version = "0.1.0"
+
+[[package]]
 name = "plumbd-anytls"
 version = "0.1.0"
 dependencies = [
@@ -2028,6 +2032,7 @@ dependencies = [
  "crossbeam-queue",
  "futures-util",
  "parking_lot 0.13.0",
+ "plumbd-address",
  "socket2",
  "thiserror",
  "tokio",
@@ -2164,6 +2169,7 @@ dependencies = [
  "http",
  "httparse",
  "parking_lot 0.13.0",
+ "plumbd-address",
  "plumbd-core",
  "quinn",
  "rustls",
@@ -2184,6 +2190,7 @@ dependencies = [
  "bytes",
  "flate2",
  "parking_lot 0.13.0",
+ "plumbd-address",
  "prost",
  "regex",
  "thiserror",

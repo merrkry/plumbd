@@ -1,5 +1,15 @@
-//! Common DNS wire values. The bindings also accept unlisted numeric codes.
+//! DNS resolution, callbacks and wire values. The bindings also accept unlisted numeric codes.
 //! See the [IANA DNS registry](https://www.iana.org/assignments/dns-parameters/).
+
+use crate::{
+    engine,
+    network::{dispatch, until_cancelled},
+    types::{self, EngineError, Resolver},
+};
+use futures_util::stream::{self, Stream};
+use std::net::IpAddr;
+
+type Result<T> = std::result::Result<T, EngineError>;
 
 /// Response codes for [`DnsQuery::reply`](crate::engine::DnsQuery::reply).
 pub mod rcode {
@@ -33,4 +43,130 @@ pub mod class {
     pub const CH: u16 = 3;
     pub const HS: u16 = 4;
     pub const ANY: u16 = 255;
+}
+
+pub fn dns_handler(
+    callback: impl AsyncFn(engine::DnsQuery) -> Result<Option<engine::DnsResponse>> + 'static,
+) -> Result<types::DnsHandler> {
+    let registration = engine::register_dns_handler()?;
+    dispatch(
+        registration.requests,
+        async move |engine::DnsCall { query, request }| {
+            if let Some(result) = until_cancelled(callback(query), request.cancelled()).await {
+                engine::finish_dns(request, result);
+            }
+        },
+    );
+    Ok(registration.handle)
+}
+
+pub fn resolver(
+    callback: impl AsyncFn(String, &engine::Lookup) -> Result<()> + 'static,
+) -> Result<types::Resolver> {
+    let registration = engine::register_resolver()?;
+    dispatch(
+        registration.requests,
+        async move |engine::ResolveRequest { host, request }| {
+            if let Some(Err(e)) =
+                until_cancelled(callback(host, &request), request.cancelled()).await
+            {
+                // Resolution events carry a diagnostic, not a debug representation
+                // of a guest binding. Preserve the message across nested resolvers.
+                let message = match e {
+                    EngineError::Io(message)
+                    | EngineError::Other(message)
+                    | EngineError::Closed(message)
+                    | EngineError::InvalidConfig(message)
+                    | EngineError::NotFound(message) => message,
+                    EngineError::NotAccepted => "connection not accepted".into(),
+                };
+                let _ = request.send_error(message).await;
+            }
+        },
+    );
+    Ok(registration.handle)
+}
+
+impl types::DnsClient {
+    /// Create a resolver that uses this client and its cache.
+    pub fn resolver(&self) -> Result<Resolver> {
+        engine::create_resolver(self)
+    }
+
+    /// Exchange one DNS message without consuming the query.
+    pub async fn exchange(&self, query: &engine::DnsQuery) -> Result<engine::DnsResponse> {
+        engine::exchange_dns(self, query).await
+    }
+}
+
+impl engine::DnsQuery {
+    /// Build a reply with the addresses applicable to this question.
+    pub fn reply_ips(
+        &self,
+        ips: impl IntoIterator<Item = IpAddr>,
+        ttl: u32,
+    ) -> Result<engine::DnsResponse> {
+        let ips: Vec<_> = ips.into_iter().map(Into::into).collect();
+        self.addresses(&ips, ttl)
+    }
+}
+
+impl Resolver {
+    /// Collect unique addresses in the engine's Happy Eyeballs order.
+    /// A failed family does not discard successful answers. An empty lookup
+    /// returns the first resolution failure or a no-addresses I/O error.
+    pub async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
+        let ips = engine::resolve_host(self, host.to_owned()).await?;
+        Ok(ips.into_iter().map(IpAddr::from).collect())
+    }
+
+    /// Yield batches in arrival order. A failure can be followed by more
+    /// answers. The stream owns the lookup and cancels it when dropped.
+    ///
+    /// ```no_run
+    /// # async fn example(resolver: &plumbd_policy_sdk::Resolver, host: &str)
+    /// #     -> Result<(), plumbd_policy_sdk::EngineError> {
+    /// use futures_util::StreamExt;
+    /// use std::pin::pin;
+    ///
+    /// let mut batches = pin!(resolver.resolve_stream(host)?);
+    /// while let Some(batch) = batches.next().await {
+    ///     match batch {
+    ///         Ok(ips) => println!("{ips:?}"),
+    ///         Err(err) => eprintln!("{err:?}"),
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn resolve_stream(
+        &self,
+        host: &str,
+    ) -> Result<impl Stream<Item = Result<Vec<IpAddr>>> + use<>> {
+        let lookup = engine::resolve(self, host)?;
+        Ok(stream::unfold(lookup, |lookup| async move {
+            let batch = match lookup.next().await? {
+                engine::ResolveEvent::Addresses(ips) => {
+                    Ok(ips.into_iter().map(IpAddr::from).collect())
+                }
+                engine::ResolveEvent::Error(message) => Err(EngineError::Io(message)),
+            };
+            Some((batch, lookup))
+        }))
+    }
+}
+
+impl engine::Lookup {
+    /// Report a failure without closing the lookup.
+    pub async fn send_error(&self, message: impl Into<String>) -> Result<()> {
+        self.emit(engine::ResolveEvent::Error(message.into())).await
+    }
+
+    /// Emit one batch from a custom resolver.
+    pub async fn send_addresses(&self, ips: impl IntoIterator<Item = IpAddr>) -> Result<()> {
+        self.emit(engine::ResolveEvent::Addresses(
+            ips.into_iter().map(Into::into).collect(),
+        ))
+        .await
+    }
 }

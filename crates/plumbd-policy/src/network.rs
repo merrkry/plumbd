@@ -375,7 +375,7 @@ impl wit::HostResolutionWithStore<PolicyState> for HasSelf<PolicyState> {
         let event = stream.lock().await.next().await?;
         Some(match event {
             ResolveEvent::Addresses(ips) => {
-                wit::ResolveEvent::Addresses(ips.into_iter().map(|ip| ip.to_string()).collect())
+                wit::ResolveEvent::Addresses(ips.into_iter().map(Into::into).collect())
             }
             ResolveEvent::Error(s) => wit::ResolveEvent::Error(s),
         })
@@ -428,15 +428,8 @@ callback!(
             .map_err(|_| types::EngineError::Closed("lookup finished".into()))?;
         let sent = match event {
             wit::ResolveEvent::Addresses(batch) => {
-                let ips = batch
-                    .iter()
-                    .map(|s| {
-                        s.parse().map_err(|_| {
-                            types::EngineError::InvalidConfig(format!("invalid address {s}"))
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                tx.send_addresses(ips).await
+                tx.send_addresses(batch.into_iter().map(Into::into).collect())
+                    .await
             }
             wit::ResolveEvent::Error(msg) => tx.send_error(msg).await,
         };
