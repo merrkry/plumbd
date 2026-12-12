@@ -3,6 +3,7 @@
 mod direct;
 mod dispatch;
 mod handler;
+mod inbound;
 mod proto;
 mod resources;
 mod sessions;
@@ -14,12 +15,14 @@ mod udp_batch;
 pub use handler::{
     Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
+pub use inbound::Server;
 #[cfg(feature = "anytls-outbound")]
 pub use plumbd_anytls::AnyTlsClientConfig;
 #[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
 pub use plumbd_anytls::PaddingScheme;
 #[cfg(feature = "anytls-inbound")]
 pub use plumbd_anytls::server::AnyTlsServerConfig;
+pub use plumbd_core::server::{DatagramSocket, StreamInput};
 pub use plumbd_dns::{DnsConfig, DnsUpstream};
 #[cfg(feature = "hysteria2-outbound")]
 pub use plumbd_hysteria2::Hysteria2ClientConfig;
@@ -35,8 +38,8 @@ pub use plumbd_ss2022::CipherMethod as Ss2022Method;
 pub use plumbd_ss2022::server::{ServerConfig as Ss2022ServerConfig, UserPsk as Ss2022User};
 pub use resources::{
     DnsClientHandle, DnsClientId, DnsClientSpec, DnsHandler, DnsHandlerId, DnsTarget, Handle,
-    Handler, HandlerId, Inbound, InboundAddress, InboundId, InboundSpec, Outbound, OutboundId,
-    OutboundSpec, ResolverHandle, ResolverId, Transports,
+    Handler, HandlerId, Inbound, InboundAddress, InboundId, Outbound, OutboundId, OutboundSpec,
+    Protocol, ResolverHandle, ResolverId, Transports, TunSource,
 };
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
@@ -100,7 +103,8 @@ pub enum EnginePhase {
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub id: SessionId,
-    pub inbound: InboundId,
+    /// Present for a registered input, absent for direct calls and individual streams.
+    pub inbound: Option<InboundId>,
     pub source: SocketAddr,
     pub protocol: TransportProtocol,
     pub destination: Endpoint,
@@ -120,7 +124,8 @@ pub(crate) struct EngineInner {
     phase: watch::Sender<EnginePhase>,
     shutdown: ShutdownController,
     registry: Arc<Registry>,
-    sessions: SessionRegistry,
+    internal: Graceful,
+    sessions: Arc<SessionRegistry>,
 }
 
 impl Engine {
@@ -129,12 +134,13 @@ impl Engine {
         let (phase, _) = watch::channel(EnginePhase::Running);
         let inner = Arc::new(EngineInner {
             registry: Registry::new(root.clone()),
+            internal: Graceful::new(&root),
             root,
             root_cancel,
             platform,
             phase,
             shutdown: ShutdownController::new(),
-            sessions: SessionRegistry::new(),
+            sessions: Arc::new(SessionRegistry::new()),
         });
         Self { inner }
     }
@@ -195,16 +201,6 @@ impl Engine {
         )
     }
 
-    pub async fn create_dns_inbound(
-        &self,
-        listen: SocketAddr,
-        udp: bool,
-        tcp: bool,
-        handler: DnsTarget,
-    ) -> Result<(Inbound, InboundAddress)> {
-        proto::spawn_dns_inbound(&self.inner, listen, udp, tcp, handler).await
-    }
-
     pub fn create_handler(&self, handlers: Handlers) -> Result<Handler> {
         self.inner
             .registry
@@ -218,14 +214,6 @@ impl Engine {
         self.inner
             .registry
             .register(DnsHandlerId::from_raw, handler, Tier::Handler)
-    }
-
-    pub async fn create_inbound(
-        &self,
-        spec: InboundSpec,
-        binding: impl Into<HandlerBinding>,
-    ) -> Result<(Inbound, InboundAddress)> {
-        self.inner.create_inbound(spec, binding.into()).await
     }
 
     /// Evict cached connections and DNS answers across all services.
@@ -255,7 +243,7 @@ impl Engine {
         });
 
         let mut phase_rx = self.inner.phase.subscribe();
-        let drain_fut = self.inner.registry.drain_tier(Tier::EntryPoint);
+        let drain_fut = self.inner.drain_inputs();
         let aborted_fut = async {
             let _ = phase_rx
                 .wait_for(|p| matches!(*p, EnginePhase::Aborting | EnginePhase::Stopped))
@@ -497,7 +485,7 @@ macro_rules! impl_protocol_error_map {
     };
 }
 
-#[cfg(any(feature = "http-inbound", feature = "socks5-inbound"))]
+#[cfg(feature = "socks5-inbound")]
 impl_protocol_error_map!(map_proto_error, plumbd_proto::ProtoError);
 impl_protocol_error_map!(map_dns_error, DnsError);
 #[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
@@ -682,60 +670,12 @@ impl EngineInner {
             .service(OutboundId::from_raw, graceful, dialer, pool)
     }
 
-    async fn create_inbound(
-        self: &Arc<Self>,
-        spec: InboundSpec,
-        handlers: HandlerBinding,
-    ) -> Result<(Inbound, InboundAddress)> {
-        handlers.get()?.require(spec.transports())?;
-        let binding = Arc::new(proto::EngineInboundHandler {
-            engine: self.clone(),
-            inbound_id: self.registry.alloc_inbound_id()?,
-            handlers,
-            graceful: Graceful::new(&self.root),
-        });
-        match spec {
-            InboundSpec::Direct {
-                listen,
-                destination,
-                transports,
-                udp_idle_timeout,
-            } => {
-                direct::spawn_direct_inbound(
-                    &binding,
-                    listen,
-                    destination,
-                    transports,
-                    udp_idle_timeout,
-                )
-                .await
-            }
-            InboundSpec::Tun { config } => tun::spawn_tun_inbound(&binding, config).await,
-            InboundSpec::CustomTun { tun } => tun::spawn_custom_tun_inbound(&binding, tun).await,
-            #[cfg(feature = "http-inbound")]
-            InboundSpec::Http {
-                listen,
-                credentials,
-            } => proto::spawn_http_inbound(&binding, listen, credentials).await,
-            #[cfg(feature = "socks5-inbound")]
-            InboundSpec::Socks5 {
-                listen,
-                credentials,
-                udp_idle_timeout,
-            } => proto::spawn_socks5_inbound(&binding, listen, credentials, udp_idle_timeout).await,
-            #[cfg(feature = "ss2022-inbound")]
-            InboundSpec::Shadowsocks2022 { listen, config } => {
-                proto::spawn_ss2022_inbound(&binding, listen, config).await
-            }
-            #[cfg(feature = "anytls-inbound")]
-            InboundSpec::AnyTls { listen, config } => {
-                proto::spawn_anytls_inbound(&binding, listen, config).await
-            }
-            #[cfg(feature = "hysteria2-inbound")]
-            InboundSpec::Hysteria2 { listen, config } => {
-                proto::spawn_hysteria2_inbound(&binding, listen, config).await
-            }
-        }
+    async fn drain_inputs(&self) {
+        self.internal.begin_drain();
+        tokio::join!(
+            self.internal.work().wait(),
+            self.registry.drain_tier(Tier::EntryPoint)
+        );
     }
 
     async fn shutdown(
@@ -773,7 +713,7 @@ impl EngineInner {
                 timeout,
                 immediate_abort,
                 move || async move {
-                    drain_engine.registry.drain_tier(Tier::EntryPoint).await;
+                    drain_engine.drain_inputs().await;
                     drain_engine.registry.drain_services().await;
                 },
                 move |cause| async move {

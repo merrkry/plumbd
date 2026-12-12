@@ -56,7 +56,7 @@ define_id!(ResolverId);
 define_id!(HandlerId);
 define_id!(DnsHandlerId);
 
-pub type Inbound = Handle<InboundId, InboundAddress>;
+pub type Inbound = Handle<InboundId, crate::inbound::Listener>;
 pub type Outbound = Handle<OutboundId, dyn AnyDialer>;
 pub type Handler = Handle<HandlerId, crate::Handlers>;
 pub type DnsHandler = Handle<DnsHandlerId, dyn plumbd_dns::DnsHandler>;
@@ -100,58 +100,49 @@ impl Transports {
     }
 }
 
-pub enum InboundSpec {
+pub enum TunSource {
+    System(plumbd_core::TunConfig),
+    Custom(plumbd_tun::CustomTun),
+}
+
+pub enum Protocol {
     Direct {
-        listen: SocketAddr,
         destination: plumbd_core::Endpoint,
         transports: Transports,
         /// Drain closes active UDP peer associations without waiting for idle expiry.
         /// During normal operation the idle timeout defaults to 60 seconds.
         udp_idle_timeout: Option<Duration>,
     },
-    /// L3 TUN inbound (uses `PlatformHost::external_tun_fd` when present,
-    /// otherwise creates a platform-managed Linux multi-queue TUN device).
-    Tun { config: plumbd_core::TunConfig },
-    /// Custom packet-queue TUN inbound for embedded harnesses and rootless tests.
-    CustomTun { tun: plumbd_tun::CustomTun },
     /// HTTP/1.1 CONNECT proxy inbound.
     #[cfg(feature = "http-inbound")]
-    Http {
-        listen: SocketAddr,
-        credentials: Option<Credentials>,
-    },
+    Http { credentials: Option<Credentials> },
     /// SOCKS5 TCP CONNECT + UDP ASSOCIATE proxy inbound.
     #[cfg(feature = "socks5-inbound")]
     Socks5 {
-        listen: SocketAddr,
         credentials: Option<Credentials>,
         udp_idle_timeout: Option<Duration>,
     },
     /// Shadowsocks 2022 (SIP022/SIP023) TCP + UDP inbound.
     #[cfg(feature = "ss2022-inbound")]
     Shadowsocks2022 {
-        listen: SocketAddr,
         config: plumbd_ss2022::server::ServerConfig,
     },
     /// AnyTLS v2 TLS + UoT v2 proxy inbound.
     #[cfg(feature = "anytls-inbound")]
     AnyTls {
-        listen: SocketAddr,
         config: plumbd_anytls::server::AnyTlsServerConfig,
     },
     /// Hysteria 2 QUIC/HTTP3 proxy inbound.
     #[cfg(feature = "hysteria2-inbound")]
     Hysteria2 {
-        listen: SocketAddr,
         config: plumbd_hysteria2::server::Hysteria2ServerConfig,
     },
 }
 
-impl InboundSpec {
+impl Protocol {
     pub(crate) fn transports(&self) -> Transports {
         match self {
             Self::Direct { transports, .. } => *transports,
-            Self::Tun { .. } | Self::CustomTun { .. } => Transports::Both,
             #[cfg(feature = "http-inbound")]
             Self::Http { .. } => Transports::Tcp,
             #[cfg(feature = "socks5-inbound")]
@@ -289,19 +280,8 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
     }
 
     pub(crate) fn call(&self, parent: &Context) -> Result<(Arc<T>, Call)> {
-        let (ctx, cancel) = self.graceful().work().child_also_tracked_by(parent);
-        let work = ctx.track().map_err(|_| EngineError::Closed)?;
-        let value = self.admit(Some(parent))?;
-        let link = link_cancel(parent, cancel.clone());
-        Ok((
-            value,
-            Call {
-                ctx,
-                _link: link,
-                _cancel: cancel_on_drop_guard(cancel),
-                _work: work,
-            },
-        ))
+        let call = Call::new(self.graceful(), parent)?;
+        Ok((self.admit(Some(parent))?, call))
     }
 }
 
@@ -313,6 +293,17 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    pub(crate) fn new(graceful: &Graceful, parent: &Context) -> Result<Self> {
+        let (ctx, cancel) = graceful.work().child_also_tracked_by(parent);
+        let work = ctx.track().map_err(|_| EngineError::Closed)?;
+        Ok(Self {
+            ctx,
+            _link: link_cancel(parent, cancel.clone()),
+            _cancel: cancel_on_drop_guard(cancel),
+            _work: work,
+        })
+    }
+
     pub(crate) fn into_lease(self) -> ConnLease {
         ConnLease::from_parts(self.ctx, self._cancel, self._work, Some(self._link))
     }
@@ -504,8 +495,10 @@ impl Registry {
     pub(crate) fn inbound_address(&self, id: InboundId) -> Option<InboundAddress> {
         let state = self.state.lock();
         let entry = state.entries.get(&id.0)?;
-        let address = entry.payload.downcast_ref::<Arc<InboundAddress>>()?;
-        Some(address.as_ref().clone())
+        let listener = entry
+            .payload
+            .downcast_ref::<Arc<crate::inbound::Listener>>()?;
+        Some(listener.address.clone())
     }
 
     pub(crate) fn alloc_inbound_id(&self) -> Result<InboundId> {
@@ -521,13 +514,13 @@ impl Registry {
         self: &Arc<Self>,
         id: InboundId,
         graceful: Graceful,
-        address: InboundAddress,
+        listener: crate::inbound::Listener,
     ) -> Result<Inbound> {
         self.insert(
             id.0,
             InboundId,
             graceful,
-            Arc::new(address),
+            Arc::new(listener),
             Tier::EntryPoint,
             None,
         )

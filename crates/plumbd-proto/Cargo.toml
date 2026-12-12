@@ -27,7 +27,6 @@ rustls-pki-types.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
-tracing.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]

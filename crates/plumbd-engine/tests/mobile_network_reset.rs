@@ -26,7 +26,7 @@ use plumbd_core::{
 };
 use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
 use plumbd_engine::{
-    DnsClientSpec, Engine, Forward, InboundAddress, InboundSpec, Outbound, OutboundSpec,
+    DnsClientSpec, Engine, Forward, InboundAddress, Outbound, OutboundSpec, Protocol,
     ResolverHandle,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
@@ -235,9 +235,9 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         .unwrap();
 
     let (_anytls_addr_inbound, InboundAddress::Socket(anytls_addr)) = backend
-        .create_inbound(
-            InboundSpec::AnyTls {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::AnyTls {
                 config: AnyTlsServerConfig::new("reset-pass", anytls_cert.clone(), anytls_key),
             },
             Forward::new(backend_sys.clone()),
@@ -248,9 +248,9 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         panic!("expected socket address for AnyTLS inbound");
     };
     let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = backend
-        .create_inbound(
-            InboundSpec::Hysteria2 {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Hysteria2 {
                 config: Hysteria2ServerConfig::new("reset-pass", hy2_cert.clone(), hy2_key),
             },
             Forward::new(backend_sys),
@@ -615,9 +615,9 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         .unwrap();
 
     let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = backend
-        .create_inbound(
-            InboundSpec::Hysteria2 {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Hysteria2 {
                 config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
             },
             Forward::new(backend_sys),

@@ -100,56 +100,78 @@ enum UdpServerEvent {
     },
 }
 
-/// Bind and spawn a Hysteria 2 QUIC/HTTP3 server on `listen`.
-pub async fn spawn(
-    listen: SocketAddr,
-    config: Hysteria2ServerConfig,
-    graceful: Graceful,
-    handler: Arc<dyn InboundHandler>,
-) -> Result<SocketAddr> {
-    validate_password(&config.password)?;
-    validate_obfs_password(config.obfs_password.as_deref())?;
-    if config.udp_idle_timeout.is_zero() {
-        return Err(Hysteria2Error::InvalidConfig(
-            "Hysteria 2 server udp_idle_timeout must be positive".into(),
-        ));
+pub struct Server {
+    tls: Arc<quinn::ServerConfig>,
+    password: Arc<str>,
+    obfs_password: Option<String>,
+    udp_idle_timeout: Duration,
+}
+
+impl Server {
+    pub fn new(config: Hysteria2ServerConfig) -> Result<Self> {
+        validate_password(&config.password)?;
+        validate_obfs_password(config.obfs_password.as_deref())?;
+        if config.udp_idle_timeout.is_zero() {
+            return Err(Hysteria2Error::InvalidConfig(
+                "Hysteria 2 server udp_idle_timeout must be positive".into(),
+            ));
+        }
+
+        let tls_cfg = tls13_server_config(&config.cert_pem, &config.key_pem)?;
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
+            .map_err(|err| {
+                Hysteria2Error::InvalidConfig(format!("Hysteria 2 server TLS: {err}"))
+            })?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_cfg.transport_config(quinn_server_transport_config());
+
+        Ok(Self {
+            tls: Arc::new(server_cfg),
+            password: Arc::from(config.password),
+            obfs_password: config.obfs_password,
+            udp_idle_timeout: config
+                .udp_idle_timeout
+                .clamp(MIN_UDP_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT),
+        })
     }
 
-    let tls_cfg = tls13_server_config(&config.cert_pem, &config.key_pem)?;
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
-        .map_err(|err| Hysteria2Error::InvalidConfig(format!("Hysteria 2 server TLS: {err}")))?;
-    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-    server_cfg.transport_config(quinn_server_transport_config());
+    /// Salamander framing is shared by the entire socket, including established connections.
+    pub fn same_framing(&self, other: &Self) -> bool {
+        self.obfs_password == other.obfs_password
+    }
 
-    let endpoint = if let Some(obfs_pwd) = &config.obfs_password {
-        // Salamander requires non-GRO single-packet recv/send.
-        let tokio_udp = tokio::net::UdpSocket::bind(listen).await?;
-        let native = NativeUdpSocket::new(tokio_udp)?;
-        let obfs = Arc::new(SalamanderSocket::wrap(native, obfs_pwd));
-        quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(server_cfg),
-            obfs,
-            Arc::new(quinn::TokioRuntime),
-        )?
-    } else {
-        let std_udp = std::net::UdpSocket::bind(listen)?;
-        std_udp.set_nonblocking(true)?;
-        quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server_cfg),
-            std_udp,
-            Arc::new(quinn::TokioRuntime),
-        )?
-    };
+    pub fn endpoint(&self, socket: tokio::net::UdpSocket) -> Result<quinn::Endpoint> {
+        let config = Some((*self.tls).clone());
+        let runtime = Arc::new(quinn::TokioRuntime);
+        if let Some(password) = &self.obfs_password {
+            let native = NativeUdpSocket::new(socket)?;
+            let obfs = Arc::new(SalamanderSocket::wrap(native, password));
+            Ok(quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                config,
+                obfs,
+                runtime,
+            )?)
+        } else {
+            Ok(quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                config,
+                socket.into_std()?,
+                runtime,
+            )?)
+        }
+    }
+}
 
-    let bound_addr = endpoint.local_addr()?;
+/// The supplied QUIC endpoint owns packet I/O. Select TLS, authentication and
+/// routing once per incoming connection, including all its streams and datagrams.
+pub fn serve(
+    endpoint: quinn::Endpoint,
+    graceful: &Graceful,
+    select: impl Fn() -> (Arc<Server>, Arc<dyn InboundHandler>) + Send + 'static,
+) -> Result<()> {
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
-    let password: Arc<str> = Arc::from(config.password);
-    let udp_idle_timeout = config
-        .udp_idle_timeout
-        .clamp(MIN_UDP_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT);
     let limiter = HandshakeLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
 
     work.clone()
@@ -175,8 +197,10 @@ pub async fn spawn(
                 let (conn_ctx, conn_cancel) = work.child();
                 let task_ctx = conn_ctx.clone();
                 let admission = admission.clone();
-                let password = password.clone();
-                let handler = handler.clone();
+                let (server, handler) = select();
+                let Ok(connecting) = incoming.accept_with(server.tls.clone()) else {
+                    continue;
+                };
                 let conn_endpoint = endpoint.clone();
                 let _ = conn_ctx.spawn(async move {
                     let _endpoint = conn_endpoint;
@@ -184,7 +208,7 @@ pub async fn spawn(
                     let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
                     let Ok(connection) =
                         with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                            incoming.await.map_err(|err| {
+                            connecting.await.map_err(|err| {
                                 plumbd_proto::ProtoError::Io(std::io::Error::other(err))
                             })
                         })
@@ -197,8 +221,8 @@ pub async fn spawn(
                         &admission,
                         &task_ctx,
                         connection,
-                        password,
-                        udp_idle_timeout,
+                        server.password.clone(),
+                        server.udp_idle_timeout,
                         handler,
                     )
                     .await;
@@ -207,7 +231,7 @@ pub async fn spawn(
         })
         .map_err(|_| Hysteria2Error::Core(CoreError::Closed))?;
 
-    Ok(bound_addr)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -688,6 +712,16 @@ async fn serve_udp_datagrams(
 #[cfg(test)]
 #[cfg(feature = "outbound")]
 mod tests {
+    async fn listen(addr: &str, config: Hysteria2ServerConfig, graceful: &Graceful) -> SocketAddr {
+        let server = Arc::new(Server::new(config).unwrap());
+        let socket = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        serve(server.endpoint(socket).unwrap(), graceful, move || {
+            (server.clone(), Arc::new(EchoHandler))
+        })
+        .unwrap();
+        addr
+    }
     use super::*;
     use crate::{Hysteria2ClientConfig, Hysteria2Connector};
     use plumbd_core::ConnectionPool;
@@ -805,14 +839,7 @@ mod tests {
 
             let mut srv_cfg = Hysteria2ServerConfig::new("hy2-pass", cert_pem.clone(), key_pem);
             srv_cfg.obfs_password = obfs.clone();
-            let addr = spawn(
-                "127.0.0.1:0".parse().unwrap(),
-                srv_cfg,
-                srv_graceful.clone(),
-                Arc::new(EchoHandler),
-            )
-            .await
-            .unwrap();
+            let addr = listen("127.0.0.1:0", srv_cfg, &srv_graceful).await;
 
             let client_graceful = Graceful::new(&root);
             let mut client_cfg = Hysteria2ClientConfig::new(addr, "hy2-pass");
@@ -919,14 +946,7 @@ mod tests {
         let srv_graceful = Graceful::new(&root);
 
         let srv_cfg = Hysteria2ServerConfig::new("hy2-v6", cert_pem.clone(), key_pem);
-        let addr = spawn(
-            "[::1]:0".parse().unwrap(),
-            srv_cfg,
-            srv_graceful.clone(),
-            Arc::new(EchoHandler),
-        )
-        .await
-        .unwrap();
+        let addr = listen("[::1]:0", srv_cfg, &srv_graceful).await;
 
         // Controllable UDP carrier that can forcibly close its current flow to simulate
         // a server restart or network switch.
@@ -1073,14 +1093,7 @@ mod tests {
         let (root, _root_cancel) = Context::root();
         let srv_graceful = Graceful::new(&root);
         let srv_cfg = Hysteria2ServerConfig::new("hy2-retire", cert_pem.clone(), key_pem);
-        let addr = spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            srv_cfg,
-            srv_graceful.clone(),
-            Arc::new(EchoHandler),
-        )
-        .await
-        .unwrap();
+        let addr = listen("127.0.0.1:0", srv_cfg, &srv_graceful).await;
 
         struct TrackingUdpCarrier {
             opened: Arc<Notify>,

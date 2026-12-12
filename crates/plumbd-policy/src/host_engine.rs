@@ -421,17 +421,24 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         let (inbound, addr) = match config {
             Inbound::Dns {
                 listen,
-                udp,
-                tcp,
+                transports,
                 client,
             } => {
                 engine
-                    .create_dns_inbound(listen, udp, tcp, plumbd_engine::DnsTarget::Forward(client))
+                    .listen_dns(
+                        listen,
+                        transports,
+                        plumbd_engine::DnsTarget::Forward(client),
+                    )
                     .await
             }
-            Inbound::Session(spec) => {
+            Inbound::Tun(config) => engine.open_tun(
+                plumbd_engine::TunSource::System(config),
+                plumbd_engine::Handlers::shared(policy),
+            ),
+            Inbound::Session(listen, spec) => {
                 engine
-                    .create_inbound(spec, plumbd_engine::Handlers::shared(policy))
+                    .listen(listen, spec, plumbd_engine::Handlers::shared(policy))
                     .await
             }
         }
@@ -706,7 +713,7 @@ mod tests {
     fn sample_event(id: u64) -> EngineEvent {
         EngineEvent::SessionOpened(SessionSnapshot {
             id: SessionId::from_raw(NonZeroU64::new(id).unwrap()),
-            inbound: InboundId::from_raw(NonZeroU64::new(1).unwrap()),
+            inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
             outbound: None,
             protocol: TransportProtocol::Tcp,
             source: "127.0.0.1:40000".parse().unwrap(),

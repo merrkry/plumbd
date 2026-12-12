@@ -1087,7 +1087,7 @@ mod tests {
     #[tokio::test]
     async fn route_reply_cancels_pending_guest_sniff_before_relay() {
         use plumbd_core::{DefaultPlatformHost, SocketHints};
-        use plumbd_engine::{Handlers, InboundAddress, InboundSpec, OutboundSpec};
+        use plumbd_engine::{Handlers, InboundAddress, OutboundSpec, Protocol};
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::{TcpListener, TcpStream},
@@ -1106,11 +1106,9 @@ mod tests {
             sniffers: Mutex::default(),
         });
         let (_inbound, InboundAddress::Socket(addr)) = engine
-            .create_inbound(
-                InboundSpec::Http {
-                    listen: "127.0.0.1:0".parse().unwrap(),
-                    credentials: None,
-                },
+            .listen(
+                "127.0.0.1:0".parse().unwrap(),
+                Protocol::Http { credentials: None },
                 Handlers::Tcp(policy.clone()),
             )
             .await

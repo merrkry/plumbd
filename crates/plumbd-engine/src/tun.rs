@@ -1,6 +1,6 @@
-use crate::{EngineError, Inbound, InboundAddress, Result, proto::EngineInboundHandler};
-use plumbd_core::{CoreError, TunConfig, TunCongestionControl};
-use plumbd_tun::{CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, TunContext, TunError};
+use crate::{EngineError, EngineInner, Result, TunSource};
+use plumbd_core::{BoxFuture, CoreError, Graceful, InboundHandler};
+use plumbd_tun::{DEFAULT_UDP_IDLE_TIMEOUT, TunContext, TunError};
 use std::sync::Arc;
 
 fn map_tun_error(error: TunError) -> EngineError {
@@ -13,64 +13,31 @@ fn map_tun_error(error: TunError) -> EngineError {
     }
 }
 
-fn prepare_tun_inbound(
-    binding: &Arc<EngineInboundHandler>,
-    udp_idle_timeout: std::time::Duration,
-    congestion_control: TunCongestionControl,
-) -> TunContext {
-    TunContext {
-        admission: binding.graceful.admission().clone(),
-        work: binding.graceful.work().clone(),
-        handler: binding.clone(),
-        udp_idle_timeout,
+pub(crate) type Run = BoxFuture<'static, plumbd_tun::Result<()>>;
+
+pub(crate) fn bind(
+    source: TunSource,
+    engine: &EngineInner,
+    graceful: &Graceful,
+    handler: Arc<dyn InboundHandler>,
+) -> Result<(String, Run)> {
+    let (timeout, congestion_control) = match &source {
+        TunSource::System(config) => (config.udp_idle_timeout, config.congestion_control),
+        TunSource::Custom(tun) => (tun.udp_idle_timeout(), tun.congestion_control()),
+    };
+    let context = TunContext {
+        admission: graceful.admission().clone(),
+        work: graceful.work().clone(),
+        handler,
+        udp_idle_timeout: timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT),
         congestion_control,
+    };
+    match source {
+        TunSource::System(config) => {
+            let bound =
+                plumbd_tun::bind(config, &*engine.platform, context).map_err(map_tun_error)?;
+            Ok((bound.name, bound.run))
+        }
+        TunSource::Custom(tun) => Ok((tun.name().to_owned(), tun.into_future(context))),
     }
-}
-
-fn commit_and_spawn_tun(
-    binding: &Arc<EngineInboundHandler>,
-    name: String,
-    run: plumbd_core::BoxFuture<'static, plumbd_tun::Result<()>>,
-) -> Result<(Inbound, InboundAddress)> {
-    let inbound_id = binding.inbound_id;
-    let graceful = &binding.graceful;
-    let address = InboundAddress::Tun(name);
-    let inbound =
-        binding
-            .engine
-            .registry
-            .commit_inbound(inbound_id, graceful.clone(), address.clone())?;
-    graceful
-        .work()
-        .spawn_unaborted(async move {
-            if let Err(error) = run.await {
-                tracing::warn!(%error, inbound_id = inbound_id.get(), "TUN inbound stopped with error");
-            }
-        })
-        .map_err(|_| EngineError::Stopped)?;
-    Ok((inbound, address))
-}
-
-pub(crate) async fn spawn_tun_inbound(
-    binding: &Arc<EngineInboundHandler>,
-    config: TunConfig,
-) -> Result<(Inbound, InboundAddress)> {
-    let udp_idle_timeout = config.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-    let tun_ctx = prepare_tun_inbound(binding, udp_idle_timeout, config.congestion_control);
-    let bound =
-        plumbd_tun::bind(config, &*binding.engine.platform, tun_ctx).map_err(map_tun_error)?;
-    commit_and_spawn_tun(binding, bound.name, bound.run)
-}
-
-pub(crate) async fn spawn_custom_tun_inbound(
-    binding: &Arc<EngineInboundHandler>,
-    custom: CustomTun,
-) -> Result<(Inbound, InboundAddress)> {
-    let udp_idle_timeout = custom
-        .udp_idle_timeout()
-        .unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
-    let tun_ctx = prepare_tun_inbound(binding, udp_idle_timeout, custom.congestion_control());
-    let name = custom.name().to_owned();
-    let run = custom.into_future(tun_ctx);
-    commit_and_spawn_tun(binding, name, run)
 }

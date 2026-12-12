@@ -5,10 +5,12 @@ use crate::{
     frame::{password_hash, verify_auth_preamble},
     session::run_server_session,
 };
-use plumbd_core::{CancelCause, CoreError, Graceful, InboundHandler, ScopedStream};
+use plumbd_core::{
+    Context, InboundHandler,
+    server::{StreamInput, StreamServer},
+};
 use plumbd_proto::{HandshakeLimiter, tls, with_handshake_timeout};
-use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpListener;
+use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
@@ -44,90 +46,66 @@ impl AnyTlsServerConfig {
     }
 }
 
-/// Bind and spawn an AnyTLS v2 TLS server listener on `listen`.
-pub async fn spawn(
-    listen: SocketAddr,
-    config: AnyTlsServerConfig,
-    graceful: Graceful,
-    handler: Arc<dyn InboundHandler>,
-) -> Result<SocketAddr> {
-    if config.password.is_empty() {
-        return Err(AnyTlsError::InvalidConfig(
-            "AnyTLS server password must not be empty".into(),
-        ));
-    }
-    let tls_cfg = tls::server_config(&config.cert_pem, &config.key_pem, Vec::new())?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
-    let expected_hash = password_hash(&config.password);
-    let server_scheme = Arc::new(config.padding_scheme);
+pub struct Server {
+    acceptor: TlsAcceptor,
+    expected_hash: [u8; 32],
+    scheme: Arc<PaddingScheme>,
+    limiter: HandshakeLimiter,
+}
 
-    let listener = TcpListener::bind(listen).await?;
-    let bound_addr = listener.local_addr()?;
-    let admission = graceful.admission().clone();
-    let work = graceful.work().clone();
-    let limiter = HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
-
-    work.clone()
-        .spawn_unaborted(async move {
-            loop {
-                let accepted = tokio::select! {
-                    biased;
-                    _ = admission.cancelled() => break,
-                    res = listener.accept() => res,
-                };
-                let (tcp, peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        tracing::debug!(%err, "AnyTLS TCP accept failed");
-                        continue;
-                    }
-                };
-                let _ = tcp.set_nodelay(true);
-                let Some(permit) = limiter.try_acquire(peer.ip()) else {
-                    continue;
-                };
-                let (session_ctx, session_cancel) = work.child();
-                let task_ctx = session_ctx.clone();
-                let admission = admission.clone();
-                let acceptor = acceptor.clone();
-                let server_scheme = server_scheme.clone();
-                let handler = handler.clone();
-
-                let _ = session_ctx.spawn(async move {
-                    let _cancel_on_drop = session_cancel.cancel_on_drop(CancelCause::Cancelled);
-                    let Ok(scoped) = ScopedStream::new(&task_ctx, tcp) else {
-                        return;
-                    };
-                    let authed = with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                        let mut tls_stream = acceptor
-                            .accept(scoped)
-                            .await
-                            .map_err(plumbd_proto::ProtoError::Io)?;
-                        verify_auth_preamble(&mut tls_stream, &expected_hash)
-                            .await
-                            .map_err(|_| plumbd_proto::ProtoError::AuthFailed)?;
-                        Ok(tls_stream)
-                    })
-                    .await;
-                    drop(permit);
-                    let Ok(tls_stream) = authed else {
-                        return;
-                    };
-                    run_server_session(
-                        &admission,
-                        &task_ctx,
-                        peer,
-                        tls_stream,
-                        server_scheme,
-                        handler,
-                    )
-                    .await;
-                });
-            }
+impl Server {
+    pub fn new(config: AnyTlsServerConfig) -> Result<Self> {
+        if config.password.is_empty() {
+            return Err(AnyTlsError::InvalidConfig(
+                "AnyTLS server password must not be empty".into(),
+            ));
+        }
+        let tls_cfg = tls::server_config(&config.cert_pem, &config.key_pem, Vec::new())?;
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(tls_cfg)),
+            expected_hash: password_hash(&config.password),
+            scheme: Arc::new(config.padding_scheme),
+            limiter: HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP),
         })
-        .map_err(|_| AnyTlsError::Core(CoreError::Closed))?;
+    }
+}
 
-    Ok(bound_addr)
+impl StreamServer for Server {
+    async fn serve(
+        &self,
+        ctx: &Context,
+        admission: &Context,
+        input: StreamInput,
+        handler: Arc<dyn InboundHandler>,
+    ) {
+        let Some(permit) = self.limiter.try_acquire(input.peer.ip()) else {
+            return;
+        };
+        let authed = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
+            let mut tls_stream = self
+                .acceptor
+                .accept(input.stream)
+                .await
+                .map_err(plumbd_proto::ProtoError::Io)?;
+            verify_auth_preamble(&mut tls_stream, &self.expected_hash)
+                .await
+                .map_err(|_| plumbd_proto::ProtoError::AuthFailed)?;
+            Ok(tls_stream)
+        })
+        .await;
+        drop(permit);
+        if let Ok(stream) = authed {
+            run_server_session(
+                admission,
+                ctx,
+                input.peer,
+                stream,
+                self.scheme.clone(),
+                handler,
+            )
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +119,8 @@ mod tests {
         BoxFuture, BoxStream, ConnMeta, Context, DomainEndpoint, Endpoint, ShutdownOutcome,
         TcpConn, TcpDialer, UdpDialer, UdpFlow,
     };
+    use plumbd_core::{Graceful, ScopedStream};
+    use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -229,14 +209,11 @@ mod tests {
         let mut srv_cfg = AnyTlsServerConfig::new("top-secret", cert_pem.clone(), key_pem);
         srv_cfg.padding_scheme = custom_scheme;
 
-        let addr = spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            srv_cfg,
-            srv_graceful.clone(),
-            Arc::new(EchoHandler),
-        )
-        .await
-        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        Arc::new(Server::new(srv_cfg).unwrap())
+            .accept(listener, &srv_graceful, Arc::new(EchoHandler))
+            .unwrap();
 
         let client_graceful = Graceful::new(&root);
         let mut client_cfg = AnyTlsClientConfig::new(addr, "top-secret");
@@ -352,13 +329,17 @@ mod tests {
             received_tx: Arc::new(tokio::sync::Mutex::new(Some(received_tx))),
         });
 
-        let addr = spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            AnyTlsServerConfig::new("top-secret", cert_pem.clone(), key_pem),
-            srv_graceful.clone(),
-            handler,
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        Arc::new(
+            Server::new(AnyTlsServerConfig::new(
+                "top-secret",
+                cert_pem.clone(),
+                key_pem,
+            ))
+            .unwrap(),
         )
-        .await
+        .accept(listener, &srv_graceful, handler)
         .unwrap();
 
         let client_graceful = Graceful::new(&root);

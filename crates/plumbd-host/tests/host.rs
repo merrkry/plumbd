@@ -6,7 +6,7 @@
 use plumbd_core::{
     CancelCause, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
 };
-use plumbd_engine::{EnginePhase, Forward, InboundAddress, InboundSpec, OutboundSpec, Transports};
+use plumbd_engine::{EnginePhase, Forward, InboundAddress, OutboundSpec, Protocol, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture, ShutdownHook};
 use std::{
     net::SocketAddr,
@@ -71,9 +71,9 @@ impl EngineLauncher for TestLauncher {
             })?;
 
             let (inbound, InboundAddress::Socket(addr)) = engine
-                .create_inbound(
-                    InboundSpec::Direct {
-                        listen: "127.0.0.1:0".parse().unwrap(),
+                .listen(
+                    "127.0.0.1:0".parse().unwrap(),
+                    Protocol::Direct {
                         destination: Endpoint::Ip(target),
                         transports: Transports::Tcp,
                         udp_idle_timeout: None,
@@ -295,9 +295,9 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                     hints: SocketHints::default(),
                 })?;
                 let (inbound, InboundAddress::Socket(addr)) = engine
-                    .create_inbound(
-                        InboundSpec::Direct {
-                            listen,
+                    .listen(
+                        listen,
+                        Protocol::Direct {
                             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
                             transports: Transports::Tcp,
                             udp_idle_timeout: None,

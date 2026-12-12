@@ -19,7 +19,7 @@ define_id!(SessionId);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshot {
     pub id: SessionId,
-    pub inbound: InboundId,
+    pub inbound: Option<InboundId>,
     /// `None` while policy routing is in flight; `Some` once assigned to an outbound.
     pub outbound: Option<OutboundId>,
     pub protocol: TransportProtocol,
@@ -35,7 +35,7 @@ pub enum EngineEvent {
 }
 
 struct ActiveSession {
-    inbound: InboundId,
+    inbound: Option<InboundId>,
     outbound: Option<OutboundId>,
     protocol: TransportProtocol,
     source: SocketAddr,
@@ -216,7 +216,7 @@ mod tests {
         let id = registry.next_id();
         let info = SessionInfo {
             id,
-            inbound: InboundId::from_raw(NonZeroU64::new(1).unwrap()),
+            inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
             protocol: TransportProtocol::Tcp,
             source: "127.0.0.1:1000".parse().unwrap(),
             destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
@@ -246,7 +246,7 @@ mod tests {
                 let id = writer_reg.next_id();
                 let info = SessionInfo {
                     id,
-                    inbound: InboundId::from_raw(NonZeroU64::new(1).unwrap()),
+                    inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
                     protocol: TransportProtocol::Tcp,
                     source: "127.0.0.1:1000".parse().unwrap(),
                     destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),

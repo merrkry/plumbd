@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
-use plumbd_engine::{Forward, InboundSpec, OutboundSpec, Transports};
+use plumbd_engine::{Forward, OutboundSpec, Protocol, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture};
 use plumbd_policy::{
     DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
@@ -129,9 +129,9 @@ impl EngineLauncher for DirectLauncher {
             })?;
 
             let (inbound, address) = engine
-                .create_inbound(
-                    InboundSpec::Direct {
-                        listen,
+                .listen(
+                    listen,
+                    Protocol::Direct {
                         destination: Endpoint::Ip(target),
                         transports,
                         udp_idle_timeout: None,
