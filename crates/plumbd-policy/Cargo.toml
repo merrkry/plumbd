@@ -41,7 +41,6 @@ http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
-parking_lot.workspace = true
 plumbd-core.workspace = true
 plumbd-engine = { workspace = true, default-features = false }
 plumbd-host = { workspace = true, optional = true }

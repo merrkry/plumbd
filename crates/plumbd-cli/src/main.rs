@@ -140,7 +140,7 @@ impl EngineLauncher for DirectLauncher {
                 )
                 .await?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
+            Ok(plumbd_host::hold_until_shutdown(inbound))
         })
     }
 }
@@ -205,10 +205,10 @@ impl ShutdownSignals {
 }
 
 async fn stop_with_escalation(
-    host: &HostRuntime,
+    instance: &plumbd_host::Instance,
     signals: &mut ShutdownSignals,
 ) -> Result<ShutdownOutcome, String> {
-    let stop_fut = host.stop();
+    let stop_fut = instance.stop();
     tokio::pin!(stop_fut);
     tokio::select! {
         biased;
@@ -218,7 +218,7 @@ async fn stop_with_escalation(
                 event = "engine_aborting",
                 "received second shutdown signal; escalating to abort"
             );
-            host.abort().await.map_err(|e| e.to_string())
+            instance.abort().await.map_err(|e| e.to_string())
         }
     }
 }
@@ -235,43 +235,26 @@ async fn serve_launcher(
             shutdown_timeout: Duration::from_secs(shutdown_timeout),
         },
     );
-    let engine = tokio::select! {
+    let instance = tokio::select! {
         biased;
         () = signals.next() => {
             tracing::info!(event = "engine_stopping", "engine stopping during startup");
             host.wait_idle().await;
             if host.active_engine().is_some() {
-                let _ = stop_with_escalation(&host, &mut signals).await;
+                let _ = host.abort().await;
             }
             tracing::info!(event = "engine_stopped", "engine stopped");
             return Ok(());
         }
         started = host.start(launcher) => started.map_err(|e: HostError| e.to_string())?,
     };
-    tracing::info!(
-        event = "engine_ready",
-        resources = engine.resource_count(),
-        "engine ready"
-    );
-
-    let mut phase_rx = engine.phase_subscribe();
-    let engine_stopped = async {
-        let _ = phase_rx
-            .wait_for(|phase| *phase == plumbd_engine::EnginePhase::Stopped)
-            .await;
-    };
-
-    tokio::select! {
-        biased;
+    let outcome = tokio::select! {
+        result = instance.wait() => result.map_err(|e| e.to_string())?,
         () = signals.next() => {
             tracing::info!(event = "engine_stopping", "engine stopping");
+            stop_with_escalation(&instance, &mut signals).await?
         }
-        () = engine_stopped => {
-            tracing::warn!(event = "engine_stopping", "engine stopped unexpectedly");
-        }
-    }
-
-    let outcome = stop_with_escalation(&host, &mut signals).await?;
+    };
     if outcome == ShutdownOutcome::Aborted {
         return Err("shutdown aborted; remaining work was cancelled".into());
     }

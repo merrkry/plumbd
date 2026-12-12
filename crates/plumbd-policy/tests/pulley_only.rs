@@ -13,14 +13,14 @@ use plumbd_policy::{
     CompilerBackend, PolicyError, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig,
     PolicySource, PrecompiledComponent,
 };
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
 
-async fn spawn_ready_server() -> (
+async fn spawn_report_server() -> (
     SocketAddr,
     mpsc::UnboundedReceiver<String>,
     tokio::task::JoinHandle<()>,
@@ -51,7 +51,7 @@ async fn pulley_only_build_executes_precompiled_artifact_under_auto_and_pulley()
     let precompiled = unsafe { PrecompiledComponent::from_bytes(cwasm_bytes) };
 
     let (target_addr, target_task) = spawn_tagged_echo(b"pulley-only:").await;
-    let (report_addr, mut report_rx, report_task) = spawn_ready_server().await;
+    let (report_addr, mut report_rx, report_task) = spawn_report_server().await;
 
     for backend in [CompilerBackend::Auto, CompilerBackend::Pulley] {
         let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
@@ -90,17 +90,12 @@ async fn pulley_only_build_executes_precompiled_artifact_under_auto_and_pulley()
         client.read_to_end(&mut resp).await.unwrap();
         assert_eq!(resp, b"pulley-only:ping");
 
-        assert!(
-            engine
-                .drain_entry_points(Some(Duration::from_secs(5)))
-                .await
-        );
         let (stop_ctx, _stop_cancel) = Context::root();
-        session.stop(stop_ctx).await.unwrap();
         assert_eq!(
-            engine.drain(Some(Duration::from_secs(5))).await,
+            session.stop(stop_ctx).await.unwrap(),
             ShutdownOutcome::Drained
         );
+        assert_eq!(engine.phase(), plumbd_engine::EnginePhase::Stopped);
     }
 
     target_task.abort();

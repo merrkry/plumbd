@@ -86,7 +86,7 @@ async fn cli_direct_emits_lifecycle_events_and_shuts_down_on_sigterm() {
     let mut listen_addr = None;
     wait_for_event(
         &mut lines,
-        "engine_ready",
+        "inbound_listening",
         Duration::from_secs(15),
         |line| {
             if line.contains("\"event\":\"inbound_listening\"")
@@ -200,7 +200,13 @@ async fn cli_run_loads_wasi_policy_and_shuts_down_cleanly_on_sigterm() {
 
     // Debug-mode Wasmtime Cranelift JIT compilation of the guest component can
     // take >15s on loaded CI runners; allow a generous startup budget.
-    wait_for_event(&mut lines, "engine_ready", Duration::from_secs(60), |_| {}).await;
+    wait_for_event(
+        &mut lines,
+        "inbound_listening",
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .await;
 
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
     client.write_all(b"hello-wasi-cli").await.unwrap();

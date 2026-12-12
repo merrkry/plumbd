@@ -414,7 +414,7 @@ impl InteropCtx {
             10,
             &log_filter,
         )?;
-        plumbd.wait_event("engine_ready", Duration::from_secs(15))?;
+        plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
 
         let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
         verify_tcp_streams(entry, 4, 64 * 1024).await?;
@@ -449,7 +449,7 @@ impl InteropCtx {
             10,
             &log_filter,
         )?;
-        plumbd.wait_event("engine_ready", Duration::from_secs(15))?;
+        plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
 
         let entry_port = reserve_free_port()?;
         let tmp = TempDirGuard::create("plumbd-interop-sb-cli")?;
@@ -853,7 +853,7 @@ impl InteropCtx {
                     10,
                     "warn,plumbd=info",
                 )?;
-                plumbd.wait_event("engine_ready", Duration::from_secs(15))?;
+                plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
 
                 let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
                 verify_tcp_streams(entry, 4, 64 * 1024).await?;
@@ -890,7 +890,7 @@ impl InteropCtx {
                     10,
                     "warn,plumbd=info",
                 )?;
-                plumbd.wait_event("engine_ready", Duration::from_secs(15))?;
+                plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
 
                 let tmp = TempDirGuard::create("plumbd-interop-hy2-cli")?;
                 let cfg_path = tmp.path().join("client.json");

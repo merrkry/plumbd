@@ -1,20 +1,20 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
+mod lifecycle;
 mod rules;
 
 use plumbd_policy_sdk::{
     PolicyHandler, build_http_request, default_sniff_config, default_system_outbound, engine,
-    export_policy, http_client, http_types, ip_endpoint, process, read_http_response, spawn_local,
-    types, wit_stream,
+    export_policy, http_client, http_types, ip_endpoint, process, read_http_response, serve,
+    spawn_local, types, wit_stream,
 };
-use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
 };
 
 struct PolicyConfig {
-    outbound: Mutex<types::Outbound>,
-    _inbounds: Vec<types::Inbound>,
+    outbound: RefCell<types::Outbound>,
     ss2022_loopback: Option<(types::InboundId, types::Outbound)>,
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
@@ -22,18 +22,8 @@ struct PolicyConfig {
     allow: Option<rules::Allow>,
     swap_on_second_route: bool,
     panic_in_route: bool,
-    route_count: AtomicU64,
+    route_count: Cell<u64>,
 }
-
-impl PolicyConfig {
-    fn outbound(&self) -> std::sync::MutexGuard<'_, types::Outbound> {
-        self.outbound
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-static STATE: OnceLock<PolicyConfig> = OnceLock::new();
 
 fn parse_ip_port(raw: &str) -> Result<types::Endpoint, types::EngineError> {
     let (host, port_str) = raw.rsplit_once(':').ok_or_else(|| {
@@ -56,8 +46,8 @@ fn env_var(key: &str) -> Option<String> {
 struct TestPolicy;
 
 impl PolicyHandler for TestPolicy {
-    async fn init() -> Result<(), types::EngineError> {
-        if env_var("PLUMBD_SPIN_IN_INIT").as_deref() == Some("1") {
+    async fn run() -> Result<(), types::EngineError> {
+        if env_var("PLUMBD_SPIN").as_deref() == Some("1") {
             let mut acc = 0u64;
             loop {
                 acc = acc.wrapping_add(1);
@@ -65,6 +55,9 @@ impl PolicyHandler for TestPolicy {
             }
         }
 
+        if env_var("PLUMBD_EXIT").is_some() {
+            return Ok(());
+        }
         let listen = env_var("PLUMBD_LISTEN").unwrap_or_else(|| "127.0.0.1:0".to_owned());
         let target_raw = env_var("PLUMBD_TARGET").unwrap_or_else(|| "127.0.0.1:9".to_owned());
         let target = parse_ip_port(&target_raw)?;
@@ -75,7 +68,9 @@ impl PolicyHandler for TestPolicy {
 
         let outbound =
             engine::create_outbound(&types::OutboundConfig::System(default_system_outbound()))?;
-        engine::log(types::LogLevel::Info, "test policy init started");
+        if let Some(target) = env_var("PLUMBD_CALLBACK_TARGET") {
+            return lifecycle::callbacks(outbound, &target).await;
+        }
 
         // Optional check for read-only preopened directory enforcement.
         if let Some(ro_path) = env_var("PLUMBD_EXPECT_RO_FILE") {
@@ -432,15 +427,16 @@ impl PolicyHandler for TestPolicy {
                     udp_idle_timeout_ms: None,
                 }))
                 .await?;
-            inbounds.push(ss_in.handle);
-            let ss_addr = match ss_in.address {
-                types::InboundAddress::Socket(addr) => parse_ip_port(&addr)?,
+
+            let ss_addr = match &ss_in.address {
+                types::InboundAddress::Socket(addr) => parse_ip_port(addr)?,
                 types::InboundAddress::Tun(_) => {
                     return Err(types::EngineError::Other(
                         "expected socket address for ss2022 inbound".to_owned(),
                     ));
                 }
             };
+            inbounds.push(ss_in);
             let ss_out = engine::create_outbound(&types::OutboundConfig::Ss2022(
                 types::Ss2022OutboundConfig {
                     server: ss_addr,
@@ -473,10 +469,8 @@ impl PolicyHandler for TestPolicy {
         let swap_on_second_route = env_var("PLUMBD_SWAP_ON_SECOND_ROUTE").as_deref() == Some("1");
         let panic_in_route = env_var("PLUMBD_PANIC_IN_ROUTE").as_deref() == Some("1");
 
-        inbounds.push(created.handle);
-        let _ = STATE.set(PolicyConfig {
-            outbound: Mutex::new(outbound),
-            _inbounds: inbounds,
+        let cfg = Rc::new(PolicyConfig {
+            outbound: RefCell::new(outbound),
             ss2022_loopback,
             default_destination,
             target_2,
@@ -484,30 +478,43 @@ impl PolicyHandler for TestPolicy {
             allow,
             swap_on_second_route,
             panic_in_route,
-            route_count: AtomicU64::new(0),
+            route_count: Cell::new(0),
         });
+
+        let reported_address = match &created.address {
+            types::InboundAddress::Socket(addr) | types::InboundAddress::Tun(addr) => addr.clone(),
+        };
+        inbounds.push(created);
+        let handles: Vec<_> = inbounds
+            .into_iter()
+            .rev()
+            .map(|inbound| {
+                let cfg = cfg.clone();
+                serve(inbound, async move |info, request| {
+                    cfg.route(info, request).await
+                })
+            })
+            .collect();
 
         // Optionally watch session events in a background guest task and report
         // each event to the test server.
         if let Some(report_authority) = env_var("PLUMBD_REPORT_AUTHORITY") {
-            let reported_address = match created.address {
-                types::InboundAddress::Socket(addr) | types::InboundAddress::Tun(addr) => addr,
-            };
-            let ready_req = build_http_request(
+            let events = (env_var("PLUMBD_WATCH_EVENTS").as_deref() == Some("1"))
+                .then(engine::session_events);
+            let report = build_http_request(
                 http_types::Method::Post,
                 http_types::Scheme::Http,
                 &report_authority,
-                "/ready",
+                "/inbound",
                 Some(reported_address.into_bytes()),
             )
-            .map_err(|err| types::EngineError::Other(format!("build ready req: {err:?}")))?;
-            let resp = http_client::send(ready_req).await.map_err(|err| {
-                types::EngineError::Other(format!("report ready failed: {err:?}"))
+            .map_err(|err| types::EngineError::Other(format!("build inbound report: {err:?}")))?;
+            let resp = http_client::send(report).await.map_err(|err| {
+                types::EngineError::Other(format!("report inbound failed: {err:?}"))
             })?;
             let _ = read_http_response(resp).await;
 
-            if env_var("PLUMBD_WATCH_EVENTS").as_deref() == Some("1") {
-                let mut events = engine::session_events();
+            if let Some(mut events) = events {
                 spawn_local(async move {
                     while let Some(ev) = events.next().await {
                         let path = match ev {
@@ -536,21 +543,37 @@ impl PolicyHandler for TestPolicy {
             }
         }
 
+        engine::shutdown_requested().await;
+        if let Some(authority) = env_var("PLUMBD_SHUTDOWN_AUTHORITY") {
+            let outbound = cfg.outbound.borrow().clone();
+            lifecycle::get(&outbound, &authority, "/shutdown").await?;
+        }
+        for inbound in handles {
+            inbound.drain(None).await;
+        }
         Ok(())
     }
+}
 
-    async fn route(info: types::SessionInfo) -> Result<types::RouteDecision, types::EngineError> {
-        let Some(cfg) = STATE.get() else {
-            return Ok(types::RouteDecision::Reject);
-        };
-        if cfg.panic_in_route {
+impl PolicyConfig {
+    async fn route(
+        &self,
+        info: types::SessionInfo,
+        request: &engine::Incoming,
+    ) -> Result<types::RouteDecision, types::EngineError> {
+        if self.panic_in_route {
             panic!("intentional guest trap in route");
         }
-        let n = cfg.route_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let n = self.route_count.get() + 1;
+        self.route_count.set(n);
+        if let Some(peer) = env_var("PLUMBD_PENDING_TARGET") {
+            let outbound = self.outbound.borrow().clone();
+            return lifecycle::pending(&outbound, &peer, n).await;
+        }
 
         // If configured, hit an HTTP barrier inside `route()` so the test can
         // verify two concurrent route() invocations run simultaneously.
-        if let Some(authority) = &cfg.concurrent_http_authority {
+        if let Some(authority) = &self.concurrent_http_authority {
             let req = build_http_request(
                 http_types::Method::Get,
                 http_types::Scheme::Http,
@@ -565,8 +588,8 @@ impl PolicyHandler for TestPolicy {
             let _ = read_http_response(resp).await;
         }
 
-        if let Some(allow) = &cfg.allow {
-            let sniffed = engine::sniff_session(info.id, default_sniff_config()).await?;
+        if let Some(allow) = &self.allow {
+            let sniffed = request.sniff(default_sniff_config()).await?;
             let types::HostAddr::Ip(ip) = &info.destination.host else {
                 return Ok(types::RouteDecision::Reject);
             };
@@ -583,24 +606,24 @@ impl PolicyHandler for TestPolicy {
         }
 
         // Optionally perform make-before-break replacement on the second route.
-        let mut destination = cfg.default_destination.clone();
-        if cfg.swap_on_second_route && n >= 2 {
+        let mut destination = self.default_destination.clone();
+        if self.swap_on_second_route && n >= 2 {
             if n == 2 {
                 let next_out = engine::create_outbound(&types::OutboundConfig::System(
                     default_system_outbound(),
                 ))?;
                 engine::set_default_http_outbound(Some(&next_out))?;
-                let previous = std::mem::replace(&mut *cfg.outbound(), next_out);
+                let previous = self.outbound.replace(next_out);
                 if !previous.drain(Some(5_000)).await {
                     return Err(types::EngineError::Other(
                         "previous outbound did not drain cleanly".to_owned(),
                     ));
                 }
             }
-            destination = cfg.target_2.clone();
+            destination = self.target_2.clone();
         }
 
-        if let Some((direct_in_id, ss_out)) = &cfg.ss2022_loopback
+        if let Some((direct_in_id, ss_out)) = &self.ss2022_loopback
             && info.inbound_id.is_some_and(|id| id.raw == direct_in_id.raw)
         {
             return Ok(types::RouteDecision::Forward(types::ForwardTarget {
@@ -610,7 +633,7 @@ impl PolicyHandler for TestPolicy {
         }
 
         Ok(types::RouteDecision::Forward(types::ForwardTarget {
-            outbound: cfg.outbound().clone(),
+            outbound: self.outbound.borrow().clone(),
             destination,
         }))
     }

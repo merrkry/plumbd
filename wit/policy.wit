@@ -281,11 +281,6 @@ interface types {
         tun(string),
     }
 
-    record inbound-created {
-        handle: inbound,
-        address: inbound-address,
-    }
-
     record session-info {
         id: session-id,
         inbound-id: option<inbound-id>,
@@ -333,7 +328,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, inbound-config,
-        inbound-created, log-level, outbound-config, outbound,
+        inbound, inbound-address, session-info, route-decision, log-level, outbound-config, outbound,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
@@ -346,18 +341,37 @@ interface engine {
         shutdown: async func() -> result<_, engine-error>;
     }
 
+    /// The caller has stopped waiting when cancelled completes. Dropping
+    /// the request without replying abandons the decision.
+    resource incoming {
+        cancelled: async func();
+        sniff: async func(config: sniff-config) -> result<option<sniff-info>, engine-error>;
+    }
+
+    record route-request {
+        info: session-info,
+        request: incoming,
+    }
+
+    /// Consume the request and transfer ownership of the routing decision.
+    respond: func(request: incoming, decision: result<route-decision, engine-error>);
+
+    record inbound-created {
+        handle: inbound,
+        address: inbound-address,
+        /// Each stream serves one inbound. Native DNS forwarding has no callbacks.
+        requests: stream<route-request>,
+    }
+
+    /// Resolves on graceful shutdown. The program can still use host services.
+    shutdown-requested: async func();
+
     create-inbound: async func(config: inbound-config) -> result<inbound-created, engine-error>;
     create-outbound: func(config: outbound-config) -> result<outbound, engine-error>;
     create-dns-client: func(config: dns-client-config) -> result<dns-client, engine-error>;
     create-resolver: func(client: borrow<dns-client>) -> result<resolver, engine-error>;
     resolve-host: async func(resolver: borrow<resolver>, host: string) -> result<list<string>, engine-error>;
     exchange-dns: async func(client: borrow<dns-client>, query: list<u8>) -> result<list<u8>, engine-error>;
-
-    /// Peek initial payload bytes of a session currently being routed in
-    /// `handler.route` to detect protocol metadata (such as TLS/QUIC SNI or HTTP
-    /// Host) without losing bytes on replay. May only be called while the session's
-    /// `route` call is active.
-    sniff-session: async func(session-id: session-id, config: sniff-config) -> result<option<sniff-info>, engine-error>;
 
     /// Emit a structured log record through the host tracing sink.
     log: func(level: log-level, message: string);
@@ -428,18 +442,10 @@ interface process {
 }
 
 interface handler {
-    use types.{engine-error, route-decision, session-info};
+    use types.{engine-error};
 
-    /// Called once during engine startup to create initial resources and start
-    /// any background tasks.
-    init: async func() -> result<_, engine-error>;
-
-    /// Called concurrently for each admitted session to return a routing decision.
-    ///
-    /// If the session is cancelled while routing is in flight, the host stops
-    /// waiting for the decision immediately, while the guest call may run to
-    /// completion (or until engine shutdown drops the Wasmtime store).
-    route: async func(info: session-info) -> result<route-decision, engine-error>;
+    /// Own the instance until return. Await any desired drains before returning.
+    run: async func() -> result<_, engine-error>;
 }
 
 world policy {

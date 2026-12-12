@@ -332,7 +332,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
 
                 let resolver = engine.create_resolver(Arc::new(client))?;
                 let _ = handles.set((resolver, anytls_out, hy2_out));
-                Ok(None)
+                Ok(plumbd_host::hold_until_shutdown(()))
             })
         }
     }
@@ -725,7 +725,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
 
                 let resolver = engine.create_resolver(Arc::new(client))?;
                 let _ = handles.set((resolver, hy2_out));
-                Ok(None)
+                Ok(plumbd_host::hold_until_shutdown(()))
             })
         }
     }

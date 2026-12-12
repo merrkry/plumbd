@@ -6,38 +6,40 @@
 
 use parking_lot::Mutex;
 use plumbd_core::{BoxFuture, CancelCause, CancelHandle, Context, PlatformHost, ShutdownOutcome};
-use plumbd_engine::{Engine, EngineError};
+use plumbd_engine::{Engine, EngineError, EnginePhase};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
-/// Optional teardown hook returned by [`EngineLauncher::setup`].
+/// Teardown hook for host-managed native services.
 ///
-/// Runs after entry points have drained (so already-accepted sessions still in
-/// policy routing can finish) and before service resources (outbounds) are
-/// drained (so policy-owned connections release outbounds cleanly). Returning
-/// an error signals a fatal runtime failure instead of a clean drain.
-///
-/// The passed [`Context`] is cancelled with [`CancelCause::Aborted`] if the
-/// shutdown deadline elapses while the hook is still running. Cooperative hooks
-/// should observe that cancellation to escalate into immediate teardown and
-/// finish awaiting background state (such as a policy driver or store drop)
-/// before returning; if a hook still does not finish within the abort grace
-/// window, [`HostRuntime`] aborts and joins the hook task before publishing
-/// `Idle`.
+/// On a graceful stop the host drains entry points before running this hook
+/// and drains service resources afterwards. On abort or deadline expiry the
+/// context is cancelled. The host gives the hook a bounded grace period to
+/// finish cleanup before aborting and joining it.
 pub type ShutdownHook = Box<dyn FnOnce(Context) -> BoxFuture<'static, Result<()>> + Send>;
 
 /// Keep a launcher's resources alive until the host stops the engine.
-pub fn hold_until_shutdown(resources: impl Send + 'static) -> ShutdownHook {
-    Box::new(move |_| {
+pub fn hold_until_shutdown(resources: impl Send + 'static) -> Lifetime {
+    Lifetime::Native(Box::new(move |_| {
         drop(resources);
         Box::pin(async { Ok(()) })
-    })
+    }))
 }
 
-/// Setup completes when the engine is ready and may install a shutdown hook.
-pub type SetupFuture = BoxFuture<'static, Result<Option<ShutdownHook>>>;
+/// A native launcher delegates draining to the host. A program owns shutdown
+/// ordering and must finish its cleanup before resolving `exit`.
+pub enum Lifetime {
+    Native(ShutdownHook),
+    Program {
+        shutdown: CancelHandle,
+        abort: CancelHandle,
+        exit: BoxFuture<'static, Result<ShutdownOutcome>>,
+    },
+}
+
+pub type SetupFuture = BoxFuture<'static, Result<Lifetime>>;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HostError {
@@ -49,6 +51,8 @@ pub enum HostError {
     Startup(String),
     #[error("shutdown failed: {0}")]
     Shutdown(String),
+    #[error("program failed: {0}")]
+    Program(String),
     #[error("engine error: {0}")]
     Engine(String),
 }
@@ -63,7 +67,7 @@ impl From<EngineError> for HostError {
 /// setup begins and aborts partially created resources on failure or panic.
 pub trait EngineLauncher: Send + Sync + 'static {
     /// Dropping `start()` before startup commits cancels `startup_ctx`.
-    /// Resources on the engine or the returned [`ShutdownHook`] own any
+    /// Resources on the engine or the returned [`Lifetime`] own any
     /// background tasks that must stop on shutdown or restart.
     fn setup(&self, startup_ctx: Context, engine: Arc<Engine>) -> SetupFuture;
 }
@@ -81,50 +85,59 @@ impl Default for HostConfig {
     }
 }
 
-struct RunningEngine {
-    engine: Arc<Engine>,
-    shutdown_hook: Option<ShutdownHook>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Run,
+    Stop(Instant),
+    Abort,
 }
 
-struct StartingOp {
-    done: watch::Receiver<Option<Result<Arc<Engine>>>>,
+/// One generation. Clones retain its exit result across later starts.
+#[derive(Clone)]
+pub struct Instance {
+    pub engine: Arc<Engine>,
+    request: watch::Sender<Request>,
+    exit: watch::Receiver<Option<Result<ShutdownOutcome>>>,
 }
 
-struct StoppingOp {
-    engine: Arc<Engine>,
-    stop_cancel: CancelHandle,
-    done: watch::Receiver<Option<Result<ShutdownOutcome>>>,
+impl Instance {
+    /// Wait for this generation's cleanup without initiating shutdown.
+    pub async fn wait(&self) -> Result<ShutdownOutcome> {
+        let mut exit = self.exit.clone();
+        let _ = exit.wait_for(Option::is_some).await;
+        exit.borrow()
+            .clone()
+            .unwrap_or_else(|| Err(HostError::Shutdown("supervisor exited".into())))
+    }
+
+    fn request(&self, abort: bool) {
+        self.request.send_if_modified(|r| {
+            if abort {
+                *r = Request::Abort;
+            } else if *r == Request::Run {
+                *r = Request::Stop(Instant::now());
+            } else {
+                return false;
+            }
+            true
+        });
+    }
+
+    pub async fn stop(&self) -> Result<ShutdownOutcome> {
+        self.request(false);
+        self.wait().await
+    }
+
+    pub async fn abort(&self) -> Result<ShutdownOutcome> {
+        self.request(true);
+        self.wait().await
+    }
 }
 
 enum HostState {
     Idle,
-    Starting(Arc<StartingOp>),
-    Running(RunningEngine),
-    Stopping(Arc<StoppingOp>),
-}
-
-/// Resets `HostState` back to `Idle` and publishes a fallback error if its
-/// owning startup/teardown driver task exits unexpectedly.
-struct TransitionGuard<T> {
-    state: Arc<Mutex<HostState>>,
-    done_tx: watch::Sender<Option<Result<T>>>,
-    fallback: Option<HostError>,
-}
-
-impl<T> TransitionGuard<T> {
-    fn complete(mut self, result: Result<T>) {
-        self.fallback = None;
-        self.done_tx.send_replace(Some(result));
-    }
-}
-
-impl<T> Drop for TransitionGuard<T> {
-    fn drop(&mut self) {
-        if let Some(error) = self.fallback.take() {
-            *self.state.lock() = HostState::Idle;
-            self.done_tx.send_replace(Some(Err(error)));
-        }
-    }
+    Starting(watch::Receiver<Option<Result<Instance>>>),
+    Active(Instance),
 }
 
 /// Long-lived host shell managing serial engine start, restart, and stop cycles.
@@ -132,6 +145,14 @@ pub struct HostRuntime {
     config: HostConfig,
     platform: Arc<dyn PlatformHost>,
     state: Arc<Mutex<HostState>>,
+}
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let Ok(instance) = self.current() {
+            instance.request(true);
+        }
+    }
 }
 
 impl HostRuntime {
@@ -143,456 +164,245 @@ impl HostRuntime {
         }
     }
 
-    /// Start an engine instance. Fails if an engine is already running, starting,
-    /// or still stopping. If the caller drops this future mid-startup or a
-    /// launcher callback panics, any partially initialized engine is aborted
-    /// before the host returns to `Idle`.
-    pub async fn start(&self, launcher: Arc<dyn EngineLauncher>) -> Result<Arc<Engine>> {
-        let (start_ctx, start_cancel) = Context::root();
-        let (done_tx, mut done_rx) = watch::channel(None);
-
+    /// Start one generation. For programs this waits only for entry into the
+    /// program. Observe individual services separately and await [`Instance::wait`]
+    /// for errors during program execution.
+    pub async fn start(&self, launcher: Arc<dyn EngineLauncher>) -> Result<Instance> {
+        let (startup, cancel) = Context::root();
+        let cancel = cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (started, mut result) = watch::channel(None);
         {
             let mut state = self.state.lock();
             if !matches!(*state, HostState::Idle) {
                 return Err(HostError::AlreadyRunning);
             }
-            *state = HostState::Starting(Arc::new(StartingOp {
-                done: done_rx.clone(),
-            }));
+            *state = HostState::Starting(result.clone());
         }
 
-        let state_ref = self.state.clone();
-        let platform = self.platform.clone();
-        let shutdown_timeout = self.config.shutdown_timeout;
+        let engine = Arc::new(Engine::new(self.platform.clone()));
+        let state = self.state.clone();
+        let timeout = self.config.shutdown_timeout;
         tokio::spawn(async move {
-            let guard = TransitionGuard {
-                state: state_ref.clone(),
-                done_tx,
-                fallback: Some(HostError::Startup("startup task panicked".into())),
-            };
-
-            let engine = Arc::new(Engine::new(platform));
-
-            // Isolate `setup` in a spawned task so panics are caught and `engine.abort()`
-            // still runs before returning to `Idle`.
-            let setup_ctx = start_ctx.clone();
-            let setup_engine = engine.clone();
-            let mut setup_task =
-                tokio::spawn(async move { launcher.setup(setup_ctx, setup_engine).await });
-
-            let outcome: std::result::Result<
-                Option<ShutdownHook>,
-                (Option<ShutdownHook>, HostError),
-            > = tokio::select! {
-                biased;
-                _ = start_ctx.cancelled() => {
-                    // Let `setup` observe `startup_ctx` and complete its own cleanup
-                    // (such as awaiting teardown of a policy driver and its subprocesses)
-                    // within `shutdown_timeout`, falling back to `abort()` if it ignores
-                    // cancellation.
-                    let joined = match tokio::time::timeout(shutdown_timeout, &mut setup_task).await {
-                        Ok(joined) => joined,
-                        Err(_) => {
-                            setup_task.abort();
-                            setup_task.await
-                        }
-                    };
-                    // If `setup` completed with a shutdown hook right before
-                    // cancellation, preserve it so cancelled-startup cleanup still runs it.
-                    let hook = match joined {
-                        Ok(Ok(hook)) => hook,
-                        _ => None,
-                    };
-                    Err((hook, HostError::Startup("startup cancelled".into())))
-                }
-                joined = &mut setup_task => match joined {
-                    Ok(Ok(hook)) if !start_ctx.is_cancelled() => Ok(hook),
-                    Ok(Ok(hook)) => Err((hook, HostError::Startup("startup cancelled".into()))),
-                    Ok(Err(error)) => Err((None, error)),
-                    Err(join_err) => Err((
-                        None,
-                        HostError::Startup(format!("setup panicked: {join_err}")),
-                    )),
-                },
-            };
-
-            match outcome {
-                Ok(shutdown_hook) => {
-                    let mut rejected_hook = None;
-                    let committed = {
-                        let mut state = state_ref.lock();
-                        if !start_ctx.is_cancelled() && matches!(*state, HostState::Starting(_)) {
-                            *state = HostState::Running(RunningEngine {
-                                engine: engine.clone(),
-                                shutdown_hook,
-                            });
-                            true
-                        } else {
-                            rejected_hook = shutdown_hook;
-                            false
-                        }
-                    };
-                    if committed {
-                        guard.complete(Ok(engine));
-                        return;
-                    }
-                    if let Some(hook) = rejected_hook {
-                        let deadline = Instant::now().checked_add(shutdown_timeout);
-                        let _ = run_shutdown_hook(
-                            hook,
-                            deadline,
-                            hook_abort_grace(shutdown_timeout),
-                            None,
-                        )
-                        .await;
-                    }
+            let setup = setup(launcher, startup.clone(), engine.clone(), timeout).await;
+            let lifetime = match setup {
+                Ok(lifetime) => lifetime,
+                Err(err) => {
                     engine.abort().await;
-                    *state_ref.lock() = HostState::Idle;
-                    guard.complete(Err(HostError::Startup("startup cancelled".into())));
+                    *state.lock() = HostState::Idle;
+                    started.send_replace(Some(Err(err)));
+                    return;
                 }
-                Err((hook, error)) => {
-                    if let Some(hook) = hook {
-                        let deadline = Instant::now().checked_add(shutdown_timeout);
-                        let _ = run_shutdown_hook(
-                            hook,
-                            deadline,
-                            hook_abort_grace(shutdown_timeout),
-                            None,
-                        )
-                        .await;
-                    }
-                    engine.abort().await;
-                    *state_ref.lock() = HostState::Idle;
-                    guard.complete(Err(error));
+            };
+            let (request, requests) = watch::channel(Request::Run);
+            let (finish, exit) = watch::channel(None);
+            let instance = Instance {
+                engine: engine.clone(),
+                request,
+                exit,
+            };
+            // Cancellation can race with publishing the instance, before the
+            // caller resumes to take ownership of its start result.
+            let on_cancel = instance.clone();
+            let _guard = startup.after_cancel(move |_| on_cancel.request(true));
+            let cancelled = {
+                let mut state = state.lock();
+                if startup.is_cancelled() {
+                    true
+                } else {
+                    *state = HostState::Active(instance.clone());
+                    started.send_replace(Some(Ok(instance.clone())));
+                    false
                 }
+            };
+            // Isolate launcher code so a panic still runs engine cleanup.
+            let joined = tokio::spawn(supervise(engine.clone(), lifetime, requests, timeout)).await;
+            let outcome = match joined {
+                Ok(result) => result,
+                Err(err) => Err(HostError::Shutdown(format!("supervisor failed: {err}"))),
+            };
+            if engine.phase() != EnginePhase::Stopped {
+                engine.abort().await;
+            }
+            let mut state = state.lock();
+            *state = HostState::Idle;
+            finish.send_replace(Some(outcome));
+            if cancelled {
+                started.send_replace(Some(Err(HostError::Startup("startup cancelled".into()))));
             }
         });
-
-        let cancel_on_drop = start_cancel.cancel_on_drop(CancelCause::Cancelled);
-        let _ = done_rx.wait_for(Option::is_some).await;
-        cancel_on_drop.disarm();
-        done_rx
+        let _ = result.wait_for(Option::is_some).await;
+        cancel.disarm();
+        result
             .borrow()
             .clone()
-            .unwrap_or_else(|| Err(HostError::Startup("startup task terminated".into())))
+            .unwrap_or_else(|| Err(HostError::Startup("startup task exited".into())))
     }
 
-    /// Serially drain and stop the current engine (if any), then start a fresh
-    /// engine using the same long-lived [`PlatformHost`].
     pub async fn restart(
         &self,
         launcher: Arc<dyn EngineLauncher>,
-    ) -> Result<(Option<ShutdownOutcome>, Arc<Engine>)> {
-        let prev_outcome = match self.begin_or_join_stop(false) {
-            Ok(Some(mut done_rx)) => {
-                let _ = done_rx.wait_for(Option::is_some).await;
-                let outcome = done_rx.borrow().clone().unwrap_or_else(|| {
-                    Err(HostError::Shutdown("teardown task terminated".into()))
-                })?;
-                Some(outcome)
-            }
-            Ok(None) => None,
-            Err(err) => return Err(err),
+    ) -> Result<(Option<ShutdownOutcome>, Instance)> {
+        let outcome = match self.current() {
+            Ok(instance) => Some(instance.stop().await?),
+            Err(HostError::NotRunning) => None,
+            Err(e) => return Err(e),
         };
-
-        let engine = self.start(launcher).await?;
-        Ok((prev_outcome, engine))
+        Ok((outcome, self.start(launcher).await?))
     }
 
-    /// Gracefully stop the active engine instance. Teardown completes in the
-    /// background even if the caller drops the returned future.
-    pub async fn stop(&self) -> Result<ShutdownOutcome> {
-        let Some(mut done_rx) = self.begin_or_join_stop(false)? else {
-            return Err(HostError::NotRunning);
-        };
-        let _ = done_rx.wait_for(Option::is_some).await;
-        done_rx
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| Err(HostError::Shutdown("teardown task terminated".into())))
-    }
-
-    /// Immediately abort the active engine instance, or escalate an in-flight
-    /// [`Self::stop`] from graceful drain to immediate abort.
-    pub async fn abort(&self) -> Result<ShutdownOutcome> {
-        let Some(mut done_rx) = self.begin_or_join_stop(true)? else {
-            return Err(HostError::NotRunning);
-        };
-        let _ = done_rx.wait_for(Option::is_some).await;
-        done_rx
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| Err(HostError::Shutdown("teardown task terminated".into())))
-    }
-
-    /// Return the currently running (or stopping) engine without blocking across `.await`.
-    pub fn active_engine(&self) -> Option<Arc<Engine>> {
+    fn current(&self) -> Result<Instance> {
         match &*self.state.lock() {
-            HostState::Running(running) => Some(running.engine.clone()),
-            HostState::Stopping(op) => Some(op.engine.clone()),
-            HostState::Idle | HostState::Starting(_) => None,
-        }
-    }
-
-    /// Evict pooled upstream connections and DNS caches on the currently running
-    /// engine (if any) without disabling future pooling. Intended for platform
-    /// network-change callbacks such as Android `ConnectivityManager`.
-    pub fn reset_pools(&self) {
-        let engine = match &*self.state.lock() {
-            HostState::Running(running) => Some(running.engine.clone()),
-            HostState::Idle | HostState::Starting(_) | HostState::Stopping(_) => None,
-        };
-        if let Some(engine) = engine {
-            engine.reset_pools();
-        }
-    }
-
-    /// Wait for any in-flight `Starting` or `Stopping` transition to settle.
-    pub async fn wait_idle(&self) {
-        loop {
-            let next = {
-                let state = self.state.lock();
-                match &*state {
-                    HostState::Idle | HostState::Running(_) => return,
-                    HostState::Starting(op) => WaitTarget::Starting(op.done.clone()),
-                    HostState::Stopping(op) => WaitTarget::Stopping(op.done.clone()),
-                }
-            };
-            let settled = match next {
-                WaitTarget::Starting(mut rx) => rx.wait_for(Option::is_some).await.is_ok(),
-                WaitTarget::Stopping(mut rx) => rx.wait_for(Option::is_some).await.is_ok(),
-            };
-            if !settled {
-                return;
-            }
-        }
-    }
-
-    fn begin_or_join_stop(
-        &self,
-        immediate_abort: bool,
-    ) -> Result<Option<watch::Receiver<Option<Result<ShutdownOutcome>>>>> {
-        let mut state = self.state.lock();
-        match &*state {
-            HostState::Idle => Ok(None),
+            HostState::Idle => Err(HostError::NotRunning),
             HostState::Starting(_) => Err(HostError::AlreadyRunning),
-            HostState::Stopping(op) => {
-                if immediate_abort {
-                    op.stop_cancel.cancel_with(CancelCause::Aborted);
-                }
-                Ok(Some(op.done.clone()))
-            }
-            HostState::Running(_) => {
-                let prev = std::mem::replace(&mut *state, HostState::Idle);
-                let HostState::Running(mut running) = prev else {
-                    unreachable!("checked Running state");
-                };
-                let (stop_ctx, stop_cancel) = Context::root();
-                if immediate_abort {
-                    stop_cancel.cancel_with(CancelCause::Aborted);
-                }
-                let (done_tx, done_rx) = watch::channel(None);
-                let op = Arc::new(StoppingOp {
-                    engine: running.engine.clone(),
-                    stop_cancel,
-                    done: done_rx.clone(),
-                });
-                *state = HostState::Stopping(op);
-                drop(state);
+            HostState::Active(instance) => Ok(instance.clone()),
+        }
+    }
 
-                let state_ref = self.state.clone();
-                let timeout = self.config.shutdown_timeout;
-                tokio::spawn(async move {
-                    let guard = TransitionGuard {
-                        state: state_ref.clone(),
-                        done_tx,
-                        fallback: Some(HostError::Shutdown("teardown task panicked".into())),
-                    };
+    pub async fn stop(&self) -> Result<ShutdownOutcome> {
+        self.current()?.stop().await
+    }
 
-                    let deadline = Instant::now().checked_add(timeout);
-                    let remaining_now =
-                        || deadline.map(|at| at.saturating_duration_since(Instant::now()));
+    pub async fn abort(&self) -> Result<ShutdownOutcome> {
+        self.current()?.abort().await
+    }
 
-                    // Step 1: drain entry points (stopping new admission while letting
-                    // already-accepted sessions, including in-flight policy routes, finish).
-                    let entry_points_drained = if stop_ctx.is_cancelled() {
-                        false
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = stop_ctx.cancelled() => false,
-                            drained = running.engine.drain_entry_points(remaining_now()) => drained,
-                        }
-                    };
+    pub fn active_engine(&self) -> Option<Arc<Engine>> {
+        self.current().ok().map(|instance| instance.engine)
+    }
 
-                    let result = if entry_points_drained && !stop_ctx.is_cancelled() {
-                        // Step 2: stop policy/runtime state so policy-owned connections
-                        // release service resources before Step 3 drains outbounds.
-                        if let Some(hook) = running.shutdown_hook.take() {
-                            match run_shutdown_hook(
-                                hook,
-                                deadline,
-                                hook_abort_grace(timeout),
-                                Some(&stop_ctx),
-                            )
-                            .await
-                            {
-                                HookOutcome::Completed(Ok(())) => {
-                                    let remaining = remaining_now();
-                                    if stop_ctx.is_cancelled()
-                                        || remaining.is_some_and(|r| r.is_zero())
-                                    {
-                                        running.engine.abort().await;
-                                        Ok(ShutdownOutcome::Aborted)
-                                    } else {
-                                        tokio::select! {
-                                            biased;
-                                            _ = stop_ctx.cancelled() => {
-                                                running.engine.abort().await;
-                                                Ok(ShutdownOutcome::Aborted)
-                                            }
-                                            outcome = running.engine.drain(remaining) => Ok(outcome),
-                                        }
-                                    }
-                                }
-                                HookOutcome::Completed(Err(err)) => {
-                                    running.engine.abort().await;
-                                    Err(err)
-                                }
-                                HookOutcome::Panicked(message) => {
-                                    running.engine.abort().await;
-                                    Err(HostError::Shutdown(message))
-                                }
-                                HookOutcome::TimedOut => {
-                                    running.engine.abort().await;
-                                    Ok(ShutdownOutcome::Aborted)
-                                }
-                            }
-                        } else {
-                            let remaining = remaining_now();
-                            if stop_ctx.is_cancelled() || remaining.is_some_and(|r| r.is_zero()) {
-                                running.engine.abort().await;
-                                Ok(ShutdownOutcome::Aborted)
-                            } else {
-                                tokio::select! {
-                                    biased;
-                                    _ = stop_ctx.cancelled() => {
-                                        running.engine.abort().await;
-                                        Ok(ShutdownOutcome::Aborted)
-                                    }
-                                    outcome = running.engine.drain(remaining) => Ok(outcome),
-                                }
-                            }
-                        }
-                    } else {
-                        // Entry-point drain timed out, an explicit abort escalated teardown,
-                        // or the engine was already aborted (for example, after a fatal
-                        // policy trap). Abort engine resources first, then run any shutdown
-                        // hook so runtime state is torn down before `Idle` is published.
-                        running.engine.abort().await;
-                        if let Some(hook) = running.shutdown_hook.take() {
-                            let hook_deadline = if stop_ctx.is_cancelled() {
-                                Some(Instant::now())
-                            } else {
-                                remaining_now()
-                                    .filter(|r| !r.is_zero())
-                                    .or_else(|| Some(timeout.min(Duration::from_secs(5))))
-                                    .and_then(|d| Instant::now().checked_add(d))
-                            };
-                            match run_shutdown_hook(
-                                hook,
-                                hook_deadline,
-                                hook_abort_grace(timeout),
-                                Some(&stop_ctx),
-                            )
-                            .await
-                            {
-                                HookOutcome::Completed(Ok(())) | HookOutcome::TimedOut => {
-                                    Ok(ShutdownOutcome::Aborted)
-                                }
-                                HookOutcome::Completed(Err(err)) => Err(err),
-                                HookOutcome::Panicked(message) => Err(HostError::Shutdown(message)),
-                            }
-                        } else {
-                            Ok(ShutdownOutcome::Aborted)
-                        }
-                    };
+    pub fn reset_pools(&self) {
+        if let Ok(instance) = self.current()
+            && *instance.request.borrow() == Request::Run
+        {
+            instance.engine.reset_pools();
+        }
+    }
 
-                    *state_ref.lock() = HostState::Idle;
-                    guard.complete(result);
-                });
-
-                Ok(Some(done_rx))
-            }
+    /// Wait for an in-flight start or shutdown transition to settle.
+    pub async fn wait_idle(&self) {
+        let mut start = match &*self.state.lock() {
+            HostState::Starting(rx) => Some(rx.clone()),
+            _ => None,
+        };
+        if let Some(rx) = &mut start {
+            let _ = rx.wait_for(Option::is_some).await;
+        }
+        if let Ok(instance) = self.current()
+            && *instance.request.borrow() != Request::Run
+        {
+            let _ = instance.wait().await;
         }
     }
 }
 
-enum WaitTarget {
-    Starting(watch::Receiver<Option<Result<Arc<Engine>>>>),
-    Stopping(watch::Receiver<Option<Result<ShutdownOutcome>>>),
+async fn setup(
+    launcher: Arc<dyn EngineLauncher>,
+    ctx: Context,
+    engine: Arc<Engine>,
+    timeout: Duration,
+) -> Result<Lifetime> {
+    let setup_ctx = ctx.clone();
+    let mut task = tokio::spawn(async move { launcher.setup(setup_ctx, engine).await });
+    let joined = tokio::select! {
+        result = &mut task => result,
+        _ = ctx.cancelled() => {
+            match tokio::time::timeout(timeout, &mut task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    task.abort();
+                    task.await
+                }
+            }
+        }
+    };
+    joined.map_err(|e| HostError::Startup(format!("launcher failed: {e}")))?
 }
 
-enum HookOutcome {
-    Completed(Result<()>),
-    TimedOut,
-    Panicked(String),
+async fn supervise(
+    engine: Arc<Engine>,
+    lifetime: Lifetime,
+    mut requests: watch::Receiver<Request>,
+    timeout: Duration,
+) -> Result<ShutdownOutcome> {
+    let mut phase = engine.phase_subscribe();
+    let (shutdown, abort, mut exit) = match lifetime {
+        Lifetime::Program {
+            shutdown,
+            abort,
+            exit,
+        } => (shutdown, abort, exit),
+        Lifetime::Native(hook) => {
+            let (stop, shutdown) = Context::root();
+            let (ctx, abort) = Context::root();
+            let exit: BoxFuture<'static, Result<ShutdownOutcome>> = Box::pin(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => (),
+                    _ = ctx.cancelled() => (),
+                }
+                shutdown_native(&engine, hook, &ctx, hook_abort_grace(timeout)).await
+            });
+            (shutdown, abort, exit)
+        }
+    };
+    let request = tokio::select! {
+        result = &mut exit => return result,
+        request = requests.wait_for(|r| *r != Request::Run) => request.map(|r| *r).unwrap_or(Request::Abort),
+        _ = phase.wait_for(|p| *p == EnginePhase::Stopped) => Request::Abort,
+    };
+    if let Request::Stop(at) = request {
+        shutdown.cancel_with(CancelCause::Draining);
+        tokio::select! {
+            biased;
+            result = &mut exit => return result,
+            _ = requests.wait_for(|r| *r == Request::Abort) => (),
+            () = deadline(at.checked_add(timeout)) => (),
+        }
+    }
+    abort.cancel_with(CancelCause::Aborted);
+    exit.await
+}
+
+async fn deadline(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn shutdown_native(
+    engine: &Engine,
+    hook: ShutdownHook,
+    ctx: &Context,
+    grace: Duration,
+) -> Result<ShutdownOutcome> {
+    let drained = ctx
+        .run(engine.drain_entry_points(None))
+        .await
+        .unwrap_or(false);
+    if !drained {
+        engine.abort().await;
+    }
+    let hook_ctx = ctx.clone();
+    let mut task = tokio::spawn(async move { hook(hook_ctx).await });
+    tokio::select! {
+        result = &mut task => result.map_err(|err| HostError::Shutdown(format!("shutdown hook failed: {err}")))??,
+        _ = ctx.cancelled() => {
+            if tokio::time::timeout(grace, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+            return Ok(ShutdownOutcome::Aborted)
+        }
+    }
+    if !drained {
+        return Ok(ShutdownOutcome::Aborted);
+    }
+    Ok(ctx
+        .run(engine.drain(None))
+        .await
+        .unwrap_or(ShutdownOutcome::Aborted))
 }
 
 fn hook_abort_grace(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout.clamp(Duration::from_millis(50), Duration::from_secs(5))
-}
-
-async fn run_shutdown_hook(
-    hook: ShutdownHook,
-    deadline: Option<Instant>,
-    abort_grace: Duration,
-    escalate: Option<&Context>,
-) -> HookOutcome {
-    let (hook_ctx, hook_cancel) = Context::root();
-    // Invoke `hook(hook_ctx)` inside a spawned task so a panic while building or
-    // polling the hook future is isolated.
-    let mut hook_task = tokio::spawn(async move { hook(hook_ctx).await });
-    let sleep_deadline = async {
-        match deadline {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    };
-    let escalate_fut = async {
-        match escalate {
-            Some(ctx) => {
-                ctx.cancelled().await;
-            }
-            None => std::future::pending().await,
-        }
-    };
-
-    tokio::select! {
-        biased;
-        joined = &mut hook_task => match joined {
-            Ok(result) => HookOutcome::Completed(result),
-            Err(join_err) => HookOutcome::Panicked(format!("shutdown hook failed: {join_err}")),
-        },
-        () = escalate_fut => {
-            hook_cancel.cancel_with(CancelCause::Aborted);
-            if tokio::time::timeout(abort_grace, &mut hook_task).await.is_err() {
-                hook_task.abort();
-                let _ = hook_task.await;
-            }
-            HookOutcome::TimedOut
-        }
-        () = sleep_deadline => {
-            // Escalate cooperatively first so hooks that own background drivers
-            // or stores can abort and join them cleanly before `Idle` is published.
-            hook_cancel.cancel_with(CancelCause::Aborted);
-            if tokio::time::timeout(abort_grace, &mut hook_task).await.is_err() {
-                hook_task.abort();
-                // Await the aborted hook task so its destructors finish before
-                // teardown publishes `Idle` and allows another generation to start.
-                let _ = hook_task.await;
-            }
-            HookOutcome::TimedOut
-        }
-    }
 }

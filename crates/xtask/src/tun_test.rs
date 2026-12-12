@@ -250,7 +250,7 @@ pub fn run(root: &Path, args: TunTestArgs) -> Result<()> {
             "warn,plumbd=info,xtask=info",
             None,
         )?;
-        daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
         wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
         configure_tun_routes(TUN_NAME)?;
 
@@ -440,7 +440,7 @@ fn run_generic_relay_test(
         "warn,plumbd=info,xtask=info",
         None,
     )?;
-    daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+    daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
     wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
     configure_tun_routes(TUN_NAME)?;
 
@@ -591,7 +591,7 @@ fn run_lifecycle_tests(
         "warn,plumbd=info,xtask=info",
         None,
     )?;
-    daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+    daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
     wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
     configure_tun_routes(TUN_NAME)?;
 
@@ -718,7 +718,7 @@ fn run_lifecycle_tests(
         "warn,plumbd=info,xtask=info",
         None,
     )?;
-    stalled_daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+    stalled_daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
     wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
     configure_tun_routes(TUN_NAME)?;
 

@@ -29,6 +29,12 @@ Cancellation of individual requests is cooperative in both directions. The host 
 
 On a graceful shutdown request, policy chooses the order in which to stop services and awaits any work it wants to finish before returning. The host enforces the outer shutdown deadline and can abort the instance. Returning from `run` ends service even when policy initiates the exit. On return or trap, the host aborts remaining work, completes cleanup and retains the instance's exit result. The embedder can wait for that result independently of requesting shutdown.
 
+### Callback dispatch
+
+Use request streams for callbacks into policy (pull). For example, each inbound can have its own stream. The task reading that stream owns the handler closure and the resources it captures. Each request carries a reply handle that lets policy observe cancellation. Policy can reply once or drop the handle to abandon the request. The host retains ownership of the incoming session.
+
+The host could instead call an exported async function for each request (push). In a Wasmtime 51 microbenchmark, push had lower dispatch overhead and both models accepted new calls while earlier calls were suspended. Dropping the host's call future in the push prototype left guest work running, so push also needs explicit cancellation. We accept the extra cost of pull to keep handler lifetimes local. A shared export would require policy to look up each handler and track when to release it.
+
 ## Pros and Cons of the Options
 
 ### Host-managed initialization and shutdown hooks

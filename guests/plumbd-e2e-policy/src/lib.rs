@@ -3,12 +3,9 @@
 
 use plumbd_policy_sdk::{
     PolicyHandler, credentials, default_system_outbound, domain_endpoint, engine, export_policy,
-    forward, ip_endpoint, reject, types,
+    forward, ip_endpoint, serve, types,
 };
-use std::{env, sync::OnceLock};
-
-static OUTBOUND: OnceLock<types::Outbound> = OnceLock::new();
-static INBOUND: OnceLock<types::Inbound> = OnceLock::new();
+use std::env;
 
 struct E2ePolicy;
 
@@ -183,7 +180,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
     }
 }
 
-async fn setup_inbound() -> Result<(), types::EngineError> {
+async fn setup_inbound() -> Result<engine::InboundCreated, types::EngineError> {
     let kind = require_env("INBOUND_KIND")?;
     let cfg = match kind.as_str() {
         "tun" => {
@@ -276,19 +273,18 @@ async fn setup_inbound() -> Result<(), types::EngineError> {
             )));
         }
     };
-    let _ = INBOUND.set(engine::create_inbound(cfg).await?.handle);
-    Ok(())
+    engine::create_inbound(cfg).await
 }
 
 impl PolicyHandler for E2ePolicy {
-    async fn init() -> Result<(), types::EngineError> {
+    async fn run() -> Result<(), types::EngineError> {
         let outbound = setup_outbound()?;
-        let _ = OUTBOUND.set(outbound);
-        setup_inbound().await
-    }
-
-    async fn route(_info: types::SessionInfo) -> Result<types::RouteDecision, types::EngineError> {
-        Ok(OUTBOUND.get().cloned().map_or_else(reject, forward))
+        let inbound = serve(setup_inbound().await?, async move |_, _| {
+            Ok(forward(outbound.clone()))
+        });
+        engine::shutdown_requested().await;
+        inbound.drain(None).await;
+        Ok(())
     }
 }
 

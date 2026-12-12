@@ -777,7 +777,7 @@ fn run_single_sample(
             "warn,plumbd=info,xtask=info",
             daemon_cpus,
         )?;
-        daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
         wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
         configure_tun_routes(TUN_NAME)?;
         let res = measure_sample(
@@ -834,7 +834,7 @@ fn run_udp_churn_regression(artifacts: &TunArtifacts, runner: RunnerMode) -> Res
         "warn,plumbd=info,xtask=info",
         None,
     )?;
-    daemon.wait_event("engine_ready", Duration::from_secs(15))?;
+    daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
     wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
     configure_tun_routes(TUN_NAME)?;
 

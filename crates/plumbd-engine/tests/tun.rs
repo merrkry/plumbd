@@ -421,7 +421,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                     forward,
                 )?;
                 assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
-                Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
+                Ok(plumbd_host::hold_until_shutdown(inbound))
             })
         }
     }

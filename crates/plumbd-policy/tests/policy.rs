@@ -112,12 +112,12 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
         },
     );
 
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
 
-    // Collect the HTTP requests made during init:
+    // Collect the HTTP requests made during setup:
     // - `/should-fail` must NEVER reach the server (blocked with ConfigurationError).
     // - `/via-default` and `/via-explicit` must arrive.
-    // - `/ready` carries the bound ephemeral inbound address.
+    // - `/inbound` carries the bound ephemeral inbound address.
     let mut seen_default = false;
     let mut seen_explicit = false;
     let mut listen_addr: Option<SocketAddr> = None;
@@ -133,10 +133,10 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
         match path.as_str() {
             "/via-default" => seen_default = true,
             "/via-explicit" => seen_explicit = true,
-            "/ready" => {
+            "/inbound" => {
                 listen_addr = Some(String::from_utf8(body).unwrap().parse().unwrap());
             }
-            other => panic!("unexpected init HTTP path: {other}"),
+            other => panic!("unexpected setup HTTP path: {other}"),
         }
     }
     assert!(seen_default && seen_explicit);
@@ -221,9 +221,9 @@ async fn wasi_policy_executes_concurrent_async_routes() {
         },
     );
 
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
     let (path, body) = report_rx.recv().await.unwrap();
-    assert_eq!(path, "/ready");
+    assert_eq!(path, "/inbound");
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
     // Open two connections concurrently; neither can complete routing unless both
@@ -391,7 +391,7 @@ async fn wasi_policy_subprocess_io_redirection_and_unsupported_fallback() {
         },
     );
 
-    // 1. Subprocess enabled: stdin -> stdout + stderr + exit status verified inside guest init().
+    // 1. Subprocess enabled: stdin -> stdout + stderr + exit status verified inside the guest.
     let launcher_enabled = runtime.launcher(
         PolicySource::Bytes(test_policy_wasm()),
         PolicyInstanceConfig {
@@ -400,7 +400,7 @@ async fn wasi_policy_subprocess_io_redirection_and_unsupported_fallback() {
             ..Default::default()
         },
     );
-    let _engine = host.start(launcher_enabled).await.unwrap();
+    let _instance = host.start(launcher_enabled).await.unwrap();
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
 
     // 2. Dropping `child` handle must NOT kill the running subprocess.
@@ -412,7 +412,7 @@ async fn wasi_policy_subprocess_io_redirection_and_unsupported_fallback() {
             ..Default::default()
         },
     );
-    let _engine = host.start(launcher_drop_child).await.unwrap();
+    let _instance = host.start(launcher_drop_child).await.unwrap();
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
 
     // 3. Subprocess disabled: guest receives `ProcessError::Unsupported`.
@@ -424,7 +424,7 @@ async fn wasi_policy_subprocess_io_redirection_and_unsupported_fallback() {
             ..Default::default()
         },
     );
-    let _engine = host.start(launcher_disabled).await.unwrap();
+    let _instance = host.start(launcher_disabled).await.unwrap();
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
 }
 
@@ -435,26 +435,14 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
 
     let (entered_tx, entered_rx) = oneshot::channel::<()>();
     let (release_tx, release_rx) = oneshot::channel::<()>();
-    let entered = Arc::new(Mutex::new(Some(entered_tx)));
-    let release = Arc::new(Mutex::new(Some(release_rx)));
-
     let gate_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gate_addr = gate_listener.local_addr().unwrap();
-    let gate_task = tokio::spawn({
-        let entered = entered.clone();
-        let release = release.clone();
-        async move {
-            if let Ok((mut stream, _)) = gate_listener.accept().await {
-                let _ = read_http_request_head_and_body(&mut stream).await;
-                if let Some(tx) = entered.lock().await.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = release.lock().await.take() {
-                    let _ = rx.await;
-                }
-                write_http_response(&mut stream, b"ok").await;
-            }
-        }
+    let gate_task = tokio::spawn(async move {
+        let (mut stream, _) = gate_listener.accept().await.unwrap();
+        let _ = read_http_request_head_and_body(&mut stream).await;
+        entered_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        write_http_response(&mut stream, b"ok").await;
     });
 
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
@@ -471,6 +459,7 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
             env: vec![
                 ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
                 ("PLUMBD_TARGET".into(), target_addr.to_string()),
+                ("PLUMBD_SHUTDOWN_AUTHORITY".into(), report_addr.to_string()),
                 ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
                 (
                     "PLUMBD_CONCURRENT_HTTP_AUTHORITY".into(),
@@ -481,7 +470,7 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
         },
     );
 
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -501,7 +490,7 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
         let host = host.clone();
         async move { host.stop().await }
     });
-    tokio::task::yield_now().await;
+    assert_eq!(report_rx.recv().await.unwrap().0, "/shutdown");
 
     // Release the HTTP gate; the already-accepted session must complete routing
     // and receive its full response before stop() finishes with Drained.
@@ -519,7 +508,7 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
 }
 
 #[tokio::test]
-async fn wasi_policy_route_trap_aborts_engine_and_surfaces_shutdown_error() {
+async fn wasi_policy_route_trap_aborts_engine_and_retains_exit_error() {
     let (target_addr, target_task) = spawn_tagged_echo(b"x:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
@@ -544,8 +533,7 @@ async fn wasi_policy_route_trap_aborts_engine_and_surfaces_shutdown_error() {
         },
     );
 
-    let engine = host.start(launcher).await.unwrap();
-    let mut phase_rx = engine.phase_subscribe();
+    let instance = host.start(launcher).await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -556,16 +544,12 @@ async fn wasi_policy_route_trap_aborts_engine_and_surfaces_shutdown_error() {
     let _ = client.read_to_end(&mut buf).await;
     assert!(buf.is_empty());
 
-    // The engine must transition to Stopped immediately (listeners closed),
-    // and host.stop() must surface Err(Shutdown(_)) rather than Ok(Drained).
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        phase_rx.wait_for(|p| *p == EnginePhase::Stopped),
-    )
-    .await
-    .expect("engine must abort promptly after a guest trap")
-    .unwrap();
-    assert!(matches!(host.stop().await, Err(HostError::Shutdown(_))));
+    let exit = tokio::time::timeout(Duration::from_secs(5), instance.wait())
+        .await
+        .unwrap();
+    assert!(matches!(exit, Err(HostError::Program(_))));
+    assert_eq!(instance.engine.phase(), EnginePhase::Stopped);
+    assert!(host.active_engine().is_none());
 
     target_task.abort();
     report_task.abort();
@@ -577,14 +561,14 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
     let host = Arc::new(HostRuntime::new(
         Arc::new(DefaultPlatformHost),
         HostConfig {
-            shutdown_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_millis(100),
         },
     ));
 
     let launcher = runtime.launcher(
         PolicySource::Bytes(test_policy_wasm()),
         PolicyInstanceConfig {
-            env: vec![("PLUMBD_SPIN_IN_INIT".into(), "1".into())],
+            env: vec![("PLUMBD_SPIN".into(), "1".into())],
             ..Default::default()
         },
     );
@@ -592,14 +576,13 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
     // instances keep their own epoch ticker alive.
     drop(runtime);
 
-    // On a single-threaded Tokio runtime, epoch interruption must yield so
-    // `timeout` fires and cancels startup cleanly instead of hanging forever.
-    let res = tokio::time::timeout(Duration::from_millis(200), host.start(launcher)).await;
-    assert!(res.is_err(), "spinning init must time out cleanly");
-
-    tokio::time::timeout(Duration::from_secs(5), host.wait_idle())
+    let instance = host.start(launcher).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), instance.stop())
         .await
-        .expect("host must return to Idle promptly after cancelling spinning guest");
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, ShutdownOutcome::Aborted);
+    assert!(host.active_engine().is_none());
 }
 
 #[cfg(feature = "pulley")]
@@ -639,7 +622,7 @@ async fn wasi_policy_executes_on_pulley_bytecode_backend() {
         },
     );
 
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -764,7 +747,7 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
             ..Default::default()
         },
     );
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
 
     let pkt = build_ipv4_udp([198, 18, 0, 2], 45001, [203, 0, 113, 9], 5353, b"hello");
     peer_sock.send(&pkt).unwrap();
@@ -799,8 +782,8 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
             ..Default::default()
         },
     );
-    denied_host.start(denied_launcher).await.unwrap();
-    assert_eq!(denied_host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    let instance = denied_host.start(denied_launcher).await.unwrap();
+    assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
 
     // 3. Invalid TUN address surfaces to the Wasm policy as EngineError::InvalidConfig.
     let bad_cfg_host = HostRuntime::new(
@@ -820,8 +803,8 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
             ..Default::default()
         },
     );
-    bad_cfg_host.start(bad_cfg_launcher).await.unwrap();
-    assert_eq!(bad_cfg_host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    let instance = bad_cfg_host.start(bad_cfg_launcher).await.unwrap();
+    assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
 }
 
 #[cfg(feature = "http-inbound")]
@@ -928,18 +911,35 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
         },
     );
 
-    let started = host.start(launcher).await;
+    let instance = host.start(launcher).await.unwrap();
+    let body = tokio::select! {
+        result = instance.wait() => panic!("policy exited while loading rules: {result:?}"),
+        report = report_rx.recv() => report.unwrap().1,
+    };
+    serve_rules.await.unwrap();
     std::fs::remove_file(rules_dir.join("geoip.dat")).unwrap();
     std::fs::remove_dir(&rules_dir).unwrap();
-    let _engine = started.unwrap();
-    serve_rules.await.unwrap();
-    let (_, body) = report_rx.recv().await.unwrap();
     let proxy_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
     assert_eq!(
         a_queries.load(Ordering::Acquire),
         2,
         "expected 2 upstream A queries (first lookup and post-reset_pools lookup); cached lookup must not reach upstream"
     );
+
+    // Acceptance precedes sniffing. Withhold the payload and cancel the
+    // session while the guest is still borrowing the incoming connection.
+    let mut pending = TcpStream::connect(proxy_addr).await.unwrap();
+    pending
+        .write_all(b"CONNECT 203.0.113.10:80 HTTP/1.1\r\nHost: 203.0.113.10:80\r\n\r\n")
+        .await
+        .unwrap();
+    let mut accepted = [0; 39];
+    pending.read_exact(&mut accepted).await.unwrap();
+    assert_eq!(&accepted, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    let sessions = instance.engine.sessions();
+    assert_eq!(sessions.len(), 1);
+    assert!(instance.engine.close_session(sessions[0].id));
+    assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
 
     for (ip, domain, accepted) in [
         ("203.0.113.10", "sniffed.local", true),
@@ -1006,7 +1006,7 @@ async fn wasi_policy_shadowsocks2022_inbound_and_outbound_round_trip() {
             ..Default::default()
         },
     );
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -1023,7 +1023,7 @@ async fn wasi_policy_shadowsocks2022_inbound_and_outbound_round_trip() {
 }
 
 #[tokio::test]
-async fn wasi_policy_route_burst_exceeding_driver_batch_completes_all() {
+async fn wasi_policy_route_burst_exceeding_queue_capacity_completes_all() {
     let (target_addr, target_task) = spawn_tagged_echo(b"BURST:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
@@ -1044,7 +1044,7 @@ async fn wasi_policy_route_burst_exceeding_driver_batch_completes_all() {
             ..Default::default()
         },
     );
-    let _engine = host.start(launcher).await.unwrap();
+    let _instance = host.start(launcher).await.unwrap();
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -1100,7 +1100,6 @@ async fn wasi_policy_shared_launcher_concurrent_hosts_and_readonly_preopen() {
                 ("PLUMBD_EXPECT_RO_FILE".into(), "/ro/check.txt".into()),
             ],
             preopened_dirs: vec![PreopenedDir::read_only(&tmp_dir, "/ro")],
-            max_in_flight_routes: 4,
             ..Default::default()
         },
     );
@@ -1154,4 +1153,145 @@ async fn wasi_policy_shared_launcher_concurrent_hosts_and_readonly_preopen() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     target_task.abort();
     report_task.abort();
+}
+
+#[tokio::test]
+async fn nested_callbacks_during_setup_and_shutdown() {
+    let (addr, mut reports, server) = spawn_control_http_server().await;
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![("PLUMBD_CALLBACK_TARGET".into(), addr.to_string())],
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let call = async {
+        for path in ["/nested", "/setup"] {
+            assert_eq!(reports.recv().await.unwrap().0, path);
+        }
+        let (first, second) = tokio::join!(instance.stop(), host.stop());
+        assert_eq!(first.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(second.unwrap(), ShutdownOutcome::Drained);
+        for path in ["/nested", "/shutdown"] {
+            assert_eq!(reports.recv().await.unwrap().0, path);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[cfg(feature = "http-outbound")]
+#[tokio::test]
+async fn cancelled_routes_release_pending_imports_and_keep_transferred_connections() {
+    let (addr, mut reports, server) = spawn_control_http_server().await;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![
+                (
+                    "PLUMBD_PENDING_TARGET".into(),
+                    peer.local_addr().unwrap().to_string(),
+                ),
+                ("PLUMBD_REPORT_AUTHORITY".into(), addr.to_string()),
+            ],
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let probe = async {
+        let listen = String::from_utf8(reports.recv().await.unwrap().1).unwrap();
+        let mut saved = None;
+        for operation in ["CONNECT", "GET", "resolve", "exchange"] {
+            let _client = TcpStream::connect(&listen).await.unwrap();
+            if operation == "CONNECT" {
+                let (mut socket, _) = peer.accept().await.unwrap();
+                let mut marker = [0; 5];
+                socket.read_exact(&mut marker).await.unwrap();
+                assert_eq!(&marker, b"saved");
+                saved = Some(socket);
+            }
+            let (mut socket, _) = peer.accept().await.unwrap();
+            match operation {
+                "CONNECT" | "GET" => assert_eq!(
+                    read_http_request_head_and_body(&mut socket).await.0,
+                    operation
+                ),
+                _ => {
+                    let queries = if operation == "resolve" { 2 } else { 1 };
+                    for _ in 0..queries {
+                        let len = socket.read_u16().await.unwrap();
+                        let mut query = vec![0; len.into()];
+                        socket.read_exact(&mut query).await.unwrap();
+                        assert!(query.windows(7).any(|w| w == b"pending"));
+                    }
+                }
+            }
+            let sessions = instance.engine.sessions();
+            assert_eq!(sessions.len(), 1);
+            assert!(instance.engine.close_session(sessions[0].id));
+            assert_eq!(
+                socket.read(&mut [0]).await.unwrap(),
+                0,
+                "{operation} still running"
+            );
+        }
+        let mut saved = saved.unwrap();
+        saved.write_all(b"x").await.unwrap();
+        assert_eq!(saved.read_u8().await.unwrap(), b'x');
+    };
+    tokio::select! {
+        r = instance.wait() => panic!("program stopped early: {r:?}"),
+        r = tokio::time::timeout(Duration::from_secs(10), probe) => r.unwrap(),
+    }
+    assert_eq!(instance.stop().await.unwrap(), ShutdownOutcome::Drained);
+    server.abort();
+}
+
+#[tokio::test]
+async fn immediate_exit_and_setup_failure_survive_restart_and_external_stop() {
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let source = PolicySource::Precompiled(runtime.precompile(&test_policy_wasm()).unwrap());
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let launch = |name: &str, value: &str| {
+        runtime.launcher(
+            source.clone(),
+            PolicyInstanceConfig {
+                env: vec![(name.into(), value.into())],
+                ..Default::default()
+            },
+        )
+    };
+    let first = host.start(launch("PLUMBD_EXIT", "1")).await.unwrap();
+    assert_eq!(first.wait().await.unwrap(), ShutdownOutcome::Drained);
+    let failed = host
+        .start(launch("PLUMBD_TARGET", "invalid"))
+        .await
+        .unwrap();
+    let err = failed.wait().await.unwrap_err();
+    assert!(matches!(&err, HostError::Program(message) if message.contains("invalid")));
+    let (addr, mut reports, server) = spawn_control_http_server().await;
+    let live = host
+        .start(launch("PLUMBD_REPORT_AUTHORITY", &addr.to_string()))
+        .await
+        .unwrap();
+    let listen = String::from_utf8(reports.recv().await.unwrap().1).unwrap();
+    assert_eq!(first.abort().await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(
+        failed.wait().await.unwrap_err().to_string(),
+        err.to_string()
+    );
+    assert_eq!(live.engine.phase(), EnginePhase::Running);
+    live.engine.abort().await;
+    assert_eq!(live.wait().await.unwrap(), ShutdownOutcome::Aborted);
+    assert!(host.active_engine().is_none());
+    let _rebound = TcpListener::bind(listen).await.unwrap();
+    server.abort();
 }
