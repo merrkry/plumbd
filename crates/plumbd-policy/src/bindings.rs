@@ -18,7 +18,7 @@ use plumbd_engine::Ss2022Method;
 use plumbd_engine::{AnyTlsServerConfig, PaddingScheme};
 use plumbd_engine::{
     DnsClientHandle, DnsClientSpec, DnsConfig, DnsUpstream, EngineError, EngineEvent, Forward,
-    InboundId, InboundSpec, OutboundId, OutboundSpec, SessionId, SessionInfo, SessionSnapshot,
+    InboundId, OutboundId, OutboundSpec, Protocol, SessionId, SessionInfo, SessionSnapshot,
     SniffConfig, SniffInfo, SniffProtocol, Transports,
 };
 #[cfg(feature = "ss2022-inbound")]
@@ -245,11 +245,11 @@ fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
 }
 
 pub(crate) enum Inbound {
-    Session(InboundSpec),
+    Session(std::net::SocketAddr, Protocol),
+    Tun(plumbd_core::TunConfig),
     Dns {
         listen: std::net::SocketAddr,
-        udp: bool,
-        tcp: bool,
+        transports: Transports,
         client: DnsClientHandle,
     },
 }
@@ -267,16 +267,18 @@ pub(crate) fn inbound_config_from_wit(
                 ))
             })?;
             let destination = endpoint_from_wit(direct.destination)?;
-            Ok(InboundSpec::Direct {
+            Ok(Inbound::Session(
                 listen,
-                destination,
-                transports: match direct.transports {
-                    types::Transports::Tcp => Transports::Tcp,
-                    types::Transports::Udp => Transports::Udp,
-                    types::Transports::Both => Transports::Both,
+                Protocol::Direct {
+                    destination,
+                    transports: match direct.transports {
+                        types::Transports::Tcp => Transports::Tcp,
+                        types::Transports::Udp => Transports::Udp,
+                        types::Transports::Both => Transports::Both,
+                    },
+                    udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
                 },
-                udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
-            })
+            ))
         }
         types::InboundConfig::Tun(tun) => {
             let mut addresses = Vec::with_capacity(tun.addresses.len());
@@ -292,22 +294,20 @@ pub(crate) fn inbound_config_from_wit(
                     prefix: addr.prefix,
                 });
             }
-            Ok(InboundSpec::Tun {
-                config: plumbd_core::TunConfig {
-                    name: tun.name,
-                    mtu: tun.mtu,
-                    addresses,
-                    udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
-                    congestion_control: match tun.congestion_control {
-                        Some(types::TunCongestionControl::None) => {
-                            plumbd_core::TunCongestionControl::None
-                        }
-                        None | Some(types::TunCongestionControl::Cubic) => {
-                            plumbd_core::TunCongestionControl::Cubic
-                        }
-                    },
+            Ok(Inbound::Tun(plumbd_core::TunConfig {
+                name: tun.name,
+                mtu: tun.mtu,
+                addresses,
+                udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
+                congestion_control: match tun.congestion_control {
+                    Some(types::TunCongestionControl::None) => {
+                        plumbd_core::TunCongestionControl::None
+                    }
+                    None | Some(types::TunCongestionControl::Cubic) => {
+                        plumbd_core::TunCongestionControl::Cubic
+                    }
                 },
-            })
+            }))
         }
         types::InboundConfig::Dns(dns) => {
             let listen = dns.listen.parse().map_err(|err| {
@@ -316,12 +316,20 @@ pub(crate) fn inbound_config_from_wit(
                     dns.listen
                 ))
             })?;
-            return Ok(Inbound::Dns {
+            Ok(Inbound::Dns {
                 listen,
-                udp: dns.udp,
-                tcp: dns.tcp,
+                transports: match (dns.tcp, dns.udp) {
+                    (true, true) => Transports::Both,
+                    (true, false) => Transports::Tcp,
+                    (false, true) => Transports::Udp,
+                    (false, false) => {
+                        return Err(types::EngineError::InvalidConfig(
+                            "DNS requires TCP or UDP".into(),
+                        ));
+                    }
+                },
                 client: borrow_handle(table, &dns.client)?,
-            });
+            })
         }
         #[cfg(feature = "http-inbound")]
         types::InboundConfig::Http(http) => {
@@ -331,10 +339,12 @@ pub(crate) fn inbound_config_from_wit(
                     http.listen
                 ))
             })?;
-            Ok(InboundSpec::Http {
+            Ok(Inbound::Session(
                 listen,
-                credentials: http.credentials.map(credentials_from_wit),
-            })
+                Protocol::Http {
+                    credentials: http.credentials.map(credentials_from_wit),
+                },
+            ))
         }
         #[cfg(not(feature = "http-inbound"))]
         types::InboundConfig::Http(_) => Err(types::EngineError::Other(
@@ -348,11 +358,13 @@ pub(crate) fn inbound_config_from_wit(
                     socks.listen
                 ))
             })?;
-            Ok(InboundSpec::Socks5 {
+            Ok(Inbound::Session(
                 listen,
-                credentials: socks.credentials.map(credentials_from_wit),
-                udp_idle_timeout: socks.udp_idle_timeout_ms.map(Duration::from_millis),
-            })
+                Protocol::Socks5 {
+                    credentials: socks.credentials.map(credentials_from_wit),
+                    udp_idle_timeout: socks.udp_idle_timeout_ms.map(Duration::from_millis),
+                },
+            ))
         }
         #[cfg(not(feature = "socks5-inbound"))]
         types::InboundConfig::Socks5(_) => Err(types::EngineError::Other(
@@ -379,10 +391,10 @@ pub(crate) fn inbound_config_from_wit(
             if let Some(ms) = ss.udp_idle_timeout_ms {
                 cfg.udp_idle_timeout = Duration::from_millis(ms);
             }
-            Ok(InboundSpec::Shadowsocks2022 {
+            Ok(Inbound::Session(
                 listen,
-                config: cfg,
-            })
+                Protocol::Shadowsocks2022 { config: cfg },
+            ))
         }
         #[cfg(not(feature = "ss2022-inbound"))]
         types::InboundConfig::Ss2022(_) => Err(types::EngineError::Other(
@@ -405,10 +417,7 @@ pub(crate) fn inbound_config_from_wit(
                         ))
                     })?;
             }
-            Ok(InboundSpec::AnyTls {
-                listen,
-                config: cfg,
-            })
+            Ok(Inbound::Session(listen, Protocol::AnyTls { config: cfg }))
         }
         #[cfg(not(feature = "anytls-inbound"))]
         types::InboundConfig::Anytls(_) => Err(types::EngineError::Other(
@@ -427,17 +436,16 @@ pub(crate) fn inbound_config_from_wit(
             if let Some(ms) = hy2.udp_idle_timeout_ms {
                 cfg.udp_idle_timeout = Duration::from_millis(ms);
             }
-            Ok(InboundSpec::Hysteria2 {
+            Ok(Inbound::Session(
                 listen,
-                config: cfg,
-            })
+                Protocol::Hysteria2 { config: cfg },
+            ))
         }
         #[cfg(not(feature = "hysteria2-inbound"))]
         types::InboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
             "Hysteria 2 inbound requires the `hysteria2-inbound` feature".into(),
         )),
     }
-    .map(Inbound::Session)
 }
 
 pub(crate) fn outbound_config_from_wit(
@@ -566,7 +574,7 @@ pub(crate) fn dns_client_config_from_wit(
 pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
     types::SessionInfo {
         id: session_id_to_wit(info.id),
-        inbound_id: inbound_id_to_wit(info.inbound),
+        inbound_id: info.inbound.map(inbound_id_to_wit),
         protocol: protocol_to_wit(info.protocol),
         source: format_socket_addr(info.source),
         destination: endpoint_to_wit(&info.destination),
@@ -576,7 +584,7 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
 pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::SessionSnapshot {
     types::SessionSnapshot {
         id: session_id_to_wit(snapshot.id),
-        inbound_id: inbound_id_to_wit(snapshot.inbound),
+        inbound_id: snapshot.inbound.map(inbound_id_to_wit),
         outbound_id: snapshot.outbound.map(outbound_id_to_wit),
         protocol: protocol_to_wit(snapshot.protocol),
         source: format_socket_addr(snapshot.source),
@@ -704,7 +712,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let Inbound::Session(InboundSpec::Tun { config }) = default_spec else {
+        let Inbound::Tun(config) = default_spec else {
             panic!("expected Tun inbound spec");
         };
         assert_eq!(
@@ -726,7 +734,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let Inbound::Session(InboundSpec::Tun { config }) = none_spec else {
+        let Inbound::Tun(config) = none_spec else {
             panic!("expected Tun inbound spec");
         };
         assert_eq!(

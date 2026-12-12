@@ -10,8 +10,9 @@ use crate::{
 use ahash::AHashMap;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelHandle, CoreError, Endpoint, ExpiringTable, Graceful,
-    InboundHandler, ScopedStream, UdpFlow, queue,
+    CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
+    InboundHandler, UdpFlow, queue,
+    server::{DatagramSocket, StreamInput, StreamServer},
 };
 use plumbd_proto::{
     HandshakeLimiter, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error, with_handshake_timeout,
@@ -19,11 +20,7 @@ use plumbd_proto::{
 use rand::RngExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use tokio::{
-    net::{TcpListener, UdpSocket},
-    sync::mpsc,
-    time::Instant,
-};
+use tokio::{sync::mpsc, time::Instant};
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
 const MAX_HANDSHAKES_PER_IP: usize = 64;
@@ -118,9 +115,10 @@ impl UserDirectory {
 
 /// Composite UDP association key isolating users in SIP023 multi-user EIH mode
 /// even if two users pick the same `client_session_id`.
-type AssocKey = (Option<[u8; 16]>, u64);
+type AssocKey = ([u8; 16], u64);
 
 struct UdpAssociation {
+    service: Arc<UdpService>,
     peer: SocketAddr,
     session_key: RawKey,
     server_session_id: u64,
@@ -149,361 +147,356 @@ enum UdpEvent {
     },
 }
 
-/// Bind and spawn a Shadowsocks 2022 TCP + UDP server on `listen`.
-pub async fn spawn(
-    listen: SocketAddr,
-    config: ServerConfig,
-    graceful: Graceful,
-    handler: Arc<dyn InboundHandler>,
-) -> Result<SocketAddr> {
-    if config.udp_idle_timeout.is_zero() {
-        return Err(Ss2022Error::InvalidConfig(
-            "Shadowsocks 2022 UDP idle timeout must be positive".into(),
-        ));
+pub struct Server {
+    method: CipherMethod,
+    outer_psk: RawKey,
+    users: UserDirectory,
+    salt_filter: SaltFilter,
+    limiter: HandshakeLimiter,
+    retention: Duration,
+}
+
+impl Server {
+    pub fn new(config: ServerConfig) -> Result<Self> {
+        if config.udp_idle_timeout.is_zero() {
+            return Err(Ss2022Error::InvalidConfig(
+                "Shadowsocks 2022 UDP idle timeout must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            method: config.method,
+            outer_psk: RawKey::from_base64(config.method, &config.password)?,
+            users: UserDirectory::build(config.method, &config.users)?,
+            salt_filter: SaltFilter::new(),
+            limiter: HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP),
+            retention: config
+                .udp_idle_timeout
+                .clamp(MIN_REPLAY_RETENTION, MAX_IDLE_TIMEOUT),
+        })
     }
-    let method = config.method;
-    let outer_psk = Arc::new(RawKey::from_base64(method, &config.password)?);
-    let users = Arc::new(UserDirectory::build(method, &config.users)?);
-    let salt_filter = Arc::new(SaltFilter::new());
 
-    let tcp_listener = TcpListener::bind(listen).await?;
-    let bound_addr = tcp_listener.local_addr()?;
-    let udp_socket = Arc::new(UdpSocket::bind(bound_addr).await?);
+    fn decode(&self, packet: &[u8]) -> Result<crate::udp::DecodedClientPacket> {
+        decode_client_udp_packet(self.method, &self.outer_psk, &self.users, packet)
+    }
+}
 
-    // TCP accept loop
-    {
-        let admission = graceful.admission().clone();
-        let work = graceful.work().clone();
-        let handler = handler.clone();
-        let outer_psk = outer_psk.clone();
-        let users = users.clone();
-        let limiter = HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
+impl StreamServer for Server {
+    async fn serve(
+        &self,
+        ctx: &Context,
+        admission: &Context,
+        input: StreamInput,
+        handler: Arc<dyn InboundHandler>,
+    ) {
+        let Some(permit) = self.limiter.try_acquire(input.peer.ip()) else {
+            return;
+        };
+        let handshake = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
+            Ss2022TcpStream::accept_server(
+                input.stream,
+                self.method,
+                &self.outer_psk,
+                &self.users,
+                &self.salt_filter,
+            )
+            .await
+            .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))
+        })
+        .await;
+        drop(permit);
+        if let Ok(accepted) = handshake {
+            handler
+                .handle_tcp(
+                    ctx,
+                    plumbd_core::IncomingTcp::accepted(
+                        input.peer,
+                        accepted.destination,
+                        Box::pin(accepted.stream),
+                    ),
+                )
+                .await;
+        }
+    }
+}
 
-        work.clone()
-            .spawn_unaborted(async move {
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        _ = admission.cancelled() => break,
-                        res = tcp_listener.accept() => res,
-                    };
-                    let (tcp, peer) = match accepted {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            tracing::debug!(%err, "SS2022 TCP accept failed");
+/// A UDP association pins its credentials and handler until expiry.
+pub struct UdpService {
+    pub server: Arc<Server>,
+    pub handler: Arc<dyn InboundHandler>,
+}
+
+/// Select the current service for new associations. Return the same Arc until
+/// replacement. Existing associations keep their original keys and handler.
+pub fn serve_udp(
+    udp_socket: Arc<dyn DatagramSocket>,
+    graceful: &Graceful,
+    select: impl Fn() -> Arc<UdpService> + Send + 'static,
+) -> Result<()> {
+    let admission = graceful.admission().clone();
+    let work = graceful.work().clone();
+    work.clone()
+        .spawn_unaborted(async move {
+            let mut generations = Vec::<std::sync::Weak<UdpService>>::new();
+            let mut associations = ExpiringTable::<AssocKey, UdpAssociation>::new();
+            let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
+            let mut next_gen: u64 = 0;
+            let mut recv_buf = vec![0u8; 65_536];
+
+            let cause = loop {
+                // Check shutdown first without prioritizing replies over input.
+                if work.is_cancelled() { break CancelCause::Aborted; }
+                if admission.is_cancelled() { break CancelCause::Draining; }
+                let next_expiry = associations.next_expiry();
+                let sleep_expiry = async {
+                    match next_expiry {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                };
+
+                tokio::select! {
+                    _ = work.cancelled() => break CancelCause::Aborted,
+                    _ = admission.cancelled() => break CancelCause::Draining,
+                    () = sleep_expiry => {
+                        for (_, assoc) in associations.evict_expired(Instant::now()) {
+                            for (_, flow) in assoc.flows {
+                                flow.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                            }
+                        }
+                    }
+                    Some(ev) = event_rx.recv() => {
+                        match ev {
+                            UdpEvent::Reply {
+                                assoc_key,
+                                source,
+                                payload,
+                            } => {
+                                let now = Instant::now();
+                                let mut exhaust = false;
+                                if let Some(assoc) = associations.get_and_touch_with(
+                                    &assoc_key, |assoc| now + assoc.service.server.retention,
+                                ) {
+                                    if assoc.next_reply_packet_id >= PACKET_LIMIT {
+                                        exhaust = true;
+                                    } else {
+                                        let pkt_id = assoc.next_reply_packet_id;
+                                        assoc.next_reply_packet_id = pkt_id.saturating_add(1);
+                                        if let Ok(wire) = encode_server_udp_packet(
+                                            assoc.service.server.method,
+                                            &assoc.session_key,
+                                            assoc.server_session_id,
+                                            pkt_id,
+                                            assoc_key.1,
+                                            &source,
+                                            &payload,
+                                        ) {
+                                            let _ = udp_socket.try_send_to(&wire, assoc.peer);
+                                        }
+                                    }
+                                }
+                                if exhaust
+                                    && let Some(assoc) = associations.remove(&assoc_key)
+                                {
+                                    for (_, flow) in assoc.flows {
+                                        flow.cancel.cancel_with(CancelCause::Cancelled);
+                                    }
+                                }
+                            }
+                            UdpEvent::FlowFinished {
+                                assoc_key,
+                                destination,
+                                generation,
+                            } => {
+                                if let Some(assoc) = associations.get_mut(&assoc_key)
+                                    && let Some(flow) = assoc.flows.get(&destination)
+                                    && flow.generation == generation
+                                {
+                                    assoc.flows.remove(&destination);
+                                }
+                            }
+                        }
+                    }
+                    recv = udp_socket.recv_from(&mut recv_buf) => {
+                        let (n, peer) = match recv {
+                            Ok(pair) => pair,
+                            Err(err) if is_transient_udp_recv_error(&err) => continue,
+                            Err(err) => {
+                                tracing::debug!(%err, "SS2022 UDP input stopped");
+                                break CancelCause::Aborted;
+                            }
+                        };
+                        let current = select();
+                        let packet = &recv_buf[..n];
+                        // Retired keys may authenticate an existing association, including
+                        // a migrated peer, but cannot open a new association.
+                        let (decoded, retired) = match current.server.decode(packet) {
+                            Ok(decoded) => (decoded, false),
+                            Err(_) => {
+                                generations.retain(|weak| weak.strong_count() != 0);
+                                let Some(decoded) = generations.iter().filter_map(|weak| weak.upgrade())
+                                    .filter(|old| !Arc::ptr_eq(old, &current))
+                                    .find_map(|old| old.server.decode(packet).ok()) else { continue };
+                                (decoded, true)
+                            }
+                        };
+                        let now = Instant::now();
+                        let assoc_key = (user_key_hash(&decoded.session_key), decoded.client_session_id);
+                        if associations.get_mut(&assoc_key).is_none() {
+                            if retired { continue; }
+                            let retention = current.server.retention;
+                            generations.retain(|weak| weak.strong_count() != 0);
+                            let weak = Arc::downgrade(&current);
+                            if !generations.iter().any(|old| old.ptr_eq(&weak)) {
+                                generations.push(weak);
+                            }
+                            if associations.len() >= MAX_UDP_ASSOCIATIONS {
+                                for (_, expired) in associations.evict_expired(now) {
+                                    for (_, flow) in expired.flows {
+                                        flow.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                                    }
+                                }
+                                if associations.len() >= MAX_UDP_ASSOCIATIONS {
+                                    continue;
+                                }
+                            }
+                            associations.insert(
+                                assoc_key,
+                                UdpAssociation {
+                                    service: current,
+                                    peer,
+                                    session_key: decoded.session_key.clone(),
+                                    server_session_id: rand::rng().random(),
+                                    next_reply_packet_id: 1,
+                                    replay_filter: PacketWindowFilter::new(),
+                                    flows: AHashMap::new(),
+                                },
+                                now + retention,
+                            );
+                        }
+
+                        let Some(assoc) = associations.get_and_touch_with(
+                            &assoc_key, |assoc| now + assoc.service.server.retention,
+                        ) else {
+                            continue;
+                        };
+                        if !bool::from(
+                            assoc
+                                .session_key
+                                .as_bytes()
+                                .ct_eq(decoded.session_key.as_bytes()),
+                        ) {
                             continue;
                         }
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    let Some(permit) = limiter.try_acquire(peer.ip()) else {
-                        continue;
-                    };
-                    let (session_ctx, session_cancel) = work.child();
-                    let task_ctx = session_ctx.clone();
-                    let admission = admission.clone();
-                    let handler = handler.clone();
-                    let outer_psk = outer_psk.clone();
-                    let users = users.clone();
-                    let salt_filter = salt_filter.clone();
-
-                    let _ = session_ctx.spawn(async move {
-                        let _cancel_on_drop = session_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        let Ok(scoped) = ScopedStream::new(&task_ctx, tcp) else {
-                            return;
-                        };
-                        let handshake =
-                            with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                                Ss2022TcpStream::accept_server(
-                                    Box::pin(scoped) as BoxStream,
-                                    method,
-                                    &outer_psk,
-                                    &users,
-                                    &salt_filter,
-                                )
-                                .await
-                                .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))
-                            })
-                            .await;
-                        drop(permit);
-                        let Ok(accepted) = handshake else {
-                            return;
-                        };
-                        handler
-                            .handle_tcp(
-                                &task_ctx,
-                                plumbd_core::IncomingTcp::accepted(
-                                    peer,
-                                    accepted.destination,
-                                    Box::pin(accepted.stream),
-                                ),
-                            )
-                            .await;
-                    });
-                }
-            })
-            .map_err(|_| Ss2022Error::Core(CoreError::Closed))?;
-    }
-
-    // UDP ingress loop
-    {
-        let admission = graceful.admission().clone();
-        let work = graceful.work().clone();
-        let retention = config
-            .udp_idle_timeout
-            .clamp(MIN_REPLAY_RETENTION, MAX_IDLE_TIMEOUT);
-
-        work.clone()
-            .spawn_unaborted(async move {
-                let mut associations = ExpiringTable::<AssocKey, UdpAssociation>::new();
-                let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
-                let mut next_gen: u64 = 0;
-                let mut recv_buf = vec![0u8; 65_536];
-
-                loop {
-                    if work.is_cancelled() || admission.is_cancelled() {
-                        let cause = if work.is_cancelled() {
-                            CancelCause::Aborted
-                        } else {
-                            CancelCause::Draining
-                        };
-                        for (_, assoc) in associations.drain_all() {
-                            for (_, flow) in assoc.flows {
-                                flow.cancel.cancel_with(cause.clone());
-                            }
+                        if !assoc.replay_filter.check_and_record(decoded.packet_id) {
+                            continue;
                         }
-                        break;
-                    }
+                        // Authenticated packets permit client source-address migration.
+                        assoc.peer = peer;
 
-                    let next_expiry = associations.next_expiry();
-                    let sleep_expiry = async {
-                        match next_expiry {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending().await,
-                        }
-                    };
-
-                    tokio::select! {
-                        _ = work.cancelled() => {
-                            for (_, assoc) in associations.drain_all() {
-                                for (_, flow) in assoc.flows {
-                                    flow.cancel.cancel_with(CancelCause::Aborted);
-                                }
-                            }
-                            break;
-                        }
-                        _ = admission.cancelled() => {
-                            for (_, assoc) in associations.drain_all() {
-                                for (_, flow) in assoc.flows {
-                                    flow.cancel.cancel_with(CancelCause::Draining);
-                                }
-                            }
-                            break;
-                        }
-                        () = sleep_expiry => {
-                            for (_, assoc) in associations.evict_expired(Instant::now()) {
-                                for (_, flow) in assoc.flows {
-                                    flow.cancel.cancel_with(CancelCause::DeadlineExceeded);
-                                }
-                            }
-                        }
-                        Some(ev) = event_rx.recv() => {
-                            match ev {
-                                UdpEvent::Reply {
-                                    assoc_key,
-                                    source,
-                                    payload,
-                                } => {
-                                    let now = Instant::now();
-                                    let mut exhaust = false;
-                                    if let Some(assoc) =
-                                        associations.get_and_touch(&assoc_key, now + retention)
-                                    {
-                                        if assoc.next_reply_packet_id >= PACKET_LIMIT {
-                                            exhaust = true;
-                                        } else {
-                                            let pkt_id = assoc.next_reply_packet_id;
-                                            assoc.next_reply_packet_id = pkt_id.saturating_add(1);
-                                            if let Ok(wire) = encode_server_udp_packet(
-                                                method,
-                                                &assoc.session_key,
-                                                assoc.server_session_id,
-                                                pkt_id,
-                                                assoc_key.1,
-                                                &source,
-                                                &payload,
-                                            ) {
-                                                let _ = udp_socket.try_send_to(&wire, assoc.peer);
-                                            }
-                                        }
-                                    }
-                                    if exhaust
-                                        && let Some(assoc) = associations.remove(&assoc_key)
-                                    {
-                                        for (_, flow) in assoc.flows {
-                                            flow.cancel.cancel_with(CancelCause::Cancelled);
-                                        }
-                                    }
-                                }
-                                UdpEvent::FlowFinished {
-                                    assoc_key,
-                                    destination,
-                                    generation,
-                                } => {
-                                    if let Some(assoc) = associations.get_mut(&assoc_key)
-                                        && let Some(flow) = assoc.flows.get(&destination)
-                                        && flow.generation == generation
-                                    {
-                                        assoc.flows.remove(&destination);
-                                    }
-                                }
-                            }
-                        }
-                        recv = udp_socket.recv_from(&mut recv_buf) => {
-                            let (n, peer) = match recv {
-                                Ok(pair) => pair,
-                                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                                Err(err) => {
-                                    tracing::debug!(%err, "SS2022 UDP recv failed");
-                                    continue;
-                                }
-                            };
-                            let Ok(decoded) =
-                                decode_client_udp_packet(method, &outer_psk, &users, &recv_buf[..n])
-                            else {
-                                continue;
-                            };
-
-                            let now = Instant::now();
-                            let user_tag = if users.is_multi_user() {
-                                Some(user_key_hash(&decoded.session_key))
-                            } else {
-                                None
-                            };
-                            let assoc_key: AssocKey = (user_tag, decoded.client_session_id);
-                            if associations.get_and_touch(&assoc_key, now + retention).is_none() {
-                                if associations.len() >= MAX_UDP_ASSOCIATIONS {
-                                    for (_, expired) in associations.evict_expired(now) {
-                                        for (_, flow) in expired.flows {
-                                            flow.cancel.cancel_with(CancelCause::DeadlineExceeded);
-                                        }
-                                    }
-                                    if associations.len() >= MAX_UDP_ASSOCIATIONS {
-                                        continue;
-                                    }
-                                }
-                                associations.insert(
-                                    assoc_key,
-                                    UdpAssociation {
-                                        peer,
-                                        session_key: decoded.session_key.clone(),
-                                        server_session_id: rand::rng().random(),
-                                        next_reply_packet_id: 1,
-                                        replay_filter: PacketWindowFilter::new(),
-                                        flows: AHashMap::new(),
-                                    },
-                                    now + retention,
-                                );
-                            }
-
-                            let Some(assoc) = associations.get_mut(&assoc_key) else {
-                                continue;
-                            };
-                            if !bool::from(
-                                assoc
-                                    .session_key
-                                    .as_bytes()
-                                    .ct_eq(decoded.session_key.as_bytes()),
-                            ) {
+                        let dest = decoded.destination;
+                        if let Some(existing) = assoc.flows.get(&dest) {
+                            if existing.tx.try_send(decoded.payload.clone()).is_ok()
+                                || !existing.tx.is_closed()
+                            {
                                 continue;
                             }
-                            if !assoc.replay_filter.check_and_record(decoded.packet_id) {
-                                continue;
-                            }
-                            // Authenticated packets permit client source-address migration.
-                            assoc.peer = peer;
-
-                            let dest = decoded.destination;
-                            if let Some(existing) = assoc.flows.get(&dest) {
-                                if existing.tx.try_send(decoded.payload.clone()).is_ok()
-                                    || !existing.tx.is_closed()
-                                {
-                                    continue;
-                                }
-                                assoc.flows.remove(&dest);
-                            }
+                            assoc.flows.remove(&dest);
+                        }
+                        if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
+                            assoc.flows.retain(|_, f| !f.tx.is_closed());
                             if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
-                                assoc.flows.retain(|_, f| !f.tx.is_closed());
-                                if assoc.flows.len() >= MAX_FLOWS_PER_ASSOCIATION {
-                                    continue;
+                                continue;
+                            }
+                        }
+
+                        next_gen = next_gen.wrapping_add(1);
+                        let gen_id = next_gen;
+                        let (flow_ctx, flow_cancel) = work.child();
+                        let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                        let (reply_tx, mut reply_rx) =
+                            queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                        let _ = in_tx.try_send(decoded.payload);
+
+                        assoc.flows.insert(
+                            dest.clone(),
+                            ActiveDestFlow {
+                                generation: gen_id,
+                                tx: in_tx,
+                                cancel: flow_cancel.clone(),
+                            },
+                        );
+
+                        let reply_events = event_tx.clone();
+                        let reply_src = dest.clone();
+                        let _ = flow_ctx.spawn(async move {
+                            while let Some(reply) = reply_rx.recv().await {
+                                if reply_events
+                                    .send(UdpEvent::Reply {
+                                        assoc_key,
+                                        source: reply_src.clone(),
+                                        payload: reply,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
                                 }
                             }
+                        });
 
-                            next_gen = next_gen.wrapping_add(1);
-                            let gen_id = next_gen;
-                            let (flow_ctx, flow_cancel) = work.child();
-                            let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                            let (reply_tx, mut reply_rx) =
-                                queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                            let _ = in_tx.try_send(decoded.payload);
-
-                            assoc.flows.insert(
-                                dest.clone(),
-                                ActiveDestFlow {
+                        let udp_flow = UdpFlow::new(reply_tx, in_rx);
+                        let handler = assoc.service.handler.clone();
+                        let finish_events = event_tx.clone();
+                        let session_parent = flow_ctx.clone();
+                        let _ = flow_ctx.spawn(async move {
+                            let _cancel_on_drop =
+                                flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                            handler
+                                .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
+                                .await;
+                            let _ = finish_events
+                                .send(UdpEvent::FlowFinished {
+                                    assoc_key,
+                                    destination: dest,
                                     generation: gen_id,
-                                    tx: in_tx,
-                                    cancel: flow_cancel.clone(),
-                                },
-                            );
-
-                            let reply_events = event_tx.clone();
-                            let reply_src = dest.clone();
-                            let _ = flow_ctx.spawn(async move {
-                                while let Some(reply) = reply_rx.recv().await {
-                                    if reply_events
-                                        .send(UdpEvent::Reply {
-                                            assoc_key,
-                                            source: reply_src.clone(),
-                                            payload: reply,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            });
-
-                            let udp_flow = UdpFlow::new(reply_tx, in_rx);
-                            let handler = handler.clone();
-                            let finish_events = event_tx.clone();
-                            let session_parent = flow_ctx.clone();
-                            let _ = flow_ctx.spawn(async move {
-                                let _cancel_on_drop =
-                                    flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                                handler
-                                    .handle_udp(&session_parent, peer, dest.clone(), udp_flow)
-                                    .await;
-                                let _ = finish_events
-                                    .send(UdpEvent::FlowFinished {
-                                        assoc_key,
-                                        destination: dest,
-                                        generation: gen_id,
-                                    })
-                                    .await;
-                            });
-                        }
+                                })
+                                .await;
+                        });
                     }
                 }
-            })
-            .map_err(|_| Ss2022Error::Core(CoreError::Closed))?;
-    }
-
-    Ok(bound_addr)
+            };
+            for (_, assoc) in associations.drain_all() {
+                for (_, flow) in assoc.flows {
+                    flow.cancel.cancel_with(cause.clone());
+                }
+            }
+        })
+        .map_err(|_| Ss2022Error::Core(CoreError::Closed))?;
+    Ok(())
 }
 
 #[cfg(test)]
 #[cfg(feature = "outbound")]
 mod tests {
+    use plumbd_core::{BoxStream, ScopedStream};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    async fn listen(config: ServerConfig, graceful: &Graceful) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = UdpSocket::bind(addr).await.unwrap();
+        let server = Arc::new(Server::new(config).unwrap());
+        server
+            .clone()
+            .accept(listener, graceful, Arc::new(EchoHandler))
+            .unwrap();
+        let service = Arc::new(UdpService {
+            server,
+            handler: Arc::new(EchoHandler),
+        });
+        serve_udp(Arc::new(socket), graceful, move || service.clone()).unwrap();
+        addr
+    }
     use super::*;
     use crate::Ss2022Connector;
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -637,14 +630,7 @@ mod tests {
             let (root, _cancel) = Context::root();
             let graceful = Graceful::new(&root);
             let psk = random_key_b64(method);
-            let addr = spawn(
-                "127.0.0.1:0".parse().unwrap(),
-                ServerConfig::single_user(method, psk.clone()),
-                graceful.clone(),
-                Arc::new(EchoHandler),
-            )
-            .await
-            .unwrap();
+            let addr = listen(ServerConfig::single_user(method, psk.clone()), &graceful).await;
 
             let client = Ss2022Connector::new(addr, method, &psk, DirectCarrier).unwrap();
 
@@ -704,8 +690,7 @@ mod tests {
 
         let (root, _cancel) = Context::root();
         let graceful = Graceful::new(&root);
-        let addr = spawn(
-            "127.0.0.1:0".parse().unwrap(),
+        let addr = listen(
             ServerConfig {
                 method,
                 password: ipsk.clone(),
@@ -721,11 +706,9 @@ mod tests {
                 ],
                 udp_idle_timeout: Duration::from_secs(30),
             },
-            graceful.clone(),
-            Arc::new(EchoHandler),
+            &graceful,
         )
-        .await
-        .unwrap();
+        .await;
 
         let good_client =
             Ss2022Connector::new(addr, method, &format!("{ipsk}:{upsk}"), DirectCarrier).unwrap();

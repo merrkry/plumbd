@@ -288,7 +288,7 @@ interface types {
 
     record session-info {
         id: session-id,
-        inbound-id: inbound-id,
+        inbound-id: option<inbound-id>,
         protocol: transport-protocol,
         source: string,
         destination: endpoint,
@@ -296,7 +296,7 @@ interface types {
 
     record session-snapshot {
         id: session-id,
-        inbound-id: inbound-id,
+        inbound-id: option<inbound-id>,
         outbound-id: option<outbound-id>,
         protocol: transport-protocol,
         source: string,

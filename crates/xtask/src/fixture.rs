@@ -8,7 +8,7 @@ use plumbd_core::{
     BoxFuture, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress, TunConfig,
 };
 use plumbd_engine::{
-    Engine, Forward, Handlers, InboundAddress, InboundSpec, OutboundSpec, Outcome, TcpHandler,
+    Engine, Forward, Handlers, InboundAddress, OutboundSpec, Outcome, Protocol, TcpHandler,
     TcpSession, UdpHandler, UdpSession,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
@@ -112,9 +112,9 @@ pub async fn start_in_process_socks5(
         routed_count: AtomicU64::new(0),
     });
     let (inbound, addr) = engine
-        .create_inbound(
-            InboundSpec::Socks5 {
-                listen,
+        .listen(
+            listen,
+            Protocol::Socks5 {
                 credentials: None,
                 udp_idle_timeout: None,
             },
@@ -149,9 +149,10 @@ impl EngineLauncher for NativeTunLauncher {
                 None => system,
             };
 
-            let (inbound, address) = engine
-                .create_inbound(InboundSpec::Tun { config }, Forward::new(outbound))
-                .await?;
+            let (inbound, address) = engine.open_tun(
+                plumbd_engine::TunSource::System(config),
+                Forward::new(outbound),
+            )?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
             Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
         })

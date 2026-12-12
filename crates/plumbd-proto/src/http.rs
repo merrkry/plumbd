@@ -6,8 +6,8 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "http-outbound")]
-use plumbd_core::{AnyDialer, ConnMeta, Context, DomainEndpoint, TcpConn, TcpDialer};
-use plumbd_core::{BoxStream, CoreError, Endpoint, prefix_stream};
+use plumbd_core::{AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, TcpConn, TcpDialer};
+use plumbd_core::{BoxStream, Endpoint, prefix_stream};
 #[cfg(feature = "http-outbound")]
 use std::net::SocketAddr;
 #[cfg(any(feature = "http-inbound", feature = "http-outbound"))]
@@ -186,93 +186,74 @@ fn parse_response_status(head: &[u8]) -> Result<u16> {
 #[cfg(feature = "http-inbound")]
 pub mod server {
     use super::*;
-    use plumbd_core::{CancelCause, Graceful, InboundHandler};
-    use std::{io, net::SocketAddr};
-    use tokio::{net::TcpListener, sync::Semaphore};
+    use plumbd_core::{
+        Context, InboundHandler,
+        server::{StreamInput, StreamServer},
+    };
+    use std::io;
+    use tokio::sync::Semaphore;
 
     const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
 
-    /// Bind and spawn an HTTP/1.1 CONNECT inbound listener.
-    pub async fn spawn(
-        listen: SocketAddr,
+    pub struct Server {
         credentials: Option<Credentials>,
-        graceful: Graceful,
-        handler: Arc<dyn InboundHandler>,
-    ) -> Result<SocketAddr> {
-        let listener = TcpListener::bind(listen).await?;
-        let local_addr = listener.local_addr()?;
-        let admission = graceful.admission().clone();
-        let work = graceful.work().clone();
-        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+        permits: Semaphore,
+    }
 
-        work.clone()
-            .spawn_unaborted(async move {
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        _ = admission.cancelled() => break,
-                        res = listener.accept() => res,
-                    };
-                    let (tcp, peer) = match accepted {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            tracing::debug!(%err, "HTTP inbound accept failed");
-                            continue;
-                        }
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let (session_ctx, session_cancel) = work.child();
-                    let handler = handler.clone();
-                    let credentials = credentials.clone();
-                    let admission = admission.clone();
-                    let task_ctx = session_ctx.clone();
-                    let _ = session_ctx.spawn(async move {
-                        let _cancel_on_drop = session_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        let mut stream: BoxStream = Box::pin(tcp);
-                        let handshake =
-                            with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                                handle_connect(&mut stream, credentials.as_ref()).await
-                            })
-                            .await;
-                        drop(permit);
-                        let Ok((destination, trailing)) = handshake else {
-                            return;
-                        };
-                        let request = plumbd_core::IncomingTcp::pending(
-                            peer,
-                            destination,
-                            stream,
-                            move |mut stream, reply| {
-                                Box::pin(async move {
-                                    match reply {
-                                        plumbd_core::TcpReply::Accept => {
-                                            stream
-                                                .write_all(
-                                                    b"HTTP/1.1 200 Connection Established\r\n\r\n",
-                                                )
-                                                .await?;
-                                            stream.flush().await?;
-                                            Ok(prefix_stream(trailing, stream))
-                                        }
-                                        plumbd_core::TcpReply::Reject => {
-                                            write_error(&mut stream, "403 Forbidden", false)
-                                                .await?;
-                                            Ok(stream)
-                                        }
-                                    }
-                                })
-                            },
-                        );
-                        handler.handle_tcp(&task_ctx, request).await;
-                    });
-                }
+    impl Server {
+        pub fn new(credentials: Option<Credentials>) -> Self {
+            Self {
+                credentials,
+                permits: Semaphore::new(MAX_CONCURRENT_HANDSHAKES),
+            }
+        }
+    }
+
+    impl StreamServer for Server {
+        async fn serve(
+            &self,
+            ctx: &Context,
+            admission: &Context,
+            input: StreamInput,
+            handler: Arc<dyn InboundHandler>,
+        ) {
+            let Ok(permit) = self.permits.try_acquire() else {
+                return;
+            };
+            let mut stream = input.stream;
+            let peer = input.peer;
+            let handshake = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
+                handle_connect(&mut stream, self.credentials.as_ref()).await
             })
-            .map_err(|_| ProtoError::Core(CoreError::Closed))?;
-
-        Ok(local_addr)
+            .await;
+            drop(permit);
+            let Ok((destination, trailing)) = handshake else {
+                return;
+            };
+            let request = plumbd_core::IncomingTcp::pending(
+                peer,
+                destination,
+                stream,
+                move |mut stream, reply| {
+                    Box::pin(async move {
+                        match reply {
+                            plumbd_core::TcpReply::Accept => {
+                                stream
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                    .await?;
+                                stream.flush().await?;
+                                Ok(prefix_stream(trailing, stream))
+                            }
+                            plumbd_core::TcpReply::Reject => {
+                                write_error(&mut stream, "403 Forbidden", false).await?;
+                                Ok(stream)
+                            }
+                        }
+                    })
+                },
+            );
+            handler.handle_tcp(ctx, request).await;
+        }
     }
 
     async fn handle_connect(
@@ -385,6 +366,7 @@ pub mod server {
 #[cfg(all(feature = "http-inbound", feature = "http-outbound"))]
 mod tests {
     use super::*;
+    use plumbd_core::server::StreamServer;
     use plumbd_core::{BoxFuture, Graceful, InboundHandler, TcpDialer, UdpFlow};
     use std::net::SocketAddr;
     use tokio::net::TcpStream;
@@ -452,14 +434,11 @@ mod tests {
             username: "alice".into(),
             password: "secret".into(),
         };
-        let listen = server::spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            Some(creds.clone()),
-            graceful.clone(),
-            Arc::new(EchoHandler),
-        )
-        .await
-        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        Arc::new(server::Server::new(Some(creds.clone())))
+            .accept(listener, &graceful, Arc::new(EchoHandler))
+            .unwrap();
 
         // 1. Valid auth + domain target round-trip.
         let client = HttpConnector::new(listen, DirectTcpCarrier, Some(creds));

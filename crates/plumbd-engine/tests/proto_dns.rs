@@ -17,10 +17,10 @@ use hickory_proto::{
 use plumbd_core::{
     BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints,
 };
-use plumbd_dns::{DnsHandler, DnsHandlerResult, Responder, server::listener};
+use plumbd_dns::{DnsHandler, DnsHandlerResult};
 use plumbd_engine::{
     Credentials, DnsClientSpec, DnsConfig, DnsUpstream, Engine, EngineError, Forward, Handlers,
-    InboundAddress, InboundSpec, Outbound, OutboundSpec, Outcome, SniffConfig, SniffProtocol,
+    InboundAddress, Outbound, OutboundSpec, Outcome, Protocol, SniffConfig, SniffProtocol,
     TcpHandler, TcpSession, Transports, UdpHandler, UdpSession,
 };
 use plumbd_proto::tls;
@@ -104,9 +104,9 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     };
 
     let (_http_server_addr_inbound, InboundAddress::Socket(http_server_addr)) = backend
-        .create_inbound(
-            InboundSpec::Http {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Http {
                 credentials: Some(http_creds.clone()),
             },
             Forward::new(backend_sys.clone()),
@@ -117,9 +117,9 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         panic!("expected socket address");
     };
     let (_socks_server_addr_inbound, InboundAddress::Socket(socks_server_addr)) = backend
-        .create_inbound(
-            InboundSpec::Socks5 {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Socks5 {
                 credentials: Some(socks_creds.clone()),
                 udp_idle_timeout: Some(Duration::from_secs(30)),
             },
@@ -163,11 +163,9 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         .unwrap();
 
     let (_front_http_addr_inbound, InboundAddress::Socket(front_http_addr)) = front
-        .create_inbound(
-            InboundSpec::Http {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                credentials: None,
-            },
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Http { credentials: None },
             Forward::new(chained_socks_out.clone()),
         )
         .await
@@ -176,9 +174,9 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         panic!("expected socket address");
     };
     let (_front_udp_addr_inbound, InboundAddress::Socket(front_udp_addr)) = front
-        .create_inbound(
-            InboundSpec::Direct {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Direct {
                 destination: Endpoint::Ip(udp_echo),
                 transports: Transports::Both,
                 udp_idle_timeout: Some(Duration::from_secs(30)),
@@ -334,9 +332,9 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
 
     // Direct TCP+UDP inbound pointing to unreachable dummy port 9; only sniffed SNI routes cleanly!
     let (_inbound_addr_inbound, InboundAddress::Socket(inbound_addr)) = engine
-        .create_inbound(
-            InboundSpec::Direct {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Direct {
                 destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
                 transports: Transports::Both,
                 udp_idle_timeout: Some(Duration::from_secs(10)),
@@ -422,17 +420,22 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
         }
     }
 
-    let (root, root_cancel) = Context::root();
-    let auth_graceful = plumbd_core::Graceful::new(&root);
-    let upstream_dns_addr = listener::spawn(
-        "127.0.0.1:0".parse().unwrap(),
-        true,
-        true,
-        auth_graceful.clone(),
-        Arc::new(Responder::new(Arc::new(TestAuthoritative))),
-    )
-    .await
-    .unwrap();
+    let (root, _cancel) = Context::root();
+    let auth = Engine::new(Arc::new(DefaultPlatformHost));
+    let handler = auth
+        .create_dns_handler(Arc::new(TestAuthoritative))
+        .unwrap();
+    let (_upstream, InboundAddress::Socket(upstream_dns_addr)) = auth
+        .listen_dns(
+            "127.0.0.1:0".parse().unwrap(),
+            Transports::Both,
+            plumbd_engine::DnsTarget::Handler(handler),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected socket address")
+    };
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
@@ -459,10 +462,9 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
         .unwrap();
 
     let (_dns_listen_addr_inbound, InboundAddress::Socket(dns_listen_addr)) = engine
-        .create_dns_inbound(
+        .listen_dns(
             "127.0.0.1:0".parse().unwrap(),
-            true,
-            true,
+            Transports::Both,
             plumbd_engine::DnsTarget::Forward(client.clone()),
         )
         .await
@@ -502,9 +504,9 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
 
     // The resolving outbound accepts a domain target.
     let (_direct_addr_inbound, InboundAddress::Socket(direct_addr)) = engine
-        .create_inbound(
-            InboundSpec::Direct {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Direct {
                 destination: Endpoint::Domain {
                     host: "app.local".into(),
                     port: echo_addr.port(),
@@ -573,8 +575,7 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
     );
     assert_eq!(engine.resource_count(), 0);
 
-    root_cancel.cancel();
-    auth_graceful.abort().await;
+    auth.abort().await;
     echo_task.abort();
 }
 
@@ -633,9 +634,9 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
         .unwrap();
 
     let (_inbound_addr_inbound, InboundAddress::Socket(inbound_addr)) = engine
-        .create_inbound(
-            InboundSpec::Direct {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Direct {
                 destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
                 transports: Transports::Tcp,
                 udp_idle_timeout: None,
@@ -689,9 +690,9 @@ async fn lazy_relay_reads_server_banner_without_client_payload() {
         .unwrap();
 
     let (_inbound_addr_inbound, InboundAddress::Socket(inbound_addr)) = engine
-        .create_inbound(
-            InboundSpec::Direct {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Direct {
                 destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
                 transports: Transports::Tcp,
                 udp_idle_timeout: None,
@@ -754,11 +755,9 @@ async fn shared_handler_refuses_pending_connects_with_protocol_errors() {
         .unwrap();
     let listen = "127.0.0.1:0".parse().unwrap();
     let (_http_inbound, InboundAddress::Socket(http)) = engine
-        .create_inbound(
-            InboundSpec::Http {
-                listen,
-                credentials: None,
-            },
+        .listen(
+            listen,
+            Protocol::Http { credentials: None },
             handler.clone(),
         )
         .await
@@ -767,9 +766,9 @@ async fn shared_handler_refuses_pending_connects_with_protocol_errors() {
         panic!()
     };
     let (_socks_inbound, InboundAddress::Socket(socks)) = engine
-        .create_inbound(
-            InboundSpec::Socks5 {
-                listen,
+        .listen(
+            listen,
+            Protocol::Socks5 {
                 credentials: None,
                 udp_idle_timeout: None,
             },
@@ -834,11 +833,9 @@ async fn established_peer_survives_handler_return_and_connect_read_ahead_is_repl
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let (_http_inbound, InboundAddress::Socket(http)) = engine
-        .create_inbound(
-            InboundSpec::Http {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                credentials: None,
-            },
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Http { credentials: None },
             Handlers::Tcp(Arc::new(Inspect(sys, tx))),
         )
         .await
@@ -895,11 +892,9 @@ async fn silent_drop_keeps_pending_connect_open_until_drain() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let (_http_inbound, InboundAddress::Socket(http)) = engine
-        .create_inbound(
-            InboundSpec::Http {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                credentials: None,
-            },
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Http { credentials: None },
             Handlers::Tcp(Arc::new(Silent(tx))),
         )
         .await
@@ -949,9 +944,9 @@ async fn intercept_dns(
         .create_handler(Handlers::shared(Arc::new(Intercept(target))))
         .unwrap();
     let (inbound, InboundAddress::Socket(addr)) = engine
-        .create_inbound(
-            InboundSpec::Direct {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Direct {
                 destination: Endpoint::Ip("192.0.2.1:53".parse().unwrap()),
                 transports: Transports::Both,
                 udp_idle_timeout: None,
@@ -1005,7 +1000,11 @@ async fn registered_dns_handler_replies_and_drops_on_standalone_and_intercepted_
     let id = engine.create_dns_handler(Arc::new(Filter(tx))).unwrap();
     let target = plumbd_engine::DnsTarget::Handler(id);
     let (_standalone_inbound, InboundAddress::Socket(standalone)) = engine
-        .create_dns_inbound("127.0.0.1:0".parse().unwrap(), true, true, target.clone())
+        .listen_dns(
+            "127.0.0.1:0".parse().unwrap(),
+            Transports::Both,
+            target.clone(),
+        )
         .await
         .unwrap()
     else {

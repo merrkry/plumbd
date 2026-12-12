@@ -584,7 +584,7 @@ impl PolicyHandler for TestPolicy {
         }
 
         if let Some((direct_in_id, ss_out)) = &cfg.ss2022_loopback
-            && info.inbound_id.raw == direct_in_id.raw
+            && info.inbound_id.is_some_and(|id| id.raw == direct_in_id.raw)
         {
             return Ok(types::RouteDecision::Forward(types::ForwardTarget {
                 outbound: ss_out.clone(),

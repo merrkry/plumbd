@@ -20,7 +20,7 @@ use plumbd_core::{
 };
 use plumbd_engine::{
     AnyTlsClientConfig, AnyTlsServerConfig, Engine, Forward, Handlers, Hysteria2ClientConfig,
-    Hysteria2ServerConfig, InboundAddress, InboundSpec, OutboundSpec, Outcome, Result, SniffConfig,
+    Hysteria2ServerConfig, InboundAddress, OutboundSpec, Outcome, Protocol, Result, SniffConfig,
     SniffProtocol, Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler, TcpSession,
 };
 use std::{
@@ -119,9 +119,9 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         .unwrap();
 
     let (_socks_addr_inbound, InboundAddress::Socket(socks_addr)) = srv_engine
-        .create_inbound(
-            InboundSpec::Socks5 {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Socks5 {
                 credentials: None,
                 udp_idle_timeout: None,
             },
@@ -138,13 +138,11 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         name: "alice".into(),
         password: user_psk,
     });
-    let (_ss_addr_inbound, InboundAddress::Socket(ss_addr)) = srv_engine
-        .create_inbound(
-            InboundSpec::Shadowsocks2022 {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                config: ss_cfg,
-            },
-            Forward::new(srv_sys),
+    let (ss_inbound, InboundAddress::Socket(ss_addr)) = srv_engine
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Shadowsocks2022 { config: ss_cfg },
+            Forward::new(srv_sys.clone()),
         )
         .await
         .unwrap()
@@ -211,6 +209,30 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
             .unwrap(),
         Bytes::from_static(b"ss2022-chained-udp")
     );
+    // Rotating the server credentials leaves the existing association usable.
+    let replacement =
+        Ss2022ServerConfig::single_user(Ss2022Method::Aes128Gcm, BASE64.encode([0x33u8; 16]));
+    ss_inbound
+        .serve(
+            plumbd_engine::Server::new(
+                Protocol::Shadowsocks2022 {
+                    config: replacement,
+                },
+                Forward::new(srv_sys),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    udp.send(Bytes::from_static(b"after rotation"))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), udp.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        b"after rotation"[..]
+    );
     drop(udp);
 
     assert_eq!(
@@ -241,11 +263,9 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     });
     let srv_cfg = AnyTlsServerConfig::new("anytls-pass", cert_pem.clone(), key_pem);
     let (_anytls_addr_inbound, InboundAddress::Socket(anytls_addr)) = srv_engine
-        .create_inbound(
-            InboundSpec::AnyTls {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                config: srv_cfg,
-            },
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::AnyTls { config: srv_cfg },
             Handlers::Both {
                 tcp: srv_policy.clone(),
                 udp: Arc::new(Forward::new(srv_sys)),
@@ -345,9 +365,9 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         .unwrap();
 
     let (_socks_addr_inbound, InboundAddress::Socket(socks_addr)) = srv_engine
-        .create_inbound(
-            InboundSpec::Socks5 {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Socks5 {
                 credentials: None,
                 udp_idle_timeout: None,
             },
@@ -361,13 +381,13 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
 
     let mut hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
     hy2_srv_cfg.obfs_password = Some("salamander-key".into());
-    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = srv_engine
-        .create_inbound(
-            InboundSpec::Hysteria2 {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                config: hy2_srv_cfg,
+    let (hy2_inbound, InboundAddress::Socket(hy2_addr)) = srv_engine
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Hysteria2 {
+                config: hy2_srv_cfg.clone(),
             },
-            Forward::new(srv_sys),
+            Forward::new(srv_sys.clone()),
         )
         .await
         .unwrap()
@@ -395,8 +415,8 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     hy2_cli_cfg.obfs_password = Some("salamander-key".into());
     let cli_hy2 = cli_engine
         .create_outbound(OutboundSpec::Hysteria2 {
-            config: hy2_cli_cfg,
-            carrier: cli_socks,
+            config: hy2_cli_cfg.clone(),
+            carrier: cli_socks.clone(),
         })
         .unwrap();
 
@@ -418,6 +438,40 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     assert_eq!(out, b"hy2-over-socks5-tcp");
     drop(tcp);
 
+    // A replacement can change authentication but not the socket framing.
+    let replace = |config| {
+        hy2_inbound.serve(
+            plumbd_engine::Server::new(
+                Protocol::Hysteria2 { config },
+                Forward::new(srv_sys.clone()),
+            )
+            .unwrap(),
+        )
+    };
+    hy2_srv_cfg.obfs_password = None;
+    assert!(replace(hy2_srv_cfg.clone()).is_err());
+    hy2_srv_cfg.obfs_password = Some("salamander-key".into());
+    hy2_srv_cfg.password = "rotated".into();
+    replace(hy2_srv_cfg).unwrap();
+    hy2_cli_cfg.password = "rotated".into();
+    let fresh = cli_engine
+        .create_outbound(OutboundSpec::Hysteria2 {
+            config: hy2_cli_cfg,
+            carrier: cli_socks,
+        })
+        .unwrap();
+    let mut stream = fresh
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
+        .unwrap();
+    stream.write_u8(42).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 42);
+    drop(stream);
+
+    // Reuse the original QUIC connection after the password change.
     // Fragmented 3500-byte UDP datagram through Hysteria 2 over SOCKS5 carrier.
     let mut udp = dialers
         .dial_udp(&ctx, &Endpoint::Ip(udp_echo))
@@ -459,9 +513,9 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
 
     let hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
     let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = srv_engine
-        .create_inbound(
-            InboundSpec::Hysteria2 {
-                listen: "127.0.0.1:0".parse().unwrap(),
+        .listen(
+            "127.0.0.1:0".parse().unwrap(),
+            Protocol::Hysteria2 {
                 config: hy2_srv_cfg,
             },
             Forward::new(srv_sys),

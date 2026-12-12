@@ -9,9 +9,9 @@ use crate::{
 use bytes::Bytes;
 #[cfg(feature = "socks5-outbound")]
 use plumbd_core::{
-    AnyDialer, ConnMeta, Context, DomainEndpoint, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
-use plumbd_core::{BoxStream, CancelCause, CoreError, Endpoint, UdpFlow, queue};
+use plumbd_core::{BoxStream, CancelCause, Endpoint, UdpFlow, queue};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -537,12 +537,12 @@ pub mod server {
     use super::*;
     use crate::is_transient_udp_recv_error;
     use ahash::AHashMap;
-    use plumbd_core::{Activity, Context, Graceful, InboundHandler};
-    use std::time::Duration;
-    use tokio::{
-        net::{TcpListener, UdpSocket},
-        sync::{Semaphore, mpsc},
+    use plumbd_core::{
+        Activity, Context, InboundHandler,
+        server::{DatagramSocket, StreamInput, StreamServer},
     };
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, mpsc};
 
     const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
     const MAX_UDP_DESTINATIONS: usize = 4096;
@@ -558,103 +558,101 @@ pub mod server {
         SocketAddr::new(addr.ip().to_canonical(), addr.port())
     }
 
-    /// Bind and spawn a SOCKS5 inbound listener supporting TCP `CONNECT` and `UDP ASSOCIATE`.
-    pub async fn spawn(
-        listen: SocketAddr,
+    pub struct Server {
         credentials: Option<Credentials>,
+        permits: Semaphore,
         udp_idle_timeout: Duration,
-        graceful: Graceful,
-        handler: Arc<dyn InboundHandler>,
-    ) -> Result<SocketAddr> {
-        if udp_idle_timeout.is_zero() {
-            return Err(ProtoError::InvalidConfig(
-                "SOCKS5 UDP idle timeout must be positive".into(),
-            ));
-        }
-        let listener = TcpListener::bind(listen).await?;
-        let local_addr = listener.local_addr()?;
-        let admission = graceful.admission().clone();
-        let work = graceful.work().clone();
-        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    }
 
-        work.clone()
-            .spawn_unaborted(async move {
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        _ = admission.cancelled() => break,
-                        res = listener.accept() => res,
-                    };
-                    let (tcp, peer) = match accepted {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            tracing::debug!(%err, "SOCKS5 inbound accept failed");
-                            continue;
-                        }
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let (session_ctx, session_cancel) = work.child();
-                    let handler = handler.clone();
-                    let credentials = credentials.clone();
-                    let admission = admission.clone();
-                    let peer = canonical_addr(peer);
-                    let tcp_local = canonical_addr(tcp.local_addr().unwrap_or(local_addr));
-                    let task_ctx = session_ctx.clone();
-
-                    let _ = session_ctx.spawn(async move {
-                        let _cancel_on_drop = session_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        let mut stream: BoxStream = Box::pin(tcp);
-                        let cmd = with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                            handshake(&mut stream, credentials.as_ref()).await
-                        })
-                        .await;
-                        drop(permit);
-                        let Ok(cmd) = cmd else {
-                            return;
-                        };
-                        match cmd {
-                            Command::Connect(destination) => {
-                                let request = plumbd_core::IncomingTcp::pending(
-                                    peer,
-                                    destination,
-                                    stream,
-                                    move |mut stream, reply| {
-                                        Box::pin(async move {
-                                            let rep = match reply {
-                                                plumbd_core::TcpReply::Accept => REP_SUCCEEDED,
-                                                plumbd_core::TcpReply::Reject => 0x02,
-                                            };
-                                            write_reply(&mut stream, rep, tcp_local).await?;
-                                            Ok(stream)
-                                        })
-                                    },
-                                );
-                                handler.handle_tcp(&task_ctx, request).await;
-                            }
-                            Command::UdpAssociate(advertised) => {
-                                run_udp_associate(
-                                    &admission,
-                                    &task_ctx,
-                                    stream,
-                                    tcp_local,
-                                    canonical_addr(peer),
-                                    advertised,
-                                    udp_idle_timeout,
-                                    handler,
-                                )
-                                .await;
-                            }
-                            Command::Unsupported => {}
-                        }
-                    });
-                }
+    impl Server {
+        pub fn new(credentials: Option<Credentials>, udp_idle_timeout: Duration) -> Result<Self> {
+            if udp_idle_timeout.is_zero() {
+                return Err(ProtoError::InvalidConfig(
+                    "SOCKS5 UDP idle timeout must be positive".into(),
+                ));
+            }
+            Ok(Self {
+                credentials,
+                udp_idle_timeout,
+                permits: Semaphore::new(MAX_CONCURRENT_HANDSHAKES),
             })
-            .map_err(|_| ProtoError::Core(CoreError::Closed))?;
+        }
+    }
 
-        Ok(local_addr)
+    impl StreamServer for Server {
+        async fn serve(
+            &self,
+            ctx: &Context,
+            admission: &Context,
+            input: StreamInput,
+            handler: Arc<dyn InboundHandler>,
+        ) {
+            let Ok(permit) = self.permits.try_acquire() else {
+                return;
+            };
+            let mut stream = input.stream;
+            let peer = canonical_addr(input.peer);
+            let tcp_local = canonical_addr(input.local);
+            let cmd = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
+                handshake(&mut stream, self.credentials.as_ref()).await
+            })
+            .await;
+            drop(permit);
+            let Ok(cmd) = cmd else {
+                return;
+            };
+            match cmd {
+                Command::Connect(destination) => {
+                    let request = plumbd_core::IncomingTcp::pending(
+                        peer,
+                        destination,
+                        stream,
+                        move |mut stream, reply| {
+                            Box::pin(async move {
+                                let rep = match reply {
+                                    plumbd_core::TcpReply::Accept => REP_SUCCEEDED,
+                                    plumbd_core::TcpReply::Reject => 0x02,
+                                };
+                                write_reply(&mut stream, rep, tcp_local).await?;
+                                Ok(stream)
+                            })
+                        },
+                    );
+                    handler.handle_tcp(ctx, request).await;
+                }
+                Command::UdpAssociate(advertised) => {
+                    let setup = async {
+                        let Some(bind) = input.bind_udp else {
+                            let _ = write_reply(&mut stream, REP_COMMAND_NOT_SUPPORTED, tcp_local)
+                                .await;
+                            return None;
+                        };
+                        let Ok(socket) = bind(SocketAddr::new(tcp_local.ip(), 0)).await else {
+                            let _ = write_reply(&mut stream, 0x01, tcp_local).await;
+                            return None;
+                        };
+                        let local = canonical_addr(socket.local_addr().ok()?);
+                        write_reply(&mut stream, REP_SUCCEEDED, local).await.ok()?;
+                        Some(socket)
+                    };
+                    let Ok(Some(socket)) = admission.run(setup).await else {
+                        return;
+                    };
+                    run_udp_associate(
+                        admission,
+                        ctx,
+                        stream,
+                        socket,
+                        peer,
+                        advertised,
+                        self.udp_idle_timeout,
+                        handler,
+                    )
+                    .await;
+                }
+                Command::Unsupported => {}
+            }
+        }
     }
 
     async fn write_reply(stream: &mut BoxStream, rep: u8, bind_addr: SocketAddr) -> Result<()> {
@@ -755,27 +753,12 @@ pub mod server {
         admission: &Context,
         session_ctx: &Context,
         mut control: BoxStream,
-        tcp_local: SocketAddr,
+        udp_sock: Arc<dyn DatagramSocket>,
         client_tcp: SocketAddr,
         advertised: Endpoint,
         idle_timeout: Duration,
         handler: Arc<dyn InboundHandler>,
     ) {
-        let bind_ip = tcp_local.ip();
-        let Ok(udp_sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await else {
-            return;
-        };
-        let Ok(udp_local) = udp_sock.local_addr() else {
-            return;
-        };
-        let udp_local = canonical_addr(udp_local);
-        if write_reply(&mut control, REP_SUCCEEDED, udp_local)
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let udp_sock = Arc::new(udp_sock);
         let mut pinned_peer: Option<SocketAddr> =
             (advertised.port() != 0).then_some(SocketAddr::new(client_tcp.ip(), advertised.port()));
         let mut flows: AHashMap<Endpoint, AssocFlow> = AHashMap::new();
@@ -902,6 +885,7 @@ pub mod server {
 #[cfg(all(feature = "socks5-inbound", feature = "socks5-outbound"))]
 mod tests {
     use super::*;
+    use plumbd_core::server::StreamServer;
     use plumbd_core::{BoxFuture, Graceful, InboundHandler};
     use tokio::net::{TcpStream, UdpSocket};
 
@@ -1043,14 +1027,12 @@ mod tests {
             username: "bob".into(),
             password: "pw".into(),
         };
-        let listen = server::spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            Some(creds.clone()),
-            std::time::Duration::from_secs(30),
-            graceful.clone(),
-            Arc::new(EchoHandler),
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        Arc::new(
+            server::Server::new(Some(creds.clone()), std::time::Duration::from_secs(30)).unwrap(),
         )
-        .await
+        .accept(listener, &graceful, Arc::new(EchoHandler))
         .unwrap();
 
         let client = Socks5Connector::new(listen, Some(creds), DirectCarrier, DirectCarrier);
@@ -1106,17 +1088,13 @@ mod tests {
     async fn dual_stack_socks5_reports_canonical_ipv4_to_ipv4_clients() {
         let (root, _cancel) = Context::root();
         let graceful = Graceful::new(&root);
-        let Ok(listen) = server::spawn(
-            "[::]:0".parse().unwrap(),
-            None,
-            std::time::Duration::from_secs(10),
-            graceful.clone(),
-            Arc::new(EchoHandler),
-        )
-        .await
-        else {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::]:0").await else {
             return;
         };
+        let listen = listener.local_addr().unwrap();
+        Arc::new(server::Server::new(None, std::time::Duration::from_secs(10)).unwrap())
+            .accept(listener, &graceful, Arc::new(EchoHandler))
+            .unwrap();
         let v4_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen.port());
 
         // 1. CONNECT reply BND.ADDR must be ATYP=IPv4 (not ::ffff:127.0.0.1).

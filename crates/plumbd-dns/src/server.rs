@@ -167,10 +167,9 @@ pub mod listener {
     use crate::{DnsError, Result};
     use plumbd_core::{CancelCause, CoreError, Graceful};
     use plumbd_proto::is_transient_udp_recv_error;
-    use std::{net::SocketAddr, time::Duration};
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, UdpSocket},
         sync::Semaphore,
     };
 
@@ -267,114 +266,77 @@ pub mod listener {
             .await;
     }
 
-    /// Bind and spawn a standalone UDP and/or TCP DNS listener.
-    pub async fn spawn(
-        listen: SocketAddr,
-        enable_udp: bool,
-        enable_tcp: bool,
-        graceful: Graceful,
+    pub struct Server {
         responder: Arc<Responder>,
-    ) -> Result<SocketAddr> {
-        if !enable_udp && !enable_tcp {
-            return Err(DnsError::InvalidConfig(
-                "DNS listener requires at least one of UDP or TCP".into(),
-            ));
+        permits: Semaphore,
+    }
+
+    impl Server {
+        pub fn new(responder: Arc<Responder>) -> Self {
+            Self {
+                responder,
+                permits: Semaphore::new(MAX_TCP_CONCURRENCY),
+            }
         }
 
-        // Bind TCP first when both are requested so port 0 shares the exact bound port.
-        let mut bound_addr = listen;
-        let tcp_listener = if enable_tcp {
-            let listener = TcpListener::bind(bound_addr).await?;
-            bound_addr = listener.local_addr()?;
-            Some(listener)
-        } else {
-            None
-        };
-        let udp_socket = if enable_udp {
-            let sock = UdpSocket::bind(bound_addr).await?;
-            bound_addr = sock.local_addr()?;
-            Some(Arc::new(sock))
-        } else {
-            None
-        };
+        pub async fn serve(
+            &self,
+            ctx: &Context,
+            admission: &Context,
+            stream: plumbd_core::BoxStream,
+        ) {
+            let Ok(_permit) = self.permits.try_acquire() else {
+                return;
+            };
+            serve_tcp(ctx, admission, stream, self.responder.clone(), None).await;
+        }
+    }
 
+    /// Each datagram selects a responder before its query task is scheduled.
+    pub fn serve_udp(
+        sock: Arc<dyn plumbd_core::server::DatagramSocket>,
+        graceful: &Graceful,
+        select: impl Fn() -> Arc<Server> + Send + 'static,
+    ) -> Result<()> {
         let admission = graceful.admission().clone();
-        let work = graceful.work().clone();
-
-        if let Some(sock) = udp_socket {
-            let admission = admission.clone();
-            let work_c = work.clone();
-            let responder = responder.clone();
-            let permits = Arc::new(Semaphore::new(MAX_UDP_CONCURRENCY));
-            work.spawn_unaborted(async move {
-                let mut buf = vec![0u8; usize::from(u16::MAX)];
-                loop {
-                    let recv = tokio::select! {
-                        biased;
-                        _ = admission.cancelled() => break,
-                        res = sock.recv_from(&mut buf) => res,
-                    };
-                    let (n, peer) = match recv {
-                        Ok(pair) => pair,
-                        Err(err) if is_transient_udp_recv_error(&err) => continue,
-                        Err(_) => break,
-                    };
-                    if peer.port() == 0 {
-                        continue;
+        let work = graceful.work();
+        let work_c = work.clone();
+        let permits = Arc::new(Semaphore::new(MAX_UDP_CONCURRENCY));
+        work.spawn_unaborted(async move {
+            let mut buf = vec![0u8; usize::from(u16::MAX)];
+            loop {
+                let recv = tokio::select! {
+                    biased;
+                    _ = admission.cancelled() => break,
+                    res = sock.recv_from(&mut buf) => res,
+                };
+                let (n, peer) = match recv {
+                    Ok(pair) => pair,
+                    Err(err) if is_transient_udp_recv_error(&err) => continue,
+                    Err(_) => break,
+                };
+                if peer.port() == 0 {
+                    continue;
+                }
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let packet = buf[..n].to_vec();
+                let sock = sock.clone();
+                let responder = select().responder.clone();
+                let (q_ctx, q_cancel) = work_c.child();
+                let task_ctx = q_ctx.clone();
+                let _ = q_ctx.spawn(async move {
+                    let _permit = permit;
+                    let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    if let Some(reply) = responder.respond(&task_ctx, &packet, false).await {
+                        let _ = sock.send_to(&reply, peer).await;
                     }
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let packet = buf[..n].to_vec();
-                    let sock = sock.clone();
-                    let responder = responder.clone();
-                    let (q_ctx, q_cancel) = work_c.child();
-                    let task_ctx = q_ctx.clone();
-                    let _ = q_ctx.spawn(async move {
-                        let _permit = permit;
-                        let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        if let Some(reply) = responder.respond(&task_ctx, &packet, false).await {
-                            let _ = sock.send_to(&reply, peer).await;
-                        }
-                    });
-                }
-            })
-            .map_err(|_| DnsError::Core(CoreError::Closed))?;
-        }
-
-        if let Some(listener) = tcp_listener {
-            let permits = Arc::new(Semaphore::new(MAX_TCP_CONCURRENCY));
-            let work_c = work.clone();
-            work.spawn_unaborted(async move {
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        _ = admission.cancelled() => break,
-                        res = listener.accept() => res,
-                    };
-                    let (stream, _peer) = match accepted {
-                        Ok(pair) => pair,
-                        Err(_) => continue,
-                    };
-                    let _ = stream.set_nodelay(true);
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let responder = responder.clone();
-                    let admission = admission.clone();
-                    let (conn_ctx, conn_cancel) = work_c.child();
-                    let task_ctx = conn_ctx.clone();
-                    let _ = conn_ctx.spawn(async move {
-                        let _permit = permit;
-                        let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        serve_tcp(&task_ctx, &admission, stream, responder, None).await;
-                    });
-                }
-            })
-            .map_err(|_| DnsError::Core(CoreError::Closed))?;
-        }
-
-        Ok(bound_addr)
+                });
+            }
+        })
+        .map_err(|_| DnsError::Core(CoreError::Closed))?;
+        Ok(())
     }
 }
 
@@ -402,6 +364,23 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream, UdpSocket},
     };
+
+    async fn listen(graceful: &Graceful, responder: Arc<Responder>, udp: bool) -> SocketAddr {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = Arc::new(listener::Server::new(responder));
+        if udp {
+            let sock = UdpSocket::bind(addr).await.unwrap();
+            let server = server.clone();
+            listener::serve_udp(Arc::new(sock), graceful, move || server.clone()).unwrap();
+        }
+        plumbd_core::server::accept_tcp(tcp, graceful, move |ctx, admission, input| {
+            let server = server.clone();
+            async move { server.serve(&ctx, &admission, input.stream).await }
+        })
+        .unwrap();
+        addr
+    }
 
     struct DirectCarrier;
     impl TcpDialer<SocketAddr> for DirectCarrier {
@@ -561,15 +540,7 @@ mod tests {
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: true,
         })));
-        let addr = listener::spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            true,
-            true,
-            graceful.clone(),
-            responder,
-        )
-        .await
-        .unwrap();
+        let addr = listen(&graceful, responder, true).await;
 
         let client = DnsClient::new(
             DnsConfig::new(DnsUpstream::Udp {
@@ -1176,15 +1147,7 @@ mod tests {
             slow_release: slow_release.clone(),
             fast_answered: fast_answered.clone(),
         })));
-        let addr = listener::spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            false,
-            true,
-            srv_graceful.clone(),
-            responder,
-        )
-        .await
-        .unwrap();
+        let addr = listen(&srv_graceful, responder, false).await;
 
         let dial_started = Arc::new(Notify::new());
         let dial_release = Arc::new(Notify::new());

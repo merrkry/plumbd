@@ -608,7 +608,7 @@ impl UdpFlow {
     }
 
     /// Create an outbound UDP flow backed directly by a batched [`PacketIo`],
-    /// bound to `ctx` via [`ScopedPacketIo`] so both direct handoff and channel
+    /// bound to `ctx` via [`crate::ScopedPacketIo`] so both direct handoff and channel
     /// fallback revoke `io` when `ctx` cancels. Captures the current Tokio
     /// runtime handle so later synchronous [`UdpFlow::split`] calls never panic;
     /// returns an I/O error if called outside a Tokio runtime.

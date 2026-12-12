@@ -52,14 +52,24 @@ where
     }
 
     pub fn get_and_touch(&mut self, key: &K, expires_at: Instant) -> Option<&mut V> {
-        let (_, old_exp, old_seq) = self.entries.get_mut(key)?;
+        self.get_and_touch_with(key, |_| expires_at)
+    }
+
+    /// Renew an entry using its own lifetime, even after the default for new entries changes.
+    pub fn get_and_touch_with(
+        &mut self,
+        key: &K,
+        expiry: impl FnOnce(&V) -> Instant,
+    ) -> Option<&mut V> {
+        let (value, old_exp, old_seq) = self.entries.get_mut(key)?;
+        let expires_at = expiry(value);
         self.order.remove(&(*old_exp, *old_seq, key.clone()));
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         *old_exp = expires_at;
         *old_seq = seq;
         self.order.insert((expires_at, seq, key.clone()));
-        self.entries.get_mut(key).map(|(v, _, _)| v)
+        Some(value)
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {

@@ -1,0 +1,356 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration tests assert expected results"
+)]
+
+use plumbd_core::{
+    BoxFuture, Context, DefaultPlatformHost, Endpoint, IncomingTcp, TcpConn, UdpConn, UdpFlow,
+};
+use plumbd_engine::{
+    Engine, EngineEvent, Handlers, InboundAddress, Outcome, Result, Server, TcpHandler, TcpSession,
+    Transports, UdpHandler, UdpSession,
+};
+#[cfg(feature = "socks5-inbound")]
+use plumbd_engine::{Protocol, StreamInput};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+#[cfg(all(feature = "http-inbound", feature = "socks5-inbound"))]
+use tokio::net::{TcpListener, TcpStream};
+
+struct Reject;
+
+impl TcpHandler for Reject {
+    fn handle_tcp<'a>(&'a self, _: TcpSession<'a>) -> BoxFuture<'a, Result<Outcome<TcpConn>>> {
+        Box::pin(async { Ok(Outcome::Reject) })
+    }
+}
+impl UdpHandler for Reject {
+    fn handle_udp<'a>(&'a self, _: UdpSession<'a>) -> BoxFuture<'a, Result<Outcome<UdpConn>>> {
+        Box::pin(async { Ok(Outcome::Reject) })
+    }
+}
+
+fn peer() -> SocketAddr {
+    "192.0.2.1:4321".parse().unwrap()
+}
+fn local() -> SocketAddr {
+    "192.0.2.2:1080".parse().unwrap()
+}
+
+#[tokio::test]
+async fn direct_calls_borrow_inputs_and_report_no_listener() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let handler = engine
+        .create_handler(Handlers::shared(Arc::new(Reject)))
+        .unwrap();
+    let mut events = engine.subscribe_events();
+    let (ctx, _cancel) = Context::root();
+    let (mut client, stream) = duplex(1);
+    let mut incoming = IncomingTcp::accepted(peer(), Endpoint::Ip(local()), Box::pin(stream));
+    let outcome = engine
+        .handle_tcp(&ctx, handler.clone(), &mut incoming)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Reject));
+    let mut stream = incoming.into_datapath(&ctx).await.unwrap();
+    client.write_u8(42).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 42);
+    let (mut sender, mut flow) = UdpFlow::pair(1024);
+    let outcome = engine
+        .handle_udp(
+            &ctx,
+            handler.clone(),
+            peer(),
+            Endpoint::Ip(local()),
+            &mut flow,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Reject));
+    sender.send("still open".into()).await.unwrap();
+    assert_eq!(flow.recv().await.unwrap(), "still open");
+    for _ in 0..2 {
+        let EngineEvent::SessionOpened(open) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(open.inbound, None);
+        assert_eq!(open.source, peer());
+        assert_eq!(open.destination, Endpoint::Ip(local()));
+        assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
+    }
+    handler.drain(None).await;
+    assert!(matches!(
+        engine
+            .handle_udp(&ctx, handler, peer(), Endpoint::Ip(local()), &mut flow)
+            .await,
+        Err(plumbd_engine::EngineError::Closed)
+    ));
+}
+
+#[cfg(feature = "socks5-inbound")]
+fn socks() -> Server {
+    Server::new(
+        Protocol::Socks5 {
+            credentials: None,
+            udp_idle_timeout: None,
+        },
+        Handlers::shared(Arc::new(Reject)),
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "socks5-inbound")]
+const CONNECT: &[u8] = &[5, 1, 0, 1, 192, 0, 2, 3, 0, 80];
+
+#[cfg(feature = "socks5-inbound")]
+#[tokio::test]
+async fn cancel_socks_during_partial_read_and_blocked_write() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let server = socks();
+    for greeting in [&[5][..], &[5, 1, 0]] {
+        let (ctx, cancel) = Context::root();
+        let (mut client, stream) = duplex(1);
+        let mut serving = std::pin::pin!(engine.serve_stream(
+            &ctx,
+            &server,
+            StreamInput::new(Box::pin(stream), peer(), local())
+        ));
+        // A single poll consumes the queued byte, then blocks on the next
+        // read or on writing the second byte of the method selection.
+        for byte in greeting {
+            client.write_u8(*byte).await.unwrap();
+            tokio::select! {
+                biased;
+                result = &mut serving => panic!("premature exit: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        cancel.cancel();
+        assert!(matches!(
+            serving.await,
+            Err(plumbd_engine::EngineError::Core(
+                plumbd_core::CoreError::Cancelled(_)
+            ))
+        ));
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        if greeting.len() == 1 {
+            assert!(reply.is_empty())
+        } else {
+            assert_eq!(reply, [5]);
+        }
+    }
+    assert!(engine.sessions().is_empty());
+    assert_eq!(engine.resource_count(), 0);
+    engine.drain(None).await;
+}
+
+#[cfg(feature = "socks5-inbound")]
+#[tokio::test]
+async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_source() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let mut events = engine.subscribe_events();
+    let (ctx, _cancel) = Context::root();
+    let server = socks();
+    for (command, expected) in [(1, 2), (3, 7)] {
+        let (mut client, stream) = duplex(1);
+        let input = StreamInput::new(Box::pin(stream), peer(), local());
+        let client_io = async {
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+            let mut request = CONNECT.to_vec();
+            request[1] = command;
+            client.write_all(&request).await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, expected, 0, 1, 192, 0, 2, 2, 4, 56]);
+        };
+        let (result, ()) = tokio::join!(engine.serve_stream(&ctx, &server, input), client_io);
+        result.unwrap();
+    }
+    let EngineEvent::SessionOpened(open) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(open.source, peer());
+    assert_eq!(
+        open.destination,
+        Endpoint::Ip("192.0.2.3:80".parse().unwrap())
+    );
+    assert_eq!(open.inbound, None);
+    assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
+    assert!(events.is_empty());
+}
+
+#[cfg(all(feature = "http-inbound", feature = "socks5-inbound"))]
+#[tokio::test]
+async fn switch_protocol_on_bound_port_mid_handshake() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (inbound, InboundAddress::Socket(addr)) = engine
+        .bind_socket("127.0.0.1:0".parse().unwrap(), Transports::Tcp)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    assert!(TcpListener::bind(addr).await.is_err());
+    let incompatible = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(local()),
+            transports: Transports::Udp,
+            udp_idle_timeout: None,
+        },
+        Handlers::Udp(Arc::new(Reject)),
+    )
+    .unwrap();
+    assert!(inbound.serve(incompatible.clone()).is_err());
+    inbound.serve(socks()).unwrap();
+    assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+    inbound
+        .serve(
+            Server::new(
+                Protocol::Http { credentials: None },
+                Handlers::Tcp(Arc::new(Reject)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(inbound.serve(incompatible).is_err());
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    next.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    next.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 403"));
+    client.write_all(CONNECT).await.unwrap();
+    assert_eq!(client.read_u16().await.unwrap(), 0x0502);
+    inbound.drain(None).await;
+    assert!(inbound.serve(socks()).is_err());
+    let _rebound = TcpListener::bind(addr).await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_dns_selects_a_handler_per_datagram_and_preserves_peer_addresses() {
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query, ResponseCode},
+        rr::{Name, RecordType},
+        serialize::binary::{BinDecodable, BinEncodable},
+    };
+    use plumbd_dns::{DnsHandler, DnsHandlerResult};
+    use plumbd_engine::{DatagramSocket, DnsTarget};
+    use std::{
+        io,
+        task::{Context as TaskContext, Poll, ready},
+    };
+    use tokio::{io::ReadBuf, sync::mpsc};
+
+    type Packet = (SocketAddr, Vec<u8>);
+    struct MemorySocket {
+        requests: parking_lot::Mutex<mpsc::UnboundedReceiver<Packet>>,
+        replies: mpsc::UnboundedSender<Packet>,
+    }
+    impl DatagramSocket for MemorySocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(local())
+        }
+        fn poll_recv_from(
+            &self,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<SocketAddr>> {
+            let (source, packet) = ready!(self.requests.lock().poll_recv(cx)).unwrap();
+            buf.put_slice(&packet);
+            Poll::Ready(Ok(source))
+        }
+        fn try_send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+            self.replies.send((peer, data.to_vec())).unwrap();
+            Ok(data.len())
+        }
+        fn poll_send_to(
+            &self,
+            _: &mut TaskContext<'_>,
+            data: &[u8],
+            peer: SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(self.try_send_to(data, peer))
+        }
+    }
+
+    struct Answer(ResponseCode);
+    impl DnsHandler for Answer {
+        fn handle<'a>(
+            &'a self,
+            _: &'a Context,
+            query: Message,
+        ) -> BoxFuture<'a, plumbd_dns::Result<DnsHandlerResult>> {
+            Box::pin(async move {
+                let mut reply = Message::error_msg(0, OpCode::Query, self.0);
+                reply.queries = query.queries;
+                Ok(DnsHandlerResult::Reply(reply))
+            })
+        }
+    }
+
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (tx, requests) = mpsc::unbounded_channel();
+    let (replies, mut rx) = mpsc::unbounded_channel();
+    let socket = Arc::new(MemorySocket {
+        requests: parking_lot::Mutex::new(requests),
+        replies,
+    });
+    let (inbound, address) = engine.bind_datagrams(socket).unwrap();
+    assert_eq!(address, InboundAddress::Socket(local()));
+    let mut query = Message::new(42, MessageType::Query, OpCode::Query);
+    query.add_query(Query::query(
+        Name::from_utf8("example.org.").unwrap(),
+        RecordType::A,
+    ));
+    for code in [ResponseCode::Refused, ResponseCode::NXDomain] {
+        let target = DnsTarget::Handler(engine.create_dns_handler(Arc::new(Answer(code))).unwrap());
+        inbound
+            .serve(Server::dns(Transports::Udp, target).unwrap())
+            .unwrap();
+        tx.send((peer(), query.to_bytes().unwrap())).unwrap();
+        let (to, bytes) = rx.recv().await.unwrap();
+        assert_eq!(to, peer());
+        let reply = Message::from_bytes(&bytes).unwrap();
+        assert_eq!(reply.metadata.id, 42);
+        assert_eq!(reply.metadata.response_code, code);
+    }
+    inbound.drain(None).await;
+    assert!(tx.is_closed());
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[cfg(feature = "socks5-inbound")]
+#[tokio::test]
+async fn drain_interrupts_a_pending_socks_udp_endpoint_request() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let server = socks();
+    let (ctx, _cancel) = Context::root();
+    let (mut client, stream) = duplex(32);
+    let mut input = StreamInput::new(Box::pin(stream), peer(), local());
+    let (started, binding) = tokio::sync::oneshot::channel();
+    input.bind_udp = Some(Box::new(move |addr| {
+        Box::pin(async move {
+            assert_eq!(addr, SocketAddr::new(local().ip(), 0));
+            started.send(()).unwrap();
+            std::future::pending().await
+        })
+    }));
+    client
+        .write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let (result, outcome) = tokio::join!(engine.serve_stream(&ctx, &server, input), async {
+        binding.await.unwrap();
+        engine.drain(None).await
+    });
+    result.unwrap();
+    assert_eq!(outcome, plumbd_core::ShutdownOutcome::Drained);
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert_eq!(response, [5, 0]);
+}

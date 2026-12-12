@@ -9,7 +9,7 @@ use plumbd_core::{
     DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints, TunAddress,
     TunConfig,
 };
-use plumbd_engine::{Engine, Forward, InboundAddress, InboundSpec, OutboundSpec};
+use plumbd_engine::{Engine, Forward, InboundAddress, OutboundSpec, TunSource};
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
@@ -212,22 +212,24 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     };
     let (in_tx, in_rx) = mpsc::channel(256);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
-    let (_inbound, addr) = engine
-        .create_inbound(
-            InboundSpec::CustomTun {
-                tun: CustomTun::new(
-                    "memtun0",
-                    1500,
-                    Some(Duration::from_secs(30)),
-                    vec![(MemRx(in_rx), MemTx(out_tx))],
-                )
-                .unwrap(),
-            },
-            handlers,
-        )
-        .await
+    let (inbound, addr) = engine
+        .bind_tun(TunSource::Custom(
+            CustomTun::new(
+                "memtun0",
+                1500,
+                Some(Duration::from_secs(30)),
+                vec![(MemRx(in_rx), MemTx(out_tx))],
+            )
+            .unwrap(),
+        ))
         .unwrap();
     assert_eq!(addr, InboundAddress::Tun("memtun0".into()));
+    inbound
+        .serve_tun(Forward {
+            outbound: actual_out.clone(),
+            destination: Some(Endpoint::Ip(tcp_echo_addr)),
+        })
+        .unwrap();
 
     // 1. TCP session over TUN -> SystemOutbound (takes zero-hop `take_over` path!).
     let client_tcp: SocketAddr = "198.18.0.2:41000".parse().unwrap();
@@ -279,7 +281,9 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     assert_eq!(snaps[0].traffic.tx_bytes, 13);
     assert_eq!(snaps[0].traffic.rx_bytes, 13);
 
-    // 2. UDP session over TUN -> SystemOutbound with target rewrite.
+    // Change the destination for new UDP flows while the TCP relay is active.
+    inbound.serve_tun(handlers).unwrap();
+    assert_eq!(engine.sessions()[0].id, snaps[0].id);
     let client_udp: SocketAddr = "198.18.0.2:42000".parse().unwrap();
     let remote_udp: SocketAddr = "203.0.113.20:53".parse().unwrap();
     in_tx
@@ -403,23 +407,19 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                     outbound,
                     destination: Some(Endpoint::Ip(target)),
                 };
-                let (inbound, addr) = engine
-                    .create_inbound(
-                        InboundSpec::Tun {
-                            config: TunConfig {
-                                name: "android-tun0".into(),
-                                mtu: 1500,
-                                addresses: vec![TunAddress {
-                                    address: "198.18.0.1".parse().unwrap(),
-                                    prefix: 24,
-                                }],
-                                udp_idle_timeout: Some(Duration::from_secs(30)),
-                                congestion_control: plumbd_core::TunCongestionControl::Cubic,
-                            },
-                        },
-                        forward,
-                    )
-                    .await?;
+                let (inbound, addr) = engine.open_tun(
+                    TunSource::System(TunConfig {
+                        name: "android-tun0".into(),
+                        mtu: 1500,
+                        addresses: vec![TunAddress {
+                            address: "198.18.0.1".parse().unwrap(),
+                            prefix: 24,
+                        }],
+                        udp_idle_timeout: Some(Duration::from_secs(30)),
+                        congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                    }),
+                    forward,
+                )?;
                 assert_eq!(addr, InboundAddress::Tun("android-tun0".into()));
                 Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
             })
@@ -531,19 +531,18 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_inbound, _) = engine
-            .create_inbound(
-                InboundSpec::CustomTun {
-                    tun: CustomTun::new(
+            .open_tun(
+                TunSource::Custom(
+                    CustomTun::new(
                         "abort-tun",
                         1500,
                         Some(Duration::from_secs(30)),
                         vec![(MemRx(in_rx), MemTx(out_tx))],
                     )
                     .unwrap(),
-                },
+                ),
                 forward,
             )
-            .await
             .unwrap();
 
         let client: SocketAddr = "198.18.0.2:44000".parse().unwrap();
@@ -671,22 +670,19 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
             .unwrap(),
     );
     let err = engine
-        .create_inbound(
-            InboundSpec::Tun {
-                config: TunConfig {
-                    name: "denied-tun".into(),
-                    mtu: 1500,
-                    addresses: vec![TunAddress {
-                        address: "198.18.0.1".parse().unwrap(),
-                        prefix: 24,
-                    }],
-                    udp_idle_timeout: None,
-                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
-                },
-            },
+        .open_tun(
+            TunSource::System(TunConfig {
+                name: "denied-tun".into(),
+                mtu: 1500,
+                addresses: vec![TunAddress {
+                    address: "198.18.0.1".parse().unwrap(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout: None,
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            }),
             handler,
         )
-        .await
         .unwrap_err();
     assert!(
         matches!(err, EngineError::Core(CoreError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied),
@@ -730,22 +726,19 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
             .unwrap(),
     );
     let err = engine
-        .create_inbound(
-            InboundSpec::Tun {
-                config: TunConfig {
-                    name: "bad-fd-tun".into(),
-                    mtu: 1500,
-                    addresses: vec![TunAddress {
-                        address: "198.18.0.1".parse().unwrap(),
-                        prefix: 24,
-                    }],
-                    udp_idle_timeout: None,
-                    congestion_control: plumbd_core::TunCongestionControl::Cubic,
-                },
-            },
+        .open_tun(
+            TunSource::System(TunConfig {
+                name: "bad-fd-tun".into(),
+                mtu: 1500,
+                addresses: vec![TunAddress {
+                    address: "198.18.0.1".parse().unwrap(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout: None,
+                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            }),
             handler,
         )
-        .await
         .unwrap_err();
     assert!(
         matches!(err, EngineError::Core(CoreError::Io(_))),
