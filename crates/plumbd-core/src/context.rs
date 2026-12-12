@@ -50,6 +50,7 @@ impl fmt::Display for CancelCause {
 
 impl std::error::Error for CancelCause {}
 
+type IdleCallback = Box<dyn FnOnce() + Send>;
 type CancelCallback = Box<dyn FnOnce(CancelCause) + Send>;
 
 enum CancelState {
@@ -81,6 +82,7 @@ struct ContextNode {
     cancel_notify: Notify,
     active_work: AtomicUsize,
     idle_notify: Notify,
+    idle_callbacks: OnceLock<Box<Mutex<Vec<IdleCallback>>>>,
 }
 
 impl ContextNode {
@@ -93,6 +95,7 @@ impl ContextNode {
             cancel_notify: Notify::new(),
             active_work: AtomicUsize::new(0),
             idle_notify: Notify::new(),
+            idle_callbacks: OnceLock::new(),
         })
     }
 
@@ -116,6 +119,7 @@ impl ContextNode {
                 cancel_notify: Notify::new(),
                 active_work: AtomicUsize::new(0),
                 idle_notify: Notify::new(),
+                idle_callbacks: OnceLock::new(),
             });
         }
 
@@ -129,6 +133,7 @@ impl ContextNode {
                 cancel_notify: Notify::new(),
                 active_work: AtomicUsize::new(0),
                 idle_notify: Notify::new(),
+                idle_callbacks: OnceLock::new(),
             }),
             CancelState::Active {
                 next_key, children, ..
@@ -143,6 +148,7 @@ impl ContextNode {
                     cancel_notify: Notify::new(),
                     active_work: AtomicUsize::new(0),
                     idle_notify: Notify::new(),
+                    idle_callbacks: OnceLock::new(),
                 });
                 children.insert(key, Arc::downgrade(&child));
                 child
@@ -160,6 +166,7 @@ impl ContextNode {
             cancel_notify: Notify::new(),
             active_work: AtomicUsize::new(0),
             idle_notify: Notify::new(),
+            idle_callbacks: OnceLock::new(),
         })
     }
 
@@ -197,6 +204,23 @@ impl ContextNode {
             return Some(cause.clone());
         }
         self.parent_chain_cause()
+    }
+
+    fn finish_work(&self) {
+        let prev = self.active_work.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0, "WorkGuard underflow");
+        if prev != 1 {
+            return;
+        }
+        self.idle_notify.notify_waiters();
+        if let Some(callbacks) = self.idle_callbacks.get() {
+            let pending = std::mem::take(&mut *callbacks.lock());
+            for callback in pending {
+                if catch_unwind(AssertUnwindSafe(callback)).is_err() {
+                    tracing::error!("idle callback panicked");
+                }
+            }
+        }
     }
 
     fn for_each_tracked(&self, mut f: impl FnMut(&ContextNode)) {
@@ -407,13 +431,7 @@ pub struct WorkGuard {
 
 impl Drop for WorkGuard {
     fn drop(&mut self) {
-        self.node.for_each_tracked(|node| {
-            let prev = node.active_work.fetch_sub(1, Ordering::SeqCst);
-            debug_assert!(prev > 0, "WorkGuard underflow");
-            if prev == 1 {
-                node.idle_notify.notify_waiters();
-            }
-        });
+        self.node.for_each_tracked(ContextNode::finish_work);
     }
 }
 
@@ -572,6 +590,31 @@ impl Context {
 
     pub fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.node, &other.node)
+    }
+
+    /// Whether this context inherits cancellation from `ancestor`.
+    pub fn is_descendant_of(&self, ancestor: &Self) -> bool {
+        let mut cursor = self.node.parent.as_ref();
+        while let Some((parent, _)) = cursor {
+            if Arc::ptr_eq(parent, &ancestor.node) {
+                return true;
+            }
+            cursor = parent.parent.as_ref();
+        }
+        false
+    }
+
+    /// Run cleanup once tracked work reaches zero, including on threads
+    /// without an async runtime. The caller must first stop new admission.
+    pub fn after_idle(&self, cleanup: impl FnOnce() + Send + 'static) {
+        // Pin the count during registration so we cannot miss the last release.
+        self.node.active_work.fetch_add(1, Ordering::SeqCst);
+        self.node
+            .idle_callbacks
+            .get_or_init(Default::default)
+            .lock()
+            .push(Box::new(cleanup));
+        self.node.finish_work();
     }
 
     pub async fn wait(&self) {
@@ -837,6 +880,11 @@ impl Graceful {
 
     pub fn is_admitting(&self) -> bool {
         !self.admission.is_cancelled()
+    }
+
+    /// Stop new admission synchronously, including when the last owner drops.
+    pub fn begin_drain(&self) {
+        self.admission_cancel.cancel_with(CancelCause::Draining);
     }
 
     /// Joinable, deadline-tightening, caller-independent drain that runs

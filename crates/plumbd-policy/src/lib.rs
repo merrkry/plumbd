@@ -7,11 +7,11 @@ use crate::{
     bindings::{PolicyBindings, route_decision_from_wit, session_info_to_wit, types},
     http_transport::PlumbdHttpHooks,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use plumbd_core::{BoxFuture, CancelCause, Context};
 use plumbd_engine::{
-    Engine, EngineError, Forward, OutboundTarget, Outcome, SessionId, SessionInfo, SniffConfig,
-    SniffInfo, TcpHandler, TcpSession, UdpHandler, UdpSession,
+    Engine, EngineError, Forward, Outcome, SessionId, SessionInfo, SniffConfig, SniffInfo,
+    TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
 #[cfg(feature = "host")]
 use plumbd_host::{EngineLauncher, HostError, SetupFuture, ShutdownHook};
@@ -599,6 +599,8 @@ impl PreparedPolicy {
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         wasmtime_wasi_http::p3::add_to_linker(&mut linker)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        bindings::types::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
@@ -630,7 +632,6 @@ impl PreparedPolicy {
         }
 
         let (driver_ctx, driver_cancel) = Context::root();
-        let default_http_outbound = Arc::new(RwLock::new(None));
         let allow_subprocess = instance
             .allow_subprocess
             .unwrap_or(runtime.config.allow_subprocess);
@@ -648,14 +649,12 @@ impl PreparedPolicy {
             wasi: wasi_builder.build(),
             http_ctx: WasiHttpCtx::new(),
             http_hooks: PlumbdHttpHooks {
-                engine: Arc::downgrade(&engine),
                 driver_ctx: driver_ctx.clone(),
-                default_outbound: default_http_outbound.clone(),
+                default_outbound: None,
             },
             table: ResourceTable::new(),
             engine: Arc::downgrade(&engine),
             driver_ctx: driver_ctx.clone(),
-            default_http_outbound,
             allow_subprocess,
             limits,
         };
@@ -923,7 +922,6 @@ pub(crate) struct PolicyState {
     pub(crate) table: ResourceTable,
     pub(crate) engine: Weak<Engine>,
     pub(crate) driver_ctx: Context,
-    pub(crate) default_http_outbound: Arc<RwLock<Option<OutboundTarget>>>,
     pub(crate) allow_subprocess: bool,
     pub(crate) limits: StoreLimits,
 }
@@ -1030,7 +1028,7 @@ async fn run_policy_driver(
                                     .call_route(accessor, info)
                                     .await
                                 {
-                                    Ok(Ok(wit_decision)) => route_decision_from_wit(wit_decision),
+                                    Ok(Ok(wit_decision)) => accessor.with(|mut store| route_decision_from_wit(&mut store.get().table, wit_decision)),
                                     Ok(Err(err)) => Err(EngineError::Policy(format!("{err:?}"))),
                                     Err(trap) => {
                                         let msg = format!("guest trapped in route: {trap}");
@@ -1107,13 +1105,13 @@ mod tests {
             permits: Arc::new(Semaphore::new(1)),
             sniffers: Mutex::default(),
         });
-        let (_, InboundAddress::Socket(addr)) = engine
+        let (_inbound, InboundAddress::Socket(addr)) = engine
             .create_inbound(
                 InboundSpec::Http {
                     listen: "127.0.0.1:0".parse().unwrap(),
                     credentials: None,
                 },
-                Handlers::tcp(policy.clone()),
+                Handlers::Tcp(policy.clone()),
             )
             .await
             .unwrap()
@@ -1143,12 +1141,7 @@ mod tests {
         let mut response = vec![0; success.len()];
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, success);
-        assert!(
-            route
-                .reply_tx
-                .send(Ok(Some(Forward::new(OutboundTarget::Direct(system)))))
-                .is_ok()
-        );
+        assert!(route.reply_tx.send(Ok(Some(Forward::new(system)))).is_ok());
         assert!(result.await.is_err());
         assert!(sniff.is_closed());
         let (mut upstream, _) = listener.accept().await.unwrap();

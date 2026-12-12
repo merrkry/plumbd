@@ -20,6 +20,8 @@ Each **engine** manages its own network resources and runs independently of othe
 
 An **inbound** accepts client traffic. Policy chooses an **outbound** for each connection it opens, whether on behalf of a client or for its own use. An outbound can use the host network directly or another outbound as its carrier.
 
+Policy can pass a domain name to an outbound that supports it or use a **resolver** to obtain IP addresses.
+
 ### Sessions
 
 A **session** is the unit of routing for incoming client traffic. The inbound's handler makes an independent decision for each session. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.

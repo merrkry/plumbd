@@ -30,7 +30,6 @@ hysteria2-outbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/outbound"]
 
 [dependencies]
 ahash.workspace = true
-arc-swap.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 plumbd-anytls = { workspace = true, default-features = false, optional = true }

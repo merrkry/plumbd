@@ -4,8 +4,8 @@
 //! (such as AAAA and A) can arrive incrementally for RFC 8305 lazy Happy
 //! Eyeballs and dynamic refresh without waiting for every query to finish.
 
-use crate::{CancelCause, Context, CoreError, Result};
-use std::{io, net::IpAddr};
+use crate::{CancelCause, ConnectionPool, Context, CoreError, Result};
+use std::{io, net::IpAddr, sync::Arc};
 use tokio::sync::mpsc;
 
 /// Incremental event yielded by a [`Resolver`].
@@ -42,6 +42,7 @@ impl ResolveSender {
 /// Asynchronous stream of incremental IP resolution events.
 pub struct ResolveStream {
     rx: mpsc::Receiver<ResolveEvent>,
+    lifetime: Option<Context>,
     _guards: Vec<Box<dyn Send>>,
 }
 
@@ -52,6 +53,7 @@ impl ResolveStream {
             ResolveSender { tx },
             Self {
                 rx,
+                lifetime: None,
                 _guards: Vec::new(),
             },
         )
@@ -67,6 +69,7 @@ impl ResolveStream {
             ResolveSender { tx },
             Self {
                 rx,
+                lifetime: None,
                 _guards: vec![Box::new(cancel.cancel_on_drop(CancelCause::Cancelled))],
             },
         )
@@ -80,6 +83,21 @@ impl ResolveStream {
         self
     }
 
+    /// End the stream when any owning resource cancels, even when a
+    /// producer outside that resource still holds a sender.
+    pub fn until_cancelled(mut self, ctx: &Context) -> Self {
+        self.lifetime = Some(match self.lifetime.take() {
+            None => ctx.clone(),
+            Some(inner) => {
+                let (combined, cancel) = inner.child();
+                let link = ctx.after_cancel(move |cause| cancel.cancel_with(cause));
+                self._guards.push(Box::new(link));
+                combined
+            }
+        });
+        self
+    }
+
     /// Create an already-completed stream yielding `ips`.
     pub fn from_ips(ips: Vec<IpAddr>) -> Self {
         let (tx, rx) = mpsc::channel(1);
@@ -88,6 +106,7 @@ impl ResolveStream {
         }
         Self {
             rx,
+            lifetime: None,
             _guards: Vec::new(),
         }
     }
@@ -98,12 +117,16 @@ impl ResolveStream {
         let _ = tx.try_send(ResolveEvent::Error(message.into()));
         Self {
             rx,
+            lifetime: None,
             _guards: Vec::new(),
         }
     }
 
     pub async fn next(&mut self) -> Option<ResolveEvent> {
-        self.rx.recv().await
+        match &self.lifetime {
+            Some(ctx) => ctx.run(self.rx.recv()).await.ok().flatten(),
+            None => self.rx.recv().await,
+        }
     }
 
     /// Collect all addresses until the stream finishes, deduplicating while
@@ -144,16 +167,29 @@ impl ResolveStream {
 
 /// First-class internal hostname resolver.
 pub trait Resolver: Send + Sync {
+    /// Expose any idle carrier leases owned by this resolver for shutdown and reset.
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        None
+    }
+
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream;
 }
 
-impl<R: Resolver + ?Sized> Resolver for std::sync::Arc<R> {
+impl<R: Resolver + ?Sized> Resolver for Arc<R> {
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        (**self).connection_pool()
+    }
+
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         (**self).resolve(ctx, host)
     }
 }
 
 impl<R: Resolver + ?Sized> Resolver for &R {
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        (**self).connection_pool()
+    }
+
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         (**self).resolve(ctx, host)
     }

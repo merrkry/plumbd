@@ -20,9 +20,8 @@ use plumbd_core::{
 };
 use plumbd_engine::{
     AnyTlsClientConfig, AnyTlsServerConfig, Engine, Forward, Handlers, Hysteria2ClientConfig,
-    Hysteria2ServerConfig, InboundAddress, InboundSpec, OutboundSpec, OutboundTarget, Outcome,
-    Result, SniffConfig, SniffProtocol, Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler,
-    TcpSession,
+    Hysteria2ServerConfig, InboundAddress, InboundSpec, OutboundSpec, Outcome, Result, SniffConfig,
+    SniffProtocol, Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler, TcpSession,
 };
 use std::{
     net::SocketAddr,
@@ -119,14 +118,14 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         })
         .unwrap();
 
-    let (_, InboundAddress::Socket(socks_addr)) = srv_engine
+    let (_socks_addr_inbound, InboundAddress::Socket(socks_addr)) = srv_engine
         .create_inbound(
             InboundSpec::Socks5 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 credentials: None,
                 udp_idle_timeout: None,
             },
-            Forward::new(OutboundTarget::Direct(srv_sys)),
+            Forward::new(srv_sys.clone()),
         )
         .await
         .unwrap()
@@ -139,13 +138,13 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         name: "alice".into(),
         password: user_psk,
     });
-    let (_, InboundAddress::Socket(ss_addr)) = srv_engine
+    let (_ss_addr_inbound, InboundAddress::Socket(ss_addr)) = srv_engine
         .create_inbound(
             InboundSpec::Shadowsocks2022 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: ss_cfg,
             },
-            Forward::new(OutboundTarget::Direct(srv_sys)),
+            Forward::new(srv_sys),
         )
         .await
         .unwrap()
@@ -176,7 +175,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         })
         .unwrap();
 
-    let dialers = cli_engine.outbound_dialer(cli_ss).unwrap();
+    let dialers = cli_ss.dialer().unwrap();
     let (ctx, _cancel) = Context::root();
 
     // TCP through SS2022 -> SOCKS5 -> SS2022 server -> echo.
@@ -237,18 +236,20 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         })
         .unwrap();
     let srv_policy = Arc::new(Sniffing {
-        forward: Forward::new(OutboundTarget::Direct(srv_sys)),
+        forward: Forward::new(srv_sys.clone()),
         observed_sniff: Mutex::default(),
     });
     let srv_cfg = AnyTlsServerConfig::new("anytls-pass", cert_pem.clone(), key_pem);
-    let (_, InboundAddress::Socket(anytls_addr)) = srv_engine
+    let (_anytls_addr_inbound, InboundAddress::Socket(anytls_addr)) = srv_engine
         .create_inbound(
             InboundSpec::AnyTls {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: srv_cfg,
             },
-            Handlers::tcp(srv_policy.clone())
-                .with_udp(Arc::new(Forward::new(OutboundTarget::Direct(srv_sys)))),
+            Handlers::Both {
+                tcp: srv_policy.clone(),
+                udp: Arc::new(Forward::new(srv_sys)),
+            },
         )
         .await
         .unwrap()
@@ -272,7 +273,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         })
         .unwrap();
 
-    let dialers = cli_engine.outbound_dialer(cli_anytls).unwrap();
+    let dialers = cli_anytls.dialer().unwrap();
     let (ctx, _cancel) = Context::root();
 
     // Send HTTP request so server lossless sniffer extracts Host before routing.
@@ -343,14 +344,14 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         })
         .unwrap();
 
-    let (_, InboundAddress::Socket(socks_addr)) = srv_engine
+    let (_socks_addr_inbound, InboundAddress::Socket(socks_addr)) = srv_engine
         .create_inbound(
             InboundSpec::Socks5 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 credentials: None,
                 udp_idle_timeout: None,
             },
-            Forward::new(OutboundTarget::Direct(srv_sys)),
+            Forward::new(srv_sys.clone()),
         )
         .await
         .unwrap()
@@ -360,13 +361,13 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
 
     let mut hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
     hy2_srv_cfg.obfs_password = Some("salamander-key".into());
-    let (_, InboundAddress::Socket(hy2_addr)) = srv_engine
+    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = srv_engine
         .create_inbound(
             InboundSpec::Hysteria2 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: hy2_srv_cfg,
             },
-            Forward::new(OutboundTarget::Direct(srv_sys)),
+            Forward::new(srv_sys),
         )
         .await
         .unwrap()
@@ -399,7 +400,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         })
         .unwrap();
 
-    let dialers = cli_engine.outbound_dialer(cli_hy2).unwrap();
+    let dialers = cli_hy2.dialer().unwrap();
     let (ctx, _cancel) = Context::root();
 
     // TCP through Hysteria 2 over SOCKS5 carrier.
@@ -446,8 +447,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
 
 #[tokio::test]
 async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() {
-    use plumbd_engine::ResourceId;
-
     let tcp_echo = spawn_tcp_echo().await;
     let (cert_pem, key_pem) = self_signed("hy2-drain.local");
 
@@ -459,13 +458,13 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         .unwrap();
 
     let hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
-    let (_, InboundAddress::Socket(hy2_addr)) = srv_engine
+    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = srv_engine
         .create_inbound(
             InboundSpec::Hysteria2 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: hy2_srv_cfg,
             },
-            Forward::new(OutboundTarget::Direct(srv_sys)),
+            Forward::new(srv_sys),
         )
         .await
         .unwrap()
@@ -490,25 +489,17 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         .unwrap();
 
     let (caller, _cancel) = Context::root();
-    let mut conn1 = cli_engine
-        .dial_tcp_via(
-            &caller,
-            OutboundTarget::Direct(cli_hy2),
-            &Endpoint::Ip(tcp_echo),
-        )
+    let mut conn1 = cli_hy2
+        .dial_tcp(&caller, &Endpoint::Ip(tcp_echo))
         .await
         .unwrap();
-    let mut conn2 = cli_engine
-        .dial_tcp_via(
-            &caller,
-            OutboundTarget::Direct(cli_hy2),
-            &Endpoint::Ip(tcp_echo),
-        )
+    let mut conn2 = cli_hy2
+        .dial_tcp(&caller, &Endpoint::Ip(tcp_echo))
         .await
         .unwrap();
 
     // Begin draining before either admitted lazy handle establishes.
-    let drain = cli_engine.drain_resource(ResourceId::from(cli_hy2), None);
+    let drain = cli_hy2.drain(None);
     tokio::pin!(drain);
     std::future::poll_fn(|cx| {
         use std::{future::Future, task::Poll};
@@ -518,7 +509,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     .await;
     // Wait until drain has closed new admission and triggered `begin_drain`.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while cli_engine.outbound_dialer(cli_hy2).is_ok() {
+        while cli_hy2.is_admitting() {
             tokio::task::yield_now().await;
         }
     })
@@ -553,7 +544,6 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(4), drain)
             .await
-            .unwrap()
             .unwrap(),
         ShutdownOutcome::Drained
     );

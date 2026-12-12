@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
-use plumbd_engine::{Forward, InboundSpec, OutboundSpec, OutboundTarget};
+use plumbd_engine::{Forward, InboundSpec, OutboundSpec, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture};
 use plumbd_policy::{
     DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
@@ -29,15 +29,15 @@ enum LogFormat {
 enum Command {
     /// Run a direct forwarding proxy until SIGINT or SIGTERM.
     Direct {
-        /// Local socket address to bind (TCP, plus UDP with --udp).
+        /// Local socket address to bind.
         #[arg(long)]
         listen: SocketAddr,
         /// Destination socket address (`ip:port`).
         #[arg(long)]
         target: SocketAddr,
-        /// Also forward UDP datagrams on the same listen address.
-        #[arg(long, default_value_t = false)]
-        udp: bool,
+        /// Forward TCP, UDP or both on the same listen address.
+        #[arg(long, default_value = "tcp", value_parser = parse_transports)]
+        transports: Transports,
         /// Seconds to drain active work before forcing abort.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         shutdown_timeout: u64,
@@ -60,6 +60,15 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         shutdown_timeout: u64,
     },
+}
+
+fn parse_transports(raw: &str) -> Result<Transports, String> {
+    match raw {
+        "tcp" => Ok(Transports::Tcp),
+        "udp" => Ok(Transports::Udp),
+        "both" => Ok(Transports::Both),
+        _ => Err("expected tcp, udp or both".into()),
+    }
 }
 
 fn parse_key_val(raw: &str) -> Result<(String, String), String> {
@@ -106,32 +115,32 @@ fn parse_preopen(raw: &str) -> Result<PreopenedDir, String> {
 struct DirectLauncher {
     listen: SocketAddr,
     target: SocketAddr,
-    udp: bool,
+    transports: Transports,
 }
 
 impl EngineLauncher for DirectLauncher {
     fn setup(&self, _ctx: plumbd_core::Context, engine: Arc<plumbd_engine::Engine>) -> SetupFuture {
         let listen = self.listen;
         let target = self.target;
-        let udp = self.udp;
+        let transports = self.transports;
         Box::pin(async move {
             let outbound = engine.create_outbound(OutboundSpec::System {
                 hints: SocketHints::default(),
             })?;
 
-            let (_inbound_id, address) = engine
+            let (inbound, address) = engine
                 .create_inbound(
                     InboundSpec::Direct {
                         listen,
                         destination: Endpoint::Ip(target),
-                        udp,
+                        transports,
                         udp_idle_timeout: None,
                     },
-                    Forward::new(OutboundTarget::Direct(outbound)),
+                    Forward::new(outbound),
                 )
                 .await?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(None)
+            Ok(Some(plumbd_host::hold_until_shutdown(inbound)))
         })
     }
 }
@@ -275,13 +284,13 @@ async fn run(cli: Cli) -> Result<(), String> {
         Command::Direct {
             listen,
             target,
-            udp,
+            transports,
             shutdown_timeout,
         } => {
             let launcher: Arc<dyn EngineLauncher> = Arc::new(DirectLauncher {
                 listen,
                 target,
-                udp,
+                transports,
             });
             serve_launcher(launcher, shutdown_timeout).await
         }

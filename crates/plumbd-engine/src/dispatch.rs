@@ -76,18 +76,18 @@ impl EngineInboundHandler {
         }
     }
 
-    fn dns(&self, session: &Active, id: DnsTarget) -> Result<DnsSession> {
-        let (handler, graceful, _) = crate::proto::dns_target(&self.engine, id)?;
+    fn dns(&self, session: &Active, target: DnsTarget) -> Result<DnsSession> {
+        let graceful = target.graceful();
         let work = graceful.work().track().map_err(CoreError::Cancelled)?;
         if !graceful.is_admitting() {
             return Err(EngineError::Closed);
         }
         let (admission, cancel) = graceful.admission().child();
         Ok(DnsSession {
-            responder: Arc::new(Responder::new(handler)),
             admission,
             _inbound: link_cancel(self.graceful.admission(), cancel),
             _link: link_cancel(graceful.work(), session.cancel.clone()),
+            responder: Arc::new(Responder::new(Arc::new(target))),
             _work: work,
         })
     }
@@ -111,11 +111,12 @@ impl EngineInboundHandler {
         let outcome = {
             let (call, cancel) = ctx.child();
             let _guard = cancel_on_drop_guard(cancel);
-            call.run(self.handlers.tcp.handle_tcp(Session {
-                ctx: &call,
+            let (handlers, resource) = self.handlers.acquire(&call)?;
+            let call = resource.as_ref().map_or(&call, |r| &r.ctx);
+            call.run(handlers.tcp()?.handle_tcp(Session {
+                ctx: call,
                 info: &session.info,
                 incoming: &mut incoming,
-                engine: &self.engine,
             }))
             .await
             .map_err(CoreError::Cancelled)??
@@ -135,8 +136,8 @@ impl EngineInboundHandler {
                     result = incoming.discard(ctx) => result?,
                 }
             }
-            Outcome::HijackDns(id) => {
-                let dns = self.dns(session, id)?;
+            Outcome::HijackDns(target) => {
+                let dns = self.dns(session, target)?;
                 let stream = incoming.into_datapath(ctx).await?;
                 listener::serve_tcp(
                     ctx,
@@ -174,16 +175,12 @@ impl EngineInboundHandler {
         let outcome = {
             let (call, cancel) = ctx.child();
             let _guard = cancel_on_drop_guard(cancel);
-            let handler = self
-                .handlers
-                .udp
-                .as_ref()
-                .ok_or_else(|| EngineError::InvalidConfig("missing UDP handler".into()))?;
-            call.run(handler.handle_udp(Session {
-                ctx: &call,
+            let (handlers, resource) = self.handlers.acquire(&call)?;
+            let call = resource.as_ref().map_or(&call, |r| &r.ctx);
+            call.run(handlers.udp()?.handle_udp(Session {
+                ctx: call,
                 info: &session.info,
                 incoming: &mut flow,
-                engine: &self.engine,
             }))
             .await
             .map_err(CoreError::Cancelled)??
@@ -196,8 +193,8 @@ impl EngineInboundHandler {
                 relay_udp_flow(ctx, flow, peer, &session.counters).await?;
             }
             Outcome::Reject | Outcome::Drop => {}
-            Outcome::HijackDns(id) => {
-                let dns = self.dns(session, id)?;
+            Outcome::HijackDns(target) => {
+                let dns = self.dns(session, target)?;
                 ctx.run(async {
                     loop {
                         let query = tokio::select! {

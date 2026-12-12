@@ -17,9 +17,9 @@ use plumbd_engine::Ss2022Method;
 #[cfg(feature = "anytls-inbound")]
 use plumbd_engine::{AnyTlsServerConfig, PaddingScheme};
 use plumbd_engine::{
-    DnsConfig, DnsResolverId, DnsResolverSpec, DnsUpstream, EngineError, EngineEvent, Forward,
-    InboundId, InboundSpec, OutboundId, OutboundSpec, OutboundTarget, ResourceId, SessionId,
-    SessionInfo, SessionSnapshot, SlotId, SniffConfig, SniffInfo, SniffProtocol,
+    DnsClientHandle, DnsClientSpec, DnsConfig, DnsUpstream, EngineError, EngineEvent, Forward,
+    InboundId, InboundSpec, OutboundId, OutboundSpec, SessionId, SessionInfo, SessionSnapshot,
+    SniffConfig, SniffInfo, SniffProtocol, Transports,
 };
 #[cfg(feature = "ss2022-inbound")]
 use plumbd_engine::{Ss2022ServerConfig, Ss2022User};
@@ -30,6 +30,8 @@ use std::{
     time::Duration,
 };
 
+use wasmtime::component::{Resource, ResourceTable};
+
 mod generated {
     wasmtime::component::bindgen!({
         path: "../../wit",
@@ -38,8 +40,20 @@ mod generated {
             "plumbd:policy/engine.create-inbound": store,
             "plumbd:policy/engine.resolve-host": store,
             "plumbd:policy/engine.exchange-dns": store,
-            "plumbd:policy/engine.drain-resource": store,
-            "plumbd:policy/engine.abort-resource": store,
+            "plumbd:policy/types.[method]outbound.id": trappable,
+            "plumbd:policy/types.[method]outbound.duplicate": trappable,
+            "plumbd:policy/types.[method]outbound.drain": store | trappable,
+            "plumbd:policy/types.[method]outbound.abort": store | trappable,
+            "plumbd:policy/types.[method]inbound.id": trappable,
+            "plumbd:policy/types.[method]inbound.duplicate": trappable,
+            "plumbd:policy/types.[method]inbound.drain": store | trappable,
+            "plumbd:policy/types.[method]inbound.abort": store | trappable,
+            "plumbd:policy/types.[method]dns-client.duplicate": trappable,
+            "plumbd:policy/types.[method]dns-client.drain": store | trappable,
+            "plumbd:policy/types.[method]dns-client.abort": store | trappable,
+            "plumbd:policy/types.[method]resolver.duplicate": trappable,
+            "plumbd:policy/types.[method]resolver.drain": store | trappable,
+            "plumbd:policy/types.[method]resolver.abort": store | trappable,
             "plumbd:policy/engine.sniff-session": store,
             "plumbd:policy/engine.send-http": store,
             "plumbd:policy/engine.connect-tcp": store,
@@ -53,6 +67,10 @@ mod generated {
             default: async | store,
         },
         with: {
+            "plumbd:policy/types.outbound": plumbd_engine::Outbound,
+            "plumbd:policy/types.inbound": plumbd_engine::Inbound,
+            "plumbd:policy/types.dns-client": plumbd_engine::DnsClientHandle,
+            "plumbd:policy/types.resolver": plumbd_engine::ResolverHandle,
             "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,
             "wasi:http/client@0.3.0": wasmtime_wasi_http::p3::bindings::http::client,
             "plumbd:policy/engine.tcp-connection": crate::host_engine::HostTcpConnection,
@@ -77,55 +95,27 @@ pub(crate) fn outbound_id_to_wit(id: OutboundId) -> types::OutboundId {
     types::OutboundId { raw: id.get() }
 }
 
-pub(crate) fn dns_resolver_id_to_wit(id: DnsResolverId) -> types::DnsResolverId {
-    types::DnsResolverId { raw: id.get() }
-}
-
-pub(crate) fn slot_id_to_wit(id: SlotId) -> types::SlotId {
-    types::SlotId { raw: id.get() }
-}
-
 pub(crate) fn session_id_to_wit(id: SessionId) -> types::SessionId {
     types::SessionId { raw: id.get() }
-}
-
-pub(crate) fn outbound_id_from_wit(
-    id: types::OutboundId,
-) -> Result<OutboundId, types::EngineError> {
-    Ok(OutboundId::from_raw(nonzero_id(id.raw, "outbound")?))
-}
-
-pub(crate) fn dns_resolver_id_from_wit(
-    id: types::DnsResolverId,
-) -> Result<DnsResolverId, types::EngineError> {
-    Ok(DnsResolverId::from_raw(nonzero_id(id.raw, "dns resolver")?))
-}
-
-pub(crate) fn slot_id_from_wit(id: types::SlotId) -> Result<SlotId, types::EngineError> {
-    Ok(SlotId::from_raw(nonzero_id(id.raw, "slot")?))
 }
 
 pub(crate) fn session_id_from_wit(id: types::SessionId) -> Result<SessionId, types::EngineError> {
     Ok(SessionId::from_raw(nonzero_id(id.raw, "session")?))
 }
 
-pub(crate) fn resource_id_from_wit(
-    id: types::ResourceId,
-) -> Result<ResourceId, types::EngineError> {
-    match id {
-        types::ResourceId::Inbound(id) => Ok(ResourceId::from(InboundId::from_raw(nonzero_id(
-            id.raw, "inbound",
-        )?))),
-        types::ResourceId::Outbound(id) => Ok(ResourceId::from(outbound_id_from_wit(id)?)),
-        types::ResourceId::DnsResolver(id) => Ok(ResourceId::from(dns_resolver_id_from_wit(id)?)),
-    }
+pub(crate) fn borrow_handle<T: Clone + Send + 'static>(
+    table: &ResourceTable,
+    resource: &Resource<T>,
+) -> Result<T, types::EngineError> {
+    table
+        .get(resource)
+        .cloned()
+        .map_err(|err| types::EngineError::Closed(err.to_string()))
 }
 
 pub(crate) fn map_engine_error(error: EngineError) -> types::EngineError {
     match error {
         EngineError::InvalidConfig(msg) => types::EngineError::InvalidConfig(msg),
-        EngineError::NotFound(msg) => types::EngineError::NotFound(msg),
-        EngineError::HasDependents(_) => types::EngineError::HasDependents(error.to_string()),
         EngineError::Stopped | EngineError::Closed => types::EngineError::Closed(error.to_string()),
         EngineError::Core(plumbd_core::CoreError::Io(io)) => types::EngineError::Io(io.to_string()),
         EngineError::Core(plumbd_core::CoreError::InvalidTarget(msg)) => {
@@ -195,15 +185,6 @@ pub(crate) fn endpoint_from_wit(endpoint: types::Endpoint) -> Result<Endpoint, t
     }
 }
 
-pub(crate) fn outbound_target_from_wit(
-    target: types::OutboundTarget,
-) -> Result<OutboundTarget, types::EngineError> {
-    match target {
-        types::OutboundTarget::Direct(id) => Ok(OutboundTarget::Direct(outbound_id_from_wit(id)?)),
-        types::OutboundTarget::Slot(id) => Ok(OutboundTarget::Slot(slot_id_from_wit(id)?)),
-    }
-}
-
 fn socket_hints_from_wit(hints: types::SocketHints) -> SocketHints {
     SocketHints {
         interface: hints.bind_interface,
@@ -269,11 +250,12 @@ pub(crate) enum Inbound {
         listen: std::net::SocketAddr,
         udp: bool,
         tcp: bool,
-        resolver: DnsResolverId,
+        client: DnsClientHandle,
     },
 }
 
 pub(crate) fn inbound_config_from_wit(
+    table: &ResourceTable,
     config: types::InboundConfig,
 ) -> Result<Inbound, types::EngineError> {
     match config {
@@ -288,7 +270,11 @@ pub(crate) fn inbound_config_from_wit(
             Ok(InboundSpec::Direct {
                 listen,
                 destination,
-                udp: direct.udp,
+                transports: match direct.transports {
+                    types::Transports::Tcp => Transports::Tcp,
+                    types::Transports::Udp => Transports::Udp,
+                    types::Transports::Both => Transports::Both,
+                },
                 udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
             })
         }
@@ -334,7 +320,7 @@ pub(crate) fn inbound_config_from_wit(
                 listen,
                 udp: dns.udp,
                 tcp: dns.tcp,
-                resolver: dns_resolver_id_from_wit(dns.resolver_id)?,
+                client: borrow_handle(table, &dns.client)?,
             });
         }
         #[cfg(feature = "http-inbound")]
@@ -455,6 +441,7 @@ pub(crate) fn inbound_config_from_wit(
 }
 
 pub(crate) fn outbound_config_from_wit(
+    table: &ResourceTable,
     config: types::OutboundConfig,
 ) -> Result<OutboundSpec, types::EngineError> {
     match config {
@@ -462,14 +449,14 @@ pub(crate) fn outbound_config_from_wit(
             hints: socket_hints_from_wit(sys.hints),
         }),
         types::OutboundConfig::Resolve(resolve) => Ok(OutboundSpec::Resolve {
-            resolver: dns_resolver_id_from_wit(resolve.resolver_id)?,
-            carrier: outbound_id_from_wit(resolve.carrier_id)?,
+            resolver: borrow_handle(table, &resolve.resolver)?,
+            carrier: borrow_handle(table, &resolve.carrier)?,
         }),
         #[cfg(feature = "http-outbound")]
         types::OutboundConfig::Http(http) => Ok(OutboundSpec::Http {
             server: endpoint_from_wit(http.server)?,
             credentials: http.credentials.map(credentials_from_wit),
-            carrier: outbound_id_from_wit(http.carrier_id)?,
+            carrier: borrow_handle(table, &http.carrier)?,
         }),
         #[cfg(not(feature = "http-outbound"))]
         types::OutboundConfig::Http(_) => Err(types::EngineError::Other(
@@ -479,7 +466,7 @@ pub(crate) fn outbound_config_from_wit(
         types::OutboundConfig::Socks5(socks) => Ok(OutboundSpec::Socks5 {
             server: endpoint_from_wit(socks.server)?,
             credentials: socks.credentials.map(credentials_from_wit),
-            carrier: outbound_id_from_wit(socks.carrier_id)?,
+            carrier: borrow_handle(table, &socks.carrier)?,
         }),
         #[cfg(not(feature = "socks5-outbound"))]
         types::OutboundConfig::Socks5(_) => Err(types::EngineError::Other(
@@ -490,7 +477,7 @@ pub(crate) fn outbound_config_from_wit(
             server: endpoint_from_wit(ss.server)?,
             method: ss2022_method_from_wit(ss.method),
             password: ss.password,
-            carrier: outbound_id_from_wit(ss.carrier_id)?,
+            carrier: borrow_handle(table, &ss.carrier)?,
         }),
         #[cfg(not(feature = "ss2022-outbound"))]
         types::OutboundConfig::Ss2022(_) => Err(types::EngineError::Other(
@@ -506,7 +493,7 @@ pub(crate) fn outbound_config_from_wit(
             }
             Ok(OutboundSpec::AnyTls {
                 config: cfg,
-                carrier: outbound_id_from_wit(any.carrier_id)?,
+                carrier: borrow_handle(table, &any.carrier)?,
             })
         }
         #[cfg(not(feature = "anytls-outbound"))]
@@ -524,7 +511,7 @@ pub(crate) fn outbound_config_from_wit(
             }
             Ok(OutboundSpec::Hysteria2 {
                 config: cfg,
-                carrier: outbound_id_from_wit(hy2.carrier_id)?,
+                carrier: borrow_handle(table, &hy2.carrier)?,
             })
         }
         #[cfg(not(feature = "hysteria2-outbound"))]
@@ -534,9 +521,10 @@ pub(crate) fn outbound_config_from_wit(
     }
 }
 
-pub(crate) fn dns_resolver_config_from_wit(
-    config: types::DnsResolverConfig,
-) -> Result<DnsResolverSpec, types::EngineError> {
+pub(crate) fn dns_client_config_from_wit(
+    table: &ResourceTable,
+    config: types::DnsClientConfig,
+) -> Result<DnsClientSpec, types::EngineError> {
     let upstream = match config.upstream {
         types::DnsUpstream::Udp(ep) => DnsUpstream::Udp {
             server: endpoint_from_wit(ep)?,
@@ -568,8 +556,8 @@ pub(crate) fn dns_resolver_config_from_wit(
     if let Some(cap) = config.cache_capacity {
         dns_cfg.cache_capacity = cap;
     }
-    let carrier = outbound_id_from_wit(config.carrier_id)?;
-    Ok(DnsResolverSpec {
+    let carrier = borrow_handle(table, &config.carrier)?;
+    Ok(DnsClientSpec {
         config: dns_cfg,
         carrier,
     })
@@ -610,12 +598,14 @@ pub(crate) fn session_event_to_wit(event: &EngineEvent) -> types::SessionEvent {
 }
 
 pub(crate) fn route_decision_from_wit(
+    table: &mut ResourceTable,
     decision: types::RouteDecision,
 ) -> Result<Option<Forward>, EngineError> {
     match decision {
         types::RouteDecision::Reject => Ok(None),
         types::RouteDecision::Forward(target) => {
-            let outbound = outbound_target_from_wit(target.outbound)
+            let outbound = table
+                .delete(target.outbound)
                 .map_err(|err| EngineError::Policy(format!("{err:?}")))?;
             let destination = target
                 .destination
@@ -635,33 +625,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_ids_are_rejected_across_id_converters() {
-        assert!(matches!(
-            outbound_id_from_wit(types::OutboundId { raw: 0 }),
-            Err(types::EngineError::InvalidConfig(_))
-        ));
-        assert!(matches!(
-            dns_resolver_id_from_wit(types::DnsResolverId { raw: 0 }),
-            Err(types::EngineError::InvalidConfig(_))
-        ));
-        assert!(matches!(
-            slot_id_from_wit(types::SlotId { raw: 0 }),
-            Err(types::EngineError::InvalidConfig(_))
-        ));
+    fn zero_session_id_is_rejected() {
         assert!(matches!(
             session_id_from_wit(types::SessionId { raw: 0 }),
             Err(types::EngineError::InvalidConfig(_))
         ));
-        assert!(matches!(
-            resource_id_from_wit(types::ResourceId::Inbound(types::InboundId { raw: 0 })),
-            Err(types::EngineError::InvalidConfig(_))
-        ));
-    }
-
-    #[test]
-    fn map_engine_error_preserves_has_dependents_variant() {
-        let mapped = map_engine_error(EngineError::HasDependents(2));
-        assert!(matches!(mapped, types::EngineError::HasDependents(_)));
     }
 
     #[test]
@@ -681,24 +649,33 @@ mod tests {
             Err(types::EngineError::InvalidConfig(_))
         ));
 
-        let decision =
-            route_decision_from_wit(types::RouteDecision::Forward(types::ForwardTarget {
-                outbound: types::OutboundTarget::Slot(types::SlotId { raw: 7 }),
+        let engine =
+            plumbd_engine::Engine::new(std::sync::Arc::new(plumbd_core::DefaultPlatformHost));
+        let handle = engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap();
+        let id = handle.id();
+        let mut table = ResourceTable::new();
+        let resource = table.push(handle).unwrap();
+        let decision = route_decision_from_wit(
+            &mut table,
+            types::RouteDecision::Forward(types::ForwardTarget {
+                outbound: resource,
                 destination: Some(types::Endpoint {
                     host: types::HostAddr::Domain("example.com".into()),
                     port: 443,
                 }),
-            }))
-            .unwrap();
+            }),
+        )
+        .unwrap();
         match decision {
             Some(Forward {
                 outbound,
                 destination,
             }) => {
-                assert_eq!(
-                    outbound,
-                    OutboundTarget::Slot(SlotId::from_raw(NonZeroU64::new(7).unwrap()))
-                );
+                assert_eq!(outbound.id(), id);
                 assert_eq!(
                     destination,
                     Some(Endpoint::Domain {
@@ -713,8 +690,9 @@ mod tests {
 
     #[test]
     fn tun_inbound_config_defaults_to_cubic_and_accepts_none() {
-        let default_spec =
-            inbound_config_from_wit(types::InboundConfig::Tun(types::TunInboundConfig {
+        let default_spec = inbound_config_from_wit(
+            &ResourceTable::new(),
+            types::InboundConfig::Tun(types::TunInboundConfig {
                 name: "tun0".into(),
                 mtu: 1500,
                 addresses: vec![types::TunAddress {
@@ -723,8 +701,9 @@ mod tests {
                 }],
                 udp_idle_timeout_ms: None,
                 congestion_control: None,
-            }))
-            .unwrap();
+            }),
+        )
+        .unwrap();
         let Inbound::Session(InboundSpec::Tun { config }) = default_spec else {
             panic!("expected Tun inbound spec");
         };
@@ -733,8 +712,9 @@ mod tests {
             plumbd_core::TunCongestionControl::Cubic
         );
 
-        let none_spec =
-            inbound_config_from_wit(types::InboundConfig::Tun(types::TunInboundConfig {
+        let none_spec = inbound_config_from_wit(
+            &ResourceTable::new(),
+            types::InboundConfig::Tun(types::TunInboundConfig {
                 name: "tun1".into(),
                 mtu: 1500,
                 addresses: vec![types::TunAddress {
@@ -743,8 +723,9 @@ mod tests {
                 }],
                 udp_idle_timeout_ms: Some(15_000),
                 congestion_control: Some(types::TunCongestionControl::None),
-            }))
-            .unwrap();
+            }),
+        )
+        .unwrap();
         let Inbound::Session(InboundSpec::Tun { config }) = none_spec else {
             panic!("expected Tun inbound spec");
         };
@@ -753,24 +734,5 @@ mod tests {
             plumbd_core::TunCongestionControl::None
         );
         assert_eq!(config.udp_idle_timeout, Some(Duration::from_secs(15)));
-    }
-
-    #[test]
-    fn dns_resolver_config_requires_non_zero_carrier() {
-        let err = dns_resolver_config_from_wit(types::DnsResolverConfig {
-            upstream: types::DnsUpstream::Doq(types::DnsTlsUpstream {
-                server: types::Endpoint {
-                    host: types::HostAddr::Ip("1.1.1.1".into()),
-                    port: 853,
-                },
-                server_name: Some("cloudflare-dns.com".into()),
-                ca_pem: None,
-            }),
-            carrier_id: types::OutboundId { raw: 0 },
-            timeout_ms: None,
-            cache_capacity: None,
-        })
-        .unwrap_err();
-        assert!(matches!(err, types::EngineError::InvalidConfig(_)));
     }
 }

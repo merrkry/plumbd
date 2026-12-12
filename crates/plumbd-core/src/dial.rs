@@ -76,6 +76,16 @@ impl<Target, D: UdpDialer<Target> + ?Sized> UdpDialer<Target> for &D {
     }
 }
 
+/// Controls the idle connections a service retains between requests.
+pub trait ConnectionPool: Send + Sync {
+    /// Release idle leases and stop pooling as active requests finish.
+    /// Both resource and engine shutdown can signal this transition.
+    fn begin_drain(&self);
+
+    /// Evict cached connections while allowing the pool to refill.
+    fn reset_pools(&self);
+}
+
 /// Runtime capability-query trait for heterogeneous dialers stored in dynamic
 /// registries (such as `Engine` outbounds or `DnsClient` carriers).
 ///
@@ -83,6 +93,12 @@ impl<Target, D: UdpDialer<Target> + ?Sized> UdpDialer<Target> for &D {
 /// [`TcpDialer<Target>`] and [`UdpDialer<Target>`] and erase to `dyn AnyDialer`
 /// only at dynamic boundaries.
 pub trait AnyDialer: Send + Sync + 'static {
+    /// Dialers that retain idle carrier connections must expose their pool
+    /// so the engine can release those leases before waiting for active work.
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        None
+    }
+
     fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
         None
     }

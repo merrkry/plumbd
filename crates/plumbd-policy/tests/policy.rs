@@ -253,9 +253,9 @@ async fn wasi_policy_executes_concurrent_async_routes() {
 }
 
 #[tokio::test]
-async fn wasi_policy_slot_replacement_and_serial_restart_with_precompiled() {
+async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() {
     // Target 1 holds its first connection open until explicitly released, proving
-    // make-before-break slot replacement drains old outbound while active traffic finishes.
+    // make-before-break replacement drains old outbound while active traffic finishes.
     let (hold_entered_tx, hold_entered_rx) = oneshot::channel::<()>();
     let (hold_release_tx, hold_release_rx) = oneshot::channel::<()>();
     let hold_entered = Arc::new(Mutex::new(Some(hold_entered_tx)));
@@ -325,7 +325,7 @@ async fn wasi_policy_slot_replacement_and_serial_restart_with_precompiled() {
     c1.shutdown().await.unwrap();
     hold_entered_rx.await.unwrap();
 
-    // Connection 2 triggers `replace_and_drain_slot` in the guest; the drain waits
+    // Connection 2 triggers outbound replacement in the guest; the drain waits
     // for connection 1 to finish before resolving, then routes connection 2 to target 2.
     let c2_task = tokio::spawn(async move {
         let mut c2 = TcpStream::connect(listen1).await.unwrap();

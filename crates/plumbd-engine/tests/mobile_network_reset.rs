@@ -24,10 +24,10 @@ use plumbd_core::{
     AnyDialer, BoxFuture, BoxStream, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome,
     SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
-use plumbd_dns::{DnsConfig, DnsUpstream};
+use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
 use plumbd_engine::{
-    DnsResolverId, DnsResolverSpec, Engine, Forward, InboundAddress, InboundSpec, OutboundId,
-    OutboundSpec, OutboundTarget,
+    DnsClientSpec, Engine, Forward, InboundAddress, InboundSpec, Outbound, OutboundSpec,
+    ResolverHandle,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_hysteria2::{Hysteria2ClientConfig, server::Hysteria2ServerConfig};
@@ -190,6 +190,36 @@ async fn close_stream_cleanly(mut stream: BoxStream) {
 }
 
 #[tokio::test]
+async fn registering_only_the_resolver_resets_and_drains_its_dns_pool() {
+    let (addr, accepts, queries, server) = spawn_counting_tcp_dns().await;
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let carrier = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let (ctx, _cancel) = Context::root();
+    let client = DnsClient::new(
+        DnsConfig::new(DnsUpstream::Tcp {
+            server: Endpoint::Ip(addr),
+        }),
+        carrier.dialer().unwrap(),
+        ctx.clone(),
+    )
+    .unwrap();
+    let resolver = engine.create_resolver(Arc::new(client.resolver())).unwrap();
+
+    resolver.resolve_ips(&ctx, "mobile.test").await.unwrap();
+    engine.reset_pools();
+    resolver.resolve_ips(&ctx, "mobile.test").await.unwrap();
+    assert_eq!(accepts.load(Ordering::Acquire), 2);
+    assert_eq!(queries.load(Ordering::Acquire), 2);
+
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+    server.abort();
+}
+
+#[tokio::test]
 async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2() {
     let (dns_addr, dns_accepts, dns_queries, dns_task) = spawn_counting_tcp_dns().await;
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo(b"echo:").await;
@@ -204,26 +234,26 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         })
         .unwrap();
 
-    let (_, InboundAddress::Socket(anytls_addr)) = backend
+    let (_anytls_addr_inbound, InboundAddress::Socket(anytls_addr)) = backend
         .create_inbound(
             InboundSpec::AnyTls {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: AnyTlsServerConfig::new("reset-pass", anytls_cert.clone(), anytls_key),
             },
-            Forward::new(OutboundTarget::Direct(backend_sys)),
+            Forward::new(backend_sys.clone()),
         )
         .await
         .unwrap()
     else {
         panic!("expected socket address for AnyTLS inbound");
     };
-    let (_, InboundAddress::Socket(hy2_addr)) = backend
+    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = backend
         .create_inbound(
             InboundSpec::Hysteria2 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: Hysteria2ServerConfig::new("reset-pass", hy2_cert.clone(), hy2_key),
             },
-            Forward::new(OutboundTarget::Direct(backend_sys)),
+            Forward::new(backend_sys),
         )
         .await
         .unwrap()
@@ -242,7 +272,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         hy2_cert: Vec<u8>,
         anytls_tcp_dials: Arc<AtomicUsize>,
         hy2_udp_dials: Arc<AtomicUsize>,
-        ids: Arc<OnceLock<(DnsResolverId, OutboundId, OutboundId)>>,
+        handles: Arc<OnceLock<(ResolverHandle, Outbound, Outbound)>>,
     }
 
     impl EngineLauncher for ResetLauncher {
@@ -254,12 +284,12 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             let hy2_cert = self.hy2_cert.clone();
             let anytls_tcp_dials = self.anytls_tcp_dials.clone();
             let hy2_udp_dials = self.hy2_udp_dials.clone();
-            let ids = self.ids.clone();
+            let handles = self.handles.clone();
             Box::pin(async move {
                 let sys = engine.create_outbound(OutboundSpec::System {
                     hints: SocketHints::default(),
                 })?;
-                let sys_dialer = engine.outbound_dialer(sys)?;
+                let sys_dialer = sys.dialer()?;
 
                 let anytls_carrier = engine.create_outbound(OutboundSpec::Custom {
                     dialer: Arc::new(CountingDialer {
@@ -267,7 +297,6 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
                         tcp_dials: anytls_tcp_dials,
                         udp_dials: Arc::new(AtomicUsize::new(0)),
                     }),
-                    uses: vec![sys],
                 })?;
                 let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
                     dialer: Arc::new(CountingDialer {
@@ -275,10 +304,9 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
                         tcp_dials: Arc::new(AtomicUsize::new(0)),
                         udp_dials: hy2_udp_dials,
                     }),
-                    uses: vec![sys],
                 })?;
 
-                let resolver = engine.create_dns_resolver(DnsResolverSpec {
+                let client = engine.create_dns_client(DnsClientSpec {
                     config: DnsConfig::new(DnsUpstream::Tcp {
                         server: Endpoint::Ip(dns_addr),
                     }),
@@ -302,7 +330,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
                     carrier: hy2_carrier,
                 })?;
 
-                let _ = ids.set((resolver, anytls_out, hy2_out));
+                let resolver = engine.create_resolver(Arc::new(client))?;
+                let _ = handles.set((resolver, anytls_out, hy2_out));
                 Ok(None)
             })
         }
@@ -314,8 +343,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             shutdown_timeout: Duration::from_secs(5),
         },
     );
-    let ids = Arc::new(OnceLock::new());
-    let engine = host
+    let handles = Arc::new(OnceLock::new());
+    let _engine = host
         .start(Arc::new(ResetLauncher {
             dns_addr,
             anytls_addr,
@@ -324,27 +353,21 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             hy2_cert,
             anytls_tcp_dials: anytls_tcp_dials.clone(),
             hy2_udp_dials: hy2_udp_dials.clone(),
-            ids: ids.clone(),
+            handles: handles.clone(),
         }))
         .await
         .unwrap();
 
-    let &(resolver_id, anytls_out, hy2_out) = ids.get().unwrap();
+    let (resolver, anytls_out, hy2_out) = handles.get().unwrap();
     let (ctx, _cancel) = Context::root();
 
     // 1. Warm DNS TCP pool + response cache (2 lookups -> 1 TCP accept, 1 A query).
     assert_eq!(
-        engine
-            .resolve_ips(&ctx, resolver_id, "mobile.test")
-            .await
-            .unwrap(),
+        resolver.resolve_ips(&ctx, "mobile.test").await.unwrap(),
         vec![Ipv4Addr::LOCALHOST]
     );
     assert_eq!(
-        engine
-            .resolve_ips(&ctx, resolver_id, "mobile.test")
-            .await
-            .unwrap(),
+        resolver.resolve_ips(&ctx, "mobile.test").await.unwrap(),
         vec![Ipv4Addr::LOCALHOST]
     );
     assert_eq!(dns_accepts.load(Ordering::Acquire), 1);
@@ -356,12 +379,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         (hy2_out, &hy2_udp_dials, "hy2"),
     ] {
         for msg in [b"i1", b"i2"] {
-            let mut s = engine
-                .dial_tcp_via(
-                    &ctx,
-                    OutboundTarget::Direct(out),
-                    &Endpoint::Ip(tcp_echo_addr),
-                )
+            let mut s = out
+                .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
                 .await
                 .unwrap()
                 .into_datapath(&ctx)
@@ -382,20 +401,14 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     host.reset_pools();
 
     assert_eq!(
-        engine
-            .resolve_ips(&ctx, resolver_id, "mobile.test")
-            .await
-            .unwrap(),
+        resolver.resolve_ips(&ctx, "mobile.test").await.unwrap(),
         vec![Ipv4Addr::LOCALHOST]
     );
     assert_eq!(dns_accepts.load(Ordering::Acquire), 2);
     assert_eq!(dns_queries.load(Ordering::Acquire), 2);
     // Caching must remain active after reset.
     assert_eq!(
-        engine
-            .resolve_ips(&ctx, resolver_id, "mobile.test")
-            .await
-            .unwrap(),
+        resolver.resolve_ips(&ctx, "mobile.test").await.unwrap(),
         vec![Ipv4Addr::LOCALHOST]
     );
     assert_eq!(dns_queries.load(Ordering::Acquire), 2);
@@ -405,12 +418,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         (hy2_out, &hy2_udp_dials, "hy2"),
     ] {
         for msg in [b"r1", b"r2"] {
-            let mut s = engine
-                .dial_tcp_via(
-                    &ctx,
-                    OutboundTarget::Direct(out),
-                    &Endpoint::Ip(tcp_echo_addr),
-                )
+            let mut s = out
+                .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
                 .await
                 .unwrap()
                 .into_datapath(&ctx)
@@ -429,23 +438,15 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     // 4. Reset while streams are actively in use on BOTH AnyTLS and Hysteria 2:
     // the open streams must keep working across `reset_pools()`, and once they close,
     // neither pre-reset session may be recycled into the pool (next dial must be #3).
-    let mut active_anytls = engine
-        .dial_tcp_via(
-            &ctx,
-            OutboundTarget::Direct(anytls_out),
-            &Endpoint::Ip(tcp_echo_addr),
-        )
+    let mut active_anytls = anytls_out
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
         .await
         .unwrap()
         .into_datapath(&ctx)
         .await
         .unwrap();
-    let mut active_hy2 = engine
-        .dial_tcp_via(
-            &ctx,
-            OutboundTarget::Direct(hy2_out),
-            &Endpoint::Ip(tcp_echo_addr),
-        )
+    let mut active_hy2 = hy2_out
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
         .await
         .unwrap()
         .into_datapath(&ctx)
@@ -470,12 +471,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         (hy2_out, &hy2_udp_dials, "hy2"),
     ] {
         for msg in [b"p1", b"p2"] {
-            let mut s = engine
-                .dial_tcp_via(
-                    &ctx,
-                    OutboundTarget::Direct(out),
-                    &Endpoint::Ip(tcp_echo_addr),
-                )
+            let mut s = out
+                .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
                 .await
                 .unwrap()
                 .into_datapath(&ctx)
@@ -617,13 +614,13 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         })
         .unwrap();
 
-    let (_, InboundAddress::Socket(hy2_addr)) = backend
+    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = backend
         .create_inbound(
             InboundSpec::Hysteria2 {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
             },
-            Forward::new(OutboundTarget::Direct(backend_sys)),
+            Forward::new(backend_sys),
         )
         .await
         .unwrap()
@@ -657,7 +654,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         hy2_aborted: Arc<Notify>,
         hy2_aborted_flag: Arc<AtomicBool>,
         hy2_gate: Arc<Notify>,
-        ids: Arc<OnceLock<(DnsResolverId, OutboundId)>>,
+        handles: Arc<OnceLock<(ResolverHandle, Outbound)>>,
     }
 
     impl EngineLauncher for InflightLauncher {
@@ -675,12 +672,12 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
             let hy2_aborted = self.hy2_aborted.clone();
             let hy2_aborted_flag = self.hy2_aborted_flag.clone();
             let hy2_gate = self.hy2_gate.clone();
-            let ids = self.ids.clone();
+            let handles = self.handles.clone();
             Box::pin(async move {
                 let sys = engine.create_outbound(OutboundSpec::System {
                     hints: SocketHints::default(),
                 })?;
-                let sys_dialer = engine.outbound_dialer(sys)?;
+                let sys_dialer = sys.dialer()?;
 
                 let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
                     dialer: Arc::new(GatedFirstDialer {
@@ -694,7 +691,6 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
                         aborted_flag: dns_aborted_flag,
                         gate: dns_gate,
                     }),
-                    uses: vec![sys],
                 })?;
 
                 let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
@@ -709,10 +705,9 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
                         aborted_flag: hy2_aborted_flag,
                         gate: hy2_gate,
                     }),
-                    uses: vec![sys],
                 })?;
 
-                let resolver = engine.create_dns_resolver(DnsResolverSpec {
+                let client = engine.create_dns_client(DnsClientSpec {
                     config: DnsConfig::new(DnsUpstream::Tcp {
                         server: Endpoint::Ip(dns_addr),
                     }),
@@ -728,7 +723,8 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
                     carrier: hy2_carrier,
                 })?;
 
-                let _ = ids.set((resolver, hy2_out));
+                let resolver = engine.create_resolver(Arc::new(client))?;
+                let _ = handles.set((resolver, hy2_out));
                 Ok(None)
             })
         }
@@ -740,8 +736,8 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
             shutdown_timeout: Duration::from_secs(5),
         },
     );
-    let ids = Arc::new(OnceLock::new());
-    let engine = host
+    let handles = Arc::new(OnceLock::new());
+    let _engine = host
         .start(Arc::new(InflightLauncher {
             dns_addr,
             hy2_addr,
@@ -756,12 +752,12 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
             hy2_aborted: hy2_aborted.clone(),
             hy2_aborted_flag: hy2_aborted_flag.clone(),
             hy2_gate: hy2_gate.clone(),
-            ids: ids.clone(),
+            handles: handles.clone(),
         }))
         .await
         .unwrap();
 
-    let &(resolver_id, hy2_out) = ids.get().unwrap();
+    let (resolver, hy2_out) = handles.get().unwrap();
     let (ctx, _cancel) = Context::root();
 
     // Start pre-reset callers whose first dials stall inside `Connecting`.
@@ -773,21 +769,15 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     hy2_wait_entered.as_mut().enable();
 
     let dns_first = {
-        let eng = engine.clone();
+        let resolver = resolver.clone();
         let c = ctx.clone();
-        tokio::spawn(async move { eng.resolve_ips(&c, resolver_id, "inflight.test").await })
+        tokio::spawn(async move { resolver.resolve_ips(&c, "inflight.test").await })
     };
     let hy2_first = {
-        let eng = engine.clone();
+        let hy2_out = hy2_out.clone();
         let c = ctx.clone();
         tokio::spawn(async move {
-            let conn = eng
-                .dial_tcp_via(
-                    &c,
-                    OutboundTarget::Direct(hy2_out),
-                    &Endpoint::Ip(tcp_echo_addr),
-                )
-                .await?;
+            let conn = hy2_out.dial_tcp(&c, &Endpoint::Ip(tcp_echo_addr)).await?;
             conn.into_datapath(&c)
                 .await
                 .map_err(plumbd_engine::EngineError::Core)
@@ -829,7 +819,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     // Post-reset callers must succeed immediately on fresh dial #2 without waiting on dial #1.
     let dns_post = tokio::time::timeout(
         Duration::from_secs(3),
-        engine.resolve_ips(&ctx, resolver_id, "post-reset.test"),
+        resolver.resolve_ips(&ctx, "post-reset.test"),
     )
     .await
     .expect("post-reset DNS lookup must not block on pre-reset dial")
@@ -837,13 +827,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     assert_eq!(dns_post, vec![Ipv4Addr::LOCALHOST]);
 
     let mut hy2_post = tokio::time::timeout(Duration::from_secs(3), async {
-        let conn = engine
-            .dial_tcp_via(
-                &ctx,
-                OutboundTarget::Direct(hy2_out),
-                &Endpoint::Ip(tcp_echo_addr),
-            )
-            .await?;
+        let conn = hy2_out.dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr)).await?;
         conn.into_datapath(&ctx)
             .await
             .map_err(plumbd_engine::EngineError::Core)
@@ -876,18 +860,14 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     assert_eq!(hy2_dials.load(Ordering::Acquire), 2);
 
     assert_eq!(
-        engine
-            .resolve_ips(&ctx, resolver_id, "reuse-after-reset.test")
+        resolver
+            .resolve_ips(&ctx, "reuse-after-reset.test")
             .await
             .unwrap(),
         vec![Ipv4Addr::LOCALHOST]
     );
-    let mut hy2_reuse = engine
-        .dial_tcp_via(
-            &ctx,
-            OutboundTarget::Direct(hy2_out),
-            &Endpoint::Ip(tcp_echo_addr),
-        )
+    let mut hy2_reuse = hy2_out
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
         .await
         .unwrap()
         .into_datapath(&ctx)

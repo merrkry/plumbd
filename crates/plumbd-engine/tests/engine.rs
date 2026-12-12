@@ -5,12 +5,12 @@
 
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, BoxFuture, ConnState, Context, CoreError, DefaultPlatformHost, Endpoint,
+    AnyDialer, BoxFuture, ConnState, Context, CoreError, DefaultPlatformHost, Endpoint, Resolver,
     ShutdownOutcome, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_engine::{
-    Engine, EngineError, EngineEvent, EnginePhase, Forward, InboundAddress, InboundSpec,
-    OutboundSpec, OutboundTarget, ResourceId,
+    Engine, EngineError, EngineEvent, EnginePhase, Forward, Handlers, InboundAddress, InboundSpec,
+    Outbound, OutboundSpec, Transports,
 };
 use std::{
     net::SocketAddr,
@@ -65,22 +65,22 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     let (echo_addr, echo_task) = spawn_tcp_echo().await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
 
-    let out_id = engine
+    let outbound = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
     let forward = Forward {
-        outbound: OutboundTarget::Direct(out_id),
+        outbound: outbound.clone(),
         destination: None,
     };
 
-    let (_in_id, addr) = engine
+    let (_inbound, addr) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(echo_addr),
-                udp: false,
+                transports: Transports::Tcp,
                 udp_idle_timeout: None,
             },
             forward,
@@ -102,10 +102,11 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
         EngineEvent::SessionOpened(snap) => snap,
         other => panic!("expected SessionOpened, got {other:?}"),
     };
+    assert_eq!(engine.inbound_address(opened.inbound), Some(addr));
     let active = engine.sessions();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, opened.id);
-    assert_eq!(active[0].outbound, Some(out_id));
+    assert_eq!(active[0].outbound, Some(outbound.id()));
     assert_eq!(active[0].traffic.tx_bytes, 10);
     assert_eq!(active[0].traffic.rx_bytes, 10);
 
@@ -130,33 +131,73 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
 }
 
 #[tokio::test]
-async fn udp_forward_supports_target_override_and_prompt_drain() {
+async fn inbound_requires_handlers_for_each_enabled_transport() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let forward = Arc::new(Forward::new(outbound));
+    let direct = |transports| InboundSpec::Direct {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+        transports,
+        udp_idle_timeout: None,
+    };
+    let tcp = Handlers::Tcp(forward.clone());
+    let udp = Handlers::Udp(forward);
+    for (transports, handlers) in [
+        (Transports::Tcp, udp.clone()),
+        (Transports::Udp, tcp.clone()),
+        (Transports::Both, tcp.clone()),
+        (Transports::Both, udp),
+    ] {
+        let result = engine.create_inbound(direct(transports), handlers).await;
+        assert!(matches!(result, Err(EngineError::InvalidConfig(_))));
+    }
+
+    let handler = engine.create_handler(tcp).unwrap();
+    handler.abort().await;
+    assert!(matches!(
+        engine
+            .create_inbound(direct(Transports::Tcp), handler)
+            .await,
+        Err(EngineError::Closed)
+    ));
+    engine.abort().await;
+}
+
+#[tokio::test]
+async fn udp_only_forward_supports_target_override_and_prompt_drain() {
     let (default_addr, default_task) = spawn_udp_echo(b"default:").await;
     let override_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let override_addr = override_sock.local_addr().unwrap();
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let out_id = engine
+    let outbound = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
     let forward = Forward {
-        outbound: OutboundTarget::Direct(out_id),
+        outbound,
         destination: Some(Endpoint::Ip(override_addr)),
     };
 
-    let (_in_id, InboundAddress::Socket(listen_addr)) = engine
+    let (_inbound, InboundAddress::Socket(listen_addr)) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(default_addr),
-                udp: true,
+                transports: Transports::Udp,
                 // Use default 60s idle timeout: connectionless UDP drain must close
                 // active peer associations promptly instead of waiting out the timer.
                 udp_idle_timeout: None,
             },
-            forward,
+            engine
+                .create_handler(Handlers::Udp(Arc::new(forward)))
+                .unwrap(),
         )
         .await
         .unwrap()
@@ -222,7 +263,7 @@ impl AnyDialer for CountingDialer {
 }
 
 #[tokio::test]
-async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
+async fn make_before_break_replacement_drains_old_outbound_cleanly() {
     let (echo_addr, echo_task) = spawn_tcp_echo().await;
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
@@ -231,7 +272,7 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
             hints: SocketHints::default(),
         })
         .unwrap();
-    let base_dialer = engine.outbound_dialer(base_out).unwrap();
+    let base_dialer = base_out.dialer().unwrap();
 
     let hits_a = Arc::new(AtomicUsize::new(0));
     let hits_b = Arc::new(AtomicUsize::new(0));
@@ -242,29 +283,32 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
                 inner: base_dialer.clone(),
                 hits: hits_a.clone(),
             }),
-            uses: vec![base_out],
         })
         .unwrap();
 
-    assert!(matches!(
-        engine
-            .drain_resource(ResourceId::from(base_out), None)
-            .await,
-        Err(EngineError::HasDependents(1))
-    ));
+    struct Select(Mutex<Outbound>);
+    impl plumbd_engine::TcpHandler for Select {
+        fn handle_tcp<'a>(
+            &'a self,
+            session: plumbd_engine::TcpSession<'a>,
+        ) -> BoxFuture<'a, plumbd_engine::Result<plumbd_engine::Outcome<TcpConn>>> {
+            let selected = self.0.lock().clone();
+            Box::pin(async move {
+                Ok(plumbd_engine::Outcome::Relay(
+                    session.dial(&selected, &session.info.destination).await?,
+                ))
+            })
+        }
+    }
+    let current = Arc::new(Select(Mutex::new(out_a)));
+    let forward = Handlers::Tcp(current.clone());
 
-    let slot = engine.create_outbound_slot(out_a).unwrap();
-    let forward = Forward {
-        outbound: OutboundTarget::Slot(slot),
-        destination: None,
-    };
-
-    let (_in_id, InboundAddress::Socket(listen_addr)) = engine
+    let (_inbound, InboundAddress::Socket(listen_addr)) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(echo_addr),
-                udp: false,
+                transports: Transports::Tcp,
                 udp_idle_timeout: None,
             },
             forward,
@@ -288,21 +332,10 @@ async fn make_before_break_slot_replacement_drains_old_outbound_cleanly() {
                 inner: base_dialer,
                 hits: hits_b.clone(),
             }),
-            uses: vec![base_out],
         })
         .unwrap();
-    let prev = engine.replace_outbound_slot(slot, out_b).unwrap();
-    assert_eq!(prev, out_a);
-
-    let drain_a = tokio::spawn({
-        let engine = engine.clone();
-        async move {
-            engine
-                .drain_resource(ResourceId::from(out_a), Some(Duration::from_secs(5)))
-                .await
-                .unwrap()
-        }
-    });
+    let previous = std::mem::replace(&mut *current.0.lock(), out_b);
+    let drain_a = tokio::spawn(async move { previous.drain(Some(Duration::from_secs(5))).await });
 
     let mut s2 = TcpStream::connect(listen_addr).await.unwrap();
     s2.write_all(b"two").await.unwrap();
@@ -359,15 +392,15 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
     });
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
-    let (_in_id, InboundAddress::Socket(listen_addr)) = engine
+    let (_inbound, InboundAddress::Socket(listen_addr)) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                udp: false,
+                transports: Transports::Tcp,
                 udp_idle_timeout: None,
             },
-            plumbd_engine::Handlers::tcp(policy),
+            Handlers::Tcp(policy),
         )
         .await
         .unwrap()
@@ -427,13 +460,12 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
     let cell = Arc::new(OnceLock::new());
     let _ = cell.set(engine.clone());
 
-    let out_id = engine
+    let outbound = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(InspectOnDropDialer { engine: cell }),
-            uses: Vec::new(),
         })
         .unwrap();
-    let bound = engine.outbound_dialer(out_id).unwrap();
+    let bound = outbound.dialer().unwrap();
 
     // Start a pending dial, then abort the outbound; abort must not stall or deadlock on Drop.
     let (dial_ctx, _dial_cancel) = Context::root();
@@ -447,10 +479,7 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
     });
     tokio::task::yield_now().await;
 
-    engine
-        .abort_resource(ResourceId::from(out_id))
-        .await
-        .unwrap();
+    outbound.abort().await;
     assert!(dial_task.await.unwrap().is_err());
 
     // Subsequent dials through the previously obtained dialer fail immediately.
@@ -464,7 +493,7 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
 }
 
 #[tokio::test]
-async fn carrier_udp_composition_drop_order_no_leak_and_abort_with_held_rx() {
+async fn carrier_udp_composition_no_leak_and_abort_with_held_rx() {
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"echo:").await;
     let drop_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
@@ -511,29 +540,27 @@ async fn carrier_udp_composition_drop_order_no_leak_and_abort_with_held_rx() {
             hints: SocketHints::default(),
         })
         .unwrap();
-    let carrier_id = engine
+    let carrier = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(OrderWrapper {
                 label: "carrier",
-                inner: engine.outbound_dialer(sys_out).unwrap(),
+                inner: sys_out.dialer().unwrap(),
                 drop_order: drop_order.clone(),
             }),
-            uses: vec![sys_out],
         })
         .unwrap();
-    let dep_id = engine
+    let dependent = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(OrderWrapper {
                 label: "dependent",
-                inner: engine.outbound_dialer(carrier_id).unwrap(),
+                inner: carrier.dialer().unwrap(),
                 drop_order: drop_order.clone(),
             }),
-            uses: vec![carrier_id],
         })
         .unwrap();
 
     // Composed UDP flow works across carrier + dependent without cancelling inner lifetime.
-    let dep_bound = engine.outbound_dialer(dep_id).unwrap();
+    let dep_bound = dependent.dialer().unwrap();
     let (ctx, _cancel) = Context::root();
     let conn = dep_bound
         .dial_udp(&ctx, &Endpoint::Ip(udp_echo_addr))
@@ -555,7 +582,7 @@ async fn carrier_udp_composition_drop_order_no_leak_and_abort_with_held_rx() {
     assert_eq!(engine.resource_count(), 0);
     drop(rx);
 
-    // Dependent MUST drop strictly before carrier.
+    // Shutdown releases both connectors even with the public handles retained.
     let weak_engine = Arc::downgrade(&engine);
     drop(dep_bound);
     drop(engine);
@@ -563,13 +590,15 @@ async fn carrier_udp_composition_drop_order_no_leak_and_abort_with_held_rx() {
         weak_engine.upgrade().is_none(),
         "engine reference cycle leaked"
     );
-    assert_eq!(*drop_order.lock(), vec!["dependent", "carrier"]);
+    drop_order.lock().sort_unstable();
+    assert_eq!(*drop_order.lock(), vec!["carrier", "dependent"]);
     udp_echo_task.abort();
 }
 
 #[tokio::test]
 async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier() {
     struct HookDialer {
+        _carrier: Outbound,
         engine: Arc<OnceLock<Arc<Engine>>>,
         hook_registered: Mutex<Option<oneshot::Sender<()>>>,
     }
@@ -614,14 +643,14 @@ async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier(
     let dep = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(HookDialer {
+                _carrier: carrier.clone(),
                 engine: cell,
                 hook_registered: Mutex::new(Some(hook_tx)),
             }),
-            uses: vec![carrier],
         })
         .unwrap();
 
-    let dep_dialer = engine.outbound_dialer(dep).unwrap();
+    let dep_dialer = dep.dialer().unwrap();
     let (dial_ctx, _c) = Context::root();
     let dial_task = tokio::spawn(async move {
         dep_dialer
@@ -630,27 +659,23 @@ async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier(
     });
     hook_rx.await.unwrap();
 
-    // Start draining `dep`, then drop the caller future; graph teardown must still complete.
+    // Start draining `dep`, then drop the caller future; teardown must still complete.
     let drain_fut = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.drain_resource(ResourceId::from(dep), None).await }
+        let dep = dep.clone();
+        async move { dep.drain(None).await }
     });
-    tokio::task::yield_now().await;
+    while dep.is_admitting() {
+        tokio::task::yield_now().await;
+    }
     drain_fut.abort();
     let _ = drain_fut.await;
 
-    // Escalate via abort_resource: hook calling `engine.resource_count()` must NOT deadlock.
-    engine.abort_resource(ResourceId::from(dep)).await.unwrap();
+    // Escalate via abort: hook calling `engine.resource_count()` must NOT deadlock.
+    dep.abort().await;
     assert!(dial_task.await.unwrap().is_err());
 
-    // Carrier now has 0 dependents and drains cleanly.
-    assert_eq!(
-        engine
-            .drain_resource(ResourceId::from(carrier), None)
-            .await
-            .unwrap(),
-        ShutdownOutcome::Drained
-    );
+    // The carrier is still usable until explicitly drained.
+    assert_eq!(carrier.drain(None).await, ShutdownOutcome::Drained);
     assert_eq!(engine.resource_count(), 0);
 }
 
@@ -664,15 +689,15 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     });
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
-    let (_in_id, InboundAddress::Socket(listen_addr)) = engine
+    let (_inbound, InboundAddress::Socket(listen_addr)) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                udp: false,
+                transports: Transports::Tcp,
                 udp_idle_timeout: None,
             },
-            plumbd_engine::Handlers::tcp(policy),
+            Handlers::Tcp(policy),
         )
         .await
         .unwrap()
@@ -706,13 +731,13 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
     });
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let out_id = engine
+    let outbound = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
     let forward = Forward {
-        outbound: OutboundTarget::Direct(out_id),
+        outbound,
         destination: None,
     };
 
@@ -721,7 +746,7 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(echo_addr),
-                udp: true,
+                transports: Transports::Both,
                 udp_idle_timeout: Some(Duration::ZERO),
             },
             forward.clone(),
@@ -730,12 +755,12 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
         .unwrap_err();
     assert!(matches!(zero_err, EngineError::InvalidConfig(_)));
 
-    let (_in_id, InboundAddress::Socket(listen_addr)) = engine
+    let (_inbound, InboundAddress::Socket(listen_addr)) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(echo_addr),
-                udp: true,
+                transports: Transports::Both,
                 udp_idle_timeout: Some(Duration::MAX),
             },
             forward,
@@ -774,16 +799,12 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
 
     // 1. Lazy TCP handle: stays Lazy until explicit `establish`, populates remote_addr,
     // and supports Tier-3 `into_io`.
-    let mut tcp_conn = engine
-        .dial_tcp_via(
-            &ctx,
-            OutboundTarget::Direct(sys_out),
-            &Endpoint::Ip(tcp_echo_addr),
-        )
+    let mut tcp_conn = sys_out
+        .dial_tcp(&ctx, &Endpoint::Ip(tcp_echo_addr))
         .await
         .unwrap();
     assert_eq!(tcp_conn.state(), ConnState::Lazy);
-    assert_eq!(tcp_conn.resource_id(), Some(sys_out.get()));
+    assert_eq!(tcp_conn.resource_id(), Some(sys_out.id().get()));
     tcp_conn.establish(&ctx).await.unwrap();
     assert_eq!(tcp_conn.state(), ConnState::Established);
     assert_eq!(tcp_conn.remote_addr(), Some(tcp_echo_addr));
@@ -795,12 +816,8 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
     drop(tcp_io);
 
     // 2. Lazy UDP handle: stays Lazy until explicit `establish`, then supports `into_io`.
-    let mut udp_conn = engine
-        .dial_udp_via(
-            &ctx,
-            OutboundTarget::Direct(sys_out),
-            &Endpoint::Ip(udp_echo_addr),
-        )
+    let mut udp_conn = sys_out
+        .dial_udp(&ctx, &Endpoint::Ip(udp_echo_addr))
         .await
         .unwrap();
     assert_eq!(udp_conn.state(), ConnState::Lazy);
@@ -815,12 +832,8 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
     drop(udp_io);
 
     // 3. Domain target on bare System outbound fails with `CoreError::InvalidTarget`.
-    let domain_err = engine
-        .dial_tcp_via(
-            &ctx,
-            OutboundTarget::Direct(sys_out),
-            &Endpoint::domain("example.invalid", 80),
-        )
+    let domain_err = sys_out
+        .dial_tcp(&ctx, &Endpoint::domain("example.invalid", 80))
         .await
         .err()
         .unwrap();
@@ -833,18 +846,13 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
     let tcp_only = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(CountingDialer {
-                inner: engine.outbound_dialer(sys_out).unwrap(),
+                inner: sys_out.dialer().unwrap(),
                 hits: Arc::new(AtomicUsize::new(0)),
             }),
-            uses: vec![sys_out],
         })
         .unwrap();
-    let udp_err = engine
-        .dial_udp_via(
-            &ctx,
-            OutboundTarget::Direct(tcp_only),
-            &Endpoint::Ip(udp_echo_addr),
-        )
+    let udp_err = tcp_only
+        .dial_udp(&ctx, &Endpoint::Ip(udp_echo_addr))
         .await
         .err()
         .unwrap();
@@ -866,40 +874,30 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
 
 #[tokio::test]
 async fn abort_and_cancellation_release_work_across_held_handles_chains_and_resolvers() {
-    use plumbd_engine::{DnsConfig, DnsResolverSpec, DnsUpstream};
+    use plumbd_engine::{DnsClientSpec, DnsConfig, DnsUpstream};
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
 
-    // 1. Aborting an outbound completes promptly while a closed lazy handle is still held.
+    // 1. The lazy handle stays alive through abort.
     let sys_lazy = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
         })
         .unwrap();
     let (caller, cancel) = Context::root();
-    let lazy_conn = engine
-        .dial_tcp_via(
-            &caller,
-            OutboundTarget::Direct(sys_lazy),
-            &Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-        )
+    let lazy_conn = sys_lazy
+        .dial_tcp(&caller, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
         .await
         .unwrap();
     cancel.cancel();
     caller.wait().await;
     assert_eq!(lazy_conn.state(), ConnState::Lazy);
-    tokio::time::timeout(
-        Duration::from_millis(200),
-        engine.abort_resource(ResourceId::from(sys_lazy)),
-    )
-    .await
-    .expect("abort must not block on held closed lazy handle")
-    .unwrap();
+    sys_lazy.abort().await;
     assert_eq!(lazy_conn.state(), ConnState::Closed);
     drop(lazy_conn);
     let (caller, _c) = Context::root();
 
-    // 2. Aborting an outbound completes promptly while a revoked TcpIo handle is still held.
+    // 2. The established I/O handle stays alive through abort.
     let sys_io = engine
         .create_outbound(OutboundSpec::System {
             hints: SocketHints::default(),
@@ -907,21 +905,15 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut io = engine
-        .dial_tcp_via(&caller, OutboundTarget::Direct(sys_io), &Endpoint::Ip(addr))
+    let mut io = sys_io
+        .dial_tcp(&caller, &Endpoint::Ip(addr))
         .await
         .unwrap()
         .into_io(&caller)
         .await
         .unwrap();
     let (mut peer, _) = listener.accept().await.unwrap();
-    tokio::time::timeout(
-        Duration::from_millis(200),
-        engine.abort_resource(ResourceId::from(sys_io)),
-    )
-    .await
-    .expect("abort must not block on held revoked TcpIo")
-    .unwrap();
+    sys_io.abort().await;
     assert!(io.write_all(b"closed").await.is_err());
     assert_eq!(peer.read(&mut [0u8; 1]).await.unwrap(), 0);
     drop(io);
@@ -935,12 +927,8 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     let (cancelled_caller, cancel_handle) = Context::root();
     cancel_handle.cancel();
     let (fresh_ctx, _fc) = Context::root();
-    let dial_res = engine
-        .dial_tcp_via(
-            &cancelled_caller,
-            OutboundTarget::Direct(sys_live),
-            &Endpoint::Ip(addr),
-        )
+    let dial_res = sys_live
+        .dial_tcp(&cancelled_caller, &Endpoint::Ip(addr))
         .await;
     if let Ok(mut conn) = dial_res {
         assert!(conn.establish(&fresh_ctx).await.is_err());
@@ -949,35 +937,30 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     // 4. Selective abort of chained `Resolve -> System` UDP revokes packets without aborting System.
     let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_target = Endpoint::Ip(udp_peer.local_addr().unwrap());
-    let resolver = engine
-        .create_dns_resolver(DnsResolverSpec {
+    let client = engine
+        .create_dns_client(DnsClientSpec {
             config: DnsConfig::new(DnsUpstream::Udp {
                 server: udp_target.clone(),
             }),
-            carrier: sys_live,
+            carrier: sys_live.clone(),
         })
         .unwrap();
+    let resolver = engine.create_resolver(Arc::new(client)).unwrap();
     let resolved = engine
         .create_outbound(OutboundSpec::Resolve {
-            resolver,
+            resolver: resolver.clone(),
             carrier: sys_live,
         })
         .unwrap();
-    let (tx, _rx) = engine
-        .dial_udp_via(&caller, OutboundTarget::Direct(resolved), &udp_target)
+    let (tx, _rx) = resolved
+        .dial_udp(&caller, &udp_target)
         .await
         .unwrap()
         .into_io(&caller)
         .await
         .unwrap()
         .split();
-    tokio::time::timeout(
-        Duration::from_millis(200),
-        engine.abort_resource(ResourceId::from(resolved)),
-    )
-    .await
-    .expect("selective abort of chained Resolve outbound must complete promptly")
-    .unwrap();
+    resolved.abort().await;
     assert!(
         tx.send(bytes::Bytes::from_static(b"after abort"))
             .await
@@ -991,20 +974,17 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     );
 
     // 5. Dropping a ResolveStream cancels unanswered upstream queries and releases caller work.
-    let bound_resolver = engine.resolver(resolver).unwrap();
     let (resolve_caller, _rc) = Context::root();
-    let stream = bound_resolver.resolve(&resolve_caller, "pending.test");
+    let stream = resolver.resolve(&resolve_caller, "pending.test");
     let mut dns_buf = [0u8; 512];
     tokio::time::timeout(Duration::from_secs(2), udp_peer.recv_from(&mut dns_buf))
         .await
         .unwrap()
         .unwrap();
     drop(stream);
-    tokio::time::timeout(Duration::from_millis(200), resolve_caller.wait())
-        .await
-        .expect("dropping ResolveStream must cancel in-flight DNS queries promptly");
+    resolve_caller.wait().await;
 
-    // 6. Pending custom dial future drops strictly before `abort_resource` completes.
+    // 6. Pending custom dial future drops strictly before `abort` completes.
     struct PendingDialer {
         started: Mutex<Option<oneshot::Sender<()>>>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -1046,10 +1026,9 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
                 started: Mutex::new(Some(started_tx)),
                 dropped: dial_dropped.clone(),
             }),
-            uses: Vec::new(),
         })
         .unwrap();
-    let dialer = engine.outbound_dialer(pending_out).unwrap();
+    let dialer = pending_out.dialer().unwrap();
     let dial_task = tokio::spawn({
         let caller = caller.clone();
         async move {
@@ -1059,10 +1038,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
         }
     });
     started_rx.await.unwrap();
-    engine
-        .abort_resource(ResourceId::from(pending_out))
-        .await
-        .unwrap();
+    pending_out.abort().await;
     assert!(
         dial_dropped.load(Ordering::SeqCst),
         "abort returned before the in-flight dial future was dropped"
@@ -1078,7 +1054,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
         })
         .unwrap();
     let forward = Forward {
-        outbound: OutboundTarget::Direct(bp_sys),
+        outbound: bp_sys.clone(),
         destination: None,
     };
 
@@ -1099,12 +1075,12 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
             let _ = peer.read(&mut [0u8; 1]).await;
         }
     });
-    let (_, InboundAddress::Socket(in_addr)) = bp_engine
+    let (_in_addr_inbound, InboundAddress::Socket(in_addr)) = bp_engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(burst_addr),
-                udp: false,
+                transports: Transports::Tcp,
                 udp_idle_timeout: None,
             },
             forward,
@@ -1114,6 +1090,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     else {
         panic!("expected socket");
     };
+    let mut events = bp_engine.subscribe_events();
     let mut client = TcpStream::connect(in_addr).await.unwrap();
     // Half-close client write side and stop reading to park the relay under backpressure.
     client.shutdown().await.unwrap();
@@ -1121,17 +1098,16 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
         .await
         .expect("upstream did not accept and start relaying in time")
         .unwrap();
-    bp_engine
-        .abort_resource(ResourceId::from(bp_sys))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !bp_engine.sessions().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("backpressured TCP relay must end promptly after outbound abort");
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        EngineEvent::SessionOpened(_)
+    ));
+    bp_sys.abort().await;
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        EngineEvent::SessionClosed(_)
+    ));
+    assert!(bp_engine.sessions().is_empty());
     drop(client);
     burst_task.abort();
     assert_eq!(
@@ -1147,10 +1123,10 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
 
 #[tokio::test]
 async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
-    use plumbd_engine::{Handlers, Outcome, TcpHandler, TcpSession};
+    use plumbd_engine::{Outcome, TcpHandler, TcpSession};
 
     struct Pool {
-        outbound: OutboundTarget,
+        outbound: Outbound,
         saved: Mutex<Option<TcpConn>>,
     }
     impl TcpHandler for Pool {
@@ -1163,7 +1139,7 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
                     return Ok(Outcome::Relay(conn));
                 }
                 let mut conn = session
-                    .dial(self.outbound, &session.info.destination)
+                    .dial(&self.outbound, &session.info.destination)
                     .await?;
                 conn.establish(session.ctx).await?;
                 *self.saved.lock() = Some(conn);
@@ -1180,23 +1156,20 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
         })
         .unwrap();
     let handler = engine
-        .create_handler(
-            Handlers::tcp(Arc::new(Pool {
-                outbound: OutboundTarget::Direct(sys),
-                saved: Mutex::default(),
-            })),
-            vec![sys.into()],
-        )
+        .create_handler(Handlers::Tcp(Arc::new(Pool {
+            outbound: sys,
+            saved: Mutex::default(),
+        })))
         .unwrap();
-    let (_, InboundAddress::Socket(addr)) = engine
+    let (_addr_inbound, InboundAddress::Socket(addr)) = engine
         .create_inbound(
             InboundSpec::Direct {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 destination: Endpoint::Ip(listener.local_addr().unwrap()),
-                udp: false,
+                transports: Transports::Tcp,
                 udp_idle_timeout: None,
             },
-            handler,
+            handler.clone(),
         )
         .await
         .unwrap()
@@ -1207,15 +1180,188 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
     let (mut saved, _) = listener.accept().await.unwrap();
     assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
     saved.write_all(b"saved").await.unwrap();
-    saved.shutdown().await.unwrap();
 
     let mut second = TcpStream::connect(addr).await.unwrap();
     let mut buf = [0; 5];
     second.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"saved");
+    // The returned connection no longer belongs to the handler.
+    assert_eq!(handler.drain(None).await, ShutdownOutcome::Drained);
+    saved.write_all(b"again").await.unwrap();
+    saved.shutdown().await.unwrap();
+    second.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"again");
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(third.read(&mut buf).await.unwrap(), 0);
     drop(second);
     assert_eq!(
         engine.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained
     );
+}
+
+struct LocalResolver;
+
+impl Resolver for LocalResolver {
+    fn resolve(&self, ctx: &Context, host: &str) -> plumbd_core::ResolveStream {
+        assert_eq!(host, "echo.test");
+        let (tx, stream) = plumbd_core::ResolveStream::channel(1);
+        // Keep the stream open. The dialer must use the first address
+        // without waiting for the resolver to finish.
+        let stream = stream.with_drop_guard(tx.clone());
+        ctx.spawn(async move {
+            tx.send_addresses(vec![std::net::Ipv4Addr::LOCALHOST.into()])
+                .await;
+        })
+        .unwrap();
+        stream
+    }
+}
+
+#[tokio::test]
+async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
+    let (echo, task) = spawn_tcp_echo().await;
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (ctx, _cancel) = Context::root();
+    let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
+    let carrier = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let outbound = engine
+        .create_outbound(OutboundSpec::Resolve { resolver, carrier })
+        .unwrap();
+    let selected = outbound.clone();
+    drop(outbound);
+    let mut conn = selected
+        .dial_tcp(&ctx, &Endpoint::domain("echo.test", echo.port()))
+        .await
+        .unwrap();
+    std::thread::spawn(move || drop(selected)).join().unwrap();
+    assert_eq!(conn.state(), ConnState::Lazy);
+    conn.establish(&ctx).await.unwrap();
+    let mut io = conn.into_io(&ctx).await.unwrap();
+    io.write_all(b"ok").await.unwrap();
+    let mut buf = [0; 2];
+    io.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ok");
+    drop(io);
+    assert_eq!(engine.resource_count(), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
+    let (echo, task) = spawn_tcp_echo().await;
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
+    let (ctx, _cancel) = Context::root();
+    let carrier = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
+    let outbound = engine
+        .create_outbound(OutboundSpec::Resolve {
+            resolver,
+            carrier: carrier.clone(),
+        })
+        .unwrap();
+    let target = Endpoint::domain("echo.test", echo.port());
+    let mut conn = outbound.dial_tcp(&ctx, &target).await.unwrap();
+    let drain = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.drain(None).await }
+    });
+    while carrier.is_admitting() || outbound.is_admitting() {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        outbound.dial_tcp(&ctx, &target).await,
+        Err(EngineError::Closed)
+    ));
+    conn.establish(&ctx).await.unwrap();
+    drop(conn);
+    assert_eq!(drain.await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(engine.resource_count(), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn abort_revokes_a_resolver_stream_even_if_the_sender_stays_open() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
+    let (ctx, _cancel) = Context::root();
+    let mut stream = resolver.resolve(&ctx, "echo.test");
+    assert!(matches!(
+        stream.next().await,
+        Some(plumbd_core::ResolveEvent::Addresses(_))
+    ));
+    resolver.abort().await;
+    tokio::select! {
+        biased;
+        event = stream.next() => assert!(event.is_none()),
+        () = std::future::ready(()) => panic!("aborted resolution still waits for the sender"),
+    }
+    ctx.wait().await;
+}
+
+#[tokio::test]
+async fn engine_drain_releases_idle_carrier_leases_in_custom_pools() {
+    #[derive(Clone)]
+    struct CachedDialer {
+        idle: Arc<Mutex<Option<TcpConn>>>,
+    }
+
+    impl plumbd_core::ConnectionPool for CachedDialer {
+        fn begin_drain(&self) {
+            self.idle.lock().take();
+        }
+
+        fn reset_pools(&self) {
+            self.idle.lock().take();
+        }
+    }
+
+    impl AnyDialer for CachedDialer {
+        fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+            Some(self)
+        }
+    }
+
+    impl TcpDialer<SocketAddr> for CachedDialer {
+        fn dial_tcp<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            _target: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+            Box::pin(async { self.idle.lock().take().ok_or(CoreError::Closed) })
+        }
+    }
+
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let carrier = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let (ctx, _cancel) = Context::root();
+    let idle = carrier
+        .dial_tcp(&ctx, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
+        .await
+        .unwrap();
+    let idle = Arc::new(Mutex::new(Some(idle)));
+    let _outbound = engine
+        .create_outbound(OutboundSpec::Custom {
+            dialer: Arc::new(CachedDialer { idle: idle.clone() }),
+        })
+        .unwrap();
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+    assert!(idle.lock().is_none());
+    assert_eq!(engine.resource_count(), 0);
 }

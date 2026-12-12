@@ -73,7 +73,7 @@ pub fn credentials(username: impl Into<String>, password: impl Into<String>) -> 
 }
 
 /// Build a [`types::RouteDecision::Forward`] keeping the session's original destination.
-pub fn forward(outbound: types::OutboundTarget) -> types::RouteDecision {
+pub fn forward(outbound: types::Outbound) -> types::RouteDecision {
     types::RouteDecision::Forward(types::ForwardTarget {
         outbound,
         destination: None,
@@ -91,27 +91,17 @@ pub fn reset_pools() {
     engine::reset_pools();
 }
 
-/// Atomically replace `slot_id` with `next_outbound` and gracefully drain the
-/// previously active outbound. Returns `(previous_outbound_id, drained_cleanly)`.
-///
-/// If `slot_id` already points to `next_outbound`, this is a no-op returning
-/// `Ok((next_outbound, true))` without draining the active outbound. If slot
-/// replacement succeeds and draining the previous outbound subsequently fails
-/// (for example because another slot or outbound still depends on it), `slot_id`
-/// remains switched to `next_outbound` when the error is returned.
-pub async fn replace_and_drain_slot(
-    slot_id: types::SlotId,
-    next_outbound: types::OutboundId,
-    drain_timeout_ms: Option<u64>,
-) -> Result<(types::OutboundId, bool), types::EngineError> {
-    let prev = engine::replace_slot(slot_id, next_outbound)?;
-    if prev.raw == next_outbound.raw {
-        return Ok((prev, true));
-    }
-    let drained =
-        engine::drain_resource(types::ResourceId::Outbound(prev), drain_timeout_ms).await?;
-    Ok((prev, drained))
+macro_rules! clone_handle {
+    ($($name:ident),*) => {
+        $(impl Clone for types::$name {
+            fn clone(&self) -> Self {
+                self.duplicate()
+            }
+        })*
+    };
 }
+
+clone_handle!(Inbound, Outbound, DnsClient, Resolver);
 
 /// Build an HTTP/1.1 `wasi:http/types@0.3.0.request` from method, scheme,
 /// authority (`host:port`), path-and-query, and optional body bytes.

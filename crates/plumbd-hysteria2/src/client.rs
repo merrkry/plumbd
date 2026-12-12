@@ -920,74 +920,6 @@ where
         })
     }
 
-    /// One-way drain transition: immediately retires any idle QUIC session and
-    /// ensures active sessions retire once their last stream/UDP lease drops.
-    pub fn begin_drain(&self) {
-        let to_close = {
-            let mut guard = self.inner.state.lock();
-            guard.draining = true;
-            if let SessionSlot::Ready {
-                session,
-                idle_timer,
-            } = &mut guard.slot
-            {
-                if let Some(t) = idle_timer.take() {
-                    t.cancel_with(CancelCause::Draining);
-                }
-                if session.leases.load(Ordering::Acquire) == 0 {
-                    let SessionSlot::Ready { session, .. } =
-                        std::mem::replace(&mut guard.slot, SessionSlot::Empty)
-                    else {
-                        unreachable!()
-                    };
-                    session.retired.store(true, Ordering::Release);
-                    Some(session)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(s) = to_close {
-            s.close(b"draining");
-        }
-    }
-
-    /// Detach any cached or in-flight QUIC session without disabling future
-    /// pooling (used on mobile network changes). Idle sessions close
-    /// immediately, in-flight dials are cancelled and cannot populate the pool,
-    /// and sessions with active leases close once their remaining leases drop.
-    pub fn reset_pools(&self) {
-        let (to_close, cancel_dial) = {
-            let mut guard = self.inner.state.lock();
-            match std::mem::replace(&mut guard.slot, SessionSlot::Empty) {
-                SessionSlot::Empty => (None, None),
-                SessionSlot::Connecting { dial_cancel, .. } => (None, Some(dial_cancel)),
-                SessionSlot::Ready {
-                    session,
-                    idle_timer,
-                } => {
-                    if let Some(t) = idle_timer {
-                        t.cancel_with(CancelCause::Cancelled);
-                    }
-                    let close = if session.leases.load(Ordering::Acquire) == 0 {
-                        session.retired.store(true, Ordering::Release);
-                        Some(session)
-                    } else {
-                        None
-                    };
-                    (close, None)
-                }
-            }
-        };
-        if let Some(cancel) = cancel_dial {
-            cancel.cancel_with(CancelCause::Cancelled);
-        }
-        if let Some(s) = to_close {
-            s.close(b"network reset");
-        }
-    }
     fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         if let Some(cause) = ctx.cause() {
             return Err(CoreError::Cancelled(cause));
@@ -1161,11 +1093,90 @@ plumbd_core::impl_endpoint_dialers!(
     via dial_udp_endpoint
 );
 
+impl<S, D> plumbd_core::ConnectionPool for Hysteria2Connector<S, D>
+where
+    S: Into<Endpoint> + Clone + Send + Sync + 'static,
+    D: UdpDialer<S> + 'static,
+{
+    /// One-way drain transition: immediately retires any idle QUIC session and
+    /// ensures active sessions retire once their last stream/UDP lease drops.
+    fn begin_drain(&self) {
+        let to_close = {
+            let mut guard = self.inner.state.lock();
+            guard.draining = true;
+            if let SessionSlot::Ready {
+                session,
+                idle_timer,
+            } = &mut guard.slot
+            {
+                if let Some(t) = idle_timer.take() {
+                    t.cancel_with(CancelCause::Draining);
+                }
+                if session.leases.load(Ordering::Acquire) == 0 {
+                    let SessionSlot::Ready { session, .. } =
+                        std::mem::replace(&mut guard.slot, SessionSlot::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    session.retired.store(true, Ordering::Release);
+                    Some(session)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(s) = to_close {
+            s.close(b"draining");
+        }
+    }
+
+    /// Detach any cached or in-flight QUIC session without disabling future
+    /// pooling (used on mobile network changes). Idle sessions close
+    /// immediately, in-flight dials are cancelled and cannot populate the pool,
+    /// and sessions with active leases close once their remaining leases drop.
+    fn reset_pools(&self) {
+        let (to_close, cancel_dial) = {
+            let mut guard = self.inner.state.lock();
+            match std::mem::replace(&mut guard.slot, SessionSlot::Empty) {
+                SessionSlot::Empty => (None, None),
+                SessionSlot::Connecting { dial_cancel, .. } => (None, Some(dial_cancel)),
+                SessionSlot::Ready {
+                    session,
+                    idle_timer,
+                } => {
+                    if let Some(t) = idle_timer {
+                        t.cancel_with(CancelCause::Cancelled);
+                    }
+                    let close = if session.leases.load(Ordering::Acquire) == 0 {
+                        session.retired.store(true, Ordering::Release);
+                        Some(session)
+                    } else {
+                        None
+                    };
+                    (close, None)
+                }
+            }
+        };
+        if let Some(cancel) = cancel_dial {
+            cancel.cancel_with(CancelCause::Cancelled);
+        }
+        if let Some(s) = to_close {
+            s.close(b"network reset");
+        }
+    }
+}
+
 impl<S, D> AnyDialer for Hysteria2Connector<S, D>
 where
     S: Into<Endpoint> + Clone + Send + Sync + 'static,
     D: UdpDialer<S> + 'static,
 {
+    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
         Some(self)
     }

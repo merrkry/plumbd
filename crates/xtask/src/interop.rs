@@ -399,8 +399,8 @@ impl InteropCtx {
             ("INBOUND_LISTEN", format!("127.0.0.1:{entry_port}")),
             ("INBOUND_TARGET", format!("127.0.0.1:{}", self.echo_port)),
             (
-                "INBOUND_UDP",
-                if udp_sizes.is_some() { "1" } else { "0" }.to_owned(),
+                "INBOUND_TRANSPORTS",
+                if udp_sizes.is_some() { "both" } else { "tcp" }.to_owned(),
             ),
         ];
         envs.extend(plumbd_envs);
@@ -836,7 +836,7 @@ impl InteropCtx {
                     ("INBOUND_KIND", "direct".to_owned()),
                     ("INBOUND_LISTEN", format!("127.0.0.1:{entry_port}")),
                     ("INBOUND_TARGET", format!("127.0.0.1:{}", self.echo_port)),
-                    ("INBOUND_UDP", "1".to_owned()),
+                    ("INBOUND_TRANSPORTS", "both".to_owned()),
                     ("OUTBOUND_KIND", "hysteria2".to_owned()),
                     ("OUTBOUND_SERVER", format!("127.0.0.1:{proxy_port}")),
                     ("OUTBOUND_PASSWORD", "hy2-interop-password".to_owned()),
