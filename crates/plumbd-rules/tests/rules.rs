@@ -1,0 +1,204 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test encoders write to in-memory buffers"
+)]
+use flate2::{Compression, write::ZlibEncoder};
+use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, Selector};
+use std::io::Write;
+
+fn mrs(behavior: u8, count: u64, body: &[u8]) -> Vec<u8> {
+    let mut bytes = b"MRS\x01".to_vec();
+    bytes.push(behavior);
+    bytes.extend(count.to_be_bytes());
+    bytes.extend(0_u64.to_be_bytes());
+    bytes.extend(body);
+    zstd::encode_all(bytes.as_slice(), 1).unwrap()
+}
+
+fn srs(version: u8, payload: &[u8]) -> Vec<u8> {
+    let mut data = b"SRS".to_vec();
+    data.push(version);
+    let mut zlib = ZlibEncoder::new(data, Compression::fast());
+    zlib.write_all(payload).unwrap();
+    zlib.finish().unwrap()
+}
+
+#[test]
+fn mihomo_wildcards_distinguish_root_single_and_multiple_labels() {
+    // Mihomo DomainSetBuilder for a.b, +.x.y, *.c.d and .z.q.
+    let mut trie = vec![
+        1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 7, 18, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 30,
+        170, 181, 85, 80, 0, 0, 0, 0, 0, 0, 0, 18,
+    ];
+    trie.extend(b"bdqy....aczx...*++");
+    let bytes = mrs(0, 4, &trie);
+    let set = DomainSet::load(Format::Mrs, &bytes).unwrap();
+    for hit in ["A.B.", "x.y", "a.b.x.y", "test.c.d", "a.b.z.q"] {
+        assert!(set.matches(hit), "{hit}");
+    }
+    for miss in ["test.a.b", "ax.y", "c.d", "a.b.c.d", "z.q"] {
+        assert!(!set.matches(miss), "{miss}");
+    }
+    assert!(matches!(
+        IpSet::load(Format::Mrs, &bytes),
+        Err(Error::Unsupported(_))
+    ));
+    trie[32] = 255;
+    assert!(DomainSet::load(Format::Mrs, &mrs(0, 4, &trie)).is_err());
+}
+
+#[test]
+fn sing_suffix_encodings_and_truncated_streams() {
+    // sing/domain.NewMatcher with exact a.b, suffixes x.y and .z.q.
+    for (version, trie) in [
+        (
+            1,
+            &b"\x00\x01\0\0\0\0\0\0\x32\x80\x01\0\0\0\0\x07\x55\xaa\xa8\x0dbqy...azx..\r\r"[..],
+        ),
+        (
+            2,
+            &b"\x00\x01\0\0\0\0\0\0\x18\x80\x01\0\0\0\0\x01\xd5\xaa\xa8\x0cbqy...azx.\n\r"[..],
+        ),
+    ] {
+        let data = srs(version, &[&[1, 0, 2][..], trie, &[255, 0]].concat());
+        let set = DomainSet::load(Format::Srs, &data).unwrap();
+        for hit in ["a.b", "x.y", "a.x.y", "a.b.z.q"] {
+            assert!(set.matches(hit), "{version}: {hit}");
+        }
+        for miss in ["a.a.b", "notx.y", "z.q"] {
+            assert!(!set.matches(miss), "{version}: {miss}");
+        }
+        assert!(DomainSet::load(Format::Srs, &data[..data.len() - 1]).is_err());
+    }
+}
+
+#[test]
+fn logical_srs_preserves_negation_and_rejects_mixed_conditions() {
+    // contains "ad" AND NOT /^safe/
+    let data = srs(
+        5,
+        b"\x01\x01\0\x02\0\x03\x01\x02ad\xff\0\0\x04\x01\x05^safe\xff\x01\0",
+    );
+    let set = DomainSet::load(Format::Srs, &data).unwrap();
+    assert!(set.matches("ads.test"));
+    assert!(!set.matches("safe.ads.test"));
+    assert!(!set.matches("other.test"));
+    let mixed = srs(3, b"\x01\0\x03\x01\x02ad\x09\x01\x01\xbb\xff\0");
+    assert!(matches!(
+        DomainSet::load(Format::Srs, &mixed),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+fn field(tag: u8, bytes: &[u8]) -> Vec<u8> {
+    assert!(bytes.len() < 128);
+    [&[tag << 3 | 2, bytes.len() as u8], bytes].concat()
+}
+
+fn category(name: &str, entries: &[&[u8]]) -> Vec<u8> {
+    let mut data = field(1, name.as_bytes());
+    for e in entries {
+        data.extend(field(2, e));
+    }
+    field(1, &data)
+}
+
+#[test]
+fn selected_attributes_are_local_to_each_category_and_survive_union() {
+    let data = [
+        category(
+            "ONE",
+            &[
+                b"\x08\x02\x12\x03a.b\x1a\x04\x0a\x02cn",
+                b"\x08\x02\x12\x03c.d",
+            ],
+        ),
+        category(
+            "TWO",
+            &[
+                b"\x08\x03\x12\x03x.y",
+                b"\x12\x03key",
+                b"\x08\x01\x12\x04^re$",
+            ],
+        ),
+    ]
+    .concat();
+    let db = GeoSite::load(data.into()).unwrap();
+    let select = |s: &str| Selector {
+        category: s.to_owned(),
+        attributes: vec![],
+    };
+    assert!(matches!(
+        db.select(&[select("missing")]),
+        Err(Error::NotFound(_))
+    ));
+    let view = db
+        .select(&[
+            Selector {
+                attributes: vec!["CN".into()],
+                ..select("one")
+            },
+            select("two"),
+        ])
+        .unwrap();
+    let extra = DomainSet::load(Format::Srs, &srs(3, b"\x01\0\x03\x01\x02zz\xff\0")).unwrap();
+    let all = DomainSet::union(&[view, extra]);
+    drop(db);
+    for hit in ["www.a.b", "x.y", "xkeyz", "re", "zzz"] {
+        assert!(all.matches(hit), "{hit}");
+    }
+    for miss in ["x.x.y", "c.d", "rare"] {
+        assert!(!all.matches(miss), "{miss}");
+    }
+}
+
+#[test]
+fn both_address_families_ranges_and_inverse_categories() {
+    let mut body = vec![1];
+    body.extend(1u64.to_be_bytes());
+    for addr in [10, 20] {
+        body.extend(
+            std::net::Ipv4Addr::new(192, 0, 2, addr)
+                .to_ipv6_mapped()
+                .octets(),
+        );
+    }
+    let mrs = IpSet::load(Format::Mrs, &mrs(1, 1, &body)).unwrap();
+    let srs = IpSet::load(
+        Format::Srs,
+        &srs(
+            2,
+            b"\x01\0\x06\x01\0\0\0\0\0\0\0\x01\x04\x0a\0\0\0\x04\x0a\0\0\xff\xff\0",
+        ),
+    )
+    .unwrap();
+    let mut prefix = field(
+        1,
+        &"2001:db8::".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+    );
+    prefix.extend([16, 32]);
+    let db = GeoIp::load(
+        [
+            category("v6", &[&prefix]),
+            field(1, b"\x0a\x03inv\x12\x06\x0a\x04\0\0\0\0\x18\x01"),
+        ]
+        .concat()
+        .into(),
+    )
+    .unwrap();
+    let inv = db.select(&["inv".into()]).unwrap();
+    assert!(!inv.matches("1.2.3.4".parse().unwrap()));
+    assert!(inv.matches("::1".parse().unwrap()));
+    let set = IpSet::union(&[mrs, srs, db.select(&["V6".into()]).unwrap()]);
+    for hit in [
+        "192.0.2.10",
+        "::ffff:192.0.2.20",
+        "10.0.0.255",
+        "2001:db8::1",
+    ] {
+        assert!(set.matches(hit.parse().unwrap()), "{hit}");
+    }
+    for miss in ["192.0.2.9", "192.0.2.21", "10.0.1.0", "2001:db9::1"] {
+        assert!(!set.matches(miss.parse().unwrap()), "{miss}");
+    }
+}
