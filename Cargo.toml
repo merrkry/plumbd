@@ -70,6 +70,7 @@ plumbd-proto = { path = "crates/plumbd-proto" }
 plumbd-rules = { path = "crates/plumbd-rules" }
 plumbd-ss2022 = { path = "crates/plumbd-ss2022" }
 plumbd-tun = { path = "crates/plumbd-tun" }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 prost = "0.14.6"
 quinn = { version = "0.11.12", default-features = false, features = [
   "runtime-tokio",

@@ -422,9 +422,15 @@ fn run_traffic_case(
 }
 
 /// Minimal static forwarding policy for non-WASI Rust datapath fixtures.
-struct StaticForwardPolicy {
+pub(crate) struct StaticForwardPolicy {
     forward: Forward,
     routed_count: AtomicU64,
+}
+
+impl StaticForwardPolicy {
+    pub(crate) fn routed_count(&self) -> u64 {
+        self.routed_count.load(Ordering::Acquire)
+    }
 }
 
 impl TcpHandler for StaticForwardPolicy {
@@ -449,7 +455,7 @@ impl UdpHandler for StaticForwardPolicy {
 
 /// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
 /// forwarded directly via `OutboundSpec::System` (zero WASI overhead).
-async fn start_in_process_socks5(
+pub(crate) async fn start_in_process_socks5(
     listen: SocketAddr,
 ) -> Result<(
     Arc<Engine>,
@@ -563,7 +569,7 @@ fn run_generic_relay_test(
         outcome == plumbd_core::ShutdownOutcome::Drained,
         "in-process SOCKS5 backend did not drain cleanly: {outcome:?}"
     );
-    let routed = socks_policy.routed_count.load(Ordering::Acquire);
+    let routed = socks_policy.routed_count();
     ensure!(
         routed >= 6,
         "expected traffic to traverse the SOCKS5 hop (>= 6 sessions), observed {routed}"

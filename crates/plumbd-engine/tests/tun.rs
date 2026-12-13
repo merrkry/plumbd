@@ -352,6 +352,93 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     udp_echo_task.abort();
 }
 
+#[tokio::test]
+async fn udp_replies_keep_original_addresses_across_overrides_and_route_changes() {
+    // Two aliases share one peer. A second client uses the same source
+    // port but takes a different route to the first alias.
+    check_udp_routes(&[
+        (0, 0, 0),
+        (0, 1, 1),
+        (0, 2, 0),
+        (1, 0, 1),
+        (0, 0, 1),
+        (0, 1, 0),
+    ])
+    .await;
+}
+
+proptest::proptest! {
+    #[test]
+    fn interleaved_udp_destination_overrides(
+        routes in proptest::collection::vec((0..2usize, 0..3usize, 0..2usize), 1..=16),
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?
+            .block_on(check_udp_routes(&routes));
+    }
+}
+
+// Each step selects a client, an original destination and a new policy target.
+async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
+    let outbound = engine
+        .create_outbound(OutboundSpec::System {
+            hints: SocketHints::default(),
+        })
+        .unwrap();
+    let (input, rx) = mpsc::channel(16);
+    let (tx, mut output) = mpsc::unbounded_channel();
+    let tun = CustomTun::new("udp0", 1500, None, vec![(MemRx(rx), MemTx(tx))]).unwrap();
+    let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
+    let peers = [
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let clients = ["192.0.2.1:43000", "192.0.2.2:43000"].map(|s| s.parse().unwrap());
+    let targets =
+        ["198.18.0.1:3478", "198.18.0.1:3479", "198.18.0.2:3478"].map(|s| s.parse().unwrap());
+
+    let mut active = [[None; 3]; 2];
+    let mut pending = Vec::new();
+    for (tag, &(client, target, selected)) in routes.iter().enumerate() {
+        let source = clients[client];
+        let destination = targets[target];
+        // New policy applies to new flows. Live flows keep their first route.
+        let expected = *active[client][target].get_or_insert(&peers[selected]);
+        inbound
+            .serve_tun(Forward {
+                outbound: outbound.clone(),
+                destination: Some(Endpoint::Ip(peers[selected].local_addr().unwrap())),
+            })
+            .unwrap();
+        let payload = tag.to_be_bytes();
+        input
+            .send(encode_ipv4_udp(source, destination, &payload).into())
+            .await
+            .unwrap();
+        let mut buf = [0; 32];
+        let (n, mapped) =
+            tokio::time::timeout(Duration::from_secs(3), expected.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buf[..n], &payload);
+        pending.push((expected, mapped, payload, source, destination));
+    }
+
+    for (peer, mapped, payload, source, destination) in pending.into_iter().rev() {
+        peer.send_to(&payload, mapped).await.unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(3), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_ipv4_udp(&raw),
+            (destination, source, payload.to_vec())
+        );
+    }
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn external_tun_fd_survives_host_runtime_restart_without_closing() {

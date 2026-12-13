@@ -49,6 +49,7 @@ base64.workspace = true
 hickory-proto.workspace = true
 plumbd-host.workspace = true
 plumbd-netstack.workspace = true
+proptest.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
