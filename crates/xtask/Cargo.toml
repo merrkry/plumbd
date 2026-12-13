@@ -25,10 +25,16 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 base64.workspace = true
+bytes.workspace = true
 libc.workspace = true
+plumbd-proto = { workspace = true, features = ["socks5-inbound"] }
 rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

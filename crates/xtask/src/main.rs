@@ -11,6 +11,8 @@ mod packets;
 mod procfs;
 #[cfg(target_os = "linux")]
 mod tun_test;
+#[cfg(target_os = "linux")]
+mod udp_conformance;
 mod verify;
 
 use anyhow::{Context, Result, bail};
@@ -67,6 +69,13 @@ enum Task {
     /// Run isolated Linux netns real `/dev/net/tun` E2E tests.
     #[cfg(target_os = "linux")]
     TunTest(tun_test::TunTestArgs),
+    /// Compare native, SOCKS5 and TUN UDP mapping, filtering and reply delivery in an isolated netns.
+    #[cfg(target_os = "linux")]
+    UdpConformance {
+        /// Require endpoint-independent mapping and filtering on each path.
+        #[arg(long)]
+        require_full_cone: bool,
+    },
     /// Run isolated Linux TUN benchmarks or 64-port UDP churn regression.
     #[cfg(target_os = "linux")]
     Bench(bench::BenchArgs),
@@ -102,6 +111,10 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(target_os = "linux")]
         Task::TunTest(args) => tun_test::run(&root, args),
         #[cfg(target_os = "linux")]
+        Task::UdpConformance { require_full_cone } => {
+            udp_conformance::run(&root, require_full_cone)
+        }
+        #[cfg(target_os = "linux")]
         Task::Bench(args) => bench::run(&root, args),
         Task::TunFixture(args) => fixture::run_tun_fixture(args),
     }
@@ -136,6 +149,7 @@ fn nightly_all(root: &Path) -> Result<()> {
         let xtask_exe = std::env::current_exe().context("resolve current xtask binary")?;
         let xtask_str = xtask_exe.to_string_lossy().into_owned();
         exec(root, &xtask_str, &["tun-test", "--profile", "quick"])?;
+        exec(root, &xtask_str, &["udp-conformance"])?;
         exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
     }
 

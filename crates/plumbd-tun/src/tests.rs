@@ -1,3 +1,5 @@
+mod udp_lifecycle;
+
 use crate::{
     PacketReceive, PacketSend, ReceiveBuffer, Received, TunContext,
     fragments::Routes,
@@ -528,62 +530,6 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
         runner.await.unwrap().unwrap();
         assert_eq!(handler.udp_active.load(Ordering::SeqCst), 0);
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn udp_flow_expires_on_idle_timeout_with_virtual_time() {
-    let (root, _root_cancel) = Context::root();
-    let graceful = Graceful::new(&root);
-    let handler = EchoHandler::new();
-    let (in_txs, mut out_rx, queues) = memory_queues(1);
-
-    let runner = tokio::spawn(run(
-        queues,
-        1500,
-        TunContext {
-            admission: graceful.admission().clone(),
-            work: graceful.work().clone(),
-            handler: handler.clone(),
-            udp_idle_timeout: Duration::from_secs(10),
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
-        },
-    ));
-
-    let flow = test_flow(false, 42000, 53);
-    let encoder = udp::Encoder::new(1500);
-    let pkt = encoder
-        .encode(flow.source, flow.destination, b"ping")
-        .unwrap();
-    in_txs[0].send(pkt[0].clone()).await.unwrap();
-
-    let raw = out_rx.recv().await.unwrap();
-    let mut decoder = Decoder::default();
-    let decoded = decoder.decode(&raw, Instant::now()).unwrap();
-    assert_eq!(decoded.udp().unwrap().1, b"ping");
-    assert_eq!(handler.udp_active.load(Ordering::SeqCst), 1);
-
-    // Advance 9s and send another packet to refresh activity.
-    tokio::time::advance(Duration::from_secs(9)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(handler.udp_active.load(Ordering::SeqCst), 1);
-
-    let pkt2 = encoder
-        .encode(flow.source, flow.destination, b"pong")
-        .unwrap();
-    in_txs[0].send(pkt2[0].clone()).await.unwrap();
-    let _ = out_rx.recv().await.unwrap();
-
-    // Advance past the refreshed 10s deadline; UDP session must expire cleanly.
-    tokio::time::advance(Duration::from_secs(11)).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(handler.udp_active.load(Ordering::SeqCst), 0);
-
-    graceful
-        .drain_with(Some(Duration::from_secs(1)), false, |_| {})
-        .await;
-    runner.await.unwrap().unwrap();
 }
 
 #[test]
