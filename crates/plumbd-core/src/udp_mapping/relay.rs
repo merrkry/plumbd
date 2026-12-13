@@ -36,15 +36,26 @@ impl Uploads {
     }
 }
 
+/// Stable across mapping generations within one inbound scope. Protocols
+/// should scope this key to their own pool before deriving a wire identifier.
+#[derive(Clone, Copy, Hash)]
+pub struct RelayIdentity {
+    client: u64,
+    outbound: Option<u64>,
+}
+
 #[derive(Clone)]
 pub enum ReturnPath {
-    Shared(Weak<Mapping<Relay>>),
+    Shared(Weak<Mapping<Relay>>, RelayIdentity),
     Private(Endpoint, queue::Sender<Bytes>),
 }
 
 impl ReturnPath {
-    pub fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared(_))
+    pub fn shared_identity(&self) -> Option<RelayIdentity> {
+        match self {
+            Self::Shared(_, identity) => Some(*identity),
+            Self::Private(..) => None,
+        }
     }
 
     /// Keep backpressure on a dedicated reader.
@@ -63,7 +74,7 @@ impl ReturnPath {
 
     fn route(&self, source: Endpoint, payload: Bytes) -> Option<(&queue::Sender<Bytes>, Bytes)> {
         match self {
-            Self::Shared(weak) => {
+            Self::Shared(weak, _) => {
                 if let (Some(mapping), Endpoint::Ip(addr)) = (weak.upgrade(), source) {
                     mapping.replies.deliver(addr, payload);
                 }
@@ -81,6 +92,7 @@ impl Relay {
     async fn start<Open, Driver>(
         mapping: &Arc<Mapping<Self>>,
         scope: &Context,
+        client_id: u64,
         dial: &Context,
         open: impl FnOnce(Context, Uploads, ReturnPath) -> Open,
     ) -> Result<Self>
@@ -101,7 +113,13 @@ impl Relay {
         let driver = open(
             ctx.clone(),
             Uploads::Shared(rx, mapping.replies.traffic.clone()),
-            ReturnPath::Shared(weak.clone()),
+            ReturnPath::Shared(
+                weak.clone(),
+                RelayIdentity {
+                    client: client_id,
+                    outbound: mapping.key.outbound,
+                },
+            ),
         )
         .await?;
         drop(link);
@@ -145,10 +163,11 @@ impl UdpMappings<Relay> {
                 let (tx, mut rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let incoming = if let (Some(origin), Some(addr)) = (origin, remote_addr) {
                     let scope = origin.scope.clone();
+                    let client_id = origin.client_id;
                     let (route, incoming) = pool.register(origin, addr)?;
                     let mapping = &route.mapping;
                     let relay = mapping
-                        .transport(|| Relay::start(mapping, &scope, &dial, open))
+                        .transport(|| Relay::start(mapping, &scope, client_id, &dial, open))
                         .await?;
                     let sender = relay.tx.clone();
                     let lifetime = relay.ctx.clone();
@@ -286,7 +305,7 @@ mod tests {
         let mapping = affinity.mapping(42).unwrap();
         let old = drivers.try_recv().unwrap();
         assert!(drivers.try_recv().is_err());
-        let ReturnPath::Shared(reader) = &old else {
+        let ReturnPath::Shared(reader, _) = &old else {
             panic!("expected shared transport")
         };
         // Hold a reader across EOF to exercise a late callback on a retired generation.

@@ -1,17 +1,14 @@
 //! AnyTLS v2 client (`AnyTlsConnector`) with LIFO idle session pooling,
-//! dynamic padding scheme propagation, UoT v2 UDP flows, and graceful drain.
+//! dynamic padding scheme propagation, and graceful drain.
 
 use crate::{
     AnyTlsError, DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
-    frame::password_hash,
-    session::ClientSession,
-    uot::{start_client_uot, uot_magic_endpoint},
+    frame::password_hash, session::ClientSession,
 };
 use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, BoxStream, CancelCause, CancelHandle, ConnMeta, Context, CoreError, DomainEndpoint,
-    Endpoint, TcpConn, TcpDialer, UdpConn, UdpDialer,
-    udp_mapping::{UdpMappings, relay::Relay},
+    Endpoint, TcpConn, TcpDialer,
 };
 use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
 use std::{
@@ -83,10 +80,9 @@ struct AnyTlsInner<S, D> {
     next_session_id: AtomicU64,
     pool: Arc<Mutex<PoolState>>,
     cleanup_cancel: CancelHandle,
-    mappings: Arc<UdpMappings<Relay>>,
 }
 
-/// AnyTLS v2 outbound with LIFO idle session reuse and UoT v2 UDP support.
+/// AnyTLS v2 outbound with LIFO idle session reuse.
 pub struct AnyTlsConnector<S, D> {
     inner: Arc<AnyTlsInner<S, D>>,
 }
@@ -189,7 +185,6 @@ where
                 next_session_id: AtomicU64::new(1),
                 pool,
                 cleanup_cancel,
-                mappings: Arc::default(),
             }),
         })
     }
@@ -214,25 +209,6 @@ where
                 Ok((stream, remote_addr))
             })
         }))
-    }
-
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
-        let inner = self.inner.clone();
-        Ok(self
-            .inner
-            .mappings
-            .dial(target.clone(), move |dial, uploads, replies| async move {
-                let stream = inner
-                    .open_stream(&dial, &uot_magic_endpoint())
-                    .await
-                    .map_err(CoreError::from)?;
-                start_client_uot(stream, target, uploads, replies)
-                    .await
-                    .map_err(CoreError::from)
-            }))
     }
 }
 
@@ -379,12 +355,6 @@ plumbd_core::impl_endpoint_dialers!(
     via dial_tcp_endpoint
 );
 
-plumbd_core::impl_endpoint_dialers!(
-    udp for [S, D] AnyTlsConnector<S, D>
-    where [S: Into<Endpoint> + Clone + Send + Sync + 'static, D: TcpDialer<S> + 'static]
-    via dial_udp_endpoint
-);
-
 impl<S, D> plumbd_core::ConnectionPool for AnyTlsConnector<S, D>
 where
     S: Into<Endpoint> + Clone + Send + Sync + 'static,
@@ -393,7 +363,6 @@ where
     /// One-way drain transition: evicts all idle sessions, stops the idle cleanup
     /// timer, and prevents future idle pooling while allowing active streams to finish.
     fn begin_drain(&self) {
-        self.inner.mappings.begin_drain();
         self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
         let evicted: Vec<Arc<ClientSession>> = {
             let mut state = self.inner.pool.lock();
@@ -411,7 +380,6 @@ where
     /// Evict all cached idle sessions and mark in-flight sessions non-poolable
     /// without disabling future pooling (used on mobile network changes).
     fn reset_pools(&self) {
-        self.inner.mappings.reset_pools();
         let evicted: Vec<Arc<ClientSession>> = {
             let mut state = self.inner.pool.lock();
             state.reset_epoch = state.reset_epoch.wrapping_add(1);
@@ -439,15 +407,7 @@ where
         Some(self)
     }
 
-    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
-        Some(self)
-    }
-
     fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
-        Some(self)
-    }
-
-    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
         Some(self)
     }
 }

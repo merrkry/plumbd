@@ -17,6 +17,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
+    hash::{BuildHasher, RandomState},
     net::SocketAddr,
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -36,6 +37,9 @@ type LiveRoutes = Arc<Mutex<AHashMap<(Client, SocketAddr), usize>>>;
 
 /// An inbound boundary such as a TUN device, protocol session or QUIC connection.
 pub struct UdpScope {
+    // A redial may outlive the last affinity lease. Scope the transport's
+    // opaque client identifier to this inbound without retaining old leases.
+    client_ids: RandomState,
     affinities: affinity::Affinities,
     ctx: Context,
     cancel: CancelHandle,
@@ -48,6 +52,7 @@ impl Default for UdpScope {
         Self {
             ctx,
             cancel,
+            client_ids: RandomState::new(),
             affinities: Default::default(),
             live: Arc::default(),
         }
@@ -70,6 +75,7 @@ impl Drop for UdpScope {
 
 /// Provided only when the inbound can report the actual source of a reply.
 pub struct UdpOrigin {
+    client_id: u64,
     scope: Context,
     lease: Arc<affinity::Lease>,
     outbound: Option<u64>,
@@ -149,6 +155,7 @@ impl UdpScope {
         let live = self.live.clone();
         let lease = self.affinities.acquire(&self.ctx, client, target.is_ipv4());
         let origin = UdpOrigin {
+            client_id: self.client_ids.hash_one((client, target.is_ipv4())),
             scope: self.ctx.clone(),
             lease: lease.clone(),
             outbound: None,

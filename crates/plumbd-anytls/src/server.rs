@@ -200,6 +200,7 @@ mod tests {
 
     #[tokio::test]
     async fn anytls_v2_tcp_uot_padding_update_pool_reuse_and_drain() {
+        use plumbd_proto::uot::{SingUotV2, UotExt, UotServer};
         let (cert_pem, key_pem) = test_cert_pair();
         let (root, _root_cancel) = Context::root();
         let srv_graceful = Graceful::new(&root);
@@ -212,7 +213,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         Arc::new(Server::new(srv_cfg).unwrap())
-            .accept(listener, &srv_graceful, Arc::new(EchoHandler))
+            .accept(
+                listener,
+                &srv_graceful,
+                SingUotV2.wrap(Arc::new(EchoHandler)),
+            )
             .unwrap();
 
         let client_graceful = Graceful::new(&root);
@@ -221,7 +226,8 @@ mod tests {
         client_cfg.ca_pem = Some(cert_pem.clone());
         let client =
             AnyTlsConnector::new(client_cfg, DirectCarrier, client_graceful.work().clone())
-                .unwrap();
+                .unwrap()
+                .with_uot(SingUotV2);
 
         // 1. First TCP stream triggers auth, Settings, UpdatePaddingScheme, and returns to pool on drop.
         let mut s1 = client

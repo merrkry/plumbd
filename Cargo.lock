@@ -2010,7 +2010,6 @@ version = "0.1.0"
 name = "plumbd-anytls"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "bytes",
  "md-5",
  "parking_lot 0.13.0",

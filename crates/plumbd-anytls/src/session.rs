@@ -11,8 +11,6 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
-#[cfg(feature = "inbound")]
-use plumbd_core::BoxStream;
 use plumbd_core::{CancelCause, CancelHandle, Context, ProxyStream};
 #[cfg(feature = "outbound")]
 use plumbd_core::{CoreError, Endpoint};
@@ -1194,22 +1192,12 @@ pub(crate) async fn run_server_session<S>(
                         Ok(Ok(ep)) => ep,
                         _ => return,
                     };
-                    if crate::uot::is_uot_magic(&dest) {
-                        crate::uot::handle_server_uot(
+                    handler
+                        .handle_tcp(
                             &s_ctx,
-                            peer,
-                            Box::pin(stream) as BoxStream,
-                            handler,
+                            plumbd_core::IncomingTcp::accepted(peer, dest, Box::pin(stream)),
                         )
                         .await;
-                    } else {
-                        handler
-                            .handle_tcp(
-                                &s_ctx,
-                                plumbd_core::IncomingTcp::accepted(peer, dest, Box::pin(stream)),
-                            )
-                            .await;
-                    }
                 });
             }
             Frame::Push { sid, data } => {
