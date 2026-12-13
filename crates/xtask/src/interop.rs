@@ -2,6 +2,8 @@
 //! `sing-box` and `hysteria` binaries, exercising real `plumbd run --policy`
 //! WASI 0.3 daemons end-to-end.
 
+pub(crate) mod udp;
+
 use crate::netns::{PlumbdDaemon, build_e2e_policy_wasm, build_host_packages, built_binary_path};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;

@@ -69,9 +69,15 @@ enum Task {
     /// Run isolated Linux netns real `/dev/net/tun` E2E tests.
     #[cfg(target_os = "linux")]
     TunTest(tun_test::TunTestArgs),
-    /// Compare native, SOCKS5 and TUN UDP mapping, filtering and reply delivery in an isolated netns.
+    /// Compare UDP mapping, filtering and reply delivery in an isolated netns.
     #[cfg(target_os = "linux")]
     UdpConformance {
+        /// Probe SS2022, AnyTLS UoT and Hysteria 2 behind SOCKS5 instead of the core TUN paths.
+        #[arg(long)]
+        l7: bool,
+        /// Also substitute sing-box at either or both ends of each L7 relay.
+        #[arg(long, requires = "l7")]
+        sing_box: Option<std::path::PathBuf>,
         /// Require endpoint-independent mapping and filtering on each path.
         #[arg(long)]
         require_full_cone: bool,
@@ -111,9 +117,11 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(target_os = "linux")]
         Task::TunTest(args) => tun_test::run(&root, args),
         #[cfg(target_os = "linux")]
-        Task::UdpConformance { require_full_cone } => {
-            udp_conformance::run(&root, require_full_cone)
-        }
+        Task::UdpConformance {
+            require_full_cone,
+            l7,
+            sing_box,
+        } => udp_conformance::run(&root, require_full_cone, l7, sing_box.as_deref()),
         #[cfg(target_os = "linux")]
         Task::Bench(args) => bench::run(&root, args),
         Task::TunFixture(args) => fixture::run_tun_fixture(args),
@@ -154,6 +162,7 @@ fn nightly_all(root: &Path) -> Result<()> {
             &xtask_str,
             &["udp-conformance", "--require-full-cone"],
         )?;
+        exec(root, &xtask_str, &["udp-conformance", "--l7"])?;
         exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
     }
 
