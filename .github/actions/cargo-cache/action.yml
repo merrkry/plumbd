@@ -1,0 +1,52 @@
+name: Cache Cargo artifacts
+description: Restore Cargo caches on all branches and populate them on master.
+inputs:
+  scope:
+    description: Use deps for Cargo downloads, guests for WASI builds, or the job's build scope for target.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Select cache paths and key
+      id: cache
+      shell: bash
+      env:
+        SCOPE: ${{ inputs.scope }}
+      run: |
+        set -euo pipefail
+        platform="${RUNNER_OS}-${RUNNER_ARCH}"
+        if [[ "$SCOPE" == deps ]]; then
+          home="${CARGO_HOME:-$HOME/.cargo}"
+          paths=("$home/registry/index" "$home/registry/cache" "$home/git/db")
+          prefix="deps-cargo-$platform"
+          hash="${{ hashFiles('Cargo.lock', 'guests/Cargo.lock') }}"
+        else
+          rust_version="$(mise exec rust -- rustc --version | cut -d ' ' -f 2)"
+          prefix="build-$platform-$rust_version-$SCOPE"
+          if [[ "$SCOPE" == guests ]]; then
+            paths=(guests/target '!guests/target/wasm32-wasip3/doc')
+            hash="${{ hashFiles('guests/Cargo.lock') }}"
+          else
+            paths=(target '!target/doc')
+            hash="${{ hashFiles('Cargo.lock') }}"
+          fi
+        fi
+        {
+          echo 'path<<EOF'
+          printf '%s\n' "${paths[@]}"
+          echo 'EOF'
+          echo "key=$prefix-$hash"
+          echo "restore=$prefix-"
+        } >> "$GITHUB_OUTPUT"
+    - if: github.ref == 'refs/heads/master'
+      uses: actions/cache@v5
+      with:
+        path: ${{ steps.cache.outputs.path }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.restore }}
+    - if: github.ref != 'refs/heads/master'
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ steps.cache.outputs.path }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.restore }}

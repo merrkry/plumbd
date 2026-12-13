@@ -24,13 +24,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - &checkout
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+      - &cargo-deps
+        name: Cache Cargo downloads
+        uses: ./.github/actions/cargo-cache
         with:
-          cache-scope: nightly
-          guests: "true"
+          scope: deps
+      - name: Cache Cargo builds
+        uses: ./.github/actions/cargo-cache
+        with:
+          scope: nightly
+      - name: Cache WASI guest builds
+        uses: ./.github/actions/cargo-cache
+        with:
+          scope: guests
       - name: Cache external interop peer binaries
         id: interop-cache
         uses: actions/cache@v4
@@ -68,12 +79,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: ./.github/actions/setup
+      - *cargo-deps
+      - name: Cache Cargo builds
+        uses: ./.github/actions/cargo-cache
         with:
-          cache-scope: android-aarch64
+          scope: android-aarch64
       - name: Check Android ARM64 mobile library builds
         shell: bash
         run: |
@@ -112,12 +124,13 @@ jobs:
     env:
       MISE_EXEC_AUTO_INSTALL: "false"
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: ./.github/actions/setup
+      - *cargo-deps
+      - name: Cache Cargo builds
+        uses: ./.github/actions/cargo-cache
         with:
-          cache-scope: windows
+          scope: windows
       - name: Check workspace and run portable tests on Windows
         shell: bash
         run: |
