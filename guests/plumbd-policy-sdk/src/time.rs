@@ -1,6 +1,6 @@
-//! Cooperative timers using the WASI monotonic clock.
-use crate::{bindings::wasi::clocks::monotonic_clock, network::until_cancelled};
-use std::time::Duration;
+//! Cooperative timeouts. For standalone waits, use [`crate::clocks::monotonic_clock`].
+use crate::{clocks::monotonic_clock, network::until_cancelled};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Elapsed;
@@ -13,30 +13,17 @@ impl std::fmt::Display for Elapsed {
 
 impl std::error::Error for Elapsed {}
 
-/// Time since the monotonic clock's unspecified origin.
-pub fn now() -> Duration {
-    Duration::from_nanos(monotonic_clock::now())
-}
-
-pub async fn sleep_until(deadline: Duration) {
-    monotonic_clock::wait_until(u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX)).await;
-}
-
-pub async fn sleep(duration: Duration) {
-    sleep_until(now().saturating_add(duration)).await;
-}
-
-/// Drop the future on expiry. Work ready on the same poll wins.
+/// Drop the future after `duration`. Work ready on the same poll wins.
 /// Blocking calls cannot be interrupted and completed writes are not rolled back.
-pub async fn timeout_at<T>(
-    deadline: Duration,
-    work: impl Future<Output = T>,
-) -> Result<T, Elapsed> {
-    until_cancelled(work, sleep_until(deadline))
+pub async fn timeout<T>(duration: Duration, work: impl Future<Output = T>) -> Result<T, Elapsed> {
+    let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    let deadline = monotonic_clock::now().saturating_add(nanos);
+    until_cancelled(work, monotonic_clock::wait_until(deadline))
         .await
         .ok_or(Elapsed)
 }
 
-pub async fn timeout<T>(duration: Duration, work: impl Future<Output = T>) -> Result<T, Elapsed> {
-    timeout_at(now().saturating_add(duration), work).await
+/// Like [`timeout`], with a deadline that can be shared across operations.
+pub async fn timeout_at<T>(deadline: Instant, work: impl Future<Output = T>) -> Result<T, Elapsed> {
+    timeout(deadline.saturating_duration_since(Instant::now()), work).await
 }

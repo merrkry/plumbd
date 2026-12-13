@@ -440,19 +440,27 @@ pub async fn with_resolver() -> Result<()> {
 }
 
 pub async fn direct(target: &str, udp: Option<String>) -> Result<()> {
-    use plumbd_policy_sdk::{sockets::ip_name_lookup, time};
+    use plumbd_policy_sdk::{clocks::monotonic_clock, sockets::ip_name_lookup, time};
     use std::{
         io::{ErrorKind, Read, Write},
         net::{TcpStream, UdpSocket},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
-    let deadline = time::now().saturating_add(Duration::from_millis(1));
     let (a, _b) = engine::tcp_pair()?;
     let io = a.into_io().await?;
-    assert!(time::timeout_at(deadline, io.read(1)).await.is_err());
-    assert!(time::now() >= deadline);
-    time::timeout(Duration::from_secs(5), time::sleep(Duration::ZERO))
+    let deadline = Instant::now() + Duration::from_millis(1);
+    assert!(matches!(
+        time::timeout_at(deadline, io.read(1)).await,
+        Err(time::Elapsed)
+    ));
+    assert!(Instant::now() >= deadline);
+    assert_eq!(time::timeout_at(deadline, async { 42 }).await, Ok(42));
+    assert_eq!(
+        time::timeout_at(deadline, std::future::pending::<()>()).await,
+        Err(time::Elapsed)
+    );
+    time::timeout(Duration::from_secs(5), monotonic_clock::wait_for(0))
         .await
         .map_err(|e| types::EngineError::Other(e.to_string()))?;
 

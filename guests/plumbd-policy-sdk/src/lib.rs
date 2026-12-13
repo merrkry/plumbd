@@ -19,7 +19,7 @@ pub mod time;
 pub use bindings::plumbd::policy::{engine, process, types};
 pub use bindings::wasi::filesystem::{preopens, types as filesystem};
 pub use bindings::wasi::http::{client as http_client, types as http_types};
-pub use bindings::wasi::sockets;
+pub use bindings::wasi::{clocks, sockets};
 pub use bindings::{wit_future, wit_stream};
 pub use types::{DnsClient, DnsHandler, EngineError, Outbound, Resolver};
 pub use wit_bindgen::{self, spawn_local};
