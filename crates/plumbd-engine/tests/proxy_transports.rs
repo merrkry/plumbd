@@ -93,6 +93,60 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
+/// Exercise the same connectors as a transparent relay, including when there
+/// is no policy route left to receive the alternate reply.
+async fn check_udp_mapping(outbound: &plumbd_engine::Outbound, ctx: &Context) {
+    use plumbd_core::{UdpFlow, udp_mapping::UdpScope};
+    let scope = UdpScope::default();
+    let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let open = async |socket: &UdpSocket| {
+        let target = socket.local_addr().unwrap();
+        let reply = tx.clone();
+        let dest = Endpoint::Ip(target);
+        let (mut inbound, claim) = scope.bind_association(
+            42,
+            &dest,
+            UdpFlow::pair(1024).0,
+            move |peer, packet, traffic| {
+                traffic.received(packet.len());
+                reply.send((peer, packet)).unwrap();
+            },
+        );
+        let affinity = inbound.affinity().unwrap();
+        let conn = outbound.dial_udp(ctx, &dest).await.unwrap();
+        let mut flow = conn.into_relay(ctx, &dest, &mut inbound).await.unwrap();
+        flow.send(Bytes::from_static(b"open")).await.unwrap();
+        let mut buf = [0; 8];
+        let (n, mapped) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"open");
+        (mapped, affinity, (claim, flow))
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let ((mapped, affinity, first), (other, second_affinity, second)) =
+            tokio::join!(open(&a), open(&b));
+        assert_eq!(affinity.id(), second_affinity.id());
+        assert_eq!(other, mapped);
+        let mapping = affinity.mapping(outbound.id().get()).unwrap();
+        drop((first, second));
+        c.send_to(b"alternate", mapped).await.unwrap();
+        let (peer, payload) = replies.recv().await.unwrap();
+        assert_eq!(peer, c.local_addr().unwrap());
+        assert_eq!(payload, b"alternate"[..]);
+        assert_eq!(mapping.traffic().rx_packets, 1);
+        let (reused, _, third) = open(&c).await;
+        assert_eq!(reused, mapped);
+        assert_eq!(mapping.traffic().tx_packets, 3);
+        drop(third);
+        scope.close();
+        assert!(affinity.is_closed());
+    })
+    .await
+    .unwrap();
+}
+
 fn self_signed(host: &str) -> (Vec<u8>, Vec<u8>) {
     let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
     (
@@ -209,6 +263,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
             .unwrap(),
         Bytes::from_static(b"ss2022-chained-udp")
     );
+    check_udp_mapping(&cli_ss, &ctx).await;
     // Rotating the server credentials leaves the existing association usable.
     let replacement =
         Ss2022ServerConfig::single_user(Ss2022Method::Aes128Gcm, BASE64.encode([0x33u8; 16]));
@@ -248,7 +303,8 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
 #[tokio::test]
 async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let tcp_echo = spawn_tcp_echo().await;
-    let udp_echo = spawn_udp_echo().await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_echo = peer.local_addr().unwrap();
     let (cert_pem, key_pem) = self_signed("anytls.local");
 
     let srv_engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
@@ -324,6 +380,17 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     udp.send(Bytes::from_static(b"anytls-uot-dgram"))
         .await
         .unwrap();
+    // A connected UoT reply has no address field. The server must restrict
+    // this private dial to its requested peer before writing the stream.
+    let mut buf = [0; 32];
+    let (n, mapped) = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"anytls-uot-dgram");
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    other.send_to(b"wrong peer", mapped).await.unwrap();
+    peer.send_to(&buf[..n], mapped).await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), udp.recv())
             .await
@@ -333,6 +400,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     );
     drop(udp);
 
+    check_udp_mapping(&cli_anytls, &ctx).await;
     let sniffed = srv_policy.observed_sniff.lock().unwrap().clone();
     assert!(
         sniffed
@@ -438,6 +506,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     assert_eq!(out, b"hy2-over-socks5-tcp");
     drop(tcp);
 
+    check_udp_mapping(&cli_hy2, &ctx).await;
     // A replacement can change authentication but not the socket framing.
     let replace = |config| {
         hy2_inbound.serve(

@@ -69,12 +69,15 @@ enum Task {
     /// Run isolated Linux netns real `/dev/net/tun` E2E tests.
     #[cfg(target_os = "linux")]
     TunTest(tun_test::TunTestArgs),
-    /// Compare native, SOCKS5 and TUN UDP mapping, filtering and reply delivery in an isolated netns.
+    /// Compare UDP mapping, filtering and reply delivery in an isolated netns.
     #[cfg(target_os = "linux")]
     UdpConformance {
-        /// Require endpoint-independent mapping and filtering on each path.
+        /// Probe SS2022, AnyTLS UoT and Hysteria 2 behind SOCKS5 instead of the core TUN paths.
         #[arg(long)]
-        require_full_cone: bool,
+        l7: bool,
+        /// Also substitute sing-box at either or both ends of each L7 relay.
+        #[arg(long, requires = "l7")]
+        sing_box: Option<std::path::PathBuf>,
     },
     /// Run isolated Linux TUN benchmarks or 64-port UDP churn regression.
     #[cfg(target_os = "linux")]
@@ -111,8 +114,8 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(target_os = "linux")]
         Task::TunTest(args) => tun_test::run(&root, args),
         #[cfg(target_os = "linux")]
-        Task::UdpConformance { require_full_cone } => {
-            udp_conformance::run(&root, require_full_cone)
+        Task::UdpConformance { l7, sing_box } => {
+            udp_conformance::run(&root, l7, sing_box.as_deref())
         }
         #[cfg(target_os = "linux")]
         Task::Bench(args) => bench::run(&root, args),
@@ -149,11 +152,16 @@ fn nightly_all(root: &Path) -> Result<()> {
         let xtask_exe = std::env::current_exe().context("resolve current xtask binary")?;
         let xtask_str = xtask_exe.to_string_lossy().into_owned();
         exec(root, &xtask_str, &["tun-test", "--profile", "quick"])?;
-        exec(
-            root,
-            &xtask_str,
-            &["udp-conformance", "--require-full-cone"],
-        )?;
+        exec(root, &xtask_str, &["udp-conformance"])?;
+        let mut l7 = vec!["udp-conformance", "--l7"];
+        let sing_box = interop::find_sing_box(None);
+        if let Some(path) = sing_box.as_deref() {
+            l7.extend([
+                "--sing-box",
+                path.to_str().context("non-UTF-8 sing-box path")?,
+            ]);
+        }
+        exec(root, &xtask_str, &l7)?;
         exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
     }
 

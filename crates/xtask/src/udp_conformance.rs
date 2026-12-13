@@ -9,10 +9,10 @@ use crate::netns::{
     reexec_in_isolated_netns, run_cmd, wait_tun_removed, wait_tun_up,
 };
 use crate::tun_test::start_in_process_socks5;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use client::{Client, ClientPath};
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     time::Duration,
 };
@@ -23,18 +23,25 @@ use tokio::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct Filtering {
+    mapped: SocketAddr,
+    kind: &'static str,
+    mislabeled: Vec<(SocketAddr, SocketAddr)>,
+}
+
 async fn filtering(
     client: &Client,
     a: &UdpSocket,
     b: &UdpSocket,
     d: &UdpSocket,
-) -> Result<&'static str> {
+) -> Result<Filtering> {
     // This client has no history with either alternate endpoint. Verify A
     // before and during the probe. A is not an ordering barrier for B or D.
     let mapped = client.send(a, b"open").await?;
     client.reply(a, mapped, b"open").await?;
     let mut received = [false; 3];
     let probes = [d, b, a];
+    let mut mislabeled = Vec::new();
     for (tag, peer) in probes.iter().enumerate() {
         peer.send_to(&[tag as u8], mapped).await?;
     }
@@ -48,26 +55,28 @@ async fn filtering(
         let i = usize::from(buf[0]);
         ensure!(i < probes.len(), "unexpected probe from {from}");
         let expected = probes[i].local_addr()?;
-        ensure!(expected == from, "probe from {expected} reported as {from}");
+        if expected != from {
+            mislabeled.push((expected, from));
+        }
         ensure!(!received[i], "duplicate probe from {from}");
         received[i] = true;
     }
     let [other_ip, other_port, control] = received;
     ensure!(control, "missing positive control from A");
-    Ok(match (other_ip, other_port) {
+    let kind = match (other_ip, other_port) {
         (true, true) => "EIF",
         (false, true) => "ADF",
         (false, false) => "APDF",
         (true, false) => "inconsistent",
+    };
+    Ok(Filtering {
+        mapped,
+        kind,
+        mislabeled,
     })
 }
 
-async fn measure(
-    label: &str,
-    path: ClientPath,
-    primary: IpAddr,
-    alternate: IpAddr,
-) -> Result<bool> {
+async fn measure(label: &str, path: ClientPath, primary: IpAddr, alternate: IpAddr) -> Result<()> {
     // The test owns this namespace. Both ports lie outside its ephemeral range.
     let a = UdpSocket::bind((primary, 12001)).await?;
     let b = UdpSocket::bind((primary, 12002)).await?;
@@ -75,7 +84,11 @@ async fn measure(
     let d = UdpSocket::bind((alternate, 12002)).await?;
     let first = path.open().await?;
     let second = path.open().await?;
-    let filter = filtering(&second, &a, &b, &d).await?;
+    let Filtering {
+        mapped,
+        kind: filter,
+        mislabeled,
+    } = filtering(&second, &a, &b, &d).await?;
 
     let ma = first.send(&a, &[1]).await?;
     let mc = first.send(&c, &[2]).await?;
@@ -86,10 +99,17 @@ async fn measure(
         (false, false, false) => "APDM",
         _ => "inconsistent",
     };
-    println!("{label}  mapping={mapping} filtering={filter}  A={ma} C={mc} D={md}");
+    println!(
+        "{label}  mapping={mapping} filtering={filter} mislabeled={}  A={ma} C={mc} D={md}",
+        mislabeled.len()
+    );
 
     // Interleave both clients at A and deliver delayed replies out of order.
     let other = second.send(&a, &[4]).await?;
+    ensure!(
+        other == mapped,
+        "second client changed its active mapping to A"
+    );
     ensure!(other != ma, "both clients share {ma} at A");
     ensure!(
         first.send(&a, &[5]).await? == ma,
@@ -100,10 +120,20 @@ async fn measure(
     first.reply(&c, mc, &[2]).await?;
     first.reply(&a, ma, &[1]).await?;
     first.reply(&a, ma, &[5]).await?;
-    Ok(mapping == "EIM" && filter == "EIF")
+    // Delivery and source fidelity are independent. Finish the other checks
+    // even if the relay attributed an alternate response to the first peer.
+    ensure!(
+        mislabeled.is_empty(),
+        "incorrect reply sources (actual, reported): {mislabeled:?}"
+    );
+    ensure!(
+        mapping == "EIM" && filter == "EIF",
+        "expected EIM and EIF, observed {mapping} and {filter} (A={ma}, C={mc}, D={md})"
+    );
+    Ok(())
 }
 
-pub fn run(root: &Path, require_full_cone: bool) -> Result<()> {
+pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
     if !in_isolated_netns()? {
         build_e2e_artifacts(root, false)?;
         return reexec_in_isolated_netns(&[]);
@@ -158,30 +188,38 @@ pub fn run(root: &Path, require_full_cone: bool) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let probe = |path: &str, v4, v6| -> Result<bool> {
+    let alt4 = alt4.parse()?;
+    let alt6 = alt6.parse()?;
+    let probe = |path: &str, v4, v6| -> Result<()> {
         println!("{path}");
-        let (ipv4, ipv6) = rt
-            .block_on(async {
-                tokio::try_join!(
-                    measure("IPv4", v4, REMOTE_V4, alt4.parse()?),
-                    measure("IPv6", v6, REMOTE_V6, alt6.parse()?)
-                )
-            })
-            .with_context(|| format!("probing {path}"))?;
-        Ok(ipv4 && ipv6)
+        let (ipv4, ipv6) = rt.block_on(async {
+            tokio::join!(
+                measure("IPv4", v4, REMOTE_V4, alt4),
+                measure("IPv6", v6, REMOTE_V6, alt6)
+            )
+        });
+        let errors = [("IPv4", ipv4), ("IPv6", ipv6)]
+            .into_iter()
+            .filter_map(|(family, result)| result.err().map(|error| format!("{family}: {error:#}")))
+            .collect::<Vec<_>>();
+        ensure!(errors.is_empty(), "probing {path}: {}", errors.join(", "));
+        Ok(())
     };
-    ensure!(
-        probe(
-            "Native UDP",
-            ClientPath::Socket(Ipv4Addr::UNSPECIFIED.into()),
-            ClientPath::Socket(Ipv6Addr::UNSPECIFIED.into())
-        )?,
-        "native UDP control failed"
-    );
+    probe(
+        "Native UDP",
+        ClientPath::Socket(Ipv4Addr::UNSPECIFIED.into()),
+        ClientPath::Socket(Ipv6Addr::UNSPECIFIED.into()),
+    )?;
     let artifacts = TunArtifacts::resolve(root, false)?;
+    if l7 {
+        return crate::interop::udp::run(&rt, &artifacts, sing_box, |label, addr| {
+            let path = ClientPath::Socks5(addr);
+            probe(label, path, path)
+        });
+    }
     let (engine, _inbound, socks, policy) = rt.block_on(start_in_process_socks5(None))?;
     let relay = ClientPath::Socks5(socks);
-    let mut full_cone = probe("SOCKS5 → System", relay, relay)?;
+    probe("SOCKS5 → System", relay, relay)?;
     for (label, via) in [
         ("TUN → System", None),
         ("TUN → SOCKS5 → System", Some(socks)),
@@ -200,7 +238,7 @@ pub fn run(root: &Path, require_full_cone: bool) -> Result<()> {
         daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
         wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
         configure_tun_routes(TUN_NAME)?;
-        full_cone &= probe(
+        probe(
             label,
             ClientPath::Socket(CLIENT_V4),
             ClientPath::Socket(CLIENT_V6),
@@ -215,10 +253,6 @@ pub fn run(root: &Path, require_full_cone: bool) -> Result<()> {
     ensure!(
         rt.block_on(engine.drain(Some(IO_TIMEOUT))) == plumbd_core::ShutdownOutcome::Drained,
         "SOCKS5 engine did not drain"
-    );
-    ensure!(
-        !require_full_cone || full_cone,
-        "expected EIM and EIF on every path"
     );
     Ok(())
 }

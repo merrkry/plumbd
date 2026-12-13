@@ -16,8 +16,9 @@ use bytes::Bytes;
 use plumbd_core::Endpoint;
 #[cfg(feature = "outbound")]
 use plumbd_core::{
-    AnyDialer, BoxStream, CancelCause, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport,
-    TcpConn, TcpDialer, Transport, UdpConn, UdpDialer, UdpFlow, queue,
+    AnyDialer, BoxStream, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport, TcpConn,
+    TcpDialer, Transport, UdpConn, UdpDialer,
+    udp_mapping::{UdpMappings, relay::Relay},
 };
 use plumbd_proto::socks5_addr;
 #[cfg(feature = "outbound")]
@@ -46,6 +47,7 @@ pub(crate) struct DecodedClientPacket {
 #[cfg(feature = "outbound")]
 pub(crate) struct DecodedServerPacket {
     pub(crate) server_session_id: u64,
+    pub(crate) source: Endpoint,
     pub(crate) packet_id: u64,
     pub(crate) client_session_id: u64,
     pub(crate) payload: Bytes,
@@ -231,9 +233,10 @@ fn parse_server_udp_body(
         return Err(Ss2022Error::AuthFailed);
     }
     let after_pad = &body[19 + pad_len..];
-    let (_source, addr_len) = socks5_addr::decode(after_pad)?;
+    let (source, addr_len) = socks5_addr::decode(after_pad)?;
     let payload = Bytes::copy_from_slice(&after_pad[addr_len..]);
     Ok(DecodedServerPacket {
+        source,
         server_session_id,
         packet_id,
         client_session_id,
@@ -481,6 +484,7 @@ struct Ss2022Inner<S, T, U> {
     keys: KeyChain,
     tcp_carrier: T,
     udp_carrier: U,
+    mappings: Arc<UdpMappings<Relay>>,
 }
 
 /// Shadowsocks 2022 outbound supporting generic TCP and/or UDP carriers.
@@ -580,6 +584,7 @@ impl<S, T, U> Ss2022Connector<S, T, U> {
                 keys,
                 tcp_carrier,
                 udp_carrier,
+                mappings: Arc::default(),
             }),
         })
     }
@@ -646,20 +651,10 @@ where
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
-        let remote_addr = target.as_ip();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone()),
-            remote_addr,
-        };
-        Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
-            Box::pin(async move {
-                let (flow_ctx, flow_cancel) = conn_ctx.child();
-                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
-                let dial_link = dial_ctx.after_cancel({
-                    let cancel = flow_cancel.clone();
-                    move |cause| cancel.cancel_with(cause)
-                });
+        Ok(self
+            .inner
+            .mappings
+            .dial(target, move |flow_ctx, mut uploads, replies| async move {
                 let carrier_flow = inner
                     .udp_carrier
                     .0
@@ -667,80 +662,59 @@ where
                     .await?
                     .into_datapath(&flow_ctx)
                     .await?;
-                drop(dial_link);
                 let (carrier_tx, mut carrier_rx) = carrier_flow.split();
-
-                let (app_flow, driver_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
-                let (app_tx, mut app_rx) = driver_flow.split();
-
                 let client_session_id: u64 = rand::rng().random();
-                let session_key = inner.keys.session_key().clone();
+                let keys = inner.keys.clone();
                 let method = inner.method;
-                let task_cancel = flow_cancel.clone();
-
-                flow_ctx
-                    .spawn(async move {
-                        // Cancel `flow_ctx` on driver exit (for example when a chained
-                        // carrier closes) so `app_flow` closes both queues and releases
-                        // its internal tracking guard immediately.
-                        let _cancel_on_exit = task_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        let up = async {
-                            let mut packet_id: u64 = 1;
-                            while let Some(payload) = app_rx.recv().await {
-                                if packet_id >= PACKET_LIMIT {
-                                    break;
-                                }
-                                let Ok(wire) = encode_client_udp_packet(
-                                    method,
-                                    &inner.keys,
-                                    client_session_id,
-                                    packet_id,
-                                    &target,
-                                    &payload,
-                                ) else {
-                                    continue;
-                                };
-                                packet_id = packet_id.saturating_add(1);
-                                if carrier_tx.send(wire).await.is_err() {
-                                    break;
-                                }
+                Ok(async move {
+                    let up = async {
+                        let mut packet_id: u64 = 1;
+                        while let Some((target, payload)) = uploads.recv().await {
+                            if packet_id >= PACKET_LIMIT {
+                                break;
                             }
-                        };
-                        let down = async {
-                            let mut windows = ServerWindows::new();
-                            while let Some(wire) = carrier_rx.recv().await {
-                                let Ok(decoded) =
-                                    decode_server_udp_packet(method, &session_key, &wire)
-                                else {
-                                    continue;
-                                };
-                                if decoded.client_session_id != client_session_id {
-                                    continue;
-                                }
-                                if !windows
-                                    .check_and_record(decoded.server_session_id, decoded.packet_id)
-                                {
-                                    continue;
-                                }
-                                if app_tx.send(decoded.payload).await.is_err() {
-                                    break;
-                                }
+                            let Ok(wire) = encode_client_udp_packet(
+                                method,
+                                &keys,
+                                client_session_id,
+                                packet_id,
+                                &target,
+                                &payload,
+                            ) else {
+                                continue;
+                            };
+                            packet_id = packet_id.saturating_add(1);
+                            if carrier_tx.send(wire).await.is_err() {
+                                break;
                             }
-                        };
-                        tokio::select! {
-                            () = up => {}
-                            () = down => {}
+                            uploads.sent(payload.len());
                         }
-                    })
-                    .map_err(CoreError::Cancelled)?;
-
-                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                Ok((
-                    app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
-                    remote_addr,
-                ))
-            })
-        }))
+                    };
+                    let down = async {
+                        let mut windows = ServerWindows::new();
+                        while let Some(wire) = carrier_rx.recv().await {
+                            let Ok(decoded) =
+                                decode_server_udp_packet(method, keys.session_key(), &wire)
+                            else {
+                                continue;
+                            };
+                            if decoded.client_session_id != client_session_id {
+                                continue;
+                            }
+                            if !windows
+                                .check_and_record(decoded.server_session_id, decoded.packet_id)
+                            {
+                                continue;
+                            }
+                            replies.deliver(decoded.source, decoded.payload).await;
+                        }
+                    };
+                    tokio::select! {
+                        () = up => {}
+                        () = down => {}
+                    }
+                })
+            }))
     }
 }
 
@@ -767,6 +741,10 @@ where
 {
     fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
         Some(self)
+    }
+
+    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
+        Some(self.inner.mappings.clone())
     }
 
     fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
@@ -803,6 +781,10 @@ where
     S: Send + Sync + 'static,
     U: UdpDialer<S> + 'static,
 {
+    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
+        Some(self.inner.mappings.clone())
+    }
+
     fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
         Some(self)
     }

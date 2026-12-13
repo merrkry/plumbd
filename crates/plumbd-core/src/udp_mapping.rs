@@ -3,11 +3,12 @@
 //! never the inbound scope that knows how to deliver its replies.
 
 mod affinity;
+pub mod relay;
 pub use affinity::{UdpAffinity, UdpMapping};
 
 use crate::{
-    Activity, CancelGuard, CancelHandle, ConnectionPool, Context, CoreError, Result,
-    TrafficCounters, TrafficSnapshot, queue,
+    Activity, CancelGuard, CancelHandle, ConnectionPool, Context, CoreError, Endpoint, Result,
+    TrafficCounters, TrafficSnapshot, UdpFlow, queue,
 };
 use ahash::AHashMap;
 use bytes::Bytes;
@@ -23,9 +24,15 @@ use tokio::{runtime::Handle, sync::OnceCell, task::AbortHandle};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_IDLE: usize = 4096;
 
-type LiveRoutes = Arc<Mutex<AHashMap<(SocketAddr, SocketAddr), usize>>>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Client {
+    Socket(SocketAddr),
+    Association(u64),
+}
 
-/// One TUN instance or one SOCKS5 control connection.
+type LiveRoutes = Arc<Mutex<AHashMap<(Client, SocketAddr), usize>>>;
+
+/// An inbound boundary such as a TUN device, protocol session or QUIC connection.
 pub struct UdpScope {
     affinities: affinity::Affinities,
     ctx: Context,
@@ -81,7 +88,7 @@ impl UdpOrigin {
 pub struct RouteClaim {
     _lease: Arc<affinity::Lease>,
     live: LiveRoutes,
-    key: (SocketAddr, SocketAddr),
+    key: (Client, SocketAddr),
 }
 
 impl Drop for RouteClaim {
@@ -107,6 +114,31 @@ impl UdpScope {
     pub fn bind(
         &self,
         client: SocketAddr,
+        target: SocketAddr,
+        reply: impl Fn(SocketAddr, Bytes, &Arc<MappingTraffic>) + Send + Sync + 'static,
+    ) -> (UdpOrigin, RouteClaim) {
+        self.bind_client(Client::Socket(client), target, reply)
+    }
+
+    /// Protocol IDs are local to this scope and independent of carrier addresses.
+    /// Only IP destinations have an unambiguous reply address for route lookup.
+    pub fn bind_association(
+        &self,
+        id: u64,
+        target: &Endpoint,
+        flow: UdpFlow,
+        reply: impl Fn(SocketAddr, Bytes, &Arc<MappingTraffic>) + Send + Sync + 'static,
+    ) -> (UdpFlow, Option<RouteClaim>) {
+        let Some(addr) = target.as_ip() else {
+            return (flow, None);
+        };
+        let (origin, claim) = self.bind_client(Client::Association(id), addr, reply);
+        (flow.with_origin(origin), Some(claim))
+    }
+
+    fn bind_client(
+        &self,
+        client: Client,
         target: SocketAddr,
         reply: impl Fn(SocketAddr, Bytes, &Arc<MappingTraffic>) + Send + Sync + 'static,
     ) -> (UdpOrigin, RouteClaim) {

@@ -1,19 +1,16 @@
 //! Identity before routing, scoped to one inbound client and IP family.
 
-use super::MappingTraffic;
+use super::{Client, MappingTraffic};
 use crate::{CancelHandle, Context, TrafficSnapshot};
 use ahash::AHashMap;
 use parking_lot::Mutex;
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
 };
 
-type Client = (SocketAddr, bool);
-type Clients = Arc<Mutex<AHashMap<Client, Weak<Lease>>>>;
+type Key = (Client, bool);
+type Clients = Arc<Mutex<AHashMap<Key, Weak<Lease>>>>;
 
 #[derive(Default)]
 pub(super) struct Affinities(Clients);
@@ -23,11 +20,11 @@ pub(super) struct Lease {
     pub view: UdpAffinity,
     cancel: CancelHandle,
     clients: Clients,
-    key: Client,
+    key: Key,
 }
 
 impl Affinities {
-    pub fn acquire(&self, scope: &Context, client: SocketAddr, ipv4: bool) -> Arc<Lease> {
+    pub fn acquire(&self, scope: &Context, client: Client, ipv4: bool) -> Arc<Lease> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = (client, ipv4);
         let mut clients = self.0.lock();

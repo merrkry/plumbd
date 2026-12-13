@@ -2,6 +2,8 @@
 //! `sing-box` and `hysteria` binaries, exercising real `plumbd run --policy`
 //! WASI 0.3 daemons end-to-end.
 
+pub(crate) mod udp;
+
 use crate::netns::{PlumbdDaemon, build_e2e_policy_wasm, build_host_packages, built_binary_path};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
@@ -939,8 +941,12 @@ impl InteropCtx {
     }
 }
 
+pub(super) fn find_sing_box(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    find_binary(explicit, "SING_BOX_BIN", "sing-box")
+}
+
 pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
-    let sing_box = find_binary(args.sing_box.as_ref(), "SING_BOX_BIN", "sing-box");
+    let sing_box = find_sing_box(args.sing_box.as_ref());
     let hysteria = find_binary(args.hysteria.as_ref(), "HYSTERIA_BIN", "hysteria");
 
     let need_sb = matches!(

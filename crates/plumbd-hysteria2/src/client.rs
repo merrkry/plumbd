@@ -16,7 +16,11 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, BoxStream, CancelCause, CancelHandle, ConnMeta, Context, CoreError, DomainEndpoint,
-    Endpoint, ProxyStream, TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow, UdpFlowSender, queue,
+    Endpoint, ProxyStream, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    udp_mapping::{
+        UdpMappings,
+        relay::{Relay, ReturnPath},
+    },
 };
 use plumbd_proto::{
     MAX_IDLE_TIMEOUT,
@@ -30,7 +34,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -88,7 +92,7 @@ struct ActiveSession {
     _h3_sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     session_cancel: CancelHandle,
     next_udp_session_id: AtomicU32,
-    udp_sessions: Arc<Mutex<HashMap<u32, UdpFlowSender>>>,
+    udp_sessions: Arc<Mutex<HashMap<u32, ReturnPath>>>,
     leases: AtomicUsize,
     retired: AtomicBool,
 }
@@ -199,6 +203,7 @@ struct ConnectorInner<S, D> {
     carrier: D,
     owner_ctx: Context,
     state: Mutex<StateInner>,
+    mappings: Arc<UdpMappings<Relay>>,
 }
 
 impl<S, D> ConnectorInner<S, D>
@@ -771,7 +776,7 @@ where
         .await;
 
         let (endpoint, connection, h3_sender, udp_enabled) = dial_result?;
-        let udp_sessions: Arc<Mutex<HashMap<u32, UdpFlowSender>>> =
+        let udp_sessions: Arc<Mutex<HashMap<u32, ReturnPath>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         if udp_enabled {
@@ -788,10 +793,10 @@ where
                         let Ok(frag) = decode_udp_fragment(&datagram) else {
                             continue;
                         };
-                        if let Some((sid, _src, payload)) = reasm.insert(frag) {
+                        if let Some((sid, source, payload)) = reasm.insert(frag) {
                             let tx = sessions_map.lock().get(&sid).cloned();
                             if let Some(tx) = tx {
-                                let _ = tx.try_send(payload);
+                                tx.try_deliver(source, payload);
                             }
                         }
                     }
@@ -911,6 +916,7 @@ where
                 idle_timeout: config.idle_session_timeout.min(MAX_IDLE_TIMEOUT),
                 carrier,
                 owner_ctx,
+                mappings: Arc::default(),
                 state: Mutex::new(StateInner {
                     next_gen: 0,
                     draining: false,
@@ -989,14 +995,10 @@ where
             return Err(CoreError::Closed);
         }
         let inner = self.inner.clone();
-        let remote_addr = target.as_ip();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone()),
-            remote_addr,
-        };
-        Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
-            Box::pin(async move {
+        Ok(self
+            .inner
+            .mappings
+            .dial(target, move |dial_ctx, mut uploads, replies| async move {
                 let (lease, _) = inner.acquire(&dial_ctx).await.map_err(CoreError::from)?;
                 if !lease.session.udp_enabled {
                     return Err(CoreError::UnsupportedTransport(
@@ -1007,15 +1009,10 @@ where
                     .session
                     .next_udp_session_id
                     .fetch_add(1, Ordering::Relaxed);
-                let (flow_ctx, flow_cancel) = conn_ctx.child();
-                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
-
-                let (app_flow, drv_flow) = UdpFlow::pair(queue::INITIAL_BYTES);
-                let (app_tx, mut app_rx) = drv_flow.split();
-                lease.session.udp_sessions.lock().insert(sid, app_tx);
+                lease.session.udp_sessions.lock().insert(sid, replies);
 
                 struct RemoveUdpOnDrop {
-                    sessions: Arc<Mutex<HashMap<u32, UdpFlowSender>>>,
+                    sessions: Arc<Mutex<HashMap<u32, ReturnPath>>>,
                     sid: u32,
                 }
                 impl Drop for RemoveUdpOnDrop {
@@ -1029,55 +1026,42 @@ where
                     sessions: lease.session.udp_sessions.clone(),
                     sid,
                 };
-                let dest = target;
-                let packet_id = AtomicU16::new(0);
-
-                let task_cancel = flow_cancel.clone();
-                flow_ctx
-                    .spawn(async move {
-                        // Cancel `flow_ctx` on task exit (including peer QUIC closure) so
-                        // `app_flow` closes both queues, drops `SessionLease`, and flips
-                        // `UdpConn::state()` to `Closed`.
-                        let _cancel_on_exit = task_cancel.cancel_on_drop(CancelCause::Cancelled);
-                        let _lease = lease;
-                        let _remove = remove_guard;
-                        let closed = conn.closed();
-                        tokio::pin!(closed);
-                        loop {
-                            let payload = tokio::select! {
-                                biased;
-                                _ = &mut closed => break,
-                                maybe = app_rx.recv() => match maybe {
-                                    Some(payload) => payload,
-                                    None => break,
-                                },
-                            };
-                            let Some(max_dgram) = conn.max_datagram_size() else {
-                                break;
-                            };
-                            let pid = packet_id.fetch_add(1, Ordering::Relaxed);
-                            let Some(frags) =
-                                fragment_udp_datagram(sid, pid, &dest, &payload, max_dgram)
-                            else {
-                                continue;
-                            };
-                            for frag in frags {
-                                match conn.send_datagram(frag) {
-                                    Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
-                                    Err(_) => return,
-                                }
+                Ok(async move {
+                    let mut packet_id = 0u16;
+                    let _lease = lease;
+                    let _remove = remove_guard;
+                    let closed = conn.closed();
+                    tokio::pin!(closed);
+                    'packets: loop {
+                        let (dest, payload) = tokio::select! {
+                            biased;
+                            _ = &mut closed => break,
+                            maybe = uploads.recv() => match maybe {
+                                Some(payload) => payload,
+                                None => break,
+                            },
+                        };
+                        let Some(max_dgram) = conn.max_datagram_size() else {
+                            break;
+                        };
+                        let pid = packet_id;
+                        packet_id = packet_id.wrapping_add(1);
+                        let Some(frags) =
+                            fragment_udp_datagram(sid, pid, &dest, &payload, max_dgram)
+                        else {
+                            continue;
+                        };
+                        for frag in frags {
+                            match conn.send_datagram(frag) {
+                                Ok(()) => {}
+                                Err(quinn::SendDatagramError::TooLarge) => continue 'packets,
+                                Err(_) => return,
                             }
                         }
-                    })
-                    .map_err(CoreError::Cancelled)?;
-
-                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                Ok((
-                    app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
-                    remote_addr,
-                ))
-            })
-        }))
+                        uploads.sent(payload.len());
+                    }
+                })
+            }))
     }
 }
 
@@ -1101,6 +1085,7 @@ where
     /// One-way drain transition: immediately retires any idle QUIC session and
     /// ensures active sessions retire once their last stream/UDP lease drops.
     fn begin_drain(&self) {
+        self.inner.mappings.begin_drain();
         let to_close = {
             let mut guard = self.inner.state.lock();
             guard.draining = true;
@@ -1137,6 +1122,7 @@ where
     /// immediately, in-flight dials are cancelled and cannot populate the pool,
     /// and sessions with active leases close once their remaining leases drop.
     fn reset_pools(&self) {
+        self.inner.mappings.reset_pools();
         let (to_close, cancel_dial) = {
             let mut guard = self.inner.state.lock();
             match std::mem::replace(&mut guard.slot, SessionSlot::Empty) {
