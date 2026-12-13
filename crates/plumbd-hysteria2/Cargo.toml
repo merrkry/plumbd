@@ -6,14 +6,14 @@ version.workspace = true
 
 [features]
 default = []
-outbound = ["dep:blake2", "dep:h3-quinn"]
-inbound = ["dep:blake2", "dep:futures-util", "dep:h3-quinn", "dep:subtle"]
+outbound = ["dep:blake2", "dep:h3", "dep:h3-quinn"]
+inbound = ["dep:blake2", "dep:futures-util", "dep:h3", "dep:h3-quinn", "dep:subtle"]
 
 [dependencies]
 blake2 = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util = { workspace = true, optional = true }
-h3.workspace = true
+h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }
 http.workspace = true
 parking_lot.workspace = true

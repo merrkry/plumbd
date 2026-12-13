@@ -1,0 +1,27 @@
+name: Restore Cargo cache
+description: Restore on every branch and populate shared entries on master.
+inputs:
+  path:
+    description: Paths to cache.
+    required: true
+  prefix:
+    description: Compatible platform, toolchain and workload.
+    required: true
+  hash:
+    description: Hash of the relevant lockfiles.
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: github.ref == 'refs/heads/master'
+      uses: actions/cache@v5
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.prefix }}-${{ inputs.hash }}
+        restore-keys: ${{ inputs.prefix }}-
+    - if: github.ref != 'refs/heads/master'
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.prefix }}-${{ inputs.hash }}
+        restore-keys: ${{ inputs.prefix }}-

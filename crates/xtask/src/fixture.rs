@@ -5,22 +5,11 @@
 use anyhow::{Context as AnyhowContext, Result, bail};
 use clap::Args;
 use plumbd_core::{
-    BoxFuture, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress, TunConfig,
+    DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress, TunConfig,
 };
-use plumbd_engine::{
-    Engine, Forward, Handlers, InboundAddress, OutboundSpec, Outcome, Protocol, TcpHandler,
-    TcpSession, UdpHandler, UdpSession,
-};
+use plumbd_engine::{Engine, Forward, OutboundSpec};
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
-use std::{
-    future::Future,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 #[derive(Debug, Args)]
 pub struct TunFixtureArgs {
@@ -59,72 +48,6 @@ fn parse_tun_address(raw: &str) -> std::result::Result<TunAddress, String> {
         return Err(format!("prefix /{prefix} exceeds /{max_prefix}"));
     }
     Ok(TunAddress { address, prefix })
-}
-
-/// Minimal static forwarding policy for non-WASI Rust datapath fixtures.
-pub struct StaticForwardPolicy {
-    forward: Forward,
-    routed_count: AtomicU64,
-}
-
-impl StaticForwardPolicy {
-    pub fn routed_count(&self) -> u64 {
-        self.routed_count.load(Ordering::Acquire)
-    }
-}
-
-impl TcpHandler for StaticForwardPolicy {
-    fn handle_tcp<'a>(
-        &'a self,
-        session: TcpSession<'a>,
-    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
-        self.routed_count.fetch_add(1, Ordering::AcqRel);
-        self.forward.handle_tcp(session)
-    }
-}
-
-impl UdpHandler for StaticForwardPolicy {
-    fn handle_udp<'a>(
-        &'a self,
-        session: UdpSession<'a>,
-    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
-        self.routed_count.fetch_add(1, Ordering::AcqRel);
-        self.forward.handle_udp(session)
-    }
-}
-
-/// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
-/// forwarded directly via `OutboundSpec::System` (zero WASI overhead).
-pub async fn start_in_process_socks5(
-    listen: SocketAddr,
-) -> Result<(
-    Arc<Engine>,
-    plumbd_engine::Inbound,
-    SocketAddr,
-    Arc<StaticForwardPolicy>,
-)> {
-    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let system = engine.create_outbound(OutboundSpec::System {
-        hints: SocketHints::default(),
-    })?;
-    let policy = Arc::new(StaticForwardPolicy {
-        forward: Forward::new(system),
-        routed_count: AtomicU64::new(0),
-    });
-    let (inbound, addr) = engine
-        .listen(
-            listen,
-            Protocol::Socks5 {
-                credentials: None,
-                udp_idle_timeout: None,
-            },
-            Handlers::shared(policy.clone()),
-        )
-        .await?;
-    let InboundAddress::Socket(bound) = addr else {
-        bail!("unexpected non-socket SOCKS5 inbound address");
-    };
-    Ok((engine, inbound, bound, policy))
 }
 
 struct NativeTunLauncher {

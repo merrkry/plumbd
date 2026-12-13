@@ -28,7 +28,9 @@ Time limits are allowed only at external boundaries (subprocesses, OS I/O, polic
 
 ## Verification
 
-Run toolchain commands through `mise exec --`. Use `mise exec -- cargo xtask check` for standard format, lint, dependency, and test checks, and `mise exec -- cargo xtask nightly` for the full suite.
+Use `mise exec -- cargo xtask {fmt,clippy,test}` for formatting, linting and testing.
+
+CI runs the full verification suite nightly. For day-to-day development, running the tests relevant to your changes is usually enough, e.g. `mise exec -- cargo xtask test -p <package> [filter]`.
 
 ## Version Control
 

@@ -30,6 +30,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-scope: nightly
+          guests: "true"
       - name: Cache external interop peer binaries
         id: interop-cache
         uses: actions/cache@v4
@@ -60,15 +61,7 @@ jobs:
           PLUMBD_REQUIRE_INTEROP: "1"
           SING_BOX_BIN: ${{ runner.temp }}/interop-bins/sing-box
           HYSTERIA_BIN: ${{ runner.temp }}/interop-bins/hysteria
-          PLUMBD_BENCH_OUTPUT_DIR: ${{ runner.temp }}/nightly-benchmarks
         run: mise exec -- cargo xtask nightly
-      - name: Upload benchmark artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-benchmarks
-          path: ${{ runner.temp }}/nightly-benchmarks
-          if-no-files-found: ignore
 
   android-cross-check:
     name: Android ARM64 cross-check
@@ -122,20 +115,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/setup
         with:
-          version: 2026.11.12
-          install: false
-      - name: Install pinned Rust toolchain
-        shell: bash
-        run: mise install rust
-      - uses: actions/cache@v5
-        with:
-          path: target
-          key: build-${{ runner.os }}-${{ runner.arch }}-windows-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            build-${{ runner.os }}-${{ runner.arch }}-windows-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}-
-            build-${{ runner.os }}-${{ runner.arch }}-windows-${{ hashFiles('mise.toml') }}-
+          cache-scope: windows
       - name: Check workspace and run portable tests on Windows
         shell: bash
         run: |

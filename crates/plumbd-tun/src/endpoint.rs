@@ -7,8 +7,7 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, CancelCause, Context as CoreContext, InboundHandler, TunCongestionControl,
-    pool::{Lease, Pool},
+    BoxFuture, CancelCause, Context as CoreContext, InboundHandler, TunCongestionControl, pool,
     queue,
 };
 use std::{
@@ -51,19 +50,17 @@ pub trait PacketReceive: Send {
 
 #[derive(Default)]
 pub struct ReceiveBuffer {
-    pub(crate) pool: Pool,
-    pub(crate) lease: Option<Lease>,
+    #[cfg(any(unix, test))]
+    pub(crate) pool: pool::Pool,
+    pub(crate) lease: Option<pool::Lease>,
 }
 
 impl ReceiveBuffer {
-    pub(crate) fn with_pool(pool: Pool) -> Self {
-        Self { pool, lease: None }
-    }
-
     pub(crate) fn clear(&mut self) {
         self.lease = None;
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn publish_range(&mut self, range: std::ops::Range<usize>) -> (Bytes, usize) {
         #[expect(
             clippy::expect_used,
