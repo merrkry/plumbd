@@ -1476,3 +1476,69 @@ async fn direct_network_permissions_are_independent_of_outbounds() {
     reply.await.unwrap();
     echo.abort();
 }
+
+#[tokio::test]
+async fn outbound_io_preserves_datagrams_and_upgrades_tcp_to_tls() {
+    let identity = rcgen::generate_simple_self_signed(vec!["server.test".into()]).unwrap();
+    let ca = identity.cert.pem();
+    let server = plumbd_proto::tls::server_config(
+        ca.as_bytes(),
+        identity.signing_key.serialize_pem().as_bytes(),
+        vec![b"echo".to_vec()],
+    )
+    .unwrap();
+    let accept = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let env = vec![
+        (
+            "PLUMBD_TLS_TARGET".into(),
+            listener.local_addr().unwrap().to_string(),
+        ),
+        ("PLUMBD_TLS_CA".into(), ca),
+        (
+            "PLUMBD_UDP_TARGET".into(),
+            udp.local_addr().unwrap().to_string(),
+        ),
+    ];
+    let peer = tokio::spawn(async move {
+        let mut packet = [0; 16];
+        let (n, addr) = udp.recv_from(&mut packet).await.unwrap();
+        assert_eq!(&packet[..n], b"ping");
+        udp.send_to(b"pong", addr).await.unwrap();
+        for valid in [false, true] {
+            let (mut client, _) = listener.accept().await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'S');
+            client.write_all(b"Y").await.unwrap();
+            let handshake = accept.accept(client).await;
+            if !valid {
+                assert!(handshake.is_err());
+                continue;
+            }
+            let mut tls = handshake.unwrap();
+            assert_eq!(tls.get_ref().1.server_name(), Some("server.test"));
+            let mut data = Vec::new();
+            tls.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, vec![42; 32769]);
+            tls.write_all(b"ok").await.unwrap();
+            tls.shutdown().await.unwrap();
+        }
+    });
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env,
+            allow_direct_network: Some(false),
+            inherit_stdio: true,
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), instance.wait())
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap(), ShutdownOutcome::Drained);
+    peer.await.unwrap();
+}

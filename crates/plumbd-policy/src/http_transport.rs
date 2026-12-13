@@ -1,3 +1,4 @@
+use crate::io::{BoxStream, IoStream};
 use bytes::Bytes;
 use core::future::poll_fn;
 use core::pin::{Pin, pin};
@@ -13,23 +14,11 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks, io::TokioIo};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_BETWEEN_BYTES_TIMEOUT: Duration = Duration::from_secs(60);
-
-trait HttpStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {
-    fn boxed(self) -> Pin<Box<dyn HttpStream>>
-    where
-        Self: Sized,
-    {
-        Box::pin(self)
-    }
-}
-
-impl<T> HttpStream for T where T: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
 fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -186,7 +175,7 @@ where
             .await
             .map_err(|err| map_dial_error(plumbd_engine::EngineError::Core(err)))?;
 
-        let stream: Pin<Box<dyn HttpStream>> = if use_tls {
+        let stream: BoxStream = if use_tls {
             let server_name = match &endpoint {
                 Endpoint::Ip(addr) => ServerName::from(addr.ip()),
                 Endpoint::Domain { host, .. } => {

@@ -5,6 +5,7 @@ mod host_engine;
 mod host_process;
 mod host_rules;
 mod http_transport;
+mod io;
 mod network;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};

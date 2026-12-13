@@ -217,6 +217,10 @@ impl UdpConnection {
     pub async fn establish(self) -> Result<Self> {
         engine::establish_udp(self).await
     }
+
+    pub async fn into_io(self) -> Result<engine::UdpIo> {
+        engine::into_udp_io(self).await
+    }
 }
 
 pub struct StreamInput {

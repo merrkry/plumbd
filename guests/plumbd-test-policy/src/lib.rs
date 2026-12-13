@@ -65,6 +65,9 @@ impl PolicyHandler for TestPolicy {
             .transpose()?;
 
         let outbound = types::Outbound::system()?;
+        if let Some(target) = env_var("PLUMBD_TLS_TARGET") {
+            return network::outbound_io(outbound, target.parse()?).await;
+        }
         if let Some(report) = env_var("PLUMBD_DNS_REPORT") {
             return network::dns(outbound, report).await;
         }
@@ -388,7 +391,13 @@ impl PolicyHandler for TestPolicy {
             });
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
                 match (expect_err.as_str(), result) {
-                    ("io", Err(types::EngineError::Io(_)))
+                    (
+                        "io",
+                        Err(types::EngineError::Io(types::IoError {
+                            kind: types::IoErrorKind::PermissionDenied,
+                            ..
+                        })),
+                    )
                     | ("invalid-config", Err(types::EngineError::InvalidConfig(_))) => {
                         return Ok(());
                     }

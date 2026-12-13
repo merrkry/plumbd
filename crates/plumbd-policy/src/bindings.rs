@@ -56,6 +56,10 @@ mod generated {
             "plumbd:policy/engine.establish-tcp": store,
             "plumbd:policy/engine.establish-udp": store,
             "plumbd:policy/engine.into-tcp-io": store,
+            "plumbd:policy/engine.into-udp-io": store,
+            "plumbd:policy/engine.start-tls": store,
+            "plumbd:policy/engine.[method]udp-io.send": store,
+            "plumbd:policy/engine.[method]udp-io.recv": store,
             "plumbd:policy/engine.register-handler": store,
             "plumbd:policy/engine.register-dialer": store,
             "plumbd:policy/engine.register-resolver": store,
@@ -130,7 +134,8 @@ mod generated {
             "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,
             "wasi:http/client@0.3.0": wasmtime_wasi_http::p3::bindings::http::client,
             "plumbd:policy/engine.incoming": crate::dispatch::Request,
-            "plumbd:policy/engine.tcp-io": crate::host_engine::HostTcpIo,
+            "plumbd:policy/engine.tcp-io": crate::io::HostTcpIo,
+            "plumbd:policy/engine.udp-io": crate::io::HostUdpIo,
             "plumbd:policy/process.child": crate::host_process::HostChild,
             "plumbd:policy/rules.geosite": plumbd_rules::GeoSite,
             "plumbd:policy/rules.geoip": plumbd_rules::GeoIp,
@@ -176,12 +181,56 @@ pub(crate) fn borrow_handle<T: Clone + Send + 'static>(
         .map_err(|err| types::EngineError::Closed(err.to_string()))
 }
 
+impl types::EngineError {
+    pub(crate) fn io(kind: types::IoErrorKind, message: String) -> Self {
+        Self::Io(types::IoError { kind, message })
+    }
+}
+
+impl From<std::io::Error> for types::EngineError {
+    fn from(error: std::io::Error) -> Self {
+        use std::io::ErrorKind as K;
+        use types::IoErrorKind as W;
+        if let Some(inner) = error.get_ref().and_then(|e| e.downcast_ref::<Self>()) {
+            return inner.clone();
+        }
+        let kind = match error.kind() {
+            K::PermissionDenied => W::PermissionDenied,
+            K::AddrInUse => W::AddrInUse,
+            K::AddrNotAvailable => W::AddrNotAvailable,
+            K::NetworkUnreachable => W::NetworkUnreachable,
+            K::HostUnreachable => W::HostUnreachable,
+            K::ConnectionRefused => W::ConnectionRefused,
+            K::ConnectionReset => W::ConnectionReset,
+            K::ConnectionAborted => W::ConnectionAborted,
+            K::NotConnected => W::NotConnected,
+            K::BrokenPipe => W::BrokenPipe,
+            K::TimedOut => W::TimedOut,
+            K::UnexpectedEof => W::UnexpectedEof,
+            K::InvalidData => W::InvalidData,
+            K::InvalidInput => W::InvalidInput,
+            _ => W::Other,
+        };
+        Self::io(kind, error.to_string())
+    }
+}
+
 pub(crate) fn map_engine_error(error: EngineError) -> types::EngineError {
     match error {
         EngineError::InvalidConfig(msg) => types::EngineError::InvalidConfig(msg),
         EngineError::NotAccepted => types::EngineError::NotAccepted,
         EngineError::Stopped | EngineError::Closed => types::EngineError::Closed(error.to_string()),
-        EngineError::Core(plumbd_core::CoreError::Io(io)) => types::EngineError::Io(io.to_string()),
+        EngineError::Core(plumbd_core::CoreError::Io(io)) => io.into(),
+        EngineError::Core(plumbd_core::CoreError::Closed) => {
+            types::EngineError::Closed(error.to_string())
+        }
+        EngineError::Core(plumbd_core::CoreError::Cancelled(cause)) => {
+            let kind = match cause {
+                plumbd_core::CancelCause::DeadlineExceeded => types::IoErrorKind::TimedOut,
+                _ => types::IoErrorKind::Cancelled,
+            };
+            types::EngineError::io(kind, cause.to_string())
+        }
         EngineError::Core(plumbd_core::CoreError::InvalidTarget(msg)) => {
             types::EngineError::InvalidConfig(msg)
         }

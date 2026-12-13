@@ -9,21 +9,19 @@ use crate::{
     dispatch::{self, Request},
     dns::{DnsRequest, Query, Response},
     http_transport::{http_error_to_code, send_http_via_outbound},
+    io::{HostTcpIo, HostUdpIo},
     network::{self, DialRequest, Peer, Resolution, StoredTcp, StoredUdp},
 };
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
-use plumbd_core::{ConnMeta, CoreError, Resolver, ShutdownOutcome, TcpConn, TcpIo, UdpConn};
+use plumbd_core::{ConnMeta, CoreError, Resolver, ShutdownOutcome, TcpConn, UdpConn};
 use plumbd_engine::{
     DnsClientHandle, Handler, Inbound, InboundAddress, Outbound, ResolverHandle, Server,
 };
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
-    sync::{Mutex, mpsc, oneshot},
-};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use wasmtime::{
     StoreContextMut,
     component::{
@@ -36,34 +34,7 @@ use wasmtime_wasi_http::{
     p3::{Request as WasiRequest, Response as WasiResponse, bindings::http::types::ErrorCode},
 };
 
-const MAX_TCP_READ_CHUNK: usize = 256 * 1024;
 const SESSION_EVENT_BUFFER: usize = 256;
-
-struct TcpReader {
-    half: ReadHalf<TcpIo>,
-    scratch: Vec<u8>,
-}
-
-/// Split TCP connection resource stored in Wasmtime's `ResourceTable` so guest
-/// tasks can read and write concurrently while staying bound to the outbound's
-/// lifetime.
-pub struct HostTcpIo {
-    reader: Arc<Mutex<TcpReader>>,
-    writer: Arc<Mutex<WriteHalf<TcpIo>>>,
-}
-
-impl HostTcpIo {
-    pub(crate) fn new(io: TcpIo) -> Self {
-        let (read_half, write_half) = tokio::io::split(io);
-        Self {
-            reader: Arc::new(Mutex::new(TcpReader {
-                half: read_half,
-                scratch: Vec::new(),
-            })),
-            writer: Arc::new(Mutex::new(write_half)),
-        }
-    }
-}
 
 struct SessionEventProducer {
     rx: mpsc::Receiver<types::SessionEvent>,
@@ -139,92 +110,6 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
-    }
-}
-
-impl wit_engine::HostTcpIo for PolicyState {
-    fn drop(&mut self, rep: Resource<HostTcpIo>) -> wasmtime::Result<()> {
-        let _ = self.table.delete(rep)?;
-        Ok(())
-    }
-}
-
-impl wit_engine::HostTcpIoWithStore<PolicyState> for HasSelf<PolicyState> {
-    async fn read(
-        accessor: &Accessor<PolicyState, Self>,
-        self_: Resource<HostTcpIo>,
-        max_bytes: u32,
-    ) -> Result<Vec<u8>, types::EngineError> {
-        let reader = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .table
-                .get(&self_)
-                .map(|conn| conn.reader.clone())
-                .map_err(|_| types::EngineError::Closed("tcp connection closed".into()))
-        })?;
-        let cap = (max_bytes as usize).clamp(1, MAX_TCP_READ_CHUNK);
-        let mut guard = reader.lock().await;
-        let TcpReader { half, scratch } = &mut *guard;
-        scratch.clear();
-        if scratch.capacity() < cap {
-            scratch.reserve(cap);
-        }
-        let mut limited = (&mut *scratch).limit(cap);
-        let n = half
-            .read_buf(&mut limited)
-            .await
-            .map_err(|err| types::EngineError::Io(err.to_string()))?;
-        if n == 0 {
-            *scratch = Vec::new();
-            return Ok(Vec::new());
-        }
-        Ok(scratch.to_vec())
-    }
-
-    async fn write(
-        accessor: &Accessor<PolicyState, Self>,
-        self_: Resource<HostTcpIo>,
-        data: Vec<u8>,
-    ) -> Result<(), types::EngineError> {
-        let writer = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .table
-                .get(&self_)
-                .map(|conn| conn.writer.clone())
-                .map_err(|_| types::EngineError::Closed("tcp connection closed".into()))
-        })?;
-        let mut guard = writer.lock().await;
-        guard
-            .write_all(&data)
-            .await
-            .map_err(|err| types::EngineError::Io(err.to_string()))?;
-        guard
-            .flush()
-            .await
-            .map_err(|err| types::EngineError::Io(err.to_string()))?;
-        Ok(())
-    }
-
-    async fn shutdown(
-        accessor: &Accessor<PolicyState, Self>,
-        self_: Resource<HostTcpIo>,
-    ) -> Result<(), types::EngineError> {
-        let writer = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .table
-                .get(&self_)
-                .map(|conn| conn.writer.clone())
-                .map_err(|_| types::EngineError::Closed("tcp connection closed".into()))
-        })?;
-        let mut guard = writer.lock().await;
-        guard
-            .shutdown()
-            .await
-            .map_err(|err| types::EngineError::Io(err.to_string()))?;
-        Ok(())
     }
 }
 
@@ -319,8 +204,21 @@ fn stream_error(e: wasmtime::Error) -> types::EngineError {
     types::EngineError::Other(e.to_string())
 }
 
-fn core_error(e: CoreError) -> types::EngineError {
+pub(crate) fn core_error(e: CoreError) -> types::EngineError {
     map_engine_error(e.into())
+}
+
+fn map_dns_error(error: plumbd_engine::EngineError) -> types::EngineError {
+    let mut error = map_engine_error(error);
+    if let types::EngineError::Io(io) = &mut error
+        && matches!(
+            io.kind,
+            types::IoErrorKind::Other | types::IoErrorKind::AddrNotAvailable
+        )
+    {
+        io.kind = types::IoErrorKind::Dns;
+    }
+    error
 }
 
 fn socket(input: &str) -> Result<std::net::SocketAddr, types::EngineError> {
@@ -395,7 +293,7 @@ impl wit_engine::Host for PolicyState {
         let request = self.table.delete(request)?;
         let result = answer
             .and_then(|v| self.take_peer(v))
-            .map_err(|err| CoreError::Io(std::io::Error::other(format!("{err:?}"))));
+            .map_err(|err| CoreError::Io(std::io::Error::other(err)));
         let _ = request.reply.send(result);
         Ok(())
     }
@@ -762,7 +660,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         let ips = resolver
             .resolve_ips(&ctx, &host)
             .await
-            .map_err(map_engine_error)?;
+            .map_err(map_dns_error)?;
         Ok(ips.into_iter().map(Into::into).collect())
     }
 
@@ -807,7 +705,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         let answer = client
             .exchange_dns(&ctx, query.0)
             .await
-            .map_err(map_engine_error)?;
+            .map_err(map_dns_error)?;
         accessor.with(|mut store| store.get().push(Response(answer)))
     }
 
@@ -1049,6 +947,43 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         Ok(wit_engine::LazyUdpConnection {
             conn: store.get().push_conn(conn)?,
             requests,
+        })
+    }
+
+    async fn into_udp_io(
+        accessor: &Accessor<PolicyState, Self>,
+        conn: Resource<StoredUdp>,
+    ) -> Result<Resource<HostUdpIo>, types::EngineError> {
+        let (ctx, conn) = accessor.with(|mut store| {
+            let state = store.get();
+            state
+                .take_conn(conn)
+                .map(|conn| (state.driver_ctx.clone(), conn))
+        })?;
+        let io = conn.into_io(&ctx).await.map_err(core_error)?;
+        accessor.with(|mut store| store.get().push(HostUdpIo::new(io)))
+    }
+
+    async fn start_tls(
+        accessor: &Accessor<PolicyState, Self>,
+        io: Resource<HostTcpIo>,
+        config: wit_engine::TlsConfig,
+    ) -> Result<wit_engine::TlsSession, types::EngineError> {
+        let io = accessor.with(|mut store| store.get().take(io))?;
+        let tls = io.start_tls(config).await?;
+        let (_, session) = tls.get_ref();
+        let alpn = session.alpn_protocol().map(Vec::from);
+        let peer_certificates = session
+            .peer_certificates()
+            .unwrap_or_default()
+            .iter()
+            .map(|cert| cert.to_vec())
+            .collect();
+        let io = accessor.with(|mut store| store.get().push(HostTcpIo::new(tls)))?;
+        Ok(wit_engine::TlsSession {
+            io,
+            alpn,
+            peer_certificates,
         })
     }
 
