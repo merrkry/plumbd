@@ -94,6 +94,9 @@ clone_handle!(
     SessionHandler,
     DnsHandler
 );
+mod affinity;
+pub use affinity::AffinityMap;
+pub use engine::{UdpAffinity, UdpMapping, UdpTraffic};
 mod address;
 pub use address::*;
 mod io;

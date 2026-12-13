@@ -326,6 +326,7 @@ pub async fn udp(system: types::Outbound) -> Result<()> {
         .register()?;
     let previous = std::cell::Cell::new(None);
     let route = udp_handler(async move |session, request| {
+        assert!(request.input.affinity().is_none());
         assert_ne!(previous.replace(Some(session.id.raw)), Some(session.id.raw));
         assert_eq!(
             request.source,
@@ -686,5 +687,82 @@ pub async fn http(outbound: types::Outbound, authority: &str) -> Result<()> {
         .map_err(http_error)?;
     assert!(response.read_body(32).await.is_err());
     assert!(outbound.drain(None).await);
+    Ok(())
+}
+
+pub async fn affinity(inbound: types::Inbound, system: types::Outbound) -> Result<()> {
+    use futures_util::future::{AbortHandle, abortable};
+    use plumbd_policy_sdk::{AffinityMap, forward};
+    use std::{
+        cell::Cell,
+        task::{Poll, Waker},
+    };
+
+    struct Choice {
+        outbound: types::Outbound,
+        retired: AbortHandle,
+    }
+    impl Drop for Choice {
+        fn drop(&mut self) {
+            self.retired.abort();
+        }
+    }
+
+    let (retired, notification) = abortable(std::future::pending::<()>());
+    let selections = Rc::new(AffinityMap::new());
+    let choices = selections.clone();
+    let calls = Cell::new(0);
+    let waiting = Cell::new(None::<Waker>);
+    let route = handler(
+        async |_, _| Ok(Outcome::Reject),
+        async move |_, request| {
+            let affinity = request
+                .input
+                .affinity()
+                .ok_or_else(|| types::EngineError::Other("missing UDP affinity".into()))?;
+            let n = calls.get() + 1;
+            calls.set(n);
+            let chosen = choices.get_or_insert_with(&affinity, || {
+                assert_eq!(n, 1);
+                Choice {
+                    outbound: system.clone(),
+                    retired: notification.clone(),
+                }
+            });
+            if n <= 2 {
+                assert!(affinity.mappings().is_empty());
+                // Neither request may relay until both have chosen their outbound.
+                if n == 1 {
+                    poll_fn(|cx| {
+                        if calls.get() >= 2 {
+                            return Poll::Ready(());
+                        }
+                        waiting.set(Some(cx.waker().clone()));
+                        Poll::Pending
+                    })
+                    .await;
+                } else if let Some(first) = waiting.take() {
+                    first.wake();
+                }
+            } else {
+                let mappings = affinity.mappings();
+                assert_eq!(mappings.len(), 1);
+                assert_eq!(mappings[0].outbound_id().raw, chosen.outbound.id().raw);
+                let mapping = affinity
+                    .mapping(&system)
+                    .ok_or_else(|| types::EngineError::Other("missing mapping".into()))?;
+                let traffic = mapping.traffic();
+                assert_eq!((traffic.tx_packets, traffic.tx_bytes), (2, 2));
+                assert_eq!((traffic.rx_packets, traffic.rx_bytes), (1, 2));
+            }
+            forward(&chosen.outbound, request).await
+        },
+    )?;
+    engine::serve_tun(&inbound, &route)?;
+    engine::shutdown_requested().await;
+    inbound.drain(None).await;
+    // The map stays live. Only affinity expiry can release its choice.
+    assert!(retired.await.is_err());
+    drop(selections);
     Ok(())
 }

@@ -474,9 +474,39 @@ interface engine {
     /// None silently drops the query. An error produces SERVFAIL.
     finish-dns: func(request: dns-request, answer: result<option<dns-response>, engine-error>);
 
+    /// Payload counts at the mapping boundary, including alternate replies.
+    /// These overlap session counters.
+    record udp-traffic {
+        tx-bytes: u64,
+        rx-bytes: u64,
+        tx-packets: u64,
+        rx-packets: u64,
+    }
+
+    /// Observes one transport generation without keeping it alive.
+    resource udp-mapping {
+        outbound-id: func() -> outbound-id;
+        traffic: func() -> udp-traffic;
+    }
+
+    /// Shared by IP destinations of one family on the same inbound client
+    /// endpoint. Observers do not keep the affinity or its mappings alive.
+    resource udp-affinity {
+        id: func() -> u64;
+        duplicate: func() -> udp-affinity;
+        /// Only established transparent mappings are visible. Neither query
+        /// opens a transport, reserves an outbound, or refreshes a deadline.
+        mapping: func(target: borrow<outbound>) -> option<udp-mapping>;
+        mappings: func() -> list<udp-mapping>;
+        /// Ends when no session or mapping remains, or the inbound scope closes.
+        closed: async func();
+    }
+
     /// Accept confirms a pending TCP request. Sniff only inspects an already
     /// accepted stream or a UDP flow. Neither operation dials a peer.
     resource incoming {
+        /// None for TCP and UDP inputs without an address-aware origin.
+        affinity: func() -> option<udp-affinity>;
         cancelled: async func();
         state: func() -> connection-state;
         accept: async func() -> result<_, engine-error>;
