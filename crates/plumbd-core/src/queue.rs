@@ -191,6 +191,10 @@ impl<T> Clone for CloseHandle<T> {
 }
 
 impl<T> CloseHandle<T> {
+    pub(crate) fn matches(&self, sender: &Sender<T>) -> bool {
+        Arc::ptr_eq(&self.0, &sender.0)
+    }
+
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);

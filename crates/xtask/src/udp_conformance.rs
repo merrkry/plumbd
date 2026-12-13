@@ -231,6 +231,35 @@ mod tests {
     use proptest::prelude::*;
 
     #[tokio::test]
+    async fn alternate_peer_keeps_mapping_after_target_expires() -> Result<()> {
+        let (engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let client = ClientPath::Socks5(addr).open().await?;
+        let a = UdpSocket::bind("127.0.0.1:0").await?;
+        let d = UdpSocket::bind("127.0.0.2:0").await?;
+        let mapped = client.send(&a, b"open").await?;
+        let mut events = engine.subscribe_events();
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_UDP_IDLE_TIMEOUT + Duration::from_millis(1)).await;
+        let EngineEvent::SessionClosed(closed) = events.recv().await? else {
+            anyhow::bail!("expected the original target to expire");
+        };
+        assert_eq!(closed.traffic.rx_packets, 0);
+        tokio::time::resume();
+        // The second reply is more than five minutes after the only uplink.
+        for tag in [b"first", b"later"] {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(150)).await;
+            tokio::time::resume();
+            client.reply(&d, mapped, tag).await?;
+            assert!(engine.sessions().is_empty());
+            assert!(events.is_empty());
+        }
+        assert_eq!(client.send(&d, b"route").await?, mapped);
+        assert!(matches!(events.try_recv()?, EngineEvent::SessionOpened(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn socks5_idle_expiry_preserves_association_until_control_closes() -> Result<()> {
         // Keep real socket I/O outside the paused clock. Each jump crosses
         // the previous deadline only if the most recent refresh was lost.
@@ -283,7 +312,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_targets_share_socks5_until_the_last_flow_closes() -> Result<()> {
+    async fn concurrent_targets_share_socks5_until_control_closes() -> Result<()> {
         let (server, _listener, upstream, _) = start_in_process_socks5(None).await?;
         let (edge, _inbound, addr, _) = start_in_process_socks5(Some(upstream)).await?;
         let client = ClientPath::Socks5(addr).open().await?;
@@ -309,6 +338,12 @@ mod tests {
         assert_eq!(client.send(survivor, b"still open").await?, first);
         client.reply(survivor, first, b"known").await?;
         client.reply(&c, first, b"alternate").await?;
+        assert!(edge.close_session(flows[1].id));
+        assert!(
+            matches!(events.recv().await?, EngineEvent::SessionClosed(s) if s.id == flows[1].id)
+        );
+        client.reply(&c, first, b"no routes").await?;
+        assert!(edge.sessions().is_empty());
         assert!(upstream_events.is_empty());
 
         let _still_bound = client.close_control();

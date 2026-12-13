@@ -12,7 +12,7 @@ use plumbd_core::{
     AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, TcpConn, TcpDialer, UdpConn,
     UdpDialer, UdpFlowSender,
     context::CancelOnDrop,
-    udp_mapping::{Replies, UdpMappings},
+    udp_mapping::{Mapping, UdpMappings},
 };
 use plumbd_core::{BoxStream, CancelCause, Endpoint, UdpFlow, queue};
 use std::{
@@ -356,7 +356,7 @@ struct Association {
 
 #[cfg(feature = "socks5-outbound")]
 enum ReturnPath {
-    Shared(Arc<Replies>),
+    Shared(std::sync::Weak<Mapping<Arc<Association>>>),
     Private(Endpoint, queue::Sender<Bytes>),
 }
 
@@ -443,9 +443,12 @@ where
                             continue;
                         };
                         match &replies {
-                            ReturnPath::Shared(routes) => {
+                            ReturnPath::Shared(mapping) => {
+                                let Some(mapping) = mapping.upgrade() else {
+                                    return;
+                                };
                                 if let Endpoint::Ip(addr) = source {
-                                    routes.deliver(addr, payload);
+                                    mapping.replies.deliver(addr, payload);
                                 }
                             }
                             ReturnPath::Private(target, to_app) => {
@@ -464,6 +467,11 @@ where
             tokio::select! {
                 _ = control.read(&mut ctrl) => {}
                 () = receive => {}
+            }
+            if let ReturnPath::Shared(mapping) = replies
+                && let Some(mapping) = mapping.upgrade()
+            {
+                mapping.close();
             }
         })
         .map_err(CoreError::Cancelled)?;
@@ -505,15 +513,15 @@ where
                     let (association, incoming, registration) = if let (Some(origin), Some(addr)) =
                         (origin, remote_addr)
                     {
-                        let mapping = inner.mappings.acquire(origin, addr);
-                        let (registration, incoming) = mapping.register(addr);
+                        let (registration, incoming) = inner.mappings.register(origin, addr)?;
+                        let mapping = &registration.mapping;
                         let shared = mapping
                             .transport
                             .get_or_try_init(|| async {
                                 inner
                                     .open_association(
                                         &dial_ctx,
-                                        ReturnPath::Shared(mapping.replies.clone()),
+                                        ReturnPath::Shared(Arc::downgrade(mapping)),
                                     )
                                     .await
                                     .map(Arc::new)
@@ -531,7 +539,6 @@ where
                     let cancel_for_task = flow_cancel.clone();
                     flow_ctx
                         .spawn(async move {
-                            let _registration = registration;
                             let _guard = cancel_for_task.cancel_on_drop(CancelCause::Cancelled);
                             let send = async {
                                 let mut batch = Vec::with_capacity(32);
@@ -542,6 +549,9 @@ where
                                         };
                                         if association.tx.send(wire).await.is_err() {
                                             return;
+                                        }
+                                        if let Some(route) = &registration {
+                                            route.mapping.replies.traffic.sent(payload.len(), 1);
                                         }
                                     }
                                 }
@@ -596,6 +606,10 @@ where
     T: TcpDialer<S> + 'static,
     U: sealed::Socks5UdpCarrier,
 {
+    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
+        Some(self.inner.mappings.clone())
+    }
+
     fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
         Some(self)
     }
@@ -621,7 +635,7 @@ pub mod server {
     use plumbd_core::{
         Activity, Context, InboundHandler,
         server::{DatagramSocket, StreamInput, StreamServer},
-        udp_mapping::UdpScope,
+        udp_mapping::{MappingTraffic, UdpScope},
     };
     use std::time::Duration;
     use tokio::sync::{Semaphore, mpsc};
@@ -845,13 +859,19 @@ pub mod server {
         handler: Arc<dyn InboundHandler>,
     ) {
         let scope = UdpScope::default();
+        struct Alternate {
+            client: SocketAddr,
+            wire: Bytes,
+            traffic: Arc<MappingTraffic>,
+            payload_len: usize,
+        }
         let (alternate, mut replies) =
-            queue::channel(queue::INITIAL_BYTES, |(_, wire): &(SocketAddr, Bytes)| {
-                wire.len()
-            });
+            queue::channel(queue::INITIAL_BYTES, |reply: &Alternate| reply.wire.len());
         let send_alternates = async {
-            while let Some((client, wire)) = replies.recv().await {
-                let _ = udp_sock.send_to(&wire, client).await;
+            while let Some(reply) = replies.recv().await {
+                if udp_sock.send_to(&reply.wire, reply.client).await.is_ok() {
+                    reply.traffic.received(reply.payload_len);
+                }
             }
         };
         tokio::pin!(send_alternates);
@@ -937,9 +957,9 @@ pub mod server {
                     let mut inbound = UdpFlow::new(out_tx, in_rx);
                     let claim = if let Endpoint::Ip(target) = destination {
                         let alternate = alternate.clone();
-                        let (origin, claim) = scope.bind(from, target, move |peer, payload| {
+                        let (origin, claim) = scope.bind(from, target, move |peer, payload, traffic| {
                             if let Ok(wire) = encode_udp_packet(&Endpoint::Ip(peer), &payload) {
-                                let _ = alternate.try_send((raw_from, wire));
+                                let _ = alternate.try_send(Alternate { client: raw_from, wire, traffic: traffic.clone(), payload_len: payload.len() });
                             }
                         });
                         inbound = inbound.with_origin(origin);

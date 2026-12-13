@@ -415,6 +415,7 @@ where
                 }
             }
         }
+        shared.udp_scope.close();
         stop_cancel.cancel();
         loop {
             let result = tokio::select! {
@@ -434,6 +435,7 @@ where
     }
     .await;
 
+    shared.udp_scope.close();
     stop_cancel.cancel();
     // Give workers a bounded OS I/O flush window to emit RST segments for any
     // aborted TCP flows before forcefully aborting wedged device tasks.
