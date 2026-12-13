@@ -12,6 +12,7 @@ pub mod sniff;
 pub mod socks5;
 pub mod socks5_addr;
 pub mod tls;
+pub mod uot;
 
 use ahash::AHashMap;
 use plumbd_core::{Context, CoreError};

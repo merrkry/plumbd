@@ -7,10 +7,9 @@ version.workspace = true
 [features]
 default = []
 outbound = ["dep:sha2", "dep:tokio-rustls"]
-inbound = ["dep:ahash", "dep:sha2", "dep:subtle", "dep:tokio-rustls"]
+inbound = ["dep:sha2", "dep:subtle", "dep:tokio-rustls"]
 
 [dependencies]
-ahash = { workspace = true, optional = true }
 bytes.workspace = true
 md-5.workspace = true
 parking_lot.workspace = true

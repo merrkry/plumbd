@@ -646,11 +646,13 @@ impl EngineInner {
             }
             #[cfg(feature = "anytls-outbound")]
             OutboundSpec::AnyTls { config, carrier } => {
+                use plumbd_proto::uot::{SingUotV2, UotExt};
                 let bound = carrier.bound(DialScope::Carrier)?;
                 (&bound as &dyn AnyDialer).require_tcp(&config.server)?;
                 Arc::new(
                     AnyTlsConnector::new(config, bound, graceful.work().clone())
-                        .map_err(map_anytls_error)?,
+                        .map_err(map_anytls_error)?
+                        .with_uot(SingUotV2),
                 )
             }
             #[cfg(feature = "hysteria2-outbound")]

@@ -62,10 +62,7 @@ enum Service {
         Arc<EngineInboundHandler>,
     ),
     #[cfg(feature = "anytls-inbound")]
-    AnyTls(
-        Arc<plumbd_anytls::server::Server>,
-        Arc<EngineInboundHandler>,
-    ),
+    AnyTls(Arc<plumbd_anytls::server::Server>, Arc<dyn InboundHandler>),
     #[cfg(feature = "ss2022-inbound")]
     Shadowsocks2022(Arc<plumbd_ss2022::server::UdpService>),
     #[cfg(feature = "hysteria2-inbound")]
@@ -136,13 +133,17 @@ impl Server {
             }
             #[cfg(feature = "anytls-inbound")]
             Protocol::AnyTls { config } => {
+                use plumbd_proto::uot::{SingUotV2, UotServer};
                 let server = Arc::new(
                     plumbd_anytls::server::Server::new(config).map_err(crate::map_anytls_error)?,
                 );
                 Self {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
-                        Ok(Service::AnyTls(server.clone(), prepare(source)?))
+                        Ok(Service::AnyTls(
+                            server.clone(),
+                            SingUotV2.wrap(prepare(source)?),
+                        ))
                     }),
                 }
             }

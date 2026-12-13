@@ -10,8 +10,6 @@ pub mod padding;
 pub mod server;
 #[cfg(any(feature = "inbound", feature = "outbound"))]
 mod session;
-#[cfg(any(feature = "inbound", feature = "outbound"))]
-mod uot;
 
 #[cfg(feature = "outbound")]
 pub use client::{AnyTlsClientConfig, AnyTlsConnector};
