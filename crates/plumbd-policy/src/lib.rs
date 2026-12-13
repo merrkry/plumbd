@@ -71,12 +71,16 @@ pub struct PolicyRuntimeConfig {
     pub backend: CompilerBackend,
     /// Default subprocess permission for policy instances launched from this runtime.
     pub allow_subprocess: bool,
+    /// Direct WASI sockets and host name resolution bypass Plumbd outbounds
+    /// and platform socket hooks. Enabled by default on desktop hosts.
+    pub allow_direct_network: bool,
 }
 
 impl Default for PolicyRuntimeConfig {
     fn default() -> Self {
         Self {
             backend: CompilerBackend::Auto,
+            allow_direct_network: cfg!(any(target_os = "linux", windows, target_os = "macos")),
             allow_subprocess: cfg!(all(
                 feature = "process",
                 any(all(unix, not(target_os = "android")), windows)
@@ -164,6 +168,8 @@ pub struct PolicyInstanceConfig {
     pub preopened_dirs: Vec<PreopenedDir>,
     /// Override runtime-level subprocess allowance when `Some`.
     pub allow_subprocess: Option<bool>,
+    /// Override direct host networking for this instance.
+    pub allow_direct_network: Option<bool>,
     /// Upper bound on each linear WebAssembly memory instance, in bytes.
     pub max_memory_bytes: usize,
     /// Upper bound on elements in each WebAssembly table instance.
@@ -184,6 +190,7 @@ impl Default for PolicyInstanceConfig {
             inherit_stdio: false,
             preopened_dirs: Vec::new(),
             allow_subprocess: None,
+            allow_direct_network: None,
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
             max_memories: DEFAULT_MAX_MEMORIES,
@@ -558,15 +565,7 @@ impl PreparedPolicy {
             .map_err(|err| PolicyError::Startup(format!("compile task failed: {err}")))??;
 
         let mut linker = Linker::<PolicyState>::new(&runtime.wasm_engine);
-        // Link standard WASI 0.3 interfaces excluding raw `wasi:sockets` so
-        // policy networking cannot bypass Plumbd's outbounds.
-        wasmtime_wasi::p3::cli::add_to_linker(&mut linker)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        wasmtime_wasi::p3::filesystem::add_to_linker(&mut linker)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        wasmtime_wasi::p3::random::add_to_linker(&mut linker)
+        wasmtime_wasi::p3::add_to_linker(&mut linker)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         wasmtime_wasi_http::p3::add_to_linker(&mut linker)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
@@ -580,6 +579,16 @@ impl PreparedPolicy {
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
 
         let mut wasi_builder = WasiCtx::builder();
+        if instance
+            .allow_direct_network
+            .unwrap_or(runtime.config.allow_direct_network)
+        {
+            wasi_builder
+                .inherit_network()
+                .allow_tcp(true)
+                .allow_udp(true)
+                .allow_ip_name_lookup(true);
+        }
         if instance.inherit_stdio {
             wasi_builder.inherit_stdio();
         }
