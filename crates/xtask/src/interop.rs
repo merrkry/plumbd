@@ -941,8 +941,12 @@ impl InteropCtx {
     }
 }
 
+pub(super) fn find_sing_box(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    find_binary(explicit, "SING_BOX_BIN", "sing-box")
+}
+
 pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
-    let sing_box = find_binary(args.sing_box.as_ref(), "SING_BOX_BIN", "sing-box");
+    let sing_box = find_sing_box(args.sing_box.as_ref());
     let hysteria = find_binary(args.hysteria.as_ref(), "HYSTERIA_BIN", "hysteria");
 
     let need_sb = matches!(

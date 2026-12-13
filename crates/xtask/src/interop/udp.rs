@@ -198,8 +198,8 @@ pub(crate) fn run(
     rt: &Runtime,
     artifacts: &TunArtifacts,
     sing_box: Option<&Path>,
-    probe: impl Fn(&str, SocketAddr) -> Result<bool>,
-) -> Result<bool> {
+    probe: impl Fn(&str, SocketAddr) -> Result<()>,
+) -> Result<()> {
     let certs = generate_cert_bundle()?;
     let mut peers = vec![Peer::Plumbd(artifacts)];
     if let Some(bin) = sing_box {
@@ -209,12 +209,10 @@ pub(crate) fn run(
     for &peer in &peers {
         let direct = peer.start(rt, Role::Direct, &certs)?;
         let label = format!("{} SOCKS5 → direct (control)", peer.name());
-        let cone = probe(&label, ENTRY)?;
+        probe(&label, ENTRY)?;
         direct.stop()?;
-        ensure!(cone, "{label} did not preserve EIM and EIF");
     }
 
-    let mut full_cone = true;
     let mut failures = Vec::new();
     for protocol in [Protocol::Ss2022, Protocol::AnyTls, Protocol::Hysteria2] {
         for &server in &peers {
@@ -226,9 +224,8 @@ pub(crate) fn run(
                 let edge = client
                     .start(rt, Role::Client(protocol), &certs)
                     .with_context(|| format!("{label} client"))?;
-                match probe(&label, ENTRY) {
-                    Ok(cone) => full_cone &= cone,
-                    Err(error) => failures.push(format!("{error:#}")),
+                if let Err(error) = probe(&label, ENTRY) {
+                    failures.push(format!("{error:#}"));
                 }
                 edge.stop()?;
                 relay.stop()?;
@@ -240,5 +237,5 @@ pub(crate) fn run(
         "UDP relay failures:\n{}",
         failures.join("\n")
     );
-    Ok(full_cone)
+    Ok(())
 }

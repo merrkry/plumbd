@@ -76,12 +76,7 @@ async fn filtering(
     })
 }
 
-async fn measure(
-    label: &str,
-    path: ClientPath,
-    primary: IpAddr,
-    alternate: IpAddr,
-) -> Result<bool> {
+async fn measure(label: &str, path: ClientPath, primary: IpAddr, alternate: IpAddr) -> Result<()> {
     // The test owns this namespace. Both ports lie outside its ephemeral range.
     let a = UdpSocket::bind((primary, 12001)).await?;
     let b = UdpSocket::bind((primary, 12002)).await?;
@@ -131,10 +126,14 @@ async fn measure(
         mislabeled.is_empty(),
         "incorrect reply sources (actual, reported): {mislabeled:?}"
     );
-    Ok(mapping == "EIM" && filter == "EIF")
+    ensure!(
+        mapping == "EIM" && filter == "EIF",
+        "expected EIM and EIF, observed {mapping} and {filter} (A={ma}, C={mc}, D={md})"
+    );
+    Ok(())
 }
 
-pub fn run(root: &Path, require_full_cone: bool, l7: bool, sing_box: Option<&Path>) -> Result<()> {
+pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
     if !in_isolated_netns()? {
         build_e2e_artifacts(root, false)?;
         return reexec_in_isolated_netns(&[]);
@@ -191,7 +190,7 @@ pub fn run(root: &Path, require_full_cone: bool, l7: bool, sing_box: Option<&Pat
         .build()?;
     let alt4 = alt4.parse()?;
     let alt6 = alt6.parse()?;
-    let probe = |path: &str, v4, v6| -> Result<bool> {
+    let probe = |path: &str, v4, v6| -> Result<()> {
         println!("{path}");
         let (ipv4, ipv6) = rt.block_on(async {
             tokio::join!(
@@ -199,42 +198,28 @@ pub fn run(root: &Path, require_full_cone: bool, l7: bool, sing_box: Option<&Pat
                 measure("IPv6", v6, REMOTE_V6, alt6)
             )
         });
-        match (ipv4, ipv6) {
-            (Ok(v4), Ok(v6)) => Ok(v4 && v6),
-            (v4, v6) => {
-                let errors = [("IPv4", v4), ("IPv6", v6)]
-                    .into_iter()
-                    .filter_map(|(family, result)| {
-                        result.err().map(|error| format!("{family}: {error:#}"))
-                    })
-                    .collect::<Vec<_>>();
-                anyhow::bail!("probing {path}: {}", errors.join(", "))
-            }
-        }
+        let errors = [("IPv4", ipv4), ("IPv6", ipv6)]
+            .into_iter()
+            .filter_map(|(family, result)| result.err().map(|error| format!("{family}: {error:#}")))
+            .collect::<Vec<_>>();
+        ensure!(errors.is_empty(), "probing {path}: {}", errors.join(", "));
+        Ok(())
     };
-    ensure!(
-        probe(
-            "Native UDP",
-            ClientPath::Socket(Ipv4Addr::UNSPECIFIED.into()),
-            ClientPath::Socket(Ipv6Addr::UNSPECIFIED.into())
-        )?,
-        "native UDP control failed"
-    );
+    probe(
+        "Native UDP",
+        ClientPath::Socket(Ipv4Addr::UNSPECIFIED.into()),
+        ClientPath::Socket(Ipv6Addr::UNSPECIFIED.into()),
+    )?;
     let artifacts = TunArtifacts::resolve(root, false)?;
     if l7 {
-        let full_cone = crate::interop::udp::run(&rt, &artifacts, sing_box, |label, addr| {
+        return crate::interop::udp::run(&rt, &artifacts, sing_box, |label, addr| {
             let path = ClientPath::Socks5(addr);
             probe(label, path, path)
-        })?;
-        ensure!(
-            !require_full_cone || full_cone,
-            "expected EIM and EIF on every L7 path"
-        );
-        return Ok(());
+        });
     }
     let (engine, _inbound, socks, policy) = rt.block_on(start_in_process_socks5(None))?;
     let relay = ClientPath::Socks5(socks);
-    let mut full_cone = probe("SOCKS5 → System", relay, relay)?;
+    probe("SOCKS5 → System", relay, relay)?;
     for (label, via) in [
         ("TUN → System", None),
         ("TUN → SOCKS5 → System", Some(socks)),
@@ -253,7 +238,7 @@ pub fn run(root: &Path, require_full_cone: bool, l7: bool, sing_box: Option<&Pat
         daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
         wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
         configure_tun_routes(TUN_NAME)?;
-        full_cone &= probe(
+        probe(
             label,
             ClientPath::Socket(CLIENT_V4),
             ClientPath::Socket(CLIENT_V6),
@@ -268,10 +253,6 @@ pub fn run(root: &Path, require_full_cone: bool, l7: bool, sing_box: Option<&Pat
     ensure!(
         rt.block_on(engine.drain(Some(IO_TIMEOUT))) == plumbd_core::ShutdownOutcome::Drained,
         "SOCKS5 engine did not drain"
-    );
-    ensure!(
-        !require_full_cone || full_cone,
-        "expected EIM and EIF on every path"
     );
     Ok(())
 }
