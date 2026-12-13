@@ -3,6 +3,9 @@
     reason = "integration tests assert setup and packet parsing"
 )]
 
+#[path = "tun/ice.rs"]
+mod ice;
+
 use bytes::Bytes;
 
 use plumbd_core::{

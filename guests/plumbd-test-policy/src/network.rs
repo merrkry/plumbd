@@ -690,7 +690,34 @@ pub async fn http(outbound: types::Outbound, authority: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn affinity(inbound: types::Inbound, system: types::Outbound) -> Result<()> {
+async fn check_initialization(affinity: &plumbd_policy_sdk::UdpAffinity) {
+    use plumbd_policy_sdk::AffinityMap;
+    let map = AffinityMap::<u8>::new();
+    let mut cancelled = Box::pin(map.get_or_try_init(affinity, std::future::pending::<Result<u8>>));
+    assert!(cancelled.as_mut().now_or_never().is_none());
+    let mut retry = pin!(map.get_or_try_init(affinity, || async { Err("retry") }));
+    assert!(retry.as_mut().now_or_never().is_none());
+    drop(cancelled);
+    assert_eq!(retry.await, Err("retry"));
+    assert!(map.get(affinity).is_none());
+
+    // A caller already waiting on a forgotten entry cannot overwrite a new choice.
+    let mut first = Box::pin(map.get_or_try_init(affinity, std::future::pending::<Result<u8>>));
+    assert!(first.as_mut().now_or_never().is_none());
+    let mut old = pin!(map.get_or_try_init(affinity, || async { Ok::<_, ()>(1) }));
+    assert!(old.as_mut().now_or_never().is_none());
+    assert!(map.remove(affinity).is_none());
+    let current = map.get_or_insert_with(affinity, || 2);
+    drop(first);
+    assert_eq!(old.await.as_deref(), Ok(&1));
+    assert_eq!(map.remove(affinity), Some(current));
+}
+
+pub async fn affinity(
+    inbound: types::Inbound,
+    system: types::Outbound,
+    split_port: u16,
+) -> Result<()> {
     use futures_util::future::{AbortHandle, abortable};
     use plumbd_policy_sdk::{AffinityMap, forward};
     use std::{
@@ -709,6 +736,7 @@ pub async fn affinity(inbound: types::Inbound, system: types::Outbound) -> Resul
     }
 
     let (retired, notification) = abortable(std::future::pending::<()>());
+    let split = types::Outbound::system()?;
     let selections = Rc::new(AffinityMap::new());
     let choices = selections.clone();
     let calls = Cell::new(0);
@@ -720,19 +748,24 @@ pub async fn affinity(inbound: types::Inbound, system: types::Outbound) -> Resul
                 .input
                 .affinity()
                 .ok_or_else(|| types::EngineError::Other("missing UDP affinity".into()))?;
+            if request.destination.port == split_port {
+                assert!(affinity.mapping(&system).is_some());
+                return forward(&split, request).await;
+            }
             let n = calls.get() + 1;
             calls.set(n);
-            let chosen = choices.get_or_insert_with(&affinity, || {
-                assert_eq!(n, 1);
-                Choice {
-                    outbound: system.clone(),
-                    retired: notification.clone(),
-                }
-            });
             if n <= 2 {
                 assert!(affinity.mappings().is_empty());
-                // Neither request may relay until both have chosen their outbound.
                 if n == 1 {
+                    check_initialization(&affinity).await;
+                } else if let Some(first) = waiting.take() {
+                    first.wake();
+                }
+            }
+            let chosen = choices
+                .get_or_try_init(&affinity, || async {
+                    assert_eq!(n, 1);
+                    // Suspend selection itself until a second destination joins.
                     poll_fn(|cx| {
                         if calls.get() >= 2 {
                             return Poll::Ready(());
@@ -741,10 +774,13 @@ pub async fn affinity(inbound: types::Inbound, system: types::Outbound) -> Resul
                         Poll::Pending
                     })
                     .await;
-                } else if let Some(first) = waiting.take() {
-                    first.wake();
-                }
-            } else {
+                    Ok::<_, types::EngineError>(Choice {
+                        outbound: system.clone(),
+                        retired: notification.clone(),
+                    })
+                })
+                .await?;
+            if n == 3 {
                 let mappings = affinity.mappings();
                 assert_eq!(mappings.len(), 1);
                 assert_eq!(mappings[0].outbound_id().raw, chosen.outbound.id().raw);
@@ -753,7 +789,10 @@ pub async fn affinity(inbound: types::Inbound, system: types::Outbound) -> Resul
                     .ok_or_else(|| types::EngineError::Other("missing mapping".into()))?;
                 let traffic = mapping.traffic();
                 assert_eq!((traffic.tx_packets, traffic.tx_bytes), (2, 2));
-                assert_eq!((traffic.rx_packets, traffic.rx_bytes), (1, 2));
+                assert_eq!((traffic.rx_packets, traffic.rx_bytes), (2, 4));
+            } else if n == 4 {
+                assert_eq!(affinity.mappings().len(), 2);
+                assert!(affinity.mapping(&split).is_some());
             }
             forward(&chosen.outbound, request).await
         },

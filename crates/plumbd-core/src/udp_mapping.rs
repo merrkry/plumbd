@@ -3,6 +3,8 @@
 //! never the inbound scope that knows how to deliver its replies.
 
 mod affinity;
+#[cfg(test)]
+mod model;
 pub mod relay;
 pub use affinity::{UdpAffinity, UdpMapping};
 

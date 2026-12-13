@@ -47,6 +47,7 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 hdrhistogram = { version = "7.6.0", default-features = false }
 hickory-proto = { version = "0.26.4", default-features = false }
+is = "0.12.1"
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"

@@ -1,9 +1,16 @@
 use crate::{UdpAffinity, spawn_local};
-use futures_util::future::{AbortHandle, abortable};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use futures_util::{
+    future::{AbortHandle, abortable},
+    lock::Mutex,
+};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 struct Entry<T> {
-    value: Rc<T>,
+    slot: Rc<Slot<T>>,
     cleanup: AbortHandle,
 }
 
@@ -13,12 +20,22 @@ impl<T> Drop for Entry<T> {
     }
 }
 
+struct Slot<T> {
+    value: OnceCell<Rc<T>>,
+    initializing: Mutex<()>,
+}
+
+impl<T> Slot<T> {
+    fn publish(&self, value: T) -> Rc<T> {
+        self.value.get_or_init(|| Rc::new(value)).clone()
+    }
+}
+
 /// Guest-local state for related UDP sessions. Each map is independent.
 ///
-/// Share a map across handler calls. Choose an outbound synchronously before
-/// the first await so concurrent calls see the same choice even while the
-/// first relay is being prepared. For asynchronous selection, store a shared
-/// future or another pending value. The map doesn't force any routing decision.
+/// Share a map across handler calls. Use `get_or_insert_with` for synchronous
+/// choices or `get_or_try_init` to coordinate asynchronous selection before
+/// the first relay is prepared. The map doesn't force any routing decision.
 ///
 /// Entries expire on affinity closure, including when a mapping outlives the
 /// last session. Values already returned to a caller remain usable.
@@ -39,26 +56,55 @@ impl<T: 'static> AffinityMap<T> {
         Self::default()
     }
 
+    /// A pending initialization has no visible value yet.
     pub fn get(&self, affinity: &UdpAffinity) -> Option<Rc<T>> {
         self.entries
             .borrow()
-            .get(&affinity.id())
-            .map(|e| e.value.clone())
+            .get(&affinity.id())?
+            .slot
+            .value
+            .get()
+            .cloned()
     }
 
-    /// The initializer runs without a map borrow. If it inserts a value
-    /// recursively, that earlier insertion wins.
+    /// The initializer runs without a map borrow. The first value published
+    /// wins, including a synchronous insertion during async initialization.
     pub fn get_or_insert_with(&self, affinity: &UdpAffinity, init: impl FnOnce() -> T) -> Rc<T> {
         if let Some(value) = self.get(affinity) {
             return value;
         }
-        let value = Rc::new(init());
+        let value = init();
+        self.slot(affinity).publish(value)
+    }
+
+    /// Run one async initializer at a time for this affinity. Waiters reuse
+    /// a successful result. On error or cancellation a waiter can try its
+    /// own initializer. Recursively awaiting the same entry would deadlock.
+    pub async fn get_or_try_init<E, F>(
+        &self,
+        affinity: &UdpAffinity,
+        init: impl FnOnce() -> F,
+    ) -> Result<Rc<T>, E>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        let slot = self.slot(affinity);
+        if let Some(value) = slot.value.get() {
+            return Ok(value.clone());
+        }
+        let _guard = slot.initializing.lock().await;
+        if let Some(value) = slot.value.get() {
+            return Ok(value.clone());
+        }
+        Ok(slot.publish(init().await?))
+    }
+
+    fn slot(&self, affinity: &UdpAffinity) -> Rc<Slot<T>> {
         let id = affinity.id();
         let mut entries = self.entries.borrow_mut();
-        let slot = match entries.entry(id) {
-            std::collections::hash_map::Entry::Occupied(e) => return e.get().value.clone(),
-            std::collections::hash_map::Entry::Vacant(slot) => slot,
-        };
+        if let Some(entry) = entries.get(&id) {
+            return entry.slot.clone();
+        }
         let observer = affinity.duplicate();
         let weak = Rc::downgrade(&self.entries);
         let (watch, cleanup) = abortable(async move {
@@ -68,20 +114,28 @@ impl<T: 'static> AffinityMap<T> {
                 drop(retired);
             }
         });
-        slot.insert(Entry {
-            value: value.clone(),
-            cleanup,
+        let slot = Rc::new(Slot {
+            value: OnceCell::new(),
+            initializing: Mutex::new(()),
         });
+        entries.insert(
+            id,
+            Entry {
+                slot: slot.clone(),
+                cleanup,
+            },
+        );
         drop(entries);
         spawn_local(async move {
             let _ = watch.await;
         });
-        value
+        slot
     }
 
-    /// Forget a decision, for example after an outbound fails.
+    /// Forget a decision, for example after an outbound fails. Pending
+    /// callers can finish but cannot populate a replacement entry.
     pub fn remove(&self, affinity: &UdpAffinity) -> Option<Rc<T>> {
         let retired = self.entries.borrow_mut().remove(&affinity.id())?;
-        Some(retired.value.clone())
+        retired.slot.value.get().cloned()
     }
 }
