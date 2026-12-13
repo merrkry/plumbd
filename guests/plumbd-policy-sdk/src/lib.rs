@@ -94,6 +94,8 @@ clone_handle!(
 );
 mod address;
 pub use address::*;
+mod io;
+pub use io::TcpStream;
 mod network;
 mod session;
 pub use network::*;

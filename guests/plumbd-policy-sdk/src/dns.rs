@@ -73,7 +73,7 @@ pub fn resolver(
                 // Resolution events carry a diagnostic, not a debug representation
                 // of a guest binding. Preserve the message across nested resolvers.
                 let message = match e {
-                    EngineError::Io(message)
+                    EngineError::Io(types::IoError { message, .. })
                     | EngineError::Other(message)
                     | EngineError::Closed(message)
                     | EngineError::InvalidConfig(message)
@@ -149,7 +149,10 @@ impl Resolver {
                 engine::ResolveEvent::Addresses(ips) => {
                     Ok(ips.into_iter().map(IpAddr::from).collect())
                 }
-                engine::ResolveEvent::Error(message) => Err(EngineError::Io(message)),
+                engine::ResolveEvent::Error(message) => Err(EngineError::Io(types::IoError {
+                    kind: types::IoErrorKind::Dns,
+                    message,
+                })),
             };
             Some((batch, lookup))
         }))

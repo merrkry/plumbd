@@ -328,12 +328,20 @@ interface types {
         lagged(u64),
     }
 
+    enum io-error-kind {
+        permission-denied, addr-in-use, addr-not-available, network-unreachable,
+        host-unreachable, connection-refused, connection-reset, connection-aborted,
+        not-connected, broken-pipe, timed-out, unexpected-eof, invalid-data,
+        invalid-input, cancelled, dns, tls-certificate, tls-protocol, other,
+    }
+    record io-error { kind: io-error-kind, message: string }
+
     variant engine-error {
         invalid-config(string),
         not-found(string),
         closed(string),
         not-accepted,
-        io(string),
+        io(io-error),
         other(string),
     }
 }
@@ -348,6 +356,12 @@ interface engine {
     use wasi:http/types@0.3.0.{
         error-code as http-error-code, request as http-request, response as http-response,
     };
+
+    /// One peer per flow. None means closed. An empty list is a valid packet.
+    resource udp-io {
+        send: async func(data: list<u8>) -> result<_, engine-error>;
+        recv: async func() -> result<option<list<u8>>, engine-error>;
+    }
 
     resource tcp-io {
         read: async func(max-bytes: u32) -> result<list<u8>, engine-error>;
@@ -374,6 +388,21 @@ interface engine {
     establish-tcp: async func(conn: tcp-connection) -> result<tcp-connection, engine-error>;
     establish-udp: async func(conn: udp-connection) -> result<udp-connection, engine-error>;
     into-tcp-io: async func(conn: tcp-connection) -> result<tcp-io, engine-error>;
+
+    into-udp-io: async func(conn: udp-connection) -> result<udp-io, engine-error>;
+
+    record tls-config {
+        server-name: string,
+        ca-pem: option<list<u8>>,
+        alpn: list<list<u8>>,
+    }
+    record tls-session {
+        io: tcp-io,
+        alpn: option<list<u8>>,
+        peer-certificates: list<list<u8>>,
+    }
+    /// Consume an idle stream and authenticate the server. Certificates are DER, leaf first.
+    start-tls: async func(io: tcp-io, config: tls-config) -> result<tls-session, engine-error>;
 
     flags capabilities { ip-tcp, domain-tcp, ip-udp, domain-udp }
     resource dial-request { cancelled: async func(); }

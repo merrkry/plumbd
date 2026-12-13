@@ -2122,6 +2122,7 @@ dependencies = [
  "plumbd-host",
  "plumbd-proto",
  "plumbd-rules",
+ "rcgen",
  "rustls",
  "thiserror",
  "tokio",

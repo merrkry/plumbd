@@ -192,7 +192,7 @@ async fn address(
         .try_next()
         .await?
         .and_then(|batch| batch.into_iter().next())
-        .ok_or_else(|| types::EngineError::Io("expected address batch".into()))?;
+        .ok_or_else(|| types::EngineError::Other("expected address batch".into()))?;
     Ok((ip, port).into())
 }
 
@@ -377,7 +377,7 @@ pub async fn resolution() -> Result<()> {
     let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let source = resolver(async move |host, lookup| match host.as_str() {
         "empty.test" => Ok(()),
-        "failed.test" => Err(types::EngineError::Io("upstream failed".into())),
+        "failed.test" => Err(types::EngineError::Other("upstream failed".into())),
         "partial.test" => {
             lookup.send_error("first upstream failed").await?;
             lookup.send_addresses([v4, v4]).await?;
@@ -387,7 +387,7 @@ pub async fn resolution() -> Result<()> {
     })?;
     let mut stream = pin!(source.resolve_stream("partial.test")?);
     assert!(
-        matches!(stream.next().await, Some(Err(types::EngineError::Io(msg))) if msg == "first upstream failed")
+        matches!(stream.next().await, Some(Err(types::EngineError::Io(msg))) if msg.kind == types::IoErrorKind::Dns && msg.message == "first upstream failed")
     );
     assert_eq!(stream.try_next().await?, Some(vec![v4, v4]));
     assert_eq!(stream.try_next().await?, Some(vec![v6]));
@@ -395,7 +395,7 @@ pub async fn resolution() -> Result<()> {
 
     assert_eq!(source.resolve("partial.test").await?, [v6, v4]);
     assert!(
-        matches!(source.resolve("failed.test").await, Err(types::EngineError::Io(msg)) if msg == "upstream failed")
+        matches!(source.resolve("failed.test").await, Err(types::EngineError::Io(msg)) if msg.kind == types::IoErrorKind::Dns && msg.message == "upstream failed")
     );
     assert!(matches!(
         source.resolve("empty.test").await,
@@ -497,4 +497,83 @@ pub async fn direct(target: &str, udp: Option<String>) -> Result<()> {
         Ok(())
     };
     run().map_err(|e| types::EngineError::Other(e.to_string()))
+}
+
+pub async fn outbound_io(outbound: types::Outbound, target: types::Endpoint) -> Result<()> {
+    use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+    use types::IoErrorKind;
+    let (a, b) = engine::udp_pair()?;
+    let (a, b) = (a.into_io().await?, b.into_io().await?);
+    let mut pending = pin!(a.recv());
+    poll_fn(|cx| {
+        assert!(pending.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    a.send(vec![1]).await?;
+    assert_eq!(b.recv().await?, Some(vec![1]));
+    b.send(Vec::new()).await?;
+    assert_eq!(pending.await?, Some(vec![]));
+    drop(b);
+    assert_eq!(a.recv().await?, None);
+
+    let udp_target = super::env_var("PLUMBD_UDP_TARGET")
+        .ok_or_else(|| types::EngineError::Other("missing UDP peer".into()))?;
+    let flow = outbound
+        .prepare_udp(udp_target.parse()?)
+        .await?
+        .into_io()
+        .await?;
+    flow.send(b"ping".to_vec()).await?;
+    assert_eq!(flow.recv().await?, Some(b"pong".to_vec()));
+
+    let ca = super::env_var("PLUMBD_TLS_CA").map(String::into_bytes);
+    let connect = async |name: &str| {
+        let io = outbound
+            .connect_tcp(target.clone())
+            .await?
+            .into_io()
+            .await?;
+        io.write(b"S".to_vec()).await?;
+        assert_eq!(io.read(1).await?, b"Y");
+        io.start_tls(engine::TlsConfig {
+            server_name: name.into(),
+            ca_pem: ca.clone(),
+            alpn: vec![b"echo".to_vec()],
+        })
+        .await
+    };
+    assert!(
+        matches!(connect("invalid.test").await,Err(types::EngineError::Io(e)) if e.kind == IoErrorKind::TlsCertificate)
+    );
+    let session = connect("server.test").await?;
+    assert_eq!(session.alpn, Some(b"echo".to_vec()));
+    assert_eq!(session.peer_certificates.len(), 1);
+    let mut stream = session.io.into_stream();
+    let exchange = async {
+        stream.write_all(&vec![42; 32769]).await?;
+        stream.close().await?;
+        let mut first = [0; 1];
+        stream.read_exact(&mut first).await?;
+        assert_eq!(&first, b"o");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await?;
+        assert_eq!(rest, b"k");
+        std::io::Result::Ok(())
+    };
+    exchange
+        .await
+        .map_err(|e| types::EngineError::Other(e.to_string()))?;
+    let failed = Dialer::default()
+        .ip_tcp(async |_| {
+            Err(types::EngineError::Io(types::IoError {
+                kind: IoErrorKind::ConnectionRefused,
+                message: "dial failed".into(),
+            }))
+        })
+        .register()?;
+    assert!(
+        matches!(failed.connect_tcp(target).await, Err(types::EngineError::Io(e)) if e.kind == IoErrorKind::ConnectionRefused && e.message == "dial failed")
+    );
+    Ok(())
 }
