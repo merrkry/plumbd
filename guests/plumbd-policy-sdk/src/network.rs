@@ -1,5 +1,6 @@
 use crate::{DomainEndpoint, engine, spawn_local, types};
-use std::{future::poll_fn, net::SocketAddr, pin::pin, rc::Rc, task::Poll};
+use futures_util::future::{Either, select};
+use std::{net::SocketAddr, pin::pin, rc::Rc};
 use wit_bindgen::StreamReader;
 type Result<T> = std::result::Result<T, types::EngineError>;
 
@@ -22,15 +23,10 @@ pub(crate) async fn until_cancelled<T>(
     work: impl Future<Output = T>,
     cancelled: impl Future<Output = ()>,
 ) -> Option<T> {
-    let mut work = pin!(work);
-    let mut cancelled = pin!(cancelled);
-    poll_fn(|cx| {
-        if let Poll::Ready(value) = work.as_mut().poll(cx) {
-            return Poll::Ready(Some(value));
-        }
-        cancelled.as_mut().poll(cx).map(|()| None)
-    })
-    .await
+    match select(pin!(work), pin!(cancelled)).await {
+        Either::Left((value, _)) => Some(value),
+        Either::Right(_) => None,
+    }
 }
 
 pub use engine::{TcpConnection, UdpConnection};

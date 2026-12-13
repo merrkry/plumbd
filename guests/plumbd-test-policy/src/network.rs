@@ -438,3 +438,63 @@ pub async fn with_resolver() -> Result<()> {
     assert_eq!(calls.get(), 1);
     Ok(())
 }
+
+pub async fn direct(target: &str, udp: Option<String>) -> Result<()> {
+    use plumbd_policy_sdk::{clocks::monotonic_clock, sockets::ip_name_lookup, time};
+    use std::{
+        io::{ErrorKind, Read, Write},
+        net::{TcpStream, UdpSocket},
+        time::{Duration, Instant},
+    };
+
+    let (a, _b) = engine::tcp_pair()?;
+    let io = a.into_io().await?;
+    let deadline = Instant::now() + Duration::from_millis(1);
+    assert!(matches!(
+        time::timeout_at(deadline, io.read(1)).await,
+        Err(time::Elapsed)
+    ));
+    assert!(Instant::now() >= deadline);
+    assert_eq!(time::timeout_at(deadline, async { 42 }).await, Ok(42));
+    assert_eq!(
+        time::timeout_at(deadline, std::future::pending::<()>()).await,
+        Err(time::Elapsed)
+    );
+    time::timeout(Duration::from_secs(5), monotonic_clock::wait_for(0))
+        .await
+        .map_err(|e| types::EngineError::Other(e.to_string()))?;
+
+    let names = ip_name_lookup::resolve_addresses("localhost".into()).await;
+    let tcp = TcpStream::connect(target);
+    let socket = UdpSocket::bind("127.0.0.1:0");
+    let Some(peer) = udp else {
+        assert!(matches!(
+            names,
+            Err(ip_name_lookup::ErrorCode::PermanentResolverFailure)
+        ));
+        assert!(matches!(tcp, Err(e) if e.kind() == ErrorKind::PermissionDenied));
+        assert!(matches!(socket, Err(e) if e.kind() == ErrorKind::PermissionDenied));
+        let io = types::Outbound::system()?
+            .connect_tcp(target.parse()?)
+            .await?
+            .into_io()
+            .await?;
+        io.write(b"ping".to_vec()).await?;
+        assert_eq!(io.read(1).await?, b"p");
+        return Ok(());
+    };
+    assert!(matches!(names, Ok(addrs) if !addrs.is_empty()));
+    let run = || -> std::io::Result<()> {
+        let mut tcp = tcp?;
+        let socket = socket?;
+        let mut buf = [0; 4];
+        tcp.write_all(b"p")?;
+        tcp.read_exact(&mut buf[..1])?;
+        assert_eq!(buf[0], b'p');
+        socket.send_to(b"ping", peer)?;
+        assert_eq!(socket.recv_from(&mut buf)?.0, 4);
+        assert_eq!(&buf, b"pong");
+        Ok(())
+    };
+    run().map_err(|e| types::EngineError::Other(e.to_string()))
+}

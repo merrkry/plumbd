@@ -44,6 +44,9 @@ impl PolicyHandler for TestPolicy {
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }
+        if let Some(target) = env_var("PLUMBD_DIRECT_TCP") {
+            return network::direct(&target, env_var("PLUMBD_DIRECT_UDP")).await;
+        }
         if env_var("PLUMBD_RESOLUTION").is_some() {
             return network::resolution().await;
         }

@@ -1434,3 +1434,45 @@ async fn run_network_example(example: &str) {
         .unwrap();
     assert_eq!(result.unwrap(), ShutdownOutcome::Drained);
 }
+
+#[tokio::test]
+async fn direct_network_permissions_are_independent_of_outbounds() {
+    let (tcp, echo) = spawn_tagged_echo(b"").await;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp = socket.local_addr().unwrap();
+    let reply = tokio::spawn(async move {
+        let mut buf = [0; 16];
+        let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        socket.send_to(b"pong", peer).await.unwrap();
+    });
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
+        allow_direct_network: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    for permission in [None, Some(true)] {
+        let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+        let mut env = vec![("PLUMBD_DIRECT_TCP".into(), tcp.to_string())];
+        if permission == Some(true) {
+            env.push(("PLUMBD_DIRECT_UDP".into(), udp.to_string()));
+        }
+        let launcher = runtime.launcher(
+            PolicySource::Precompiled(component.clone()),
+            PolicyInstanceConfig {
+                env,
+                allow_direct_network: permission,
+                inherit_stdio: true,
+                ..Default::default()
+            },
+        );
+        let instance = host.start(launcher).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), instance.wait())
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap(), ShutdownOutcome::Drained);
+    }
+    reply.await.unwrap();
+    echo.abort();
+}

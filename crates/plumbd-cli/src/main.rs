@@ -56,6 +56,9 @@ enum Command {
         /// Disable the optional subprocess capability for the policy.
         #[arg(long, default_value_t = false)]
         no_subprocess: bool,
+        /// Disable direct WASI sockets and host DNS. Plumbd outbounds remain available.
+        #[arg(long)]
+        no_direct_network: bool,
         /// Seconds to drain active work before forcing abort.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         shutdown_timeout: u64,
@@ -282,9 +285,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             envs,
             preopens,
             no_subprocess,
+            no_direct_network,
             shutdown_timeout,
         } => {
             let mut runtime_cfg = PolicyRuntimeConfig::default();
+            if no_direct_network {
+                runtime_cfg.allow_direct_network = false;
+            }
             if no_subprocess {
                 runtime_cfg.allow_subprocess = false;
             }
