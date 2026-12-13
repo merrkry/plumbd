@@ -17,12 +17,16 @@ ahash.workspace = true
 base64 = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
+h2 = { workspace = true, features = ["unstable"] }
+hickory-proto.workspace = true
 http.workspace = true
 httparse.workspace = true
+memchr.workspace = true
 parking_lot = { workspace = true, optional = true }
 plumbd-address.workspace = true
 plumbd-core.workspace = true
 quinn = { workspace = true, optional = true }
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 subtle.workspace = true

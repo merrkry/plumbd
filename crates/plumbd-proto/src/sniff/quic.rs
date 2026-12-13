@@ -1,19 +1,96 @@
 //! QUIC Initial packet decryption and CRYPTO frame reassembly for SNI sniffing.
 
 use super::{MAX_BYTES, Outcome, SniffProtocol, tls};
-use crate::tls::crypto_provider;
-use rustls::{
-    Side,
-    quic::{Keys, Version},
-};
-use std::collections::BTreeMap;
+use ring::{aead, hkdf};
+use rustls::crypto::cipher::{Iv, Nonce};
+use std::{collections::BTreeMap, sync::LazyLock};
+
+// RFC 9001 §5.2, RFC 9369 §3.3.1, and QUIC draft-29..32 Initial salts.
+const V1_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
+    0xcc, 0xbb, 0x7f, 0x0a,
+];
+const V2_SALT: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
+    0xf9, 0xbd, 0x2e, 0xd9,
+];
+const DRAFT_SALT: [u8; 20] = [
+    0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0,
+    0x43, 0x90, 0xa8, 0x99,
+];
+
+// A sniffer only reads client Initials. Derive that direction once and
+// keep it bound to the exact wire version and destination connection ID.
+struct Initial {
+    version: u32,
+    dcid: Vec<u8>,
+    packet: aead::LessSafeKey,
+    header: aead::quic::HeaderProtectionKey,
+    iv: Iv,
+}
+
+// RFC 8446 section 7.1, HKDF-Expand-Label with an empty context.
+// The caller supplies the full label including the "tls13 " prefix.
+fn expand<const N: usize>(secret: &hkdf::Prk, label: &[u8]) -> Option<[u8; N]> {
+    struct Size(usize);
+    impl hkdf::KeyType for Size {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+    let mut output = [0; N];
+    let length = [0, N as u8, label.len() as u8];
+    debug_assert!(N <= 255 && label.len() <= 255);
+    secret
+        .expand(&[&length, label, &[0]], Size(N))
+        .ok()?
+        .fill(&mut output)
+        .ok()?;
+    Some(output)
+}
+
+impl Initial {
+    fn new(version: u32, dcid: &[u8]) -> Option<Self> {
+        static V1: LazyLock<hkdf::Salt> =
+            LazyLock::new(|| hkdf::Salt::new(hkdf::HKDF_SHA256, &V1_SALT));
+        static V2: LazyLock<hkdf::Salt> =
+            LazyLock::new(|| hkdf::Salt::new(hkdf::HKDF_SHA256, &V2_SALT));
+        static DRAFT: LazyLock<hkdf::Salt> =
+            LazyLock::new(|| hkdf::Salt::new(hkdf::HKDF_SHA256, &DRAFT_SALT));
+        let salt = match version {
+            1 => &V1,
+            0x6b33_43cf => &V2,
+            0xff00_001d..=0xff00_0020 => &DRAFT,
+            _ => return None,
+        };
+        let client = expand::<32>(&salt.extract(dcid), b"tls13 client in")?;
+        let secret = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, &client);
+        let (key, hp, iv): (&[u8], &[u8], &[u8]) = if version == 0x6b33_43cf {
+            (b"tls13 quicv2 key", b"tls13 quicv2 hp", b"tls13 quicv2 iv")
+        } else {
+            (b"tls13 quic key", b"tls13 quic hp", b"tls13 quic iv")
+        };
+        let packet =
+            aead::UnboundKey::new(&aead::AES_128_GCM, &expand::<16>(&secret, key)?).ok()?;
+        let header =
+            aead::quic::HeaderProtectionKey::new(&aead::quic::AES_128, &expand::<16>(&secret, hp)?)
+                .ok()?;
+        let nonce = expand(&secret, iv)?;
+        Some(Self {
+            version,
+            dcid: dcid.to_vec(),
+            packet: aead::LessSafeKey::new(packet),
+            header,
+            iv: Iv::new(nonce),
+        })
+    }
+}
 
 pub(super) struct Inspector {
     crypto: BTreeMap<usize, Vec<u8>>,
     contiguous: Vec<u8>,
     largest_pn: Option<u64>,
-    dcid: Option<Vec<u8>>,
-    version: Option<u32>,
+    initial: Option<Box<Initial>>,
 }
 
 impl Inspector {
@@ -22,8 +99,7 @@ impl Inspector {
             crypto: BTreeMap::new(),
             contiguous: Vec::new(),
             largest_pn: None,
-            dcid: None,
-            version: None,
+            initial: None,
         }
     }
 
@@ -57,7 +133,7 @@ impl Inspector {
                 return outcome;
             }
         }
-        if saw_initial || self.dcid.is_some() {
+        if saw_initial || self.initial.is_some() {
             Outcome::NeedMore
         } else {
             Outcome::Unknown
@@ -70,10 +146,9 @@ impl Inspector {
         }
         let first = packet[0];
         let version_raw = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
-        let (quic_version, initial_type, skippable_types) = match version_raw {
-            0x0000_0001 => (Version::V1, 0u8, [1u8, 2u8]),
-            0x6b33_43cf => (Version::V2, 1u8, [2u8, 3u8]),
-            0xff00_001d..=0xff00_0020 => (Version::V1Draft, 0u8, [1u8, 2u8]),
+        let (initial_type, skippable_types) = match version_raw {
+            1 | 0xff00_001d..=0xff00_0020 => (0, [1, 2]),
+            0x6b33_43cf => (1, [2, 3]),
             _ => return None,
         };
         let packet_type = (first >> 4) & 0x03;
@@ -92,7 +167,7 @@ impl Inspector {
 
         if packet_type != initial_type {
             // Skip coalesced 0-RTT or Handshake packets once an Initial has been seen.
-            if self.dcid.is_some() && skippable_types.contains(&packet_type) {
+            if self.initial.is_some() && skippable_types.contains(&packet_type) {
                 let len = usize::try_from(cur.varint()?).ok()?;
                 let _ = cur.bytes(len)?;
                 return Some((5 + cur.pos, false));
@@ -109,47 +184,35 @@ impl Inspector {
             return None;
         }
 
-        if let Some(expected_dcid) = &self.dcid {
-            if expected_dcid.as_slice() != dcid || self.version != Some(version_raw) {
-                return None;
-            }
-        } else {
-            self.dcid = Some(dcid.to_vec());
-            self.version = Some(version_raw);
-        }
+        let keys = match &mut self.initial {
+            Some(keys) if keys.version != version_raw || keys.dcid != dcid => return None,
+            Some(keys) => keys,
+            slot => slot.insert(Box::new(Initial::new(version_raw, dcid)?)),
+        };
 
-        let keys = initial_keys(quic_version, dcid)?;
-        let mut buf = packet[..total_len].to_vec();
-        let (header, rest) = buf.split_at_mut(pn_offset);
-        if rest.len() < 20 {
-            return None;
-        }
-        let sample_offset = 4;
-        let sample = rest.get(sample_offset..sample_offset + 16)?.to_vec();
-        let (pn_bytes, _) = rest.split_at_mut(4);
-        let first_byte = &mut header[0];
-        keys.remote
+        // Read the sample from the untouched datagram. Only the working
+        // copy is unmasked and decrypted, so replay stays byte-for-byte exact.
+        let mask = keys
             .header
-            .decrypt_in_place(&sample, first_byte, pn_bytes)
+            .new_mask(&packet[pn_offset + 4..pn_offset + 20])
             .ok()?;
-
-        // RFC 9000 section 17.2: reserved bits (0x0c) must be zero after header protection removal.
-        if (*first_byte & 0x0c) != 0 {
+        let mut buf = packet[..total_len].to_vec();
+        buf[0] ^= mask[0] & 0x0f;
+        if buf[0] & 0x0c != 0 {
             return None;
         }
-        let pn_len = usize::from((*first_byte & 0x03) + 1);
-        let mut truncated_pn = 0u64;
-        for &b in &rest[..pn_len] {
-            truncated_pn = (truncated_pn << 8) | u64::from(b);
+        let pn_len = usize::from((buf[0] & 3) + 1);
+        let (aad, ciphertext) = buf.split_at_mut(pn_offset + pn_len);
+        let mut truncated = 0u64;
+        for (byte, mask) in aad[pn_offset..].iter_mut().zip(&mask[1..]) {
+            *byte ^= mask;
+            truncated = (truncated << 8) | u64::from(*byte);
         }
-        let pn = decode_packet_number(self.largest_pn.unwrap_or(0), truncated_pn, pn_len * 8);
-
-        let aad_end = pn_offset + pn_len;
-        let (aad, ciphertext) = buf.split_at_mut(aad_end);
+        let pn = decode_packet_number(self.largest_pn.unwrap_or(0), truncated, pn_len * 8);
+        let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&keys.iv, pn).0);
         let plaintext = keys
-            .remote
             .packet
-            .decrypt_in_place(pn, aad, ciphertext)
+            .open_in_place(nonce, aead::Aad::from(aad), ciphertext)
             .ok()?;
         if self.largest_pn.is_none_or(|prev| pn > prev) {
             self.largest_pn = Some(pn);
@@ -165,7 +228,11 @@ impl Inspector {
             let frame_type = cur.varint()?;
             match frame_type {
                 // PADDING
-                0x00 => {}
+                0x00 => {
+                    while cur.buf[cur.pos..].starts_with(&[0; 16]) {
+                        cur.pos += 16;
+                    }
+                }
                 // PING
                 0x01 => {}
                 // ACK / ACK_ECN
@@ -271,22 +338,6 @@ impl Inspector {
         }
         Some(())
     }
-}
-
-fn initial_keys(version: Version, dcid: &[u8]) -> Option<Keys> {
-    let provider = crypto_provider();
-    let suite = provider
-        .cipher_suites
-        .iter()
-        .find_map(|suite| match suite {
-            rustls::SupportedCipherSuite::Tls13(s)
-                if s.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 =>
-            {
-                s.quic_suite()
-            }
-            _ => None,
-        })?;
-    Some(suite.keys(dcid, Side::Server, version))
 }
 
 /// RFC 9000 Appendix A.3 packet number reconstruction.

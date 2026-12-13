@@ -41,13 +41,18 @@ pub fn default_system_outbound() -> types::SystemOutboundConfig {
     }
 }
 
-/// Build a `types::SniffConfig` enabling TLS, HTTP, and QUIC sniffing with the default timeout.
+/// Build a `types::SniffConfig` enabling all sniffers with the default timeout.
 pub fn default_sniff_config() -> types::SniffConfig {
     types::SniffConfig {
         protocols: vec![
             types::SniffProtocol::Tls,
             types::SniffProtocol::Http,
             types::SniffProtocol::Quic,
+            types::SniffProtocol::Http2,
+            types::SniffProtocol::Dns,
+            types::SniffProtocol::Stun,
+            types::SniffProtocol::BitTorrent,
+            types::SniffProtocol::Ssh,
         ],
         timeout_ms: None,
     }

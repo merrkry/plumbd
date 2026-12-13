@@ -317,6 +317,11 @@ pub(crate) fn sniff_config_from_wit(cfg: types::SniffConfig) -> SniffConfig {
             types::SniffProtocol::Tls => SniffProtocol::Tls,
             types::SniffProtocol::Http => SniffProtocol::Http,
             types::SniffProtocol::Quic => SniffProtocol::Quic,
+            types::SniffProtocol::Http2 => SniffProtocol::Http2,
+            types::SniffProtocol::Dns => SniffProtocol::Dns,
+            types::SniffProtocol::Stun => SniffProtocol::Stun,
+            types::SniffProtocol::BitTorrent => SniffProtocol::BitTorrent,
+            types::SniffProtocol::Ssh => SniffProtocol::Ssh,
         })
         .collect();
     let timeout = cfg
@@ -331,6 +336,11 @@ pub(crate) fn sniff_info_to_wit(info: &SniffInfo) -> types::SniffInfo {
         SniffProtocol::Tls => types::SniffProtocol::Tls,
         SniffProtocol::Http => types::SniffProtocol::Http,
         SniffProtocol::Quic => types::SniffProtocol::Quic,
+        SniffProtocol::Http2 => types::SniffProtocol::Http2,
+        SniffProtocol::Dns => types::SniffProtocol::Dns,
+        SniffProtocol::Stun => types::SniffProtocol::Stun,
+        SniffProtocol::BitTorrent => types::SniffProtocol::BitTorrent,
+        SniffProtocol::Ssh => types::SniffProtocol::Ssh,
     };
     types::SniffInfo {
         protocol,
