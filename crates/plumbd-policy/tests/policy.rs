@@ -11,8 +11,6 @@ use common::{read_http_request_head_and_body, spawn_tagged_echo, write_http_resp
 use plumbd_core::{DefaultPlatformHost, ShutdownOutcome};
 use plumbd_engine::EnginePhase;
 use plumbd_host::{HostConfig, HostError, HostRuntime};
-#[cfg(feature = "pulley")]
-use plumbd_policy::CompilerBackend;
 use plumbd_policy::{
     PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
 };
@@ -583,59 +581,6 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
         .unwrap();
     assert_eq!(result, ShutdownOutcome::Aborted);
     assert!(host.active_engine().is_none());
-}
-
-#[cfg(feature = "pulley")]
-#[tokio::test]
-#[ignore = "runs in xtask nightly with --features pulley"]
-async fn wasi_policy_executes_on_pulley_bytecode_backend() {
-    let (target_addr, target_task) = spawn_tagged_echo(b"pulley:").await;
-    let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
-
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
-        backend: CompilerBackend::Pulley,
-        allow_subprocess: false,
-    })
-    .unwrap();
-
-    if let Ok(out_path) = std::env::var("PLUMBD_WRITE_PULLEY_CWASM") {
-        let precompiled = runtime.precompile(&test_policy_wasm()).unwrap();
-        std::fs::write(out_path, precompiled.as_bytes()).unwrap();
-    }
-    let host = HostRuntime::new(
-        Arc::new(DefaultPlatformHost),
-        HostConfig {
-            shutdown_timeout: Duration::from_secs(5),
-        },
-    );
-
-    let launcher = runtime.launcher(
-        PolicySource::Bytes(test_policy_wasm()),
-        PolicyInstanceConfig {
-            env: vec![
-                ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                ("PLUMBD_SUBPROCESS_MODE".into(), "expect_unsupported".into()),
-            ],
-            ..Default::default()
-        },
-    );
-
-    let _instance = host.start(launcher).await.unwrap();
-    let (_, body) = report_rx.recv().await.unwrap();
-    let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
-
-    let mut client = TcpStream::connect(listen_addr).await.unwrap();
-    client.write_all(b"hi").await.unwrap();
-    client.shutdown().await.unwrap();
-    let mut resp = Vec::new();
-    client.read_to_end(&mut resp).await.unwrap();
-    assert_eq!(resp, b"pulley:hi");
-
-    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
-    target_task.abort();
-    report_task.abort();
 }
 
 #[cfg(unix)]

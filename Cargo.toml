@@ -114,6 +114,12 @@ unwrap_used = "warn"
 expect_used = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unused_result_ok = "warn"
+unchecked_time_subtraction = "warn"
+unused_async = "warn"
 
 [profile.release]
 lto = "thin"

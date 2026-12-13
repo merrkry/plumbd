@@ -453,7 +453,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         timers: BTreeMap::new(),
         blocked: BlockedQueue::default(),
         pool: pool.clone(),
-        arena: crate::storage::PacketArena::with_pool(pool.clone()),
+        arena: crate::storage::PacketArena::with_pool(pool),
         generation: 0,
         stopping: false,
         stats: Statistics {
@@ -467,7 +467,11 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         },
     };
     let mut decoder = Decoder::new(shared.reassembly.clone());
-    let mut buffer = crate::ReceiveBuffer::with_pool(pool);
+    let mut buffer = crate::ReceiveBuffer {
+        #[cfg(any(unix, test))]
+        pool: worker.pool.clone(),
+        lease: None,
+    };
     let mut turns = 0;
     let mut reported_drained = false;
 

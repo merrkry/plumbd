@@ -4,34 +4,54 @@ inputs:
   cache-scope:
     description: Separate compiler artifacts for different CI workloads.
     required: true
+  guests:
+    description: Cache WASI guest builds.
+    default: "false"
 runs:
   using: composite
   steps:
-    - uses: jdx/mise-action@v4
+    - uses: jdx/mise-action@v5
       with:
         version: 2026.11.12
-    - name: Locate Cargo home
-      id: stores
+        install: ${{ runner.os != 'Windows' }}
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: mise install rust
+    - name: Configure Cargo
+      id: cargo
       shell: bash
       run: |
-        echo "cargo=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache@v5
+        set -euo pipefail
+        echo "home=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_OUTPUT"
+        rust_version="$(mise exec rust -- rustc --version | cut -d ' ' -f 2)"
+        echo "build=build-${{ runner.os }}-${{ runner.arch }}-$rust_version" >> "$GITHUB_OUTPUT"
+        {
+          echo 'CARGO_TERM_COLOR=always'
+          echo 'CARGO_BUILD_WARNINGS=deny'
+          echo 'CARGO_INCREMENTAL=0'
+          echo 'CARGO_PROFILE_DEV_DEBUG=0'
+          echo 'CARGO_PROFILE_TEST_DEBUG=0'
+        } >> "$GITHUB_ENV"
+    - uses: ./.github/actions/cache
       with:
         path: |
-          ${{ steps.stores.outputs.cargo }}/registry
-          ${{ steps.stores.outputs.cargo }}/git
-        key: deps-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          deps-cargo-${{ runner.os }}-${{ runner.arch }}-
-    - uses: actions/cache@v5
+          ${{ steps.cargo.outputs.home }}/registry/index
+          ${{ steps.cargo.outputs.home }}/registry/cache
+          ${{ steps.cargo.outputs.home }}/git/db
+        prefix: deps-cargo-${{ runner.os }}-${{ runner.arch }}
+        hash: ${{ hashFiles('Cargo.lock', 'guests/Cargo.lock') }}
+    - uses: ./.github/actions/cache
       with:
-        path: target
-        key: build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-        restore-keys: |
-          build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}-
-          build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope }}-${{ hashFiles('mise.toml') }}-
-    - name: Configure compiler output
-      shell: bash
-      run: |
-        echo 'CARGO_TERM_COLOR=always' >> "$GITHUB_ENV"
-        echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+        path: |
+          target
+          !target/doc
+        prefix: ${{ steps.cargo.outputs.build }}-${{ inputs.cache-scope }}
+        hash: ${{ hashFiles('Cargo.lock') }}
+    - if: inputs.guests == 'true'
+      uses: ./.github/actions/cache
+      with:
+        path: |
+          guests/target
+          !guests/target/wasm32-wasip3/doc
+        prefix: ${{ steps.cargo.outputs.build }}-guests
+        hash: ${{ hashFiles('guests/Cargo.lock') }}

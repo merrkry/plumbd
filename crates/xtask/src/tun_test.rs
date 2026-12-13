@@ -2,7 +2,6 @@
 #![cfg(target_os = "linux")]
 
 use crate::{
-    fixture,
     netns::{
         CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME,
         TunArtifacts, build_e2e_artifacts, configure_isolated_network, configure_tun_routes,
@@ -12,6 +11,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
+use plumbd_core::{BoxFuture, DefaultPlatformHost, SocketHints};
+use plumbd_engine::{
+    Engine, Forward, Handlers, InboundAddress, OutboundSpec, Outcome, Protocol, TcpHandler,
+    TcpSession, UdpHandler, UdpSession,
+};
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -19,7 +23,10 @@ use std::{
     os::fd::AsRawFd,
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -414,6 +421,66 @@ fn run_traffic_case(
     Ok(complete)
 }
 
+/// Minimal static forwarding policy for non-WASI Rust datapath fixtures.
+struct StaticForwardPolicy {
+    forward: Forward,
+    routed_count: AtomicU64,
+}
+
+impl TcpHandler for StaticForwardPolicy {
+    fn handle_tcp<'a>(
+        &'a self,
+        session: TcpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
+        self.routed_count.fetch_add(1, Ordering::AcqRel);
+        self.forward.handle_tcp(session)
+    }
+}
+
+impl UdpHandler for StaticForwardPolicy {
+    fn handle_udp<'a>(
+        &'a self,
+        session: UdpSession<'a>,
+    ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
+        self.routed_count.fetch_add(1, Ordering::AcqRel);
+        self.forward.handle_udp(session)
+    }
+}
+
+/// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
+/// forwarded directly via `OutboundSpec::System` (zero WASI overhead).
+async fn start_in_process_socks5(
+    listen: SocketAddr,
+) -> Result<(
+    Arc<Engine>,
+    plumbd_engine::Inbound,
+    SocketAddr,
+    Arc<StaticForwardPolicy>,
+)> {
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
+    let system = engine.create_outbound(OutboundSpec::System {
+        hints: SocketHints::default(),
+    })?;
+    let policy = Arc::new(StaticForwardPolicy {
+        forward: Forward::new(system),
+        routed_count: AtomicU64::new(0),
+    });
+    let (inbound, addr) = engine
+        .listen(
+            listen,
+            Protocol::Socks5 {
+                credentials: None,
+                udp_idle_timeout: None,
+            },
+            Handlers::shared(policy.clone()),
+        )
+        .await?;
+    let InboundAddress::Socket(bound) = addr else {
+        bail!("unexpected non-socket SOCKS5 inbound address");
+    };
+    Ok((engine, inbound, bound, policy))
+}
+
 /// Verify TUN -> SOCKS5 outbound -> in-process Rust SOCKS5 server -> direct echo
 /// over both IPv4 and IPv6, dogfooding pure-Rust `Engine` alongside the TUN daemon.
 fn run_generic_relay_test(
@@ -428,7 +495,7 @@ fn run_generic_relay_test(
         .build()?;
 
     let (socks_engine, _socks_inbound, socks_addr, socks_policy) =
-        rt.block_on(fixture::start_in_process_socks5("127.0.0.1:0".parse()?))?;
+        rt.block_on(start_in_process_socks5("127.0.0.1:0".parse()?))?;
 
     let mut daemon = PlumbdDaemon::spawn_tun(
         artifacts,
@@ -496,7 +563,7 @@ fn run_generic_relay_test(
         outcome == plumbd_core::ShutdownOutcome::Drained,
         "in-process SOCKS5 backend did not drain cleanly: {outcome:?}"
     );
-    let routed = socks_policy.routed_count();
+    let routed = socks_policy.routed_count.load(Ordering::Acquire);
     ensure!(
         routed >= 6,
         "expected traffic to traverse the SOCKS5 hop (>= 6 sessions), observed {routed}"
@@ -732,7 +799,7 @@ fn run_lifecycle_tests(
             let _ = s.write_all(b"ok");
             let mut buf = [0u8; 64];
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            while hold_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            while hold_srv.load(Ordering::Relaxed) {
                 match s.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
@@ -748,7 +815,7 @@ fn run_lifecycle_tests(
 
     stalled_daemon.send_sigterm()?;
     let exit_status = stalled_daemon.wait_exit(Duration::from_secs(10))?;
-    hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    hold.store(false, Ordering::Relaxed);
     drop(stalled_client);
     let _ = srv.join();
     ensure!(

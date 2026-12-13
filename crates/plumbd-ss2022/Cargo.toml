@@ -6,17 +6,26 @@ version.workspace = true
 
 [features]
 default = []
-outbound = ["dep:rand"]
-inbound = ["dep:ahash", "dep:parking_lot", "dep:rand", "dep:tracing"]
+outbound = ["dep:aes", "dep:aes-gcm", "dep:blake3", "dep:chacha20poly1305", "dep:rand"]
+inbound = [
+  "dep:aes",
+  "dep:aes-gcm",
+  "dep:ahash",
+  "dep:blake3",
+  "dep:chacha20poly1305",
+  "dep:parking_lot",
+  "dep:rand",
+  "dep:tracing",
+]
 
 [dependencies]
-aes.workspace = true
-aes-gcm.workspace = true
+aes = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
 ahash = { workspace = true, optional = true }
 base64.workspace = true
-blake3.workspace = true
+blake3 = { workspace = true, optional = true }
 bytes.workspace = true
-chacha20poly1305.workspace = true
+chacha20poly1305 = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 plumbd-core.workspace = true
 plumbd-proto = { workspace = true, default-features = false }
