@@ -660,6 +660,7 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
     use std::os::unix::net::UnixDatagram;
     use tokio::net::UdpSocket;
     use tun_support::{ExternalTunPlatform, build_ipv4_udp};
+    let split = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let (tun, peer) = UnixDatagram::pair().unwrap();
     peer.set_nonblocking(true).unwrap();
@@ -676,7 +677,10 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
             PolicyInstanceConfig {
                 env: vec![
                     ("PLUMBD_TUN_NAME".into(), "affinity0".into()),
-                    ("PLUMBD_AFFINITY".into(), "1".into()),
+                    (
+                        "PLUMBD_AFFINITY_SPLIT_PORT".into(),
+                        split.local_addr().unwrap().port().to_string(),
+                    ),
                 ],
                 ..Default::default()
             },
@@ -711,13 +715,22 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
     send(&b).await;
     let mapped = receive(&a).await;
     assert_eq!(receive(&b).await, mapped);
-    a.send_to(b"ok", mapped).await.unwrap();
-    let mut reply = [0; 64];
-    let n = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut reply))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&reply[28..n], b"ok");
+    let reply = async |socket: &UdpSocket, endpoint: std::net::SocketAddr, tag: &[u8]| {
+        socket.send_to(tag, endpoint).await.unwrap();
+        let mut reply = [0; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[12..16], &[127, 0, 0, 1]);
+        assert_eq!(
+            &reply[20..22],
+            &socket.local_addr().unwrap().port().to_be_bytes()
+        );
+        assert_eq!(&reply[28..n], tag);
+    };
+    reply(&a, mapped, b"aa").await;
+    reply(&b, mapped, b"bb").await;
     let mut events = instance.engine.subscribe_events();
     let sessions = instance.engine.sessions();
     assert_eq!(sessions.len(), 2);
@@ -730,6 +743,14 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
     assert!(instance.engine.sessions().is_empty());
     send(&c).await;
     assert_eq!(receive(&c).await, mapped);
+    send(&split).await;
+    let separate = receive(&split).await;
+    assert_ne!(mapped, separate);
+    reply(&split, separate, b"split").await;
+    let d = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    send(&d).await;
+    assert_eq!(receive(&d).await, mapped);
+    reply(&d, mapped, b"sticky").await;
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
 }
 

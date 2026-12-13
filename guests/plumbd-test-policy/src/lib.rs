@@ -425,8 +425,11 @@ impl PolicyHandler for TestPolicy {
                     )));
                 }
             }
-            if env_var("PLUMBD_AFFINITY").is_some() {
-                return network::affinity(created.handle, outbound).await;
+            if let Some(port) = env_var("PLUMBD_AFFINITY_SPLIT_PORT") {
+                let port = port
+                    .parse()
+                    .map_err(|_| types::EngineError::Other("bad split port".into()))?;
+                return network::affinity(created.handle, outbound, port).await;
             }
             default_destination = Some(target);
             (created, None)
