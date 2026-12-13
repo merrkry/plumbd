@@ -1,6 +1,6 @@
 //! QUIC Initial packet decryption and CRYPTO frame reassembly for SNI sniffing.
 
-use super::{MAX_BYTES, Outcome, tls};
+use super::{MAX_BYTES, Outcome, SniffProtocol, tls};
 use crate::tls::crypto_provider;
 use rustls::{
     Side,
@@ -52,7 +52,7 @@ impl Inspector {
             }
             offset += consumed;
             if let outcome @ (Outcome::Found(_) | Outcome::Unknown) =
-                tls::handshake(&self.contiguous)
+                tls::handshake(&self.contiguous, SniffProtocol::Quic)
             {
                 return outcome;
             }
