@@ -516,8 +516,7 @@ where
                         let (registration, incoming) = inner.mappings.register(origin, addr)?;
                         let mapping = &registration.mapping;
                         let shared = mapping
-                            .transport
-                            .get_or_try_init(|| async {
+                            .transport(|| async {
                                 inner
                                     .open_association(
                                         &dial_ctx,

@@ -2,6 +2,9 @@
 //! Each outbound owns a pool. A mapping can outlive all its routes, but
 //! never the inbound scope that knows how to deliver its replies.
 
+mod affinity;
+pub use affinity::{UdpAffinity, UdpMapping};
+
 use crate::{
     Activity, CancelGuard, CancelHandle, ConnectionPool, Context, CoreError, Result,
     TrafficCounters, TrafficSnapshot, queue,
@@ -12,10 +15,7 @@ use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{
-        Arc, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 use tokio::{runtime::Handle, sync::OnceCell, task::AbortHandle};
@@ -27,7 +27,7 @@ type LiveRoutes = Arc<Mutex<AHashMap<(SocketAddr, SocketAddr), usize>>>;
 
 /// One TUN instance or one SOCKS5 control connection.
 pub struct UdpScope {
-    id: u64,
+    affinities: affinity::Affinities,
     ctx: Context,
     cancel: CancelHandle,
     live: LiveRoutes,
@@ -35,12 +35,11 @@ pub struct UdpScope {
 
 impl Default for UdpScope {
     fn default() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let (ctx, cancel) = Context::root();
         Self {
             ctx,
             cancel,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            affinities: Default::default(),
             live: Arc::default(),
         }
     }
@@ -48,9 +47,8 @@ impl Default for UdpScope {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
-    scope: u64,
-    client: SocketAddr,
-    ipv4: bool,
+    affinity: u64,
+    outbound: Option<u64>,
 }
 
 type Reply = Box<dyn Fn(SocketAddr, Bytes, &Arc<MappingTraffic>) + Send + Sync>;
@@ -63,13 +61,25 @@ impl Drop for UdpScope {
 
 /// Provided only when the inbound can report the actual source of a reply.
 pub struct UdpOrigin {
-    ctx: Context,
-    scope: u64,
-    client: SocketAddr,
+    scope: Context,
+    lease: Arc<affinity::Lease>,
+    outbound: Option<u64>,
     reply: Reply,
 }
 
+impl UdpOrigin {
+    pub fn affinity(&self) -> UdpAffinity {
+        self.lease.view.clone()
+    }
+
+    pub(crate) fn with_outbound(mut self, id: Option<u64>) -> Self {
+        self.outbound = id;
+        self
+    }
+}
+
 pub struct RouteClaim {
+    _lease: Arc<affinity::Lease>,
     live: LiveRoutes,
     key: (SocketAddr, SocketAddr),
 }
@@ -103,10 +113,11 @@ impl UdpScope {
         let key = (client, target);
         *self.live.lock().entry(key).or_default() += 1;
         let live = self.live.clone();
+        let lease = self.affinities.acquire(&self.ctx, client, target.is_ipv4());
         let origin = UdpOrigin {
-            ctx: self.ctx.clone(),
-            scope: self.id,
-            client,
+            scope: self.ctx.clone(),
+            lease: lease.clone(),
+            outbound: None,
             reply: Box::new(move |source, payload, traffic| {
                 if !live.lock().contains_key(&(client, source)) {
                     reply(source, payload, traffic);
@@ -116,6 +127,7 @@ impl UdpScope {
         (
             origin,
             RouteClaim {
+                _lease: lease,
                 live: self.live.clone(),
                 key,
             },
@@ -181,11 +193,33 @@ pub struct Mapping<T> {
     key: Key,
     pool: Weak<UdpMappings<T>>,
     scope_guard: OnceLock<CancelGuard>,
-    pub transport: OnceCell<T>,
+    affinity: UdpAffinity,
+    transport: OnceCell<T>,
     pub replies: Replies,
 }
 
 impl<T> Mapping<T> {
+    /// Publish only a successfully opened transport. Concurrent destinations
+    /// share initialization, and a failed open leaves no visible mapping.
+    pub async fn transport<F: Future<Output = Result<T>>>(
+        &self,
+        open: impl FnOnce() -> F,
+    ) -> Result<&T> {
+        self.transport
+            .get_or_try_init(|| async {
+                let transport = open().await?;
+                let peers = self.replies.peers.lock();
+                if peers.is_none() {
+                    return Err(CoreError::Closed);
+                }
+                if let Some(id) = self.key.outbound {
+                    self.affinity.publish(id, &self.replies.traffic);
+                }
+                Ok(transport)
+            })
+            .await
+    }
+
     /// Discard this generation on control EOF or transport failure.
     pub fn close(&self) {
         if let Some(pool) = self.pool.upgrade() {
@@ -213,6 +247,7 @@ impl Drop for Idle {
 }
 
 struct Entry<T> {
+    _lease: Arc<affinity::Lease>,
     mapping: Arc<Mapping<T>>,
     idle: Option<Idle>,
 }
@@ -221,6 +256,11 @@ impl<T> Drop for Entry<T> {
     fn drop(&mut self) {
         // A transport reader may already have upgraded its weak reference.
         self.mapping.replies.peers.lock().take();
+        if let Some(id) = self.mapping.key.outbound {
+            self.mapping
+                .affinity
+                .retire(id, &self.mapping.replies.traffic);
+        }
     }
 }
 
@@ -295,16 +335,17 @@ impl<T: Send + Sync + 'static> UdpMappings<T> {
         target: SocketAddr,
     ) -> Result<(Registration<T>, queue::Receiver<Bytes>)> {
         let key = Key {
-            scope: origin.scope,
-            client: origin.client,
-            ipv4: target.is_ipv4(),
+            affinity: origin.lease.view.id(),
+            outbound: origin.outbound,
         };
         let runtime = Handle::try_current().map_err(std::io::Error::other)?;
         let (tx, incoming) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
         let mapping = {
             let mut state = self.state.lock();
             let entry = state.entries.entry(key).or_insert_with(|| Entry {
+                _lease: origin.lease.clone(),
                 mapping: Arc::new(Mapping {
+                    affinity: origin.lease.view.clone(),
                     pool: Arc::downgrade(self),
                     key,
                     scope_guard: OnceLock::new(),
@@ -312,7 +353,7 @@ impl<T: Send + Sync + 'static> UdpMappings<T> {
                     replies: Replies {
                         peers: Mutex::new(Some(Peers::new())),
                         alternate: origin.reply,
-                        ipv4: key.ipv4,
+                        ipv4: target.is_ipv4(),
                         traffic: Arc::default(),
                     },
                 }),
@@ -333,13 +374,13 @@ impl<T: Send + Sync + 'static> UdpMappings<T> {
         };
         mapping.scope_guard.get_or_init(|| {
             let weak = Arc::downgrade(&mapping);
-            origin.ctx.after_cancel(move |_| {
+            origin.scope.after_cancel(move |_| {
                 if let Some(mapping) = weak.upgrade() {
                     mapping.close();
                 }
             })
         });
-        if origin.ctx.is_cancelled() {
+        if origin.scope.is_cancelled() {
             return Err(CoreError::Closed);
         }
         Ok((
@@ -433,6 +474,71 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[tokio::test(start_paused = true)]
+    async fn affinity_spans_pending_sessions_and_idle_mappings_but_not_observers() {
+        let scope = UdpScope::default();
+        let client = "192.0.2.1:43000".parse().unwrap();
+        let a = "198.18.0.1:3478".parse().unwrap();
+        let b = "198.18.0.2:3478".parse().unwrap();
+        let bind = |target| {
+            scope.bind(client, target, |_, data, traffic| {
+                traffic.received(data.len())
+            })
+        };
+        let (origin, first) = bind(a);
+        let affinity = origin.affinity();
+        let (other, second) = bind(b);
+        assert_eq!(affinity.id(), other.affinity().id());
+        assert_ne!(
+            affinity.id(),
+            bind("[::1]:3478".parse().unwrap()).0.affinity().id()
+        );
+        let pool = Arc::new(UdpMappings::<()>::default());
+        let (route, _incoming) = pool.register(origin.with_outbound(Some(7)), a).unwrap();
+        assert!(affinity.mappings().is_empty());
+        route.mapping.transport(|| async { Ok(()) }).await.unwrap();
+        route.mapping.replies.traffic.sent(7, 1);
+        let observation = affinity.mapping(7).unwrap();
+        assert_eq!(observation.outbound_id(), 7);
+        assert!(affinity.mapping(8).is_none());
+        drop((route, first, other, second));
+        assert_eq!(affinity.mappings().len(), 1);
+        let (next, claim) = bind(b);
+        assert_eq!(next.affinity().id(), affinity.id());
+        let (route, _) = pool.register(next.with_outbound(Some(7)), b).unwrap();
+        route.mapping.replies.traffic.sent(5, 1);
+        assert_eq!(observation.traffic().tx_bytes, 12);
+        drop((route, claim));
+        let start = tokio::time::Instant::now();
+        affinity.closed().await;
+        assert_eq!(start.elapsed(), IDLE_TIMEOUT);
+        assert!(affinity.mappings().is_empty());
+        assert_ne!(bind(a).0.affinity().id(), affinity.id());
+    }
+
+    #[tokio::test]
+    async fn failed_dial_keeps_only_the_pending_sessions_affinity() {
+        let scope = UdpScope::default();
+        let client = "192.0.2.1:43000".parse().unwrap();
+        let a = "198.18.0.1:3478".parse().unwrap();
+        let (origin, claim) = scope.bind(client, a, |_, _, _| unreachable!());
+        let affinity = origin.affinity();
+        let pool = Arc::new(UdpMappings::<()>::default());
+        let (route, _) = pool.register(origin.with_outbound(Some(7)), a).unwrap();
+        assert!(
+            route
+                .mapping
+                .transport(|| async { Err(CoreError::Closed) })
+                .await
+                .is_err()
+        );
+        assert!(affinity.mapping(7).is_none());
+        drop(route);
+        assert!(!affinity.is_closed());
+        drop(claim);
+        assert!(affinity.is_closed());
+    }
+
     #[tokio::test]
     async fn alternate_replies_cannot_shadow_live_routes() {
         let client = "192.0.2.1:43000".parse().unwrap();
@@ -452,15 +558,19 @@ mod tests {
         let one = Arc::new(UdpMappings::<()>::default());
         let two = Arc::new(UdpMappings::<()>::default());
         let (origin, _a_claim) = bind(a);
-        let (route, _incoming) = one.register(origin, a).unwrap();
+        let affinity = origin.affinity();
+        let (route, _incoming) = one.register(origin.with_outbound(Some(1)), a).unwrap();
         let mapping = &route.mapping;
+        mapping.transport(|| async { Ok(()) }).await.unwrap();
         mapping.replies.deliver(b, Bytes::new());
         assert_eq!(rx.try_recv().unwrap(), b);
 
         let (origin, claim) = bind(b);
-        let (old, _retired) = two.register(origin, b).unwrap();
+        let (old, _retired) = two.register(origin.with_outbound(Some(2)), b).unwrap();
         let (origin, next_claim) = bind(b);
-        let (new, mut incoming) = two.register(origin, b).unwrap();
+        let (new, mut incoming) = two.register(origin.with_outbound(Some(2)), b).unwrap();
+        new.mapping.transport(|| async { Ok(()) }).await.unwrap();
+        assert_eq!(affinity.mappings().len(), 2);
         drop(claim);
         drop(old);
         new.mapping.replies.deliver(b, Bytes::from_static(b"new"));
@@ -468,8 +578,10 @@ mod tests {
         mapping.replies.deliver(b, Bytes::new());
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert_eq!(mapping.replies.traffic.snapshot().rx_packets, 1);
-        assert_eq!(new.mapping.replies.traffic.snapshot().rx_bytes, 3);
+        assert_eq!(affinity.mapping(2).unwrap().traffic().rx_bytes, 3);
         drop(new);
+        assert!(affinity.mapping(2).is_none());
+        assert_eq!(affinity.mapping(1).unwrap().traffic().rx_packets, 1);
         drop(next_claim);
         mapping.replies.deliver(b, Bytes::new());
         assert_eq!(rx.try_recv().unwrap(), b);

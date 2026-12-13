@@ -355,8 +355,7 @@ impl UdpDialer<SocketAddr> for SystemOutbound {
                             let (route, incoming) = mappings.register(origin, addr)?;
                             let mapping = &route.mapping;
                             let shared = mapping
-                                .transport
-                                .get_or_try_init(|| async {
+                                .transport(|| async {
                                     let socket = bind_udp_socket(&platform, &hints, addr)?;
                                     Ok::<_, CoreError>(SharedSocket::new(socket, mapping))
                                 })

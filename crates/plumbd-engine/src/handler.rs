@@ -162,6 +162,10 @@ impl TcpSession<'_> {
 }
 
 impl UdpSession<'_> {
+    pub fn affinity(&self) -> Option<plumbd_core::udp_mapping::UdpAffinity> {
+        self.incoming.affinity()
+    }
+
     pub async fn sniff(&mut self, config: &SniffConfig) -> Result<Option<SniffInfo>> {
         Ok(sniff::udp(self.ctx, config, self.incoming).await)
     }
