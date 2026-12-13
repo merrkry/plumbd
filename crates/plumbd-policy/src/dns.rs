@@ -112,7 +112,64 @@ impl wit::HostDnsQuery for PolicyState {
     }
 }
 
+fn dns_record(record: &Record) -> Result<wit::DnsRecord> {
+    use hickory_proto::serialize::binary::BinEncodable;
+    use wit::DnsData;
+    let data = match &record.data {
+        RData::A(a) => DnsData::Address(IpAddr::V4(a.0).into()),
+        RData::AAAA(a) => DnsData::Address(IpAddr::V6(a.0).into()),
+        RData::CNAME(n) => DnsData::Name(n.to_ascii()),
+        RData::NS(n) => DnsData::Name(n.to_ascii()),
+        RData::PTR(n) => DnsData::Name(n.to_ascii()),
+        RData::TXT(txt) => DnsData::Txt(txt.txt_data.iter().map(|s| s.to_vec()).collect()),
+        RData::MX(mx) => DnsData::Mx(wit::MailExchange {
+            preference: mx.preference,
+            exchange: mx.exchange.to_ascii(),
+        }),
+        RData::SRV(srv) => DnsData::Srv(wit::ServiceLocation {
+            priority: srv.priority,
+            weight: srv.weight,
+            port: srv.port,
+            target: srv.target.to_ascii(),
+        }),
+        other => DnsData::Wire(
+            other
+                .to_bytes()
+                .map_err(|e| EngineError::Other(e.to_string()))?,
+        ),
+    };
+    Ok(wit::DnsRecord {
+        name: record.name.to_ascii(),
+        record_type: record.record_type().into(),
+        dns_class: record.dns_class.into(),
+        ttl: record.ttl,
+        data,
+    })
+}
+
 impl wit::HostDnsResponse for PolicyState {
+    fn rcode(&mut self, r: Resource<Response>) -> wasmtime::Result<u16> {
+        Ok(self.table.get(&r)?.0.metadata.response_code.into())
+    }
+
+    fn records(
+        &mut self,
+        r: Resource<Response>,
+        section: wit::DnsSection,
+    ) -> Result<Vec<wit::DnsRecord>> {
+        let msg = &self
+            .table
+            .get(&r)
+            .map_err(|err| EngineError::Closed(err.to_string()))?
+            .0;
+        let records = match section {
+            wit::DnsSection::Answer => &msg.answers,
+            wit::DnsSection::Authority => &msg.authorities,
+            wit::DnsSection::Additional => &msg.additionals,
+        };
+        records.iter().map(dns_record).collect()
+    }
+
     fn drop(&mut self, r: Resource<Response>) -> wasmtime::Result<()> {
         self.table.delete(r)?;
         Ok(())

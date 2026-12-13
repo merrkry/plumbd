@@ -718,7 +718,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         // Always consume `req` from the resource table and wire its completion
         // future first so early target/engine errors never leak the resource or
         // leave the guest's `request.new` future hanging.
-        let (target, driver_ctx, http_req, options) = match accessor.with(|mut store| {
+        let (target, driver_ctx, pool, http_req, options) = match accessor.with(|mut store| {
             let wasi_req = store
                 .get()
                 .table
@@ -745,7 +745,13 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             let state = store.get();
             let target = borrow_handle(&state.table, &target)
                 .map_err(|_| ErrorCode::ConnectionTerminated)?;
-            Ok::<_, ErrorCode>((target, state.driver_ctx.clone(), http_req, options))
+            Ok::<_, ErrorCode>((
+                target,
+                state.driver_ctx.clone(),
+                state.http_hooks.pool.clone(),
+                http_req,
+                options,
+            ))
         }) {
             Ok(tuple) => tuple,
             Err(code) => {
@@ -756,6 +762,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
         let (res, io) = match send_http_via_outbound(
             &driver_ctx,
+            pool,
             target,
             http_req,
             options.as_deref().copied(),

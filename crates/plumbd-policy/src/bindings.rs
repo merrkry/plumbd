@@ -42,6 +42,7 @@ mod generated {
             "plumbd:policy/engine.[method]tcp-connection.info": trappable,
             "plumbd:policy/engine.[method]udp-connection.info": trappable,
             "plumbd:policy/engine.[method]dns-query.question": trappable,
+            "plumbd:policy/engine.[method]dns-response.rcode": trappable,
             "plumbd:policy/engine.[method]incoming.state": trappable,
             "plumbd:policy/engine.finish-dial": trappable,
             "plumbd:policy/engine.finish-dns": trappable,

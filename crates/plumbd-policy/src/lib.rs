@@ -634,6 +634,7 @@ impl PreparedPolicy {
             wasi: wasi_builder.build(),
             http_ctx: WasiHttpCtx::new(),
             http_hooks: PlumbdHttpHooks {
+                pool: Default::default(),
                 driver_ctx: driver_ctx.clone(),
                 default_outbound: None,
             },

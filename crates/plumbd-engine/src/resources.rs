@@ -22,7 +22,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::task::JoinSet;
+use tokio::{sync::watch, task::JoinSet};
 
 macro_rules! define_id {
     ($name:ident) => {
@@ -349,6 +349,29 @@ impl AcquiredOutbound {
 }
 
 impl Outbound {
+    /// Capture the lifetime of cached connections before dialing. A network
+    /// reset or drain stops reuse without interrupting an active exchange.
+    /// The future does not keep the outbound or its registry alive.
+    pub fn pool_invalidated(&self) -> impl Future<Output = ()> + Send + use<> {
+        let admission = self.graceful().admission().clone();
+        let services = self.owner.services.clone();
+        let reset = self
+            .owner
+            .control
+            .registry
+            .upgrade()
+            .map(|r| r.pool_reset.subscribe());
+        async move {
+            if let Some(mut reset) = reset {
+                tokio::select! {
+                    _ = admission.cancelled() => {},
+                    _ = services.cancelled() => {},
+                    _ = reset.changed() => {},
+                }
+            }
+        }
+    }
+
     pub(crate) fn acquire(
         &self,
         caller_ctx: &Context,
@@ -457,6 +480,7 @@ pub(crate) struct Registry {
     root: Context,
     services: Context,
     stop_services: CancelHandle,
+    pool_reset: watch::Sender<()>,
     next_id: AtomicU64,
     state: Mutex<State>,
 }
@@ -468,6 +492,7 @@ impl Registry {
             root,
             services,
             stop_services,
+            pool_reset: watch::Sender::new(()),
             next_id: AtomicU64::new(0),
             state: Mutex::new(State {
                 accepting: true,
@@ -621,6 +646,7 @@ impl Registry {
     }
 
     pub(crate) fn reset_pools(&self) {
+        self.pool_reset.send_replace(());
         let pools: Vec<_> = self
             .state
             .lock()
