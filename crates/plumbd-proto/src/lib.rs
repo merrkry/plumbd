@@ -13,6 +13,7 @@ pub mod socks5;
 pub mod socks5_addr;
 pub mod tls;
 pub mod uot;
+pub mod vless_addr;
 
 use ahash::AHashMap;
 use plumbd_core::{Context, CoreError};

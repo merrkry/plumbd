@@ -9,7 +9,7 @@ mod server;
 mod sing;
 mod xudp;
 
-pub use server::UotServer;
+pub use server::{UotServer, serve_length_prefixed};
 pub use sing::SingUotV2;
 pub use xudp::{Xudp, XudpServer};
 
