@@ -105,6 +105,8 @@ interface types {
         timeout-ms: option<u64>,
     }
 
+    /// Routing hint from the opening payload. A domain can be reported
+    /// before the rest of the HTTP headers or ClientHello arrives.
     record sniff-info {
         protocol: sniff-protocol,
         domain: option<string>,
