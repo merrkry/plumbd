@@ -18,9 +18,11 @@ Each **engine** manages its own network resources and runs independently of othe
 
 ### Inbounds and outbounds
 
-An **inbound** accepts client traffic. Policy chooses an **outbound** for each connection it opens, whether on behalf of a client or for its own use. An outbound can use the host network directly or another outbound as its carrier.
+An **inbound** accepts client traffic. Plumbd's high-level networking APIs use an **outbound** chosen by policy, both for client traffic and for policy's own requests. An outbound can use the host network directly or another outbound as its carrier.
 
 Policy can pass a domain name to an outbound that supports it or use a **resolver** to obtain IP addresses.
+
+With host permission, policy can use sockets and system DNS directly, bypassing Plumbd's outbounds and resolvers. Policy authors then take responsibility for routing, name resolution and avoiding routing loops.
 
 ### Sessions
 
