@@ -98,6 +98,16 @@ interface types {
         tls,
         http,
         quic,
+        /// Cleartext HTTP/2 with the client connection preface.
+        http2,
+        /// Single-question queries over UDP or length-prefixed TCP.
+        dns,
+        /// STUN messages with the magic cookie over UDP or TCP.
+        stun,
+        /// TCP peer handshake, uTP v1 SYN or UDP tracker connect.
+        bit-torrent,
+        /// Client identification line for SSH 2.0 or 1.99.
+        ssh,
     }
 
     record sniff-config {
@@ -109,6 +119,7 @@ interface types {
     /// before the rest of the HTTP headers or ClientHello arrives.
     record sniff-info {
         protocol: sniff-protocol,
+        /// Destination from HTTP authority, Host or SNI. Excludes DNS question names.
         domain: option<string>,
     }
 

@@ -919,6 +919,24 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
         }
     }
 
+    // A prior-knowledge HTTP/2 request with a literal :authority of sniffed.local.
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client
+        .write_all(b"CONNECT 203.0.113.10:80 HTTP/1.1\r\nHost: 203.0.113.10:80\r\n\r\n")
+        .await
+        .unwrap();
+    client.read_exact(&mut accepted).await.unwrap();
+    assert_eq!(&accepted, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    let request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+        \x00\x00\x00\x04\x00\x00\x00\x00\x00\
+        \x00\x00\x12\x01\x05\x00\x00\x00\x01\x82\x86\x84\x01\x0dsniffed.local";
+    client.write_all(request).await.unwrap();
+    let expected = [b"WASM-SNIFF:".as_slice(), request].concat();
+    let mut echoed = vec![0; expected.len()];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(echoed, expected);
+    drop(client);
+
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
     dns_task.abort();
     target_task.abort();

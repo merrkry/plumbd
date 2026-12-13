@@ -1,12 +1,13 @@
-//! Lossless protocol sniffer for TCP (TLS SNI, HTTP/1.x Host) and UDP (QUIC Initial SNI).
+//! Lossless protocol identification and destination hints for TCP and UDP.
 
+mod classify;
+mod http;
 mod quic;
 mod tls;
 
-use crate::authority;
 use bytes::{Bytes, BytesMut};
-use plumbd_core::{BoxStream, Context, UdpFlow, prefix_stream};
-use std::{io, net::IpAddr, time::Duration};
+use plumbd_core::{BoxStream, Context, TransportProtocol, UdpFlow, prefix_stream};
+use std::{future::poll_fn, io, pin::pin, task::Poll, time::Duration};
 use tokio::io::AsyncReadExt;
 
 pub const MAX_BYTES: usize = 64 * 1024;
@@ -18,6 +19,12 @@ pub enum SniffProtocol {
     Tls,
     Http,
     Quic,
+    /// Cleartext HTTP/2 with the client connection preface.
+    Http2,
+    Dns,
+    Stun,
+    BitTorrent,
+    Ssh,
 }
 
 /// A routing hint. A complete request target, Host field or SNI can be
@@ -25,6 +32,7 @@ pub enum SniffProtocol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffInfo {
     pub protocol: SniffProtocol,
+    /// Destination from HTTP authority, Host or SNI. Excludes DNS question names.
     pub domain: Option<String>,
 }
 
@@ -35,6 +43,17 @@ pub struct SniffConfig {
 }
 
 impl SniffConfig {
+    fn supports(&self, transport: TransportProtocol) -> bool {
+        self.protocols.iter().any(|p| match p {
+            SniffProtocol::Tls
+            | SniffProtocol::Http
+            | SniffProtocol::Http2
+            | SniffProtocol::Ssh => transport == TransportProtocol::Tcp,
+            SniffProtocol::Quic => transport == TransportProtocol::Udp,
+            SniffProtocol::Dns | SniffProtocol::Stun | SniffProtocol::BitTorrent => true,
+        })
+    }
+
     pub fn has(&self, protocol: SniffProtocol) -> bool {
         self.protocols.contains(&protocol)
     }
@@ -43,7 +62,16 @@ impl SniffConfig {
 impl Default for SniffConfig {
     fn default() -> Self {
         Self {
-            protocols: vec![SniffProtocol::Tls, SniffProtocol::Http, SniffProtocol::Quic],
+            protocols: vec![
+                SniffProtocol::Tls,
+                SniffProtocol::Http,
+                SniffProtocol::Quic,
+                SniffProtocol::Http2,
+                SniffProtocol::Dns,
+                SniffProtocol::Stun,
+                SniffProtocol::BitTorrent,
+                SniffProtocol::Ssh,
+            ],
             timeout: DEFAULT_SNIFF_TIMEOUT,
         }
     }
@@ -55,8 +83,34 @@ pub(super) enum Outcome {
     Unknown,
 }
 
-/// Losslessly inspect the opening bytes of a TCP stream stored in `stream_slot`
-/// for TLS SNI or HTTP/1.x Host.
+// Start the single timeout before any reads. Only subscribe to cancellation
+// if I/O actually suspends. The subscription rechecks cancellation on poll.
+async fn inspect<T>(ctx: &Context, timeout: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    let mut work = pin!(work);
+    let mut cancelled = pin!(ctx.cancelled());
+    let mut expired = pin!(async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    });
+    poll_fn(|cx| {
+        if ctx.is_cancelled() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(result) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(result));
+        }
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        expired.as_mut().poll(cx).map(|()| None)
+    })
+    .await
+}
+
+/// Losslessly inspect the opening bytes of a TCP stream.
 ///
 /// Cancellation-safe: even if the returned future is dropped mid-flight or an
 /// I/O error occurs, every byte already read is synchronously prepended ahead
@@ -66,102 +120,101 @@ pub async fn tcp(
     config: &SniffConfig,
     stream_slot: &mut Option<BoxStream>,
 ) -> io::Result<Option<SniffInfo>> {
-    let want_tls = config.has(SniffProtocol::Tls);
-    let want_http = config.has(SniffProtocol::Http);
-    if !want_tls && !want_http {
+    if !config.supports(TransportProtocol::Tcp) {
         return Ok(None);
     }
 
     struct TcpReplayGuard<'a> {
         slot: &'a mut Option<BoxStream>,
-        stream: Option<BoxStream>,
         bytes: BytesMut,
     }
 
     impl Drop for TcpReplayGuard<'_> {
         fn drop(&mut self) {
-            if let Some(stream) = self.stream.take() {
-                *self.slot = Some(if self.bytes.is_empty() {
-                    stream
-                } else {
-                    prefix_stream(self.bytes.split().freeze(), stream)
-                });
+            if !self.bytes.is_empty()
+                && let Some(stream) = self.slot.take()
+            {
+                *self.slot = Some(prefix_stream(
+                    std::mem::take(&mut self.bytes).freeze(),
+                    stream,
+                ));
             }
         }
     }
 
-    let stream = stream_slot
-        .take()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream unavailable"))?;
     let mut guard = TcpReplayGuard {
         slot: stream_slot,
-        stream: Some(stream),
-        bytes: BytesMut::with_capacity(1024),
+        bytes: BytesMut::with_capacity(4096),
     };
-    let mut scratch = [0u8; 4096];
-    let mut records = tls::Records::default();
-    let deadline = tokio::time::Instant::now().checked_add(config.timeout);
-
-    let info = loop {
-        let remaining = MAX_BYTES.saturating_sub(guard.bytes.len());
-        if remaining == 0 {
-            break None;
-        }
-        let to_read = remaining.min(scratch.len());
-        let Some(stream) = guard.stream.as_mut() else {
-            debug_assert!(false, "stream held by replay guard");
-            break None;
-        };
-        let read_fut = async {
-            match deadline {
-                Some(at) => tokio::time::timeout_at(at, stream.read(&mut scratch[..to_read]))
-                    .await
-                    .ok(),
-                None => Some(stream.read(&mut scratch[..to_read]).await),
-            }
-        };
-        let read_res = tokio::select! {
-            biased;
-            _ = ctx.cancelled() => break None,
-            res = read_fut => match res {
-                Some(io_res) => io_res?,
-                None => break None,
-            },
-        };
-        if read_res == 0 {
-            break None;
-        }
-        guard.bytes.extend_from_slice(&scratch[..read_res]);
-
-        let outcome = if guard.bytes[0] == 22 {
-            if want_tls {
-                records.inspect(&guard.bytes)
-            } else {
-                Outcome::Unknown
-            }
-        } else if want_http {
-            inspect_http(&guard.bytes)
-        } else {
-            Outcome::Unknown
-        };
-
-        match outcome {
-            Outcome::Found(info) => break Some(info),
-            Outcome::Unknown => break None,
-            Outcome::NeedMore => {}
-        }
-    };
-
-    drop(guard);
-    Ok(info)
+    let stream = guard
+        .slot
+        .as_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream unavailable"))?;
+    inspect(
+        ctx,
+        config.timeout,
+        inspect_tcp(config, stream, &mut guard.bytes),
+    )
+    .await
+    .unwrap_or(Ok(None))
 }
 
-/// Losslessly inspect the opening datagrams of a UDP flow for a QUIC Initial ClientHello SNI.
+async fn inspect_tcp(
+    config: &SniffConfig,
+    stream: &mut BoxStream,
+    bytes: &mut BytesMut,
+) -> io::Result<Option<SniffInfo>> {
+    let mut stream = stream.take(MAX_BYTES as u64);
+    let mut records = tls::Records::default();
+    let mut request = http::Http1::default();
+    let mut active = u32::MAX;
+    while stream.read_buf(bytes).await? != 0 {
+        // Several protocols can share a prefix, notably the length of a
+        // DNS message. Poll each remaining parser once, in policy order.
+        let mut pending = 0;
+        for &protocol in &config.protocols {
+            let bit = 1u32 << protocol as u32;
+            if active & bit == 0 {
+                continue;
+            }
+            active &= !bit;
+            let outcome = match protocol {
+                SniffProtocol::Tls if bytes[0] == 22 => records.inspect(bytes),
+                SniffProtocol::Http
+                    if bytes[0].is_ascii_graphic() || matches!(bytes[0], b'\r' | b'\n') =>
+                {
+                    request.inspect(bytes)
+                }
+                SniffProtocol::Http2 if bytes.starts_with(http::PREFACE) => {
+                    return http::http2(stream, bytes).await;
+                }
+                SniffProtocol::Http2 if http::PREFACE.starts_with(bytes) => Outcome::NeedMore,
+                SniffProtocol::Dns => classify::dns(bytes, TransportProtocol::Tcp),
+                SniffProtocol::Stun => classify::stun(bytes, TransportProtocol::Tcp),
+                SniffProtocol::BitTorrent => classify::peer(bytes),
+                SniffProtocol::Ssh => classify::ssh(bytes),
+                _ => continue,
+            };
+            match outcome {
+                Outcome::Found(info) => return Ok(Some(info)),
+                Outcome::NeedMore => pending |= bit,
+                Outcome::Unknown => {}
+            }
+        }
+        if pending == 0 {
+            break;
+        }
+        active = pending;
+    }
+    Ok(None)
+}
+
+/// Losslessly inspect the opening datagrams of a UDP flow.
 ///
 /// Cancellation-safe: even if the returned future is dropped mid-flight, every
 /// inspected datagram is synchronously replayed in arrival order via [`UdpFlow::prepend`].
 pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Option<SniffInfo> {
-    if !config.has(SniffProtocol::Quic) {
+    if !config.supports(TransportProtocol::Udp) {
         return None;
     }
 
@@ -184,102 +237,50 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
     };
     let mut total_bytes = 0usize;
     let mut inspector = quic::Inspector::new();
-    let deadline = tokio::time::Instant::now().checked_add(config.timeout);
-
-    let info = loop {
-        if guard.packets.len() >= MAX_PACKETS || total_bytes >= MAX_BYTES {
-            break None;
-        }
-        let recv_fut = async {
-            match deadline {
-                Some(at) => tokio::time::timeout_at(at, guard.flow.recv()).await.ok(),
-                None => Some(guard.flow.recv().await),
+    inspect(ctx, config.timeout, async {
+        while guard.packets.len() < MAX_PACKETS && total_bytes < MAX_BYTES {
+            let packet = guard.flow.recv().await?;
+            total_bytes += packet.len();
+            let outcome = if guard.packets.is_empty() {
+                inspect_first_packet(config, &packet, &mut inspector)
+            } else {
+                // Only QUIC CRYPTO data can span multiple datagrams.
+                inspector.feed(&packet)
+            };
+            guard.packets.push(packet);
+            match outcome {
+                Outcome::Found(info) => return Some(info),
+                Outcome::Unknown => return None,
+                Outcome::NeedMore => {}
             }
-        };
-        let next = tokio::select! {
-            biased;
-            _ = ctx.cancelled() => break None,
-            res = recv_fut => match res {
-                Some(Some(pkt)) => pkt,
-                Some(None) | None => break None,
-            },
-        };
-        total_bytes = total_bytes.saturating_add(next.len());
-        let outcome = inspector.feed(&next);
-        guard.packets.push(next);
-        match outcome {
-            Outcome::Found(info) => break Some(info),
-            Outcome::Unknown => break None,
-            Outcome::NeedMore => {}
         }
-    };
-
-    drop(guard);
-    info
+        None
+    })
+    .await
+    .flatten()
 }
 
-fn inspect_http(bytes: &[u8]) -> Outcome {
-    fn parse<'a>(
-        bytes: &'a [u8],
-        headers: &mut [httparse::Header<'a>],
-    ) -> Result<Outcome, httparse::Error> {
-        let mut req = httparse::Request::new(headers);
-        let status = req.parse(bytes)?;
-        let (Some(method), Some(path), Some(_)) = (req.method, req.path, req.version) else {
-            return Ok(Outcome::NeedMore);
+fn inspect_first_packet(
+    config: &SniffConfig,
+    packet: &[u8],
+    quic: &mut quic::Inspector,
+) -> Outcome {
+    for protocol in &config.protocols {
+        let result = match protocol {
+            SniffProtocol::Dns => classify::dns(packet, TransportProtocol::Udp),
+            SniffProtocol::Stun => classify::stun(packet, TransportProtocol::Udp),
+            SniffProtocol::BitTorrent => classify::torrent_datagram(packet),
+            _ => continue,
         };
-
-        // Absolute-form and CONNECT carry their own authority, even when
-        // a different Host field follows the request line.
-        let domain = if method.eq_ignore_ascii_case("CONNECT") {
-            domain_from_authority(path)
-        } else if !path.starts_with('/') && path != "*" {
-            path.parse::<http::Uri>()
-                .ok()
-                .and_then(|uri| domain_from_authority(uri.authority()?.as_str()))
-        } else {
-            // httparse fills each slot only after the field's newline. On
-            // Partial, unused slots still contain EMPTY_HEADER.
-            let host = req
-                .headers
-                .iter()
-                .take_while(|h| !h.name.is_empty())
-                .find(|h| h.name.eq_ignore_ascii_case("host"));
-            if host.is_none() && status.is_partial() {
-                return Ok(Outcome::NeedMore);
-            }
-            host.and_then(|h| std::str::from_utf8(h.value).ok())
-                .and_then(domain_from_authority)
-        };
-        Ok(Outcome::Found(SniffInfo {
-            protocol: SniffProtocol::Http,
-            domain,
-        }))
+        if let Outcome::Found(_) = result {
+            return result;
+        }
     }
-
-    match parse(bytes, &mut [httparse::EMPTY_HEADER; 64]) {
-        Err(httparse::Error::TooManyHeaders) => parse(bytes, &mut [httparse::EMPTY_HEADER; 256]),
-        result => result,
-    }
-    .unwrap_or(Outcome::Unknown)
-}
-
-fn domain_from_authority(raw: &str) -> Option<String> {
-    let mut host = if raw.contains(':') {
-        let plumbd_core::Endpoint::Domain { host, .. } = authority::parse(raw).ok()? else {
-            return None;
-        };
-        host
+    if config.has(SniffProtocol::Quic) {
+        quic.feed(packet)
     } else {
-        if !authority::is_valid_hostname(raw) {
-            return None;
-        }
-        raw.to_ascii_lowercase()
-    };
-    if host.ends_with('.') {
-        host.pop();
+        Outcome::Unknown
     }
-    host.parse::<IpAddr>().is_err().then_some(host)
 }
 
 #[cfg(test)]
@@ -492,6 +493,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quic_reassembly_is_bound_to_the_initial_connection() {
+        use rustls::quic::Version::{V1, V2};
+        let hello = hello_through_sni();
+        let first = build_quic_initial(V1, b"abcdefgh", 0, 0, &hello[..30]);
+        for (version, id) in [(V1, b"12345678"), (V2, b"abcdefgh")] {
+            let mut inspector = quic::Inspector::new();
+            assert!(matches!(inspector.feed(&first), Outcome::NeedMore));
+            let other = build_quic_initial(version, id, 1, 30, &hello[30..]);
+            assert!(matches!(inspector.feed(&other), Outcome::Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn http_host_at_capacity_is_independent_of_read_boundaries() {
+        let request = format!(
+            "GET / HTTP/1.1\r\n{}Host: ok.test\r\nExtra: v\r\n\r\n",
+            "X: y\r\n".repeat(255)
+        );
+        assert_eq!(
+            sniff_available(request.as_bytes())
+                .await
+                .unwrap()
+                .domain
+                .as_deref(),
+            Some("ok.test")
+        );
+        let end = request.find("Extra:").unwrap();
+        assert_early_tcp_sniff(request.as_bytes(), end, SniffProtocol::Http, "ok.test").await;
+
+        let oversized = format!(
+            "GET / HTTP/1.1\r\n{}Host: late.test\r\n",
+            "X: y\r\n".repeat(256)
+        );
+        assert_eq!(sniff_available(oversized.as_bytes()).await, None);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_bad_fields_before_host_and_accepts_obs_text() {
+        for field in [
+            ": empty",
+            "Bad Name: v",
+            "X: a\0b",
+            "X: \x7f",
+            "X: bad\rdata",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\n{field}\r\nHost: test.io\r\n");
+            assert_eq!(sniff_available(request.as_bytes()).await, None, "{field:?}");
+        }
+        let request = b"GET / HTTP/1.1\r\nX: \x80\t\xff\r\nHost: \tExample.ORG.:80\t\r\n";
+        assert_early_tcp_sniff(request, request.len(), SniffProtocol::Http, "example.org").await;
+    }
+
     fn build_quic_initial(
         version: rustls::quic::Version,
         dcid: &[u8],
@@ -664,3 +718,6 @@ mod tests {
         assert_eq!(receiver.recv().await.unwrap(), pkt_later);
     }
 }
+
+#[cfg(test)]
+mod protocols_test;

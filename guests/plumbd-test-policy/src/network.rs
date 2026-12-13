@@ -108,10 +108,29 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     assert!(engine::handle_dns(&dns, &local).await?.is_some());
     internal_udp(&dns, &local).await?;
     let standalone = listen("127.0.0.1:0".into(), &server).await?;
+    async fn intercept_dns<C>(
+        input: &engine::Incoming,
+        dns: &types::DnsHandler,
+    ) -> Result<Outcome<C>> {
+        let info = input
+            .accept_and_sniff(types::SniffConfig {
+                protocols: vec![types::SniffProtocol::Dns],
+                timeout_ms: None,
+            })
+            .await?;
+        match info {
+            Some(types::SniffInfo {
+                protocol: types::SniffProtocol::Dns,
+                domain: None,
+            }) => Ok(Outcome::hijack_dns(dns)),
+            _ => Ok(Outcome::Reject),
+        }
+    }
+
     let tcp = dns.clone();
     let intercept = handler(
-        async move |_, _| Ok(Outcome::hijack_dns(&tcp)),
-        async move |_, _| Ok(Outcome::hijack_dns(&dns)),
+        async move |_, request| intercept_dns(request.input, &tcp).await,
+        async move |_, request| intercept_dns(request.input, &dns).await,
     )?;
     let direct = engine::create_server(
         &types::ProtocolConfig::Direct(types::DirectInboundConfig {

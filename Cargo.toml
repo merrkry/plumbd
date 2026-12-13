@@ -42,6 +42,7 @@ crossbeam-queue = "0.3.14"
 fearless_simd = "1.3.0"
 flate2 = "1.1.11"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+h2 = "0.4.21"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 hdrhistogram = { version = "7.6.0", default-features = false }
@@ -53,6 +54,7 @@ httparse = "1.10.1"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 libc = "0.2.191"
 md-5 = { version = "0.11.0", default-features = false }
+memchr = "2.8.4"
 moka = { version = "0.12.16", default-features = false, features = ["sync"] }
 parking_lot = "0.13.0"
 plumbd-anytls = { path = "crates/plumbd-anytls" }
@@ -76,6 +78,7 @@ quinn = { version = "0.11.12", default-features = false, features = [
 rand = "0.10.5"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 regex = "1.13.2"
+ring = "0.17.14"
 rustix = "1.1.6"
 # Hysteria 2.14.0 sends overlapping QUIC CRYPTO offsets after HelloRetryRequest (see #58).
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }

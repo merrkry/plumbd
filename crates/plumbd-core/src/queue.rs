@@ -359,7 +359,11 @@ impl<T> Receiver<T> {
         if items.is_empty() {
             return;
         }
-        let prefix = self.prefix.get_or_insert_with(Default::default);
+        let Some(prefix) = &mut self.prefix else {
+            // Reuse the inspected datagrams' backing allocation.
+            self.prefix = Some(Box::new(items.into()));
+            return;
+        };
         for item in items.into_iter().rev() {
             prefix.push_front(item);
         }
@@ -387,35 +391,23 @@ impl<T> Receiver<T> {
 
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let budget = ready!(coop::poll_proceed(cx));
-        if self.shared.closed.load(Ordering::Acquire) {
-            self.prefix = None;
-            return Poll::Ready(None);
-        }
-        if let Some(item) = self.pop_prefix() {
-            budget.made_progress();
-            return Poll::Ready(Some(item));
-        }
-        self.shared.readable.register(cx.waker());
-        // Pair with Permit::send's, Sender::drop's, and CloseHandle::close's SeqCst fence
-        // so neither an item push nor closure can miss this registered waker.
-        fence(Ordering::SeqCst);
-        if self.shared.closed.load(Ordering::Acquire) {
-            return Poll::Ready(None);
-        }
-        if let Some((item, cost)) = self.shared.items.pop() {
-            self.complete(cost);
-            budget.made_progress();
-            return Poll::Ready(Some(item));
-        }
-        if self.shared.senders.load(Ordering::Acquire) == 0 {
-            if let Some((item, cost)) = self.shared.items.pop() {
-                self.complete(cost);
-                budget.made_progress();
-                return Poll::Ready(Some(item));
+        let result = match self.try_recv() {
+            Err(TryRecvError::Empty) => {
+                self.shared.readable.register(cx.waker());
+                // Pair with send, drop and close, then check again so a
+                // concurrent push or closure cannot miss the new waker.
+                fence(Ordering::SeqCst);
+                self.try_recv()
             }
-            Poll::Ready(None)
-        } else {
-            Poll::Pending
+            result => result,
+        };
+        match result {
+            Ok(item) => {
+                budget.made_progress();
+                Poll::Ready(Some(item))
+            }
+            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Closed) => Poll::Ready(None),
         }
     }
 
@@ -557,6 +549,21 @@ mod tests {
         while let Some(result) = producers.join_next().await {
             result.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn prepending_again_preserves_unread_prefix_and_queue_order() {
+        let (tx, mut rx) = channel(128, |_: &u8| 1);
+        tx.try_send(5).unwrap();
+        rx.prepend(vec![1, 4]);
+        assert_eq!(rx.recv().await, Some(1));
+        rx.prepend(vec![2, 3]);
+        let mut out = Vec::new();
+        assert_eq!(rx.recv_many(&mut out, 4).await, 4);
+        assert_eq!(out, [2, 3, 4, 5]);
+        rx.prepend(vec![6]);
+        rx.close_handle().close();
+        assert_eq!(rx.recv().await, None);
     }
 
     #[test]
