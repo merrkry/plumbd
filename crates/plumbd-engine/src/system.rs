@@ -197,6 +197,13 @@ impl Receiver {
                 .with_borrow_mut(|buffers| self.receive(socket, &mut delivery, buffers));
             let (count, datagrams) = match result {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                // A shared reader has no single peer to terminate on an ICMP error.
+                Err(error)
+                    if matches!(delivery, Delivery::Shared(_))
+                        && plumbd_core::is_transient_udp_recv_error(&error) =>
+                {
+                    continue;
+                }
                 result => result?,
             };
             let messages = if count == self.batch {
@@ -453,4 +460,99 @@ fn bind_udp_socket(
         tracing::debug!(%error, "UDP GRO unavailable");
     }
     Ok(socket)
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+    use plumbd_core::udp_mapping::UdpScope;
+    use std::{future::poll_fn, os::fd::AsRawFd, time::Duration};
+
+    #[tokio::test]
+    async fn shared_socket_survives_peer_errors() {
+        tokio::time::timeout(Duration::from_secs(5), peer_errors())
+            .await
+            .unwrap();
+    }
+
+    async fn peer_errors() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = b.local_addr().unwrap();
+        // Keep the port allocated but reject traffic from our socket.
+        b.connect(target).await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mapped = socket.local_addr().unwrap();
+        // Request delivery of ICMP errors even on an unconnected Linux socket.
+        let enabled: libc::c_int = 1;
+        // SAFETY: setsockopt copies the initialized integer during this call.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVERR,
+                std::ptr::from_ref(&enabled).cast(),
+                size_of_val(&enabled) as _,
+            )
+        };
+        assert_eq!(rc, 0);
+        let scope = UdpScope::default();
+        let pool = Arc::new(UdpMappings::<SharedSocket>::default());
+        let client = "192.0.2.1:42000".parse().unwrap();
+        let register = |peer| {
+            let (origin, claim) = scope.bind(client, peer, |_, _, _| unreachable!());
+            let (route, incoming) = pool.register(origin, peer).unwrap();
+            (claim, route, incoming)
+        };
+        let (_a, route, mut replies) = register(a.local_addr().unwrap());
+        let (_b, other, incoming) = register(target);
+        assert!(Arc::ptr_eq(&route.mapping, &other.mapping));
+        socket
+            .send_to(b"before", a.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(a.recv_from(&mut buf).await.unwrap(), (6, mapped));
+        assert_eq!(&buf[..6], b"before");
+
+        // Start the reader with a port-unreachable error pending, before
+        // any successful reads can hide it in a recvmmsg batch.
+        socket.send_to(b"unreachable", target).await.unwrap();
+        socket.ready(Interest::ERROR).await.unwrap();
+        let shared = route
+            .mapping
+            .transport(|| async { Ok(SharedSocket::new(socket, &route.mapping)) })
+            .await
+            .unwrap();
+        a.send_to(b"still here", mapped).await.unwrap();
+        assert_eq!(replies.recv().await.as_deref(), Some(&b"still here"[..]));
+
+        let mut sender = NativeUdp::new(
+            shared.socket.clone(),
+            true,
+            Some(RoutedSocket {
+                peer: target,
+                route: other,
+                incoming,
+                writable: None,
+            }),
+        );
+        let oversized = [Bytes::from(vec![0; 65508])];
+        let error = poll_fn(|cx| sender.poll_send(cx, &oversized))
+            .await
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE));
+        drop(sender);
+        assert_eq!(shared.socket.local_addr().unwrap(), mapped);
+        shared
+            .socket
+            .send_to(b"after", a.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(a.recv_from(&mut buf).await.unwrap(), (5, mapped));
+        assert_eq!(&buf[..5], b"after");
+        a.send_to(b"ok", mapped).await.unwrap();
+        assert_eq!(replies.recv().await.as_deref(), Some(&b"ok"[..]));
+    }
 }

@@ -252,29 +252,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protocol_eof_retires_the_mapping_even_with_a_live_route() {
+    async fn slow_peer_is_isolated_but_protocol_eof_retires_all_routes() {
         let (ctx, _cancel) = Context::root();
         let scope = UdpScope::default();
         let pool = Arc::new(UdpMappings::<Relay>::default());
-        let target = Endpoint::Ip("192.0.2.1:8000".parse().unwrap());
-        let (mut inbound, _claim) =
-            scope.bind_association(7, &target, UdpFlow::pair(1024).0, |_, _, _| unreachable!());
-        let affinity = inbound.affinity().unwrap();
-        let conn = pool
-            .dial(target.clone(), move |_, mut uploads, replies| async move {
-                assert!(replies.is_shared());
-                Ok(async move {
-                    let (_, payload) = uploads.recv().await.unwrap();
-                    uploads.sent(payload.len());
+        let a = Endpoint::Ip("192.0.2.1:8000".parse().unwrap());
+        let b = Endpoint::Ip("192.0.2.2:8000".parse().unwrap());
+        let (opened, mut drivers) = tokio::sync::mpsc::unbounded_channel();
+        let open = async |target: &Endpoint| {
+            let (mut inbound, claim) =
+                scope.bind_association(7, target, UdpFlow::pair(1024).0, |_, _, _| unreachable!());
+            let affinity = inbound.affinity().unwrap();
+            let opened = opened.clone();
+            let conn = pool
+                .dial(target.clone(), move |_, mut uploads, replies| async move {
+                    opened.send(replies.clone()).unwrap();
+                    Ok(async move {
+                        while let Some((peer, payload)) = uploads.recv().await {
+                            uploads.sent(payload.len());
+                            if payload.is_empty() {
+                                break;
+                            }
+                            replies.deliver(peer, payload).await;
+                        }
+                    })
                 })
-            })
-            .with_resource_id(42);
-        let mut flow = conn.into_relay(&ctx, &target, &mut inbound).await.unwrap();
+                .with_resource_id(42);
+            let flow = conn.into_relay(&ctx, target, &mut inbound).await.unwrap();
+            (affinity, claim, flow)
+        };
+        let (affinity, _first, mut fast) = open(&a).await;
+        let (_, _second, mut slow) = open(&b).await;
         let mapping = affinity.mapping(42).unwrap();
-        flow.send(Bytes::from_static(b"payload")).await.unwrap();
-        assert_eq!(flow.recv().await, None);
-        assert_eq!(mapping.traffic().tx_packets, 1);
+        let old = drivers.try_recv().unwrap();
+        assert!(drivers.try_recv().is_err());
+        let ReturnPath::Shared(reader) = &old else {
+            panic!("expected shared transport")
+        };
+        // Hold a reader across EOF to exercise a late callback on a retired generation.
+        let reader = reader.upgrade().unwrap();
+        // Three datagrams plus queue overhead exceed the initial budget.
+        let burst = Bytes::from(vec![0; queue::INITIAL_BYTES / 3]);
+        for _ in 0..3 {
+            use futures_util::FutureExt;
+            assert!(
+                old.deliver(b.clone(), burst.clone())
+                    .now_or_never()
+                    .is_some()
+            );
+        }
+        assert_eq!(mapping.traffic().rx_packets, 2);
+        fast.send(Bytes::from_static(b"fast")).await.unwrap();
+        assert_eq!(fast.recv().await.unwrap(), b"fast"[..]);
+        assert_eq!(slow.recv().await.unwrap(), burst);
+        assert_eq!(slow.recv().await.unwrap(), burst);
+        fast.send(Bytes::new()).await.unwrap();
+        assert_eq!(fast.recv().await, None);
+        assert_eq!(slow.recv().await, None);
+        assert_eq!(mapping.traffic().tx_packets, 2);
         assert!(affinity.mapping(42).is_none());
         assert!(!affinity.is_closed());
+
+        let (_, _third, mut replacement) = open(&a).await;
+        let fresh = affinity.mapping(42).unwrap();
+        old.try_deliver(a, Bytes::from_static(b"late"));
+        reader.close();
+        replacement
+            .send(Bytes::from_static(b"fresh"))
+            .await
+            .unwrap();
+        assert_eq!(replacement.recv().await.unwrap(), b"fresh"[..]);
+        assert_eq!(fresh.traffic().rx_packets, 1);
+        assert_eq!(mapping.traffic().rx_packets, 3);
     }
 }
