@@ -603,6 +603,12 @@ impl UdpFlow {
         self
     }
 
+    pub fn affinity(&self) -> Option<crate::udp_mapping::UdpAffinity> {
+        self.origin
+            .as_ref()
+            .map(crate::udp_mapping::UdpOrigin::affinity)
+    }
+
     pub(crate) fn take_origin(&mut self) -> Option<crate::udp_mapping::UdpOrigin> {
         self.origin.take()
     }

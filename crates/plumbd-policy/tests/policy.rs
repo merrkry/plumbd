@@ -584,14 +584,9 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
+mod tun_support {
     use plumbd_core::{CoreError, PlatformHost, TunConfig};
-    use std::{
-        io,
-        os::{fd::OwnedFd, unix::net::UnixDatagram},
-    };
-    use tokio::net::UdpSocket;
+    use std::{io, os::fd::OwnedFd, sync::Arc};
 
     fn rfc1071_checksum(chunks: &[&[u8]]) -> u16 {
         let mut sum = 0u32;
@@ -610,7 +605,7 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
         !(sum as u16)
     }
 
-    fn build_ipv4_udp(
+    pub(super) fn build_ipv4_udp(
         src_ip: [u8; 4],
         src_port: u16,
         dst_ip: [u8; 4],
@@ -643,7 +638,7 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
         pkt
     }
 
-    struct ExternalTunPlatform(Option<Arc<OwnedFd>>);
+    pub(super) struct ExternalTunPlatform(pub Option<Arc<OwnedFd>>);
     impl PlatformHost for ExternalTunPlatform {
         fn external_tun_fd(
             &self,
@@ -657,7 +652,93 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
             }
         }
     }
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions() {
+    use std::os::unix::net::UnixDatagram;
+    use tokio::net::UdpSocket;
+    use tun_support::{ExternalTunPlatform, build_ipv4_udp};
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let (tun, peer) = UnixDatagram::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
+    let host = HostRuntime::new(
+        Arc::new(ExternalTunPlatform(Some(Arc::new(tun.into())))),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let instance = host
+        .start(runtime.launcher(
+            PolicySource::Bytes(test_policy_wasm()),
+            PolicyInstanceConfig {
+                env: vec![
+                    ("PLUMBD_TUN_NAME".into(), "affinity0".into()),
+                    ("PLUMBD_AFFINITY".into(), "1".into()),
+                ],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let send = async |destination: &UdpSocket| {
+        let packet = build_ipv4_udp(
+            [198, 18, 0, 2],
+            45001,
+            [127, 0, 0, 1],
+            destination.local_addr().unwrap().port(),
+            b"x",
+        );
+        peer.send(&packet).await.unwrap();
+    };
+    let receive = async |socket: &UdpSocket| {
+        let mut buf = [0; 8];
+        let (n, mapped) = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)) => result.unwrap().unwrap(),
+            status = instance.wait() => panic!("guest exited before forwarding UDP {status:?}"),
+        };
+        assert_eq!(&buf[..n], b"x");
+        mapped
+    };
+    // The guest holds both decisions until both routes have selected an outbound.
+    send(&a).await;
+    send(&b).await;
+    let mapped = receive(&a).await;
+    assert_eq!(receive(&b).await, mapped);
+    a.send_to(b"ok", mapped).await.unwrap();
+    let mut reply = [0; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[28..n], b"ok");
+    let mut events = instance.engine.subscribe_events();
+    let sessions = instance.engine.sessions();
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        assert!(instance.engine.close_session(session.id));
+        assert!(
+            matches!(events.recv().await.unwrap(), plumbd_engine::EngineEvent::SessionClosed(s) if s.id == session.id)
+        );
+    }
+    assert!(instance.engine.sessions().is_empty());
+    send(&c).await;
+    assert_eq!(receive(&c).await, mapped);
+    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+    use tokio::net::UdpSocket;
+    use tun_support::{ExternalTunPlatform, build_ipv4_udp};
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let wasm = test_policy_wasm();
 

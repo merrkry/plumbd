@@ -145,18 +145,24 @@ impl Worker {
             let (reply_tx, reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
             let handed_off = Arc::new(AtomicBool::new(false));
             let output = self.output.clone();
-            let (origin, claim) =
-                self.shared
-                    .udp_scope
-                    .bind(flow.source, flow.destination, move |peer, packet| {
-                        if let Some((source, destination)) = udp::reply_flow(flow, peer) {
-                            let _ = output.try_send(Transmit::Datagrams {
+            let (origin, claim) = self.shared.udp_scope.bind(
+                flow.source,
+                flow.destination,
+                move |peer, packet, traffic| {
+                    let len = packet.len();
+                    if let Some((source, destination)) = udp::reply_flow(flow, peer)
+                        && output
+                            .try_send(Transmit::Datagrams {
                                 source,
                                 destination,
                                 payload: vec![packet],
-                            });
-                        }
-                    });
+                            })
+                            .is_ok()
+                    {
+                        traffic.received(len);
+                    }
+                },
+            );
             let inbound_flow = UdpFlow::new(reply_tx, in_rx)
                 .with_origin(origin)
                 .with_direct_handoff(Box::new(udp_direct::Handoff {

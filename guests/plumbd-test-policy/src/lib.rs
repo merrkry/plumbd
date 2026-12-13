@@ -425,6 +425,9 @@ impl PolicyHandler for TestPolicy {
                     )));
                 }
             }
+            if env_var("PLUMBD_AFFINITY").is_some() {
+                return network::affinity(created.handle, outbound).await;
+            }
             default_destination = Some(target);
             (created, None)
         } else {

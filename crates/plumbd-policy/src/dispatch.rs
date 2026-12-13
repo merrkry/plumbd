@@ -10,7 +10,10 @@ use crate::{
     },
     network::Peer,
 };
-use plumbd_core::{BoxFuture, ConnState};
+use plumbd_core::{
+    BoxFuture, ConnState,
+    udp_mapping::{UdpAffinity, UdpMapping},
+};
 use plumbd_engine::{
     EngineError, Handlers, Outcome, SessionInfo, SniffConfig, SniffInfo, TcpHandler, TcpSession,
     UdpHandler, UdpSession,
@@ -51,6 +54,7 @@ pub(crate) struct RouteRequest {
 }
 
 pub struct Request {
+    affinity: Option<UdpAffinity>,
     reply_tx: oneshot::Sender<plumbd_engine::Result<Outcome<Peer>>>,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<ConnState>,
@@ -127,6 +131,10 @@ impl WasiPolicy {
                 source: info.source.map(Into::into),
                 destination: endpoint_to_wit(&info.destination),
                 request: Request {
+                    affinity: match &incoming {
+                        Incoming::Tcp(_) => None,
+                        Incoming::Udp(session) => session.affinity(),
+                    },
                     reply_tx,
                     commands,
                     state,
@@ -240,7 +248,95 @@ impl<T: Delivery> StreamProducer<PolicyState> for Requests<T> {
     }
 }
 
+impl wit_engine::HostUdpMapping for PolicyState {
+    fn outbound_id(
+        &mut self,
+        mapping: Resource<UdpMapping>,
+    ) -> wasmtime::Result<types::OutboundId> {
+        Ok(types::OutboundId {
+            raw: self.table.get(&mapping)?.outbound_id(),
+        })
+    }
+
+    fn traffic(
+        &mut self,
+        mapping: Resource<UdpMapping>,
+    ) -> wasmtime::Result<wit_engine::UdpTraffic> {
+        let t = self.table.get(&mapping)?.traffic();
+        Ok(wit_engine::UdpTraffic {
+            tx_bytes: t.tx_bytes,
+            rx_bytes: t.rx_bytes,
+            tx_packets: t.tx_packets,
+            rx_packets: t.rx_packets,
+        })
+    }
+
+    fn drop(&mut self, mapping: Resource<UdpMapping>) -> wasmtime::Result<()> {
+        self.table.delete(mapping)?;
+        Ok(())
+    }
+}
+
+impl wit_engine::HostUdpAffinity for PolicyState {
+    fn id(&mut self, affinity: Resource<UdpAffinity>) -> wasmtime::Result<u64> {
+        Ok(self.table.get(&affinity)?.id())
+    }
+
+    fn duplicate(
+        &mut self,
+        affinity: Resource<UdpAffinity>,
+    ) -> wasmtime::Result<Resource<UdpAffinity>> {
+        let observer = self.table.get(&affinity)?.clone();
+        Ok(self.table.push(observer)?)
+    }
+
+    fn mapping(
+        &mut self,
+        affinity: Resource<UdpAffinity>,
+        target: Resource<plumbd_engine::Outbound>,
+    ) -> wasmtime::Result<Option<Resource<UdpMapping>>> {
+        let id = self.table.get(&target)?.id();
+        let mapping = self.table.get(&affinity)?.mapping(id.get());
+        Ok(mapping.map(|m| self.table.push(m)).transpose()?)
+    }
+
+    fn mappings(
+        &mut self,
+        affinity: Resource<UdpAffinity>,
+    ) -> wasmtime::Result<Vec<Resource<UdpMapping>>> {
+        let mappings = self.table.get(&affinity)?.mappings();
+        mappings
+            .into_iter()
+            .map(|m| Ok(self.table.push(m)?))
+            .collect()
+    }
+
+    fn drop(&mut self, affinity: Resource<UdpAffinity>) -> wasmtime::Result<()> {
+        self.table.delete(affinity)?;
+        Ok(())
+    }
+}
+
+impl wit_engine::HostUdpAffinityWithStore<PolicyState> for HasSelf<PolicyState> {
+    async fn closed(
+        accessor: &Accessor<PolicyState, Self>,
+        affinity: Resource<UdpAffinity>,
+    ) -> wasmtime::Result<()> {
+        let observer = accessor.with(|mut store| store.get().table.get(&affinity).cloned())?;
+        observer.closed().await;
+        Ok(())
+    }
+}
+
 impl wit_engine::HostIncoming for PolicyState {
+    fn affinity(
+        &mut self,
+        request: Resource<Request>,
+    ) -> wasmtime::Result<Option<Resource<UdpAffinity>>> {
+        let observer = self.table.get(&request)?.affinity.clone();
+        Ok(observer.map(|a| self.table.push(a)).transpose()?)
+    }
+
     fn state(
         &mut self,
         request: Resource<Request>,

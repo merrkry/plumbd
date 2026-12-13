@@ -1001,7 +1001,9 @@ impl UdpConn {
             && addr.ip() == addr.ip().to_canonical()
             && self.target() == Some(destination)
         {
-            inbound.take_origin()
+            inbound
+                .take_origin()
+                .map(|origin| origin.with_outbound(self.resource_id()))
         } else {
             None
         };

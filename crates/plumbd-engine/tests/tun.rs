@@ -366,7 +366,8 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     let (tx, mut output) = mpsc::unbounded_channel();
     let tun = CustomTun::new("udp0", 1500, None, vec![(MemRx(rx), MemTx(tx))]).unwrap();
     let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
-    inbound.serve_tun(Forward::new(system())).unwrap();
+    let original = system();
+    inbound.serve_tun(Forward::new(original.clone())).unwrap();
     let client = "192.0.2.1:43000".parse().unwrap();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -421,6 +422,32 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
         decode_ipv4_udp(&packet),
         (b.local_addr().unwrap(), client, b"survived".to_vec())
     );
+    let last = engine
+        .sessions()
+        .into_iter()
+        .find(|s| s.destination == Endpoint::Ip(b.local_addr().unwrap()))
+        .unwrap();
+    assert!(engine.close_session(last.id));
+    assert!(
+        matches!(events.recv().await.unwrap(), plumbd_engine::EngineEvent::SessionClosed(s) if s.id == last.id)
+    );
+
+    // C is claimed by the replacement outbound. Only D can arrive through
+    // the original socket, even though it has no destination sessions left.
+    let d = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    c.send_to(b"wrong route", mapped).await.unwrap();
+    d.send_to(b"unsolicited", mapped).await.unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(3), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode_ipv4_udp(&packet),
+        (d.local_addr().unwrap(), client, b"unsolicited".to_vec())
+    );
+    assert_eq!(engine.sessions().len(), 1);
+    original.abort().await;
+    let _released = UdpSocket::bind(mapped).await.unwrap();
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
 }
 
