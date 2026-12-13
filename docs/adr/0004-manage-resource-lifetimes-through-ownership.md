@@ -17,6 +17,7 @@ status: accepted
 ## Considered Options
 
 - An explicit dependency graph built at registration
+- Engine-managed replaceable slots
 - Owning handles with separate controls for admission and cancellation
 
 ## Decision Outcome
@@ -35,6 +36,12 @@ A drain stops new work and waits for accepted work to finish. An abort also canc
 - Good, because the engine can reject attempts to close a resource with dependents and drain dependents before their carriers during shutdown
 - Bad, because policy authors must keep declarations in sync with what their code captures and uses
 - Bad, because listing every candidate keeps unused outbounds alive and cannot account for candidates added later
+
+### Engine-managed replaceable slots
+
+- Good, because the engine controls handoff and draining directly behind a stable reference
+- Bad, because each replaceable resource kind requires its own slot and replacement API instead of using ordinary values and collections
+- Bad, because fixed one-for-one slots do not fit dynamic selection across changing collections and still need separate lifetime tracking for work already accepted
 
 ### Owning handles with separate controls for admission and cancellation
 
