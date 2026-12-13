@@ -17,8 +17,11 @@ runs:
         platform="${RUNNER_OS}-${RUNNER_ARCH}"
         if [[ "$SCOPE" == deps ]]; then
           home="${CARGO_HOME:-$HOME/.cargo}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            home="$(cygpath -m "$home")"
+          fi
           paths=("$home/registry/index" "$home/registry/cache" "$home/git/db")
-          prefix="deps-cargo-$platform"
+          prefix="deps-cargo-$platform-$GITHUB_JOB"
           hash="${{ hashFiles('Cargo.lock', 'guests/Cargo.lock') }}"
         else
           rust_version="$(mise exec rust -- rustc --version | cut -d ' ' -f 2)"
