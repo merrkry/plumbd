@@ -6,7 +6,7 @@ This directory records architectural decisions that are hard to reverse, surpris
 
 - Format: [MADR 4.0](https://adr.github.io/madr/), using `-` list markers and unwrapped paragraphs to match the rest of the repository.
 - Naming: `NNNN-slug.md`, named after the decision rather than a module or subsystem.
-- Lifecycle: accepted ADRs are immutable in substance. When a decision changes, add a new ADR and update the old one's `status` to `superseded by ADR-NNNN`. Valid statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
+- Lifecycle: the wording of an accepted ADR may evolve with the implementation as long as the decision and its underlying trade-offs still hold. If the decision or its trade-offs change materially, add a new ADR and update the old one's `status` to `superseded by ADR-NNNN`. Valid statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
 
 ## Index
 

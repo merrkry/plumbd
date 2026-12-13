@@ -11,7 +11,7 @@ Plumbd is a rewrite of [Kotoconn](https://github.com/merrkry/kotoconn), where Qu
 ## Decision Drivers
 
 - Practical packaging and deployment across desktop (Linux, Windows) and mobile (Android), including mobile binary-size, memory, and JIT constraints
-- Host-mediated networking so policy's built-in network APIs route through Plumbd's outbounds instead of silently bypassing the proxy
+- Host-mediated networking so high-level requests use the outbounds and resolvers selected by policy
 - Low toolchain and cross-language binding complexity across the Rust/policy boundary
 - Strong support for asynchronous and network programming
 - A usable standard library, avoiding rebuilding core primitives in the host and falling back into custom-DSL maintenance
@@ -38,7 +38,7 @@ Chosen option: "WASI 0.3 with Wasmtime (Cranelift JIT on desktop, Pulley bytecod
 - Good, because runtime memory and binary footprint stay low, and Pulley avoids JIT signal-handler conflicts with Android ART
 - Good, because WASI 0.3's native async component model supports concurrent async networking directly without older WASI's inverted event-loop workarounds
 - Good, because WASI 0.3 is supported on stable Rust since 1.100
-- Good, because policy's networking APIs route through Plumbd's outbounds with domain preservation and scoped cleanup
+- Good, because the host can offer WASI HTTP without granting [direct network access](../design.md#inbounds-and-outbounds)
 - Good, because WIT keeps cross-language boundary tooling unified and guest languages bring their own standard libraries
 - Bad, because non-Rust WASI 0.3 tooling is still maturing
 - Bad, because policy requires a compilation step and has no runtime `eval`, so code updates replace the component
