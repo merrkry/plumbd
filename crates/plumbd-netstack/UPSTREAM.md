@@ -2,10 +2,12 @@
 
 `plumbd-netstack` is a trimmed, standalone L3/L4 TCP/IP wire codec and TCP state machine derived from [`smoltcp`](https://github.com/smoltcp-rs/smoltcp) (0BSD license, see [LICENSE](LICENSE)).
 
-## Baseline
+## Upstream and Fork Revisions
 
-- Upstream `smoltcp-rs/smoltcp` `main`: commit `c68ace4` (post-`v0.14.0`, PR #1247)
+- Upstream baseline (`smoltcp-rs/smoltcp` branch `main`): commit `c68ace4` (post-`v0.14.0`, PR #1247)
 - Fork baseline (`merrkry/smoltcp` branch `kotoconn`): commit `fb6e96b9b3134d4bad94b4537d94c5e17961f90c`
+
+The retained modules include all applicable upstream fixes through [`7de3776`](https://github.com/smoltcp-rs/smoltcp/commit/7de37764f793ad70c44096d746f9f8715496709b).
 
 ## Local Modifications Beyond Upstream
 
@@ -17,8 +19,8 @@
 
 ## Trimmed Scope
 
-Removed `iface`, `SocketSet`, Ethernet/ARP, ICMP/ICMPv6, DHCP, DNS, 6LoWPAN, IEEE 802.15.4, and upstream Cargo feature matrices. Only IPv4, IPv6 (with extension headers and fragmentation), TCP, UDP wire codecs, and the TCP state machine with congestion control remain.
+`plumbd-netstack` provides the IPv4, IPv6, TCP, and UDP wire codecs in `src/wire/`, including IPv6 extension and fragment headers. The TCP state machine in `src/socket/tcp.rs` uses `src/socket/tcp/congestion/` for congestion control and `src/storage/assembler.rs` to track gaps in received data.
 
-## Cherry-Picking Upstream Fixes
+`plumbd-tun` handles packet I/O, IP fragment reassembly, scheduling, buffer pools, and TCP and UDP flow tables.
 
-When auditing upstream `smoltcp` fixes after `c68ace4`, focus on `src/socket/tcp.rs`, `src/socket/tcp/congestion/`, `src/storage/assembler.rs`, and `src/wire/{ip,ipv4,ipv6*,tcp,udp}.rs`. Keep scheduling, packet I/O, memory pooling, and flow tables in `plumbd-tun`.
+`plumbd-netstack` excludes smoltcp's `iface`, `SocketSet`, `PacketBuffer`, Ethernet/ARP, ICMP/ICMPv6, DHCP, DNS, 6LoWPAN, IEEE 802.15.4, and Cargo feature matrix.

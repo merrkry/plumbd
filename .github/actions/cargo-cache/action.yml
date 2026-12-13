@@ -42,13 +42,13 @@ runs:
           echo "restore=$prefix-"
         } >> "$GITHUB_OUTPUT"
     - if: github.ref == 'refs/heads/master'
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: ${{ steps.cache.outputs.path }}
         key: ${{ steps.cache.outputs.key }}
         restore-keys: ${{ steps.cache.outputs.restore }}
     - if: github.ref != 'refs/heads/master'
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         path: ${{ steps.cache.outputs.path }}
         key: ${{ steps.cache.outputs.key }}

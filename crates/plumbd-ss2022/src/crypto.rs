@@ -4,9 +4,9 @@
 use crate::{AEAD_TAG_LEN, CipherMethod, MAX_TIMESTAMP_DIFF_SECS, RawKey, Result, Ss2022Error};
 use aes::{
     Aes128, Aes256,
-    cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
+    cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
 };
-use aes_gcm::{Aes128Gcm, Aes256Gcm, aead::AeadInPlace};
+use aes_gcm::{AeadInOut, Aes128Gcm, Aes256Gcm};
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,7 +45,7 @@ pub(crate) fn aes_ecb_encrypt_block(
     key: &RawKey,
     block: [u8; 16],
 ) -> Result<[u8; 16]> {
-    let mut arr = GenericArray::from(block);
+    let mut arr = Array::from(block);
     match method {
         CipherMethod::Aes128Gcm => {
             let cipher = Aes128::new_from_slice(key.as_bytes())
@@ -71,7 +71,7 @@ pub(crate) fn aes_ecb_decrypt_block(
     key: &RawKey,
     block: [u8; 16],
 ) -> Result<[u8; 16]> {
-    let mut arr = GenericArray::from(block);
+    let mut arr = Array::from(block);
     match method {
         CipherMethod::Aes128Gcm => {
             let cipher = Aes128::new_from_slice(key.as_bytes())
@@ -117,7 +117,7 @@ impl StreamAead {
     }
 
     pub(crate) fn seal_in_place(&self, nonce: &[u8; 12], buf: &mut Vec<u8>) -> Result<()> {
-        let n = GenericArray::from_slice(nonce);
+        let n = nonce.into();
         match self {
             Self::Aes128(c) => c.encrypt_in_place(n, b"", buf),
             Self::Aes256(c) => c.encrypt_in_place(n, b"", buf),
@@ -130,7 +130,7 @@ impl StreamAead {
         if buf.len() < AEAD_TAG_LEN {
             return Err(Ss2022Error::AuthFailed);
         }
-        let n = GenericArray::from_slice(nonce);
+        let n = nonce.into();
         match self {
             Self::Aes128(c) => c.decrypt_in_place(n, b"", buf),
             Self::Aes256(c) => c.decrypt_in_place(n, b"", buf),
@@ -179,7 +179,7 @@ pub(crate) fn xchacha_seal_in_place(
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
         .map_err(|_| Ss2022Error::InvalidConfig("invalid XChaCha20 key".into()))?;
     cipher
-        .encrypt_in_place(GenericArray::from_slice(nonce), b"", buf)
+        .encrypt_in_place(nonce.into(), b"", buf)
         .map_err(|_| Ss2022Error::AuthFailed)
 }
 
@@ -194,7 +194,7 @@ pub(crate) fn xchacha_open_in_place(
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
         .map_err(|_| Ss2022Error::InvalidConfig("invalid XChaCha20 key".into()))?;
     cipher
-        .decrypt_in_place(GenericArray::from_slice(nonce), b"", buf)
+        .decrypt_in_place(nonce.into(), b"", buf)
         .map_err(|_| Ss2022Error::AuthFailed)
 }
 

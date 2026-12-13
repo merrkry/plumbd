@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SING_BOX_VERSION: 1.15.0-alpha.16
-  SING_BOX_SHA256: 7ffb5ed47ced8f7bf8f082539f4743690bb73985b81d393842dc03cd4f7cf72c
+  SING_BOX_VERSION: 1.15.0-beta.1
+  SING_BOX_SHA256: de79d0b54d1e633072b97500d914ee22917cbe5cd328b01a1d2a74dc6cc1d686
   HYSTERIA_VERSION: v2.14.0
   HYSTERIA_SHA256: fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2
 
@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - &checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -44,7 +44,7 @@ jobs:
           scope: guests
       - name: Cache external interop peer binaries
         id: interop-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/interop-bins
           key: interop-bins-linux-amd64-sb-${{ env.SING_BOX_VERSION }}-hy-${{ env.HYSTERIA_VERSION }}
