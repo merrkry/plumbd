@@ -474,6 +474,27 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[tokio::test]
+    async fn closed_affinity_hides_mappings_before_transport_cleanup() {
+        let scope = UdpScope::default();
+        let (origin, _claim) = scope.bind(
+            "192.0.2.1:43000".parse().unwrap(),
+            "198.18.0.1:3478".parse().unwrap(),
+            |_, _, _| unreachable!(),
+        );
+        let affinity = origin.affinity();
+        // Scope cancellation wakes observers before running pool cleanup callbacks.
+        let traffic = Arc::new(MappingTraffic::default());
+        affinity.publish(7, &traffic);
+        let observation = affinity.mapping(7).unwrap();
+        scope.close();
+        affinity.closed().await;
+        assert!(affinity.mapping(7).is_none());
+        assert!(affinity.mappings().is_empty());
+        affinity.retire(7, &traffic);
+        assert_eq!(observation.outbound_id(), 7);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn affinity_spans_pending_sessions_and_idle_mappings_but_not_observers() {
         let scope = UdpScope::default();

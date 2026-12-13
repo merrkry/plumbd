@@ -87,7 +87,11 @@ impl UdpAffinity {
     }
 
     pub fn mapping(&self, outbound_id: u64) -> Option<UdpMapping> {
-        let traffic = self.mappings.lock().get(&outbound_id)?.clone();
+        let mappings = self.mappings.lock();
+        if self.is_closed() {
+            return None;
+        }
+        let traffic = mappings.get(&outbound_id)?.clone();
         Some(UdpMapping {
             outbound_id,
             traffic,
@@ -95,8 +99,11 @@ impl UdpAffinity {
     }
 
     pub fn mappings(&self) -> Vec<UdpMapping> {
-        self.mappings
-            .lock()
+        let mappings = self.mappings.lock();
+        if self.is_closed() {
+            return Vec::new();
+        }
+        mappings
             .iter()
             .map(|(&outbound_id, traffic)| UdpMapping {
                 outbound_id,
