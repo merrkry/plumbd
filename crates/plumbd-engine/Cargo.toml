@@ -47,6 +47,7 @@ tracing.workspace = true
 [dev-dependencies]
 base64.workspace = true
 hickory-proto.workspace = true
+is.workspace = true
 plumbd-host.workspace = true
 plumbd-netstack.workspace = true
 proptest.workspace = true
