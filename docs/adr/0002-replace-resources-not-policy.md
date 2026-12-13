@@ -17,28 +17,28 @@ In practice, proxy users need dynamic runtime updates (such as changing rule set
 
 ## Considered Options
 
-- Make-before-break resource lifecycle APIs inside policy, with no hot reload for policy code
+- Make-before-break resource replacement inside policy, with no hot reload for policy code
 - Full policy hot reload (overlapping generations or dynamic code reload)
 - Static startup configuration with engine restart for every change
 
 ## Decision Outcome
 
-Chosen option: "Make-before-break resource lifecycle APIs inside policy, with no hot reload for policy code", because it meets every decision driver (see below).
+Chosen option: "Make-before-break resource replacement inside policy, with no hot reload for policy code", because it meets every decision driver (see below).
 
 This splits runtime updates into two parts:
 
-- **Dynamic resource replacement inside a running policy**: The engine exposes a constrained resource lifecycle API that gives policy a make-before-break model for replacing native resources, while the engine handles handoff and drains in-flight traffic. This does not cover mutually exclusive resources such as TUN or fixed ports.
+- **Dynamic resource replacement inside a running policy**: Policy replaces native resources make-before-break, switching to the replacement while the engine drains in-flight work on the old resource. This does not cover replacing mutually exclusive resources themselves (such as TUN or fixed ports).
 - **No hot reload for policy code**: Updating policy code stops and restarts the engine cleanly rather than overlapping two policy instances, while the host shell retains long-lived OS resources (such as an Android VPN TUN descriptor) across restarts.
 
 ## Pros and Cons of the Options
 
-### Make-before-break resource lifecycle APIs inside policy, with no hot reload for policy code
+### Make-before-break resource replacement inside policy, with no hot reload for policy code
 
 - Good, because routine outbound, DNS, and rule updates happen without interrupting active sessions
-- Good, because the engine handles handoff and cleanup, keeping resource lifecycles predictable
+- Good, because the engine drains and cleans up retiring resources, keeping resource lifecycles predictable
 - Good, because only one policy instance runs at a time, avoiding cross-generation handoff complexity
 - Good, because Android code upgrades can restart the engine while keeping the VPN service and permission alive
-- Bad, because mutually exclusive resources (such as TUN or fixed ports) cannot be swapped make-before-break
+- Bad, because mutually exclusive resources themselves (such as TUN or fixed ports) cannot be swapped make-before-break
 - Bad, because policy code upgrades briefly interrupt active connections during engine restart
 
 ### Full policy hot reload (overlapping generations or dynamic code reload)
@@ -51,3 +51,8 @@ This splits runtime updates into two parts:
 
 - Good, because resource lifecycles are trivial and every change follows one restart path
 - Bad, because routine rule-set or outbound updates drop active connections unnecessarily
+
+## More Information
+
+- [ADR-0004](0004-manage-resource-lifetimes-through-ownership.md) defines how resource ownership and draining preserve accepted work across replacement.
+- [ADR-0005](0005-separate-external-io-from-protocol-serving.md) separates exclusive external I/O from protocol serving so serving can be replaced without releasing the underlying resource.
