@@ -23,6 +23,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+      - name: Cache Cargo downloads
+        uses: ./.github/actions/cargo-cache
         with:
-          cache-scope: checks
+          scope: deps
+      - name: Cache Cargo builds
+        uses: ./.github/actions/cargo-cache
+        with:
+          scope: checks
       - run: mise exec -- cargo xtask check
