@@ -1,9 +1,10 @@
 //! Linux batched UDP I/O (`UDP_SEGMENT` GSO, `sendmmsg`, `UDP_GRO`, `recvmmsg`)
-//! operating directly on connected sockets and `Bytes` payloads.
+//! operating directly on connected or shared sockets and `Bytes` payloads.
 
 use bytes::Bytes;
 use plumbd_core::pool::Lease;
-use std::{io, os::fd::AsRawFd};
+use socket2::{SockAddr, SockAddrStorage};
+use std::{io, net::SocketAddr, os::fd::AsRawFd};
 use tokio::net::UdpSocket;
 
 pub(crate) const MAX_BATCH: usize = 32;
@@ -28,10 +29,16 @@ impl Sender {
         }
     }
 
-    pub(crate) fn send(&mut self, socket: &UdpSocket, packets: &[Bytes]) -> io::Result<usize> {
+    pub(crate) fn send(
+        &mut self,
+        socket: &UdpSocket,
+        packets: &[Bytes],
+        target: Option<SocketAddr>,
+    ) -> io::Result<usize> {
         if packets.is_empty() {
             return Ok(0);
         }
+        let target = target.map(SockAddr::from);
         let packets = &packets[..packets.len().min(MAX_BATCH)];
         if self.gso && packets.len() > 1 && !packets[0].is_empty() {
             let size = packets[0].len();
@@ -43,7 +50,7 @@ impl Sender {
                     .take_while(|payload| payload.len() == size)
                     .count();
                 if count > 1 {
-                    match send_gso(socket, &packets[..count], size as u16) {
+                    match send_gso(socket, &packets[..count], size as u16, target.as_ref()) {
                         Ok(()) => return Ok(count),
                         Err(error)
                             if matches!(
@@ -64,11 +71,16 @@ impl Sender {
                 }
             }
         }
-        send_mmsg(socket, packets)
+        send_mmsg(socket, packets, target.as_ref())
     }
 }
 
-fn send_gso(socket: &UdpSocket, packets: &[Bytes], size: u16) -> io::Result<()> {
+fn send_gso(
+    socket: &UdpSocket,
+    packets: &[Bytes],
+    size: u16,
+    target: Option<&SockAddr>,
+) -> io::Result<()> {
     assert!(!packets.is_empty() && packets.len() <= MAX_BATCH);
     let mut vectors = std::array::from_fn::<_, MAX_BATCH, _>(|_| libc::iovec {
         iov_base: std::ptr::null_mut(),
@@ -85,6 +97,10 @@ fn send_gso(socket: &UdpSocket, packets: &[Bytes], size: u16) -> io::Result<()> 
     // and larger than `CMSG_SPACE(sizeof(u16))` on all supported Linux ABIs.
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     let mut control = [0usize; 8];
+    if let Some(addr) = target {
+        message.msg_name = addr.as_ptr().cast_mut().cast();
+        message.msg_namelen = addr.len();
+    }
     message.msg_iov = vectors.as_mut_ptr();
     message.msg_iovlen = packets.len() as _;
     message.msg_control = control.as_mut_ptr().cast();
@@ -118,7 +134,11 @@ fn send_gso(socket: &UdpSocket, packets: &[Bytes], size: u16) -> io::Result<()> 
     Ok(())
 }
 
-pub(crate) fn send_mmsg(socket: &UdpSocket, packets: &[Bytes]) -> io::Result<usize> {
+fn send_mmsg(
+    socket: &UdpSocket,
+    packets: &[Bytes],
+    target: Option<&SockAddr>,
+) -> io::Result<usize> {
     assert!(!packets.is_empty() && packets.len() <= MAX_BATCH);
     // SAFETY: Zeroed `mmsghdr` entries are valid; every iovec points to an
     // immutable `Bytes` slice live for this synchronous syscall.
@@ -128,6 +148,10 @@ pub(crate) fn send_mmsg(socket: &UdpSocket, packets: &[Bytes]) -> io::Result<usi
         iov_len: 0,
     });
     for (index, payload) in packets.iter().enumerate() {
+        if let Some(addr) = target {
+            headers[index].msg_hdr.msg_name = addr.as_ptr().cast_mut().cast();
+            headers[index].msg_hdr.msg_namelen = addr.len();
+        }
         vectors[index] = libc::iovec {
             iov_base: payload.as_ptr().cast_mut().cast(),
             iov_len: payload.len(),
@@ -136,7 +160,7 @@ pub(crate) fn send_mmsg(socket: &UdpSocket, packets: &[Bytes]) -> io::Result<usi
         headers[index].msg_hdr.msg_iovlen = 1;
     }
 
-    // SAFETY: Connected socket already owns its destination; `headers` and
+    // SAFETY: The optional destination, `headers` and
     // `vectors` stay live across `sendmmsg`.
     let n = unsafe {
         libc::sendmmsg(
@@ -177,17 +201,23 @@ pub(crate) fn receive(
     buffers: &mut [Lease],
     lengths: &mut [usize; MAX_BATCH],
     segments: &mut [u16; MAX_BATCH],
+    mut sources: Option<&mut [SocketAddr; MAX_BATCH]>,
 ) -> io::Result<usize> {
     debug_assert!(!buffers.is_empty() && buffers.len() <= MAX_BATCH);
-    // SAFETY: Zeroed `mmsghdr` entries have no address buffer; each `Lease` is
+    // SAFETY: Zeroed `mmsghdr` entries are valid. Each `Lease` is
     // exclusively borrowed for this synchronous nonblocking `recvmmsg`.
     let mut headers: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
     let mut vectors = std::array::from_fn::<_, MAX_BATCH, _>(|_| libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
     });
+    let mut names = std::array::from_fn::<_, MAX_BATCH, _>(|_| SockAddrStorage::zeroed());
     let mut controls = [[0usize; 8]; MAX_BATCH];
     for (index, buffer) in buffers.iter_mut().enumerate() {
+        if sources.is_some() {
+            headers[index].msg_hdr.msg_name = std::ptr::from_mut(&mut names[index]).cast();
+            headers[index].msg_hdr.msg_namelen = size_of::<SockAddrStorage>() as _;
+        }
         let bytes = buffer.as_mut();
         vectors[index] = libc::iovec {
             iov_base: bytes.as_mut_ptr().cast(),
@@ -213,7 +243,17 @@ pub(crate) fn receive(
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    for index in 0..n as usize {
+    for (index, name) in names.into_iter().take(n as usize).enumerate() {
+        if let Some(addrs) = sources.as_mut() {
+            // SAFETY: recvmmsg filled one aligned sockaddr_storage for each
+            // received message on this IPv4 or IPv6 UDP socket.
+            let addr = unsafe { SockAddr::new(name, headers[index].msg_hdr.msg_namelen) };
+            let Some(source) = addr.as_socket() else {
+                lengths[index] = usize::MAX;
+                continue;
+            };
+            addrs[index] = source;
+        }
         segments[index] = 0;
         lengths[index] =
             if headers[index].msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
@@ -255,18 +295,21 @@ mod tests {
     #[tokio::test]
     async fn gso_and_gro_preserve_payloads_across_ipv4_and_ipv6() {
         for address in ["127.0.0.1:0", "[::1]:0"] {
-            for gro in [false, true] {
+            for (gro, shared) in [(false, false), (true, false), (false, true), (true, true)] {
                 let a = UdpSocket::bind(address).await.unwrap();
                 let b = UdpSocket::bind(address).await.unwrap();
-                a.connect(b.local_addr().unwrap()).await.unwrap();
-                b.connect(a.local_addr().unwrap()).await.unwrap();
+                let target = shared.then(|| b.local_addr().unwrap());
+                if !shared {
+                    a.connect(b.local_addr().unwrap()).await.unwrap();
+                    b.connect(a.local_addr().unwrap()).await.unwrap();
+                }
                 if gro {
                     let _ = enable_gro(&b);
                 }
                 let packets: Vec<Bytes> = (0..32u8).map(|i| Bytes::from(vec![i; 1024])).collect();
                 let mut sender = Sender::new(b.local_addr().unwrap().is_ipv4());
                 let sent = a
-                    .async_io(Interest::WRITABLE, || sender.send(&a, &packets))
+                    .async_io(Interest::WRITABLE, || sender.send(&a, &packets, target))
                     .await
                     .unwrap();
                 assert_eq!(sent, 32);
@@ -275,14 +318,28 @@ mod tests {
                 let mut buffers: Vec<_> = (0..32).map(|_| pool.acquire(65536)).collect();
                 let mut lengths = [0; MAX_BATCH];
                 let mut segments = [0; MAX_BATCH];
+                let mut sources = [b.local_addr().unwrap(); MAX_BATCH];
                 let mut received = Vec::new();
                 while received.len() < packets.len() {
                     let count = b
                         .async_io(Interest::READABLE, || {
-                            receive(&b, &mut buffers, &mut lengths, &mut segments)
+                            receive(
+                                &b,
+                                &mut buffers,
+                                &mut lengths,
+                                &mut segments,
+                                shared.then_some(&mut sources),
+                            )
                         })
                         .await
                         .unwrap();
+                    if shared {
+                        assert!(
+                            sources[..count]
+                                .iter()
+                                .all(|s| *s == a.local_addr().unwrap())
+                        );
+                    }
                     for i in 0..count {
                         let bytes = &buffers[i].as_ref()[..lengths[i]];
                         let size = if segments[i] == 0 {
@@ -313,12 +370,12 @@ mod tests {
                 Bytes::from(vec![4u8; 1]),
             ];
             let sent = a
-                .async_io(Interest::WRITABLE, || send_mmsg(&a, &packets))
+                .async_io(Interest::WRITABLE, || send_mmsg(&a, &packets, None))
                 .await
                 .unwrap();
             assert_eq!(sent, 3);
-            assert!(send_mmsg(&a, &packets[sent..]).is_err());
-            assert_eq!(send_mmsg(&a, &packets[sent + 1..]).unwrap(), 1);
+            assert!(send_mmsg(&a, &packets[sent..], None).is_err());
+            assert_eq!(send_mmsg(&a, &packets[sent + 1..], None).unwrap(), 1);
 
             let pool = Pool::default();
             let mut buffers: Vec<_> = (0..4).map(|_| pool.acquire(65536)).collect();
@@ -328,7 +385,7 @@ mod tests {
             while received.len() < 4 {
                 let count = b
                     .async_io(Interest::READABLE, || {
-                        receive(&b, &mut buffers, &mut lengths, &mut segments)
+                        receive(&b, &mut buffers, &mut lengths, &mut segments, None)
                     })
                     .await
                     .unwrap();

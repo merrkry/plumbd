@@ -43,6 +43,7 @@ impl FlowLimits {
 }
 
 pub(crate) struct Shared {
+    pub udp_scope: plumbd_core::udp_mapping::UdpScope,
     pub drained: mpsc::UnboundedSender<usize>,
     pub hash: RandomState,
     pub inboxes: Vec<queue::Sender<Forwarded>>,

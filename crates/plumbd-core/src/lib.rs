@@ -14,6 +14,7 @@ pub mod pool;
 pub mod queue;
 pub mod resolve;
 pub mod server;
+pub mod udp_mapping;
 pub mod util;
 
 pub use activity::Activity;

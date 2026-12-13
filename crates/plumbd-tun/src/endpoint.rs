@@ -345,6 +345,7 @@ where
     let (drained, mut drains) = mpsc::unbounded_channel();
     let reassembly = crate::packet::ReassemblyLimits::default();
     let shared = Arc::new(Shared {
+        udp_scope: Default::default(),
         drained,
         // Per-endpoint randomized hash resists flow-pinning HashDoS onto a single worker.
         hash: RandomState::new(),

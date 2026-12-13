@@ -454,9 +454,9 @@ impl UdpHandler for StaticForwardPolicy {
 }
 
 /// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
-/// forwarded directly via `OutboundSpec::System` (zero WASI overhead).
+/// forwarded directly over System or through another SOCKS5 server.
 pub(crate) async fn start_in_process_socks5(
-    listen: SocketAddr,
+    via: Option<SocketAddr>,
 ) -> Result<(
     Arc<Engine>,
     plumbd_engine::Inbound,
@@ -467,13 +467,21 @@ pub(crate) async fn start_in_process_socks5(
     let system = engine.create_outbound(OutboundSpec::System {
         hints: SocketHints::default(),
     })?;
+    let outbound = match via {
+        Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
+            server: plumbd_core::Endpoint::Ip(server),
+            credentials: None,
+            carrier: system,
+        })?,
+        None => system,
+    };
     let policy = Arc::new(StaticForwardPolicy {
-        forward: Forward::new(system),
+        forward: Forward::new(outbound),
         routed_count: AtomicU64::new(0),
     });
     let (inbound, addr) = engine
         .listen(
-            listen,
+            "127.0.0.1:0".parse()?,
             Protocol::Socks5 {
                 credentials: None,
                 udp_idle_timeout: None,
@@ -501,7 +509,7 @@ fn run_generic_relay_test(
         .build()?;
 
     let (socks_engine, _socks_inbound, socks_addr, socks_policy) =
-        rt.block_on(start_in_process_socks5("127.0.0.1:0".parse()?))?;
+        rt.block_on(start_in_process_socks5(None))?;
 
     let mut daemon = PlumbdDaemon::spawn_tun(
         artifacts,
