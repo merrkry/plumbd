@@ -15,10 +15,10 @@ use bytes::Bytes;
 use plumbd_core::{
     BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
     InboundHandler, UdpFlow, queue,
+    udp_mapping::{MappingTraffic, UdpScope},
 };
 use plumbd_proto::{HandshakeLimiter, MAX_IDLE_TIMEOUT, with_handshake_timeout};
 use std::{
-    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc,
@@ -76,11 +76,6 @@ impl Hysteria2ServerConfig {
     }
 }
 
-struct SessionUdpMeta {
-    flow_count: usize,
-    next_reply_packet_id: u16,
-}
-
 struct ServerUdpFlow {
     generation: u64,
     tx: queue::Sender<Bytes>,
@@ -91,6 +86,7 @@ enum UdpServerEvent {
     Reply {
         session_id: u32,
         source: Endpoint,
+        alternate: Option<Arc<MappingTraffic>>,
         payload: Bytes,
     },
     Finished {
@@ -518,18 +514,12 @@ async fn serve_udp_datagrams(
 ) {
     let mut reasm = UdpReassembler::new();
     let mut flows = ExpiringTable::<(u32, Endpoint), ServerUdpFlow>::new();
-    let mut sessions = HashMap::<u32, SessionUdpMeta>::new();
+    let scope = UdpScope::default();
+    // Fragments share an ID per packet. Keep the sequence alive even when
+    // the last target on a session has expired and only its mapping remains.
+    let mut next_reply_packet_id = 0u16;
     let (event_tx, mut event_rx) = mpsc::channel::<UdpServerEvent>(256);
     let mut next_gen: u64 = 0;
-
-    let dec_session = |sessions: &mut HashMap<u32, SessionUdpMeta>, sid: u32| {
-        if let Some(meta) = sessions.get_mut(&sid) {
-            meta.flow_count = meta.flow_count.saturating_sub(1);
-            if meta.flow_count == 0 {
-                sessions.remove(&sid);
-            }
-        }
-    };
 
     loop {
         if conn_ctx.is_cancelled() || admission.is_cancelled() {
@@ -541,7 +531,6 @@ async fn serve_udp_datagrams(
             for (_, f) in flows.drain_all() {
                 f.cancel.cancel_with(cause.clone());
             }
-            sessions.clear();
             break;
         }
 
@@ -558,41 +547,35 @@ async fn serve_udp_datagrams(
                 for (_, f) in flows.drain_all() {
                     f.cancel.cancel_with(CancelCause::Aborted);
                 }
-                sessions.clear();
                 break;
             }
             _ = admission.cancelled() => {
                 for (_, f) in flows.drain_all() {
                     f.cancel.cancel_with(CancelCause::Draining);
                 }
-                sessions.clear();
                 break;
             }
             () = sleep_expiry => {
-                for ((sid, _), f) in flows.evict_expired(Instant::now()) {
-                    dec_session(&mut sessions, sid);
+                for (_, f) in flows.evict_expired(Instant::now()) {
                     f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                 }
             }
             Some(ev) = event_rx.recv() => {
                 match ev {
-                    UdpServerEvent::Reply { session_id, source, payload } => {
-                        let now = Instant::now();
-                        let key = (session_id, source.clone());
-                        if flows.get_and_touch(&key, now + idle_timeout).is_some()
-                            && let Some(meta) = sessions.get_mut(&session_id)
-                            && let Some(max_dgram) = connection.max_datagram_size()
-                        {
-                            let pid = meta.next_reply_packet_id;
-                            meta.next_reply_packet_id = pid.wrapping_add(1);
-                            if let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram) {
-                                for frag in frags {
-                                    match connection.send_datagram(frag) {
-                                        Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
+                    UdpServerEvent::Reply { session_id, source, payload, alternate } => {
+                        if alternate.is_none() && flows.get_and_touch(
+                            &(session_id, source.clone()), Instant::now() + idle_timeout,
+                        ).is_none() {
+                            continue;
+                        }
+                        let Some(max_dgram) = connection.max_datagram_size() else { continue };
+                        let pid = next_reply_packet_id;
+                        next_reply_packet_id = pid.wrapping_add(1);
+                        let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram)
+                        else { continue };
+                        let sent = frags.into_iter().all(|frag| connection.send_datagram(frag).is_ok());
+                        if sent && let Some(traffic) = alternate {
+                            traffic.received(payload.len());
                         }
                     }
                     UdpServerEvent::Finished { session_id, destination, generation } => {
@@ -601,7 +584,6 @@ async fn serve_udp_datagrams(
                             && flow.generation == generation
                         {
                             flows.remove(&key);
-                            dec_session(&mut sessions, session_id);
                         }
                     }
                 }
@@ -627,19 +609,16 @@ async fn serve_udp_datagrams(
                         continue;
                     }
                     flows.remove(&key);
-                    dec_session(&mut sessions, sid);
                 }
 
                 // Evict expired flows before enforcing the connection-wide LRU cap.
                 if flows.len() >= MAX_SERVER_UDP_FLOWS {
-                    for ((exp_sid, _), f) in flows.evict_expired(now) {
-                        dec_session(&mut sessions, exp_sid);
+                    for (_, f) in flows.evict_expired(now) {
                         f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                     }
                 }
                 while flows.len() >= MAX_SERVER_UDP_FLOWS {
-                    if let Some(((old_sid, _), oldest)) = flows.evict_oldest() {
-                        dec_session(&mut sessions, old_sid);
+                    if let Some((_, oldest)) = flows.evict_oldest() {
                         oldest.cancel.cancel_with(CancelCause::Cancelled);
                     } else {
                         break;
@@ -661,14 +640,6 @@ async fn serve_udp_datagrams(
                     },
                     now + idle_timeout,
                 );
-                sessions
-                    .entry(sid)
-                    .and_modify(|m| m.flow_count += 1)
-                    .or_insert(SessionUdpMeta {
-                        flow_count: 1,
-                        next_reply_packet_id: 0,
-                    });
-
                 let reply_events = event_tx.clone();
                 let reply_src = dest.clone();
                 let _ = flow_ctx.spawn(async move {
@@ -677,6 +648,7 @@ async fn serve_udp_datagrams(
                             .send(UdpServerEvent::Reply {
                                 session_id: sid,
                                 source: reply_src.clone(),
+                                alternate: None,
                                 payload: reply,
                             })
                             .await
@@ -687,11 +659,19 @@ async fn serve_udp_datagrams(
                     }
                 });
 
-                let udp_flow = UdpFlow::new(reply_tx, in_rx);
+                let events = event_tx.clone();
+                let (udp_flow, claim) = scope.bind_association(u64::from(sid),
+                    &dest, UdpFlow::new(reply_tx, in_rx), move |source, payload, traffic| {
+                        let _ = events.try_send(UdpServerEvent::Reply {
+                            session_id: sid, source: Endpoint::Ip(source), payload,
+                            alternate: Some(traffic.clone()),
+                        });
+                    });
                 let handler = handler.clone();
                 let finish_events = event_tx.clone();
                 let session_parent = flow_ctx.clone();
                 let _ = flow_ctx.spawn(async move {
+                    let _claim = claim;
                     let _cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                     handler
                         .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)

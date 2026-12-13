@@ -13,6 +13,7 @@ use plumbd_core::{
     CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
     InboundHandler, UdpFlow, queue,
     server::{DatagramSocket, StreamInput, StreamServer},
+    udp_mapping::{MappingTraffic, UdpScope},
 };
 use plumbd_proto::{
     HandshakeLimiter, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error, with_handshake_timeout,
@@ -118,6 +119,7 @@ impl UserDirectory {
 type AssocKey = ([u8; 16], u64);
 
 struct UdpAssociation {
+    scope: UdpScope,
     service: Arc<UdpService>,
     peer: SocketAddr,
     session_key: RawKey,
@@ -137,6 +139,8 @@ struct ActiveDestFlow {
 enum UdpEvent {
     Reply {
         assoc_key: AssocKey,
+        server_session_id: u64,
+        alternate: Option<Arc<MappingTraffic>>,
         source: Endpoint,
         payload: Bytes,
     },
@@ -268,14 +272,16 @@ pub fn serve_udp(
                         match ev {
                             UdpEvent::Reply {
                                 assoc_key,
+                                server_session_id,
+                                alternate,
                                 source,
                                 payload,
                             } => {
                                 let now = Instant::now();
                                 let mut exhaust = false;
-                                if let Some(assoc) = associations.get_and_touch_with(
-                                    &assoc_key, |assoc| now + assoc.service.server.retention,
-                                ) {
+                                if let Some(assoc) = associations.get_mut(&assoc_key)
+                                    && assoc.server_session_id == server_session_id
+                                {
                                     if assoc.next_reply_packet_id >= PACKET_LIMIT {
                                         exhaust = true;
                                     } else {
@@ -289,8 +295,11 @@ pub fn serve_udp(
                                             assoc_key.1,
                                             &source,
                                             &payload,
-                                        ) {
-                                            let _ = udp_socket.try_send_to(&wire, assoc.peer);
+                                        ) && udp_socket.try_send_to(&wire, assoc.peer).is_ok() {
+                                            if let Some(traffic) = alternate {
+                                                traffic.received(payload.len());
+                                            }
+                                            associations.get_and_touch_with(&assoc_key, |a| now + a.service.server.retention);
                                         }
                                     }
                                 }
@@ -362,6 +371,7 @@ pub fn serve_udp(
                             associations.insert(
                                 assoc_key,
                                 UdpAssociation {
+                                    scope: UdpScope::default(),
                                     service: current,
                                     peer,
                                     session_key: decoded.session_key.clone(),
@@ -426,6 +436,7 @@ pub fn serve_udp(
                             },
                         );
 
+                        let server_session_id = assoc.server_session_id;
                         let reply_events = event_tx.clone();
                         let reply_src = dest.clone();
                         let _ = flow_ctx.spawn(async move {
@@ -433,6 +444,8 @@ pub fn serve_udp(
                                 if reply_events
                                     .send(UdpEvent::Reply {
                                         assoc_key,
+                                        server_session_id,
+                                        alternate: None,
                                         source: reply_src.clone(),
                                         payload: reply,
                                     })
@@ -444,11 +457,20 @@ pub fn serve_udp(
                             }
                         });
 
-                        let udp_flow = UdpFlow::new(reply_tx, in_rx);
+                        // The authenticated association follows the client across address changes.
+                        let events = event_tx.clone();
+                        let (udp_flow, claim) = assoc.scope.bind_association(assoc_key.1,
+                            &dest, UdpFlow::new(reply_tx, in_rx), move |source, payload, traffic| {
+                                let _ = events.try_send(UdpEvent::Reply {
+                                    assoc_key, server_session_id, source: Endpoint::Ip(source),
+                                    payload, alternate: Some(traffic.clone()),
+                                });
+                            });
                         let handler = assoc.service.handler.clone();
                         let finish_events = event_tx.clone();
                         let session_parent = flow_ctx.clone();
                         let _ = flow_ctx.spawn(async move {
+                            let _claim = claim;
                             let _cancel_on_drop =
                                 flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                             handler

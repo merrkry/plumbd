@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, BoxStream, CancelCause, CancelHandle, ConnMeta, Context, CoreError, DomainEndpoint,
     Endpoint, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    udp_mapping::{UdpMappings, relay::Relay},
 };
 use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
 use std::{
@@ -82,6 +83,7 @@ struct AnyTlsInner<S, D> {
     next_session_id: AtomicU64,
     pool: Arc<Mutex<PoolState>>,
     cleanup_cancel: CancelHandle,
+    mappings: Arc<UdpMappings<Relay>>,
 }
 
 /// AnyTLS v2 outbound with LIFO idle session reuse and UoT v2 UDP support.
@@ -187,6 +189,7 @@ where
                 next_session_id: AtomicU64::new(1),
                 pool,
                 cleanup_cancel,
+                mappings: Arc::default(),
             }),
         })
     }
@@ -218,25 +221,18 @@ where
             return Err(CoreError::Cancelled(cause));
         }
         let inner = self.inner.clone();
-        let remote_addr = target.as_ip();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone()),
-            remote_addr,
-        };
-        Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
-            Box::pin(async move {
-                let magic = uot_magic_endpoint();
+        Ok(self
+            .inner
+            .mappings
+            .dial(target.clone(), move |dial, uploads, replies| async move {
                 let stream = inner
-                    .open_stream(&dial_ctx, &magic)
+                    .open_stream(&dial, &uot_magic_endpoint())
                     .await
                     .map_err(CoreError::from)?;
-                let flow = start_client_uot(&conn_ctx, stream, &target)
+                start_client_uot(stream, target, uploads, replies)
                     .await
-                    .map_err(CoreError::from)?;
-                Ok((flow, remote_addr))
-            })
-        }))
+                    .map_err(CoreError::from)
+            }))
     }
 }
 
@@ -397,6 +393,7 @@ where
     /// One-way drain transition: evicts all idle sessions, stops the idle cleanup
     /// timer, and prevents future idle pooling while allowing active streams to finish.
     fn begin_drain(&self) {
+        self.inner.mappings.begin_drain();
         self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
         let evicted: Vec<Arc<ClientSession>> = {
             let mut state = self.inner.pool.lock();
@@ -414,6 +411,7 @@ where
     /// Evict all cached idle sessions and mark in-flight sessions non-poolable
     /// without disabling future pooling (used on mobile network changes).
     fn reset_pools(&self) {
+        self.inner.mappings.reset_pools();
         let evicted: Vec<Arc<ClientSession>> = {
             let mut state = self.inner.pool.lock();
             state.reset_epoch = state.reset_epoch.wrapping_add(1);
