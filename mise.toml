@@ -1,8 +1,8 @@
 [tools]
 actionlint = "1.7.12"
-"github:EmbarkStudios/cargo-deny" = "0.22.1"
+"github:EmbarkStudios/cargo-deny" = "0.22.3"
 "github:bnjbvr/cargo-machete" = "0.10.1"
-"github:oxc-project/oxc" = { version = "0.80.0", version_prefix = "oxfmt_v", rename_exe = "oxfmt" }
-rumdl = "0.3.7"
+"github:oxc-project/oxc" = { version = "0.82.0", version_prefix = "oxfmt_v", rename_exe = "oxfmt" }
+rumdl = "0.4.2"
 shellcheck = "0.12.0"
 rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "wasm32-wasip3" }
