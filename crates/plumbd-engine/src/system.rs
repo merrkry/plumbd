@@ -3,6 +3,7 @@ use plumbd_core::{
     AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, Endpoint, PacketIo,
     PlatformHost, Result, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow,
     pool::{Lease, Pool},
+    udp_mapping::{Registration, UdpMappings},
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -22,8 +23,47 @@ thread_local! {
     static UDP_RECEIVE_SCRATCH: RefCell<Vec<Lease>> = const { RefCell::new(Vec::new()) };
 }
 
+struct SharedSocket {
+    socket: Arc<UdpSocket>,
+    reader: Arc<tokio::sync::Mutex<()>>,
+}
+
+type Reader = tokio::sync::OwnedMutexGuard<()>;
+
+struct RoutedSocket {
+    peer: SocketAddr,
+    route: Registration<SharedSocket>,
+    incoming: plumbd_core::queue::Receiver<Bytes>,
+    reader: Arc<tokio::sync::Mutex<()>>,
+    waiting: Option<BoxFuture<'static, Reader>>,
+    reading: Option<Reader>,
+    writable: Option<BoxFuture<'static, io::Result<()>>>,
+}
+
+impl RoutedSocket {
+    // Tokio keeps one poll_recv_ready waker per socket. Hold the read
+    // permit across Pending, then yield it after a batch or on flow drop.
+    fn poll_reader(&mut self, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.reading.is_none() {
+            if self.waiting.is_none()
+                && let Ok(permit) = self.reader.clone().try_lock_owned()
+            {
+                self.reading = Some(permit);
+                return Poll::Ready(());
+            }
+            let waiting = self
+                .waiting
+                .get_or_insert_with(|| Box::pin(self.reader.clone().lock_owned()));
+            self.reading = Some(ready!(waiting.as_mut().poll(cx)));
+            self.waiting = None;
+        }
+        Poll::Ready(())
+    }
+}
+
 struct NativeUdp {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
+    routed: Option<RoutedSocket>,
     pool: Pool,
     batch: usize,
     #[cfg(target_os = "linux")]
@@ -31,15 +71,12 @@ struct NativeUdp {
 }
 
 impl NativeUdp {
-    fn new(socket: UdpSocket, is_ipv4: bool) -> Self {
-        #[cfg(target_os = "linux")]
-        if let Err(error) = crate::udp_batch::enable_gro(&socket) {
-            tracing::debug!(%error, "UDP GRO unavailable");
-        }
+    fn new(socket: Arc<UdpSocket>, is_ipv4: bool, routed: Option<RoutedSocket>) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = is_ipv4;
         Self {
             socket,
+            routed,
             pool: Pool::shared(),
             batch: 1,
             #[cfg(target_os = "linux")]
@@ -58,6 +95,7 @@ impl NativeUdp {
         }
         let buffers = &mut buffers[..self.batch];
         let mut lengths = [0usize; 32];
+        let mut sources = [SocketAddr::from(([0; 4], 0)); 32];
         #[cfg(target_os = "linux")]
         let mut segments = [0u16; 32];
         #[cfg(not(target_os = "linux"))]
@@ -65,13 +103,23 @@ impl NativeUdp {
 
         #[cfg(target_os = "linux")]
         let count = self.socket.try_io(Interest::READABLE, || {
-            crate::udp_batch::receive(&self.socket, buffers, &mut lengths, &mut segments)
+            crate::udp_batch::receive(
+                &self.socket,
+                buffers,
+                &mut lengths,
+                &mut segments,
+                self.routed.as_ref().map(|_| &mut sources),
+            )
         })?;
         #[cfg(not(target_os = "linux"))]
-        let count = self.socket.try_recv(buffers[0].as_mut()).map(|n| {
-            lengths[0] = n;
-            1
-        })?;
+        let count = self
+            .socket
+            .try_recv_from(buffers[0].as_mut())
+            .map(|(n, source)| {
+                sources[0] = source;
+                lengths[0] = n;
+                1
+            })?;
 
         let before = out.len();
         for (i, buffer) in buffers.iter_mut().enumerate().take(count) {
@@ -94,11 +142,18 @@ impl NativeUdp {
             let mut offset = 0;
             loop {
                 let end = (offset + size).min(length);
-                out.push(if offset == 0 && end == length {
+                let packet = if offset == 0 && end == length {
                     payload.clone()
                 } else {
                     payload.slice(offset..end)
-                });
+                };
+                if let Some(route) = &self.routed
+                    && sources[i] != route.peer
+                {
+                    route.route.mapping.replies.deliver(sources[i], packet);
+                } else {
+                    out.push(packet);
+                }
                 if end == length {
                     break;
                 }
@@ -123,15 +178,33 @@ impl PacketIo for NativeUdp {
         #[cfg(not(target_os = "linux"))]
         let packets = &packets[..1];
         loop {
-            ready!(self.socket.poll_send_ready(cx))?;
+            if let Some(routed) = &mut self.routed {
+                if let Some(wait) = &mut routed.writable {
+                    ready!(wait.as_mut().poll(cx))?;
+                    routed.writable = None;
+                }
+            } else {
+                ready!(self.socket.poll_send_ready(cx))?;
+            }
+            let target = self.routed.as_ref().map(|r| r.peer);
             #[cfg(target_os = "linux")]
             let result = self.socket.try_io(Interest::WRITABLE, || {
-                self.sender.send(&self.socket, packets)
+                self.sender.send(&self.socket, packets, target)
             });
             #[cfg(not(target_os = "linux"))]
-            let result = self.socket.try_send(&packets[0]).map(|_| 1);
+            let result = match target {
+                Some(addr) => self.socket.try_send_to(&packets[0], addr),
+                None => self.socket.try_send(&packets[0]),
+            }
+            .map(|_| 1);
             match result {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // writable() supports simultaneous waiters on a shared socket.
+                    if let Some(routed) = &mut self.routed {
+                        let socket = self.socket.clone();
+                        routed.writable = Some(Box::pin(async move { socket.writable().await }));
+                    }
+                }
                 result => return Poll::Ready(result),
             }
         }
@@ -142,9 +215,25 @@ impl PacketIo for NativeUdp {
         cx: &mut TaskContext<'_>,
         out: &mut Vec<Bytes>,
     ) -> Poll<io::Result<usize>> {
-        loop {
+        for _ in 0..32 {
+            if let Some(routed) = &mut self.routed {
+                // Check the queue after acquiring the permit: the preceding
+                // reader may have just forwarded an older packet to this flow.
+                let reader = routed.poll_reader(cx);
+                if let Poll::Ready(n) = routed.incoming.poll_recv_many(cx, out, 32) {
+                    // A queued reply may block on its consumer. Pass any
+                    // pending read permit on to another runnable destination.
+                    routed.waiting = None;
+                    routed.reading = None;
+                    return Poll::Ready(Ok(n));
+                }
+                ready!(reader);
+            }
             ready!(self.socket.poll_recv_ready(cx))?;
             let result = UDP_RECEIVE_SCRATCH.with_borrow_mut(|buffers| self.receive(buffers, out));
+            if let Some(routed) = &mut self.routed {
+                routed.reading = None;
+            }
             let (count, datagrams) = match result {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 result => result?,
@@ -163,6 +252,8 @@ impl PacketIo for NativeUdp {
                 return Poll::Ready(Ok(datagrams));
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -171,11 +262,16 @@ impl PacketIo for NativeUdp {
 pub(crate) struct SystemOutbound {
     platform: Arc<dyn PlatformHost>,
     hints: SocketHints,
+    mappings: Arc<UdpMappings<SharedSocket>>,
 }
 
 impl SystemOutbound {
     pub(crate) fn new(platform: Arc<dyn PlatformHost>, hints: SocketHints) -> Self {
-        Self { platform, hints }
+        Self {
+            platform,
+            hints,
+            mappings: Arc::default(),
+        }
     }
 }
 
@@ -222,18 +318,51 @@ impl UdpDialer<SocketAddr> for SystemOutbound {
             target: Some(Endpoint::Ip(addr)),
             remote_addr: Some(addr),
         };
+        let mappings = self.mappings.clone();
         Box::pin(async move {
-            Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
-                Box::pin(async move {
-                    let socket = dial_ctx
-                        .run(open_udp_socket(&platform, &hints, addr))
-                        .await
-                        .map_err(CoreError::Cancelled)??;
-                    let flow =
-                        UdpFlow::from_packet_io(&conn_ctx, NativeUdp::new(socket, addr.is_ipv4()))?;
-                    Ok((flow, Some(addr)))
-                })
-            }))
+            Ok(UdpConn::lazy_routed(
+                meta,
+                move |dial_ctx, conn_ctx, origin| {
+                    Box::pin(async move {
+                        let (socket, routed) = if let Some(origin) = origin {
+                            let mapping = mappings.acquire(origin, addr);
+                            let shared = mapping
+                                .transport
+                                .get_or_try_init(|| async {
+                                    let socket = bind_udp_socket(&platform, &hints, addr)?;
+                                    Ok::<_, CoreError>(SharedSocket {
+                                        socket: Arc::new(socket),
+                                        reader: Arc::new(tokio::sync::Mutex::new(())),
+                                    })
+                                })
+                                .await?;
+                            let (route, incoming) = mapping.register(addr);
+                            let routed = RoutedSocket {
+                                peer: addr,
+                                route,
+                                incoming,
+                                reader: shared.reader.clone(),
+                                waiting: None,
+                                reading: None,
+                                writable: None,
+                            };
+                            (shared.socket.clone(), Some(routed))
+                        } else {
+                            let socket = bind_udp_socket(&platform, &hints, addr)?;
+                            dial_ctx
+                                .run(socket.connect(addr))
+                                .await
+                                .map_err(CoreError::Cancelled)??;
+                            (Arc::new(socket), None)
+                        };
+                        let flow = UdpFlow::from_packet_io(
+                            &conn_ctx,
+                            NativeUdp::new(socket, addr.is_ipv4(), routed),
+                        )?;
+                        Ok((flow, Some(addr)))
+                    })
+                },
+            ))
         })
     }
 }
@@ -272,7 +401,7 @@ async fn dial_tcp_socket(
     Ok(stream)
 }
 
-async fn open_udp_socket(
+fn bind_udp_socket(
     platform: &Arc<dyn PlatformHost>,
     hints: &SocketHints,
     addr: SocketAddr,
@@ -287,10 +416,16 @@ async fn open_udp_socket(
     };
     let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     raw.set_nonblocking(true)?;
+    if addr.is_ipv6() && addr.ip().to_canonical().is_ipv6() {
+        raw.set_only_v6(true)?;
+    }
     platform.configure_socket(&raw, hints)?;
     raw.bind(&bind_addr.into())?;
 
     let socket = UdpSocket::from_std(raw.into())?;
-    socket.connect(addr).await?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::udp_batch::enable_gro(&socket) {
+        tracing::debug!(%error, "UDP GRO unavailable");
+    }
     Ok(socket)
 }

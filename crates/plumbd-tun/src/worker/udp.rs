@@ -144,8 +144,22 @@ impl Worker {
             let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
             let (reply_tx, reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
             let handed_off = Arc::new(AtomicBool::new(false));
-            let inbound_flow =
-                UdpFlow::new(reply_tx, in_rx).with_direct_handoff(Box::new(udp_direct::Handoff {
+            let output = self.output.clone();
+            let (origin, claim) =
+                self.shared
+                    .udp_scope
+                    .bind(flow.source, flow.destination, move |peer, packet| {
+                        if let Some((source, destination)) = udp::reply_flow(flow, peer) {
+                            let _ = output.try_send(Transmit::Datagrams {
+                                source,
+                                destination,
+                                payload: vec![packet],
+                            });
+                        }
+                    });
+            let inbound_flow = UdpFlow::new(reply_tx, in_rx)
+                .with_origin(origin)
+                .with_direct_handoff(Box::new(udp_direct::Handoff {
                     flow,
                     generation,
                     sender: self.udp_transfers.clone(),
@@ -177,6 +191,7 @@ impl Worker {
             );
             if flow_ctx
                 .spawn_unaborted(async move {
+                    let _claim = claim;
                     let _completion = completion;
                     let _cancel_on_drop = task_cancel.cancel_on_drop(CancelCause::Cancelled);
                     let reply_activity = task_activity.clone();

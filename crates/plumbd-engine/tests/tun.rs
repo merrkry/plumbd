@@ -353,6 +353,78 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
 }
 
 #[tokio::test]
+async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let system = || {
+        engine
+            .create_outbound(OutboundSpec::System {
+                hints: SocketHints::default(),
+            })
+            .unwrap()
+    };
+    let (input, rx) = mpsc::channel(16);
+    let (tx, mut output) = mpsc::unbounded_channel();
+    let tun = CustomTun::new("udp0", 1500, None, vec![(MemRx(rx), MemTx(tx))]).unwrap();
+    let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
+    inbound.serve_tun(Forward::new(system())).unwrap();
+    let client = "192.0.2.1:43000".parse().unwrap();
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let send = async |peer: &UdpSocket| {
+        let target = peer.local_addr().unwrap();
+        input
+            .send(encode_ipv4_udp(client, target, b"request").into())
+            .await
+            .unwrap();
+        let mut buf = [0; 32];
+        let (n, mapped) = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"request");
+        mapped
+    };
+    let mapped = send(&a).await;
+    assert_eq!(send(&b).await, mapped);
+    for peer in [&c, &b, &a] {
+        peer.send_to(b"reply", mapped).await.unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(3), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_ipv4_udp(&packet),
+            (peer.local_addr().unwrap(), client, b"reply".to_vec())
+        );
+    }
+    // A replacement System outbound has its own routing and socket hints.
+    inbound.serve_tun(Forward::new(system())).unwrap();
+    assert_ne!(send(&c).await, mapped);
+    let session = engine
+        .sessions()
+        .into_iter()
+        .find(|s| s.destination == Endpoint::Ip(a.local_addr().unwrap()))
+        .unwrap();
+    let mut events = engine.subscribe_events();
+    assert!(engine.close_session(session.id));
+    assert!(
+        matches!(events.recv().await.unwrap(), plumbd_engine::EngineEvent::SessionClosed(s) if s.id == session.id)
+    );
+    assert_eq!(send(&b).await, mapped);
+    b.send_to(b"survived", mapped).await.unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(3), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decode_ipv4_udp(&packet),
+        (b.local_addr().unwrap(), client, b"survived".to_vec())
+    );
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+}
+
+#[tokio::test]
 async fn udp_replies_keep_original_addresses_across_overrides_and_route_changes() {
     // Two aliases share one peer. A second client uses the same source
     // port but takes a different route to the first alias.

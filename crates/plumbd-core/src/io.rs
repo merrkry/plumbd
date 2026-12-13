@@ -579,6 +579,7 @@ enum UdpFlowInner {
 /// [`PacketIo`] handle that hands off directly to TUN workers when paired with
 /// a [`UdpDirectHandoff`] inbound.
 pub struct UdpFlow {
+    origin: Option<crate::udp_mapping::UdpOrigin>,
     inner: UdpFlowInner,
     lifetimes: Vec<Arc<FlowLifetime>>,
 }
@@ -591,8 +592,19 @@ impl UdpFlow {
                 rx,
                 handoff: None,
             },
+            origin: None,
             lifetimes: Vec::new(),
         }
+    }
+
+    /// Allow a transparent relay to reply from a different peer.
+    pub fn with_origin(mut self, origin: crate::udp_mapping::UdpOrigin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub(crate) fn take_origin(&mut self) -> Option<crate::udp_mapping::UdpOrigin> {
+        self.origin.take()
     }
 
     /// Attach an optional zero-hop worker handoff to this channel-backed inbound flow.
@@ -625,6 +637,7 @@ impl UdpFlow {
                 io: Box::new(scoped),
                 runtime,
             },
+            origin: None,
             lifetimes: Vec::new(),
         })
     }
@@ -1109,6 +1122,7 @@ pub async fn relay_udp_flow(
                     handoff: Some(handoff),
                 },
             mut lifetimes,
+            ..
         } = inbound
         else {
             unreachable!()
@@ -1121,6 +1135,7 @@ pub async fn relay_udp_flow(
                     ..
                 },
             lifetimes: outbound_lifetimes,
+            ..
         } = outbound
         else {
             unreachable!()

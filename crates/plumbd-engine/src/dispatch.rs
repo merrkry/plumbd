@@ -202,7 +202,9 @@ impl EngineInboundHandler {
             Outcome::Relay(conn) => {
                 session.routed(conn.resource_id(), conn.target());
                 let _link = session.link_peer(conn.lease_ctx());
-                let peer = conn.into_datapath(ctx).await?;
+                let peer = conn
+                    .into_relay(ctx, &session.info.destination, &mut flow)
+                    .await?;
                 relay_udp_flow(ctx, flow, peer, &session.counters).await?;
             }
             Outcome::Reject | Outcome::Drop => {}

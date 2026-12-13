@@ -179,8 +179,7 @@ pub fn run(root: &Path, require_full_cone: bool) -> Result<()> {
         "native UDP control failed"
     );
     let artifacts = TunArtifacts::resolve(root, false)?;
-    let (engine, _inbound, socks, policy) =
-        rt.block_on(start_in_process_socks5("127.0.0.1:0".parse()?))?;
+    let (engine, _inbound, socks, policy) = rt.block_on(start_in_process_socks5(None))?;
     let relay = ClientPath::Socks5(socks);
     let mut full_cone = probe("SOCKS5 → System", relay, relay)?;
     for (label, via) in [
@@ -241,7 +240,7 @@ mod tests {
             tokio::time::resume();
         }
 
-        let (engine, _inbound, addr, _) = start_in_process_socks5("127.0.0.1:0".parse()?).await?;
+        let (engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
         let path = ClientPath::Socks5(addr);
         let client = path.open().await?;
         let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -283,6 +282,44 @@ mod tests {
         other.reply(&peer, active, b"independent").await
     }
 
+    #[tokio::test]
+    async fn concurrent_targets_share_socks5_until_the_last_flow_closes() -> Result<()> {
+        let (server, _listener, upstream, _) = start_in_process_socks5(None).await?;
+        let (edge, _inbound, addr, _) = start_in_process_socks5(Some(upstream)).await?;
+        let client = ClientPath::Socks5(addr).open().await?;
+        let a = UdpSocket::bind("127.0.0.1:0").await?;
+        let b = UdpSocket::bind("127.0.0.2:0").await?;
+        let c = UdpSocket::bind("127.0.0.2:0").await?;
+        let (first, second) = tokio::try_join!(client.send(&a, b"a"), client.send(&b, b"b"))?;
+        assert_eq!(first, second);
+        let mut flows = edge.sessions();
+        assert_eq!(flows.len(), 2);
+        flows.sort_by_key(|s| s.id);
+        let mut events = edge.subscribe_events();
+        let mut upstream_events = server.subscribe_events();
+        assert!(edge.close_session(flows[0].id));
+        assert!(
+            matches!(events.recv().await?, EngineEvent::SessionClosed(s) if s.id == flows[0].id)
+        );
+        let survivor = if flows[1].destination == plumbd_core::Endpoint::Ip(a.local_addr()?) {
+            &a
+        } else {
+            &b
+        };
+        assert_eq!(client.send(survivor, b"still open").await?, first);
+        client.reply(survivor, first, b"known").await?;
+        client.reply(&c, first, b"alternate").await?;
+        assert!(upstream_events.is_empty());
+
+        let _still_bound = client.close_control();
+        for _ in 0..2 {
+            let closed = tokio::time::timeout(IO_TIMEOUT, upstream_events.recv()).await??;
+            assert!(matches!(closed, EngineEvent::SessionClosed(_)));
+        }
+        assert!(server.sessions().is_empty());
+        Ok(())
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Action {
         Send(usize, usize),
@@ -294,7 +331,7 @@ mod tests {
         peers: &[UdpSocket; 4],
         actions: &[Action],
     ) -> Result<()> {
-        let mut mappings = [[None; 4]; 2];
+        let mut mappings = [None; 2];
         let mut pending = Vec::new();
         for (seq, action) in actions.iter().enumerate() {
             match *action {
@@ -302,11 +339,11 @@ mod tests {
                     let tag = seq.to_be_bytes();
                     let mapped = clients[client].send(&peers[peer], &tag).await?;
                     ensure!(
-                        *mappings[client][peer].get_or_insert(mapped) == mapped,
+                        *mappings[client].get_or_insert(mapped) == mapped,
                         "client {client} changed active mapping to peer {peer}"
                     );
                     ensure!(
-                        mappings[1 - client][peer] != Some(mapped),
+                        mappings[1 - client] != Some(mapped),
                         "clients share {mapped} at peer {peer}"
                     );
                     pending.push((client, peer, mapped, tag));
@@ -331,7 +368,7 @@ mod tests {
             UdpSocket::bind("127.0.0.2:0").await?,
             UdpSocket::bind("127.0.0.2:0").await?,
         ];
-        let (_engine, _inbound, addr, _) = start_in_process_socks5("127.0.0.1:0".parse()?).await?;
+        let (_engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
         let path = ClientPath::Socks5(addr);
         let clients = [path.open().await?, path.open().await?];
         exercise(&clients, &peers, actions).await

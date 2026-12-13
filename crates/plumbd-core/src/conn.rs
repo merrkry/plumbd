@@ -20,6 +20,7 @@
 //! - Graceful drain waits for callers to finish and drop admitted handles,
 //!   falling back to abort on timeout (see `docs/design.md`).
 
+use crate::udp_mapping::UdpOrigin;
 use crate::{
     BoxFuture, BoxStream, CancelCause, CancelGuard, ChunkBuffer, Context, CoreError, Endpoint,
     ProxyStream, Result, ScopedStream, TrafficCounters, UdpFlow, UdpFlowReceiver, UdpFlowSender,
@@ -174,26 +175,27 @@ struct LeaseDropGuard {
     _cancel_on_drop: CancelOnDrop,
 }
 
-type Opener<T> =
-    Box<dyn FnOnce(Context, Context) -> BoxFuture<'static, Result<(T, Option<SocketAddr>)>> + Send>;
+type Opener<T, P> = Box<
+    dyn FnOnce(Context, Context, P) -> BoxFuture<'static, Result<(T, Option<SocketAddr>)>> + Send,
+>;
 
-enum ConnInner<T> {
-    Lazy(Opener<T>),
+enum ConnInner<T, P = ()> {
+    Lazy(Opener<T, P>),
     Established(T),
     Closed,
 }
 
-struct ConnCore<T> {
-    inner: ConnInner<T>,
+struct ConnCore<T, P = ()> {
+    inner: ConnInner<T, P>,
     meta: ConnMeta,
     pending_leases: Vec<ConnLease>,
     lease_ctxs: Vec<Context>,
 }
 
-impl<T> ConnCore<T> {
+impl<T, P> ConnCore<T, P> {
     fn lazy<F>(meta: ConnMeta, opener: F) -> Self
     where
-        F: FnOnce(Context, Context) -> BoxFuture<'static, Result<(T, Option<SocketAddr>)>>
+        F: FnOnce(Context, Context, P) -> BoxFuture<'static, Result<(T, Option<SocketAddr>)>>
             + Send
             + 'static,
     {
@@ -256,6 +258,7 @@ impl<T> ConnCore<T> {
         &mut self,
         attempt_ctx: &Context,
         persistent_ctx: &Context,
+        params: P,
         attach_leases: impl FnOnce(T, Vec<ConnLease>) -> Result<T>,
         transport_closed: impl Fn(&T) -> bool,
     ) -> Result<()> {
@@ -327,7 +330,7 @@ impl<T> ConnCore<T> {
                     attempt_ctx.after_cancel(move |cause| dial_cancel.cancel_with(cause));
 
                 let opened = dial_ctx
-                    .run(opener(dial_ctx.clone(), conn_ctx))
+                    .run(opener(dial_ctx.clone(), conn_ctx, params))
                     .await
                     .map_err(CoreError::Cancelled);
                 let (transport, remote_addr) = match opened {
@@ -363,10 +366,11 @@ impl<T> ConnCore<T> {
     async fn into_established(
         mut self,
         ctx: &Context,
+        params: P,
         attach_leases: impl FnOnce(T, Vec<ConnLease>) -> Result<T>,
         transport_closed: impl Fn(&T) -> bool,
     ) -> Result<T> {
-        self.establish_with(ctx, ctx, attach_leases, transport_closed)
+        self.establish_with(ctx, ctx, params, attach_leases, transport_closed)
             .await?;
         let ConnInner::Established(transport) =
             std::mem::replace(&mut self.inner, ConnInner::Closed)
@@ -697,7 +701,7 @@ impl TcpConn {
     {
         Self {
             role: Client,
-            core: ConnCore::lazy(meta, opener),
+            core: ConnCore::lazy(meta, move |dial, conn, ()| opener(dial, conn)),
         }
     }
 
@@ -776,7 +780,7 @@ impl TcpConn {
     /// lifetime when no resource lease is attached.
     pub async fn establish_with(&mut self, dial_ctx: &Context, conn_ctx: &Context) -> Result<()> {
         self.core
-            .establish_with(dial_ctx, conn_ctx, attach_tcp_leases, |_| false)
+            .establish_with(dial_ctx, conn_ctx, (), attach_tcp_leases, |_| false)
             .await
     }
 
@@ -787,7 +791,7 @@ impl TcpConn {
     /// unless already established via [`Self::establish_with`].
     pub async fn into_datapath(self, ctx: &Context) -> Result<BoxStream> {
         self.core
-            .into_established(ctx, attach_tcp_leases, |_| false)
+            .into_established(ctx, (), attach_tcp_leases, |_| false)
             .await
     }
 
@@ -853,7 +857,7 @@ impl AsyncWrite for TcpIo {
 /// Opaque, lazy-by-default single-target UDP connection handle carrying
 /// resource leases and read-only metadata.
 pub struct UdpConn {
-    core: ConnCore<UdpFlow>,
+    core: ConnCore<UdpFlow, Option<UdpOrigin>>,
 }
 
 impl UdpConn {
@@ -867,6 +871,20 @@ impl UdpConn {
     pub fn lazy<F>(meta: ConnMeta, opener: F) -> Self
     where
         F: FnOnce(Context, Context) -> BoxFuture<'static, Result<(UdpFlow, Option<SocketAddr>)>>
+            + Send
+            + 'static,
+    {
+        Self::lazy_routed(meta, move |dial, conn, _| opener(dial, conn))
+    }
+
+    /// The origin is present only for transparent, address-aware relays.
+    pub fn lazy_routed<F>(meta: ConnMeta, opener: F) -> Self
+    where
+        F: FnOnce(
+                Context,
+                Context,
+                Option<UdpOrigin>,
+            ) -> BoxFuture<'static, Result<(UdpFlow, Option<SocketAddr>)>>
             + Send
             + 'static,
     {
@@ -950,7 +968,13 @@ impl UdpConn {
     /// when no resource lease is attached.
     pub async fn establish_with(&mut self, dial_ctx: &Context, conn_ctx: &Context) -> Result<()> {
         self.core
-            .establish_with(dial_ctx, conn_ctx, attach_udp_leases, UdpFlow::is_closed)
+            .establish_with(
+                dial_ctx,
+                conn_ctx,
+                None,
+                attach_udp_leases,
+                UdpFlow::is_closed,
+            )
             .await
     }
 
@@ -961,7 +985,28 @@ impl UdpConn {
     /// unless already established via [`Self::establish_with`].
     pub async fn into_datapath(self, ctx: &Context) -> Result<UdpFlow> {
         self.core
-            .into_established(ctx, attach_udp_leases, UdpFlow::is_closed)
+            .into_established(ctx, None, attach_udp_leases, UdpFlow::is_closed)
+            .await
+    }
+
+    /// Keep rewritten targets on private transports so their replies can
+    /// be translated back to the original destination unambiguously.
+    pub async fn into_relay(
+        self,
+        ctx: &Context,
+        destination: &Endpoint,
+        inbound: &mut UdpFlow,
+    ) -> Result<UdpFlow> {
+        let origin = if let Endpoint::Ip(addr) = destination
+            && addr.ip() == addr.ip().to_canonical()
+            && self.target() == Some(destination)
+        {
+            inbound.take_origin()
+        } else {
+            None
+        };
+        self.core
+            .into_established(ctx, origin, attach_udp_leases, UdpFlow::is_closed)
             .await
     }
 

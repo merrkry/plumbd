@@ -149,7 +149,11 @@ fn nightly_all(root: &Path) -> Result<()> {
         let xtask_exe = std::env::current_exe().context("resolve current xtask binary")?;
         let xtask_str = xtask_exe.to_string_lossy().into_owned();
         exec(root, &xtask_str, &["tun-test", "--profile", "quick"])?;
-        exec(root, &xtask_str, &["udp-conformance"])?;
+        exec(
+            root,
+            &xtask_str,
+            &["udp-conformance", "--require-full-cone"],
+        )?;
         exec(root, &xtask_str, &["bench", "--udp-churn-check"])?;
     }
 
