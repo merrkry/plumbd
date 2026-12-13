@@ -249,7 +249,7 @@ pub fn deps(root: &Path, advisories: bool) -> Result<()> {
 
 const PULLEY: [&str; 2] = [
     "pulley",
-    "pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,hysteria2-outbound",
+    "pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,vless-outbound,hysteria2-outbound",
 ];
 
 pub fn features(root: &Path, packages: &Packages) -> Result<()> {
@@ -262,6 +262,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         "plumbd-proto",
         "plumbd-dns",
         "plumbd-ss2022",
+        "plumbd-vless",
         "plumbd-anytls",
         "plumbd-hysteria2",
         "plumbd-engine",
@@ -295,6 +296,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         ),
         ("plumbd-dns", &[""]),
         ("plumbd-ss2022", &["", "inbound", "outbound"]),
+        ("plumbd-vless", &["", "inbound", "outbound"]),
         ("plumbd-anytls", &["", "inbound", "outbound"]),
         ("plumbd-hysteria2", &["", "inbound", "outbound"]),
         ("plumbd-engine", &[""]),
@@ -334,6 +336,7 @@ fn minimal_tests(root: &Path) -> Result<()> {
     for minimal_crate in [
         "plumbd-proto",
         "plumbd-ss2022",
+        "plumbd-vless",
         "plumbd-anytls",
         "plumbd-hysteria2",
         "plumbd-engine",

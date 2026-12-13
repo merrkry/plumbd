@@ -73,6 +73,28 @@ fn parse_ss2022_users(raw: &str) -> Result<Vec<types::Ss2022User>, types::Engine
     Ok(users)
 }
 
+fn xhttp() -> Result<Option<types::XhttpConfig>, types::EngineError> {
+    let Some(mode) = env_var("XHTTP_MODE") else {
+        return Ok(None);
+    };
+    let mode = match mode.as_str() {
+        "auto" => types::XhttpMode::Auto,
+        "stream-one" => types::XhttpMode::StreamOne,
+        "stream-up" => types::XhttpMode::StreamUp,
+        "packet-up" => types::XhttpMode::PacketUp,
+        _ => {
+            return Err(types::EngineError::InvalidConfig(
+                "invalid XHTTP mode".into(),
+            ));
+        }
+    };
+    Ok(Some(types::XhttpConfig {
+        mode,
+        host: require_env("XHTTP_HOST")?,
+        path: require_env("XHTTP_PATH")?,
+    }))
+}
+
 fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
     let system = types::Outbound::system()?;
     let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
@@ -108,6 +130,17 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
                     carrier: &system,
                 },
             ))
+        }
+        "vless" => {
+            engine::create_outbound(&types::OutboundConfig::Vless(types::VlessOutboundConfig {
+                server: require_env("OUTBOUND_SERVER")?.parse()?,
+                id: require_env("VLESS_ID")?,
+                encryption: require_env("VLESS_ENCRYPTION")?,
+                server_name: env_var("OUTBOUND_SNI"),
+                ca_pem: env_var("OUTBOUND_CA_PEM").map(String::into_bytes),
+                xhttp: xhttp()?,
+                carrier: &system,
+            }))
         }
         "anytls" => {
             let server = require_env("OUTBOUND_SERVER")?.parse()?;
@@ -217,6 +250,19 @@ async fn setup_inbound(
                 udp_idle_timeout_ms: None,
             })
         }
+        "vless" => types::ProtocolConfig::Vless(types::VlessInboundConfig {
+            id: require_env("VLESS_ID")?,
+            decryption: require_env("VLESS_DECRYPTION")?,
+            tls: if env_var("VLESS_ORIGIN").is_some() {
+                None
+            } else {
+                Some(types::VlessServerTls {
+                    cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),
+                    key_pem: require_env("INBOUND_KEY_PEM")?.into_bytes(),
+                })
+            },
+            xhttp: xhttp()?,
+        }),
         "anytls" => types::ProtocolConfig::Anytls(types::AnytlsInboundConfig {
             password: require_env("INBOUND_PASSWORD")?,
             cert_pem: require_env("INBOUND_CERT_PEM")?.into_bytes(),

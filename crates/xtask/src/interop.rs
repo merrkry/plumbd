@@ -1,8 +1,9 @@
 //! Pure-Rust dual-side protocol interoperability suite against external
-//! `sing-box` and `hysteria` binaries, exercising real `plumbd run --policy`
+//! `sing-box`, `xray`, and `hysteria` binaries, exercising real `plumbd run --policy`
 //! WASI 0.3 daemons end-to-end.
 
 pub(crate) mod udp;
+mod xray;
 
 use crate::netns::{PlumbdDaemon, build_e2e_policy_wasm, build_host_packages, built_binary_path};
 use anyhow::{Context, Result, bail, ensure};
@@ -35,6 +36,7 @@ pub enum InteropSuite {
     Socks5,
     Ss2022,
     Anytls,
+    Vless,
     Hysteria2,
 }
 
@@ -46,10 +48,13 @@ pub struct InteropArgs {
     /// Path to `hysteria` binary (auto-discovered from `PATH` or `HYSTERIA_BIN` if omitted).
     #[arg(long)]
     pub hysteria: Option<PathBuf>,
+    /// Path to Xray-core (also discovered via XRAY_BIN or PATH).
+    #[arg(long)]
+    pub xray: Option<PathBuf>,
     /// Protocol suite to execute.
     #[arg(long, value_enum, default_value_t = InteropSuite::All)]
     pub suite: InteropSuite,
-    /// Fail if any required external peer binary (`sing-box`, `hysteria`) is missing.
+    /// Fail if any required external peer binary (`sing-box`, `xray`, `hysteria`) is missing.
     #[arg(long, default_value_t = false)]
     pub require_all: bool,
     /// Build release `plumbd` and WASI policy binaries instead of debug.
@@ -957,9 +962,14 @@ pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
             | InteropSuite::Ss2022
             | InteropSuite::Anytls
     );
+    let xray = find_binary(args.xray.as_ref(), "XRAY_BIN", "xray");
+    let need_xray = matches!(args.suite, InteropSuite::All | InteropSuite::Vless);
     let need_hy = matches!(args.suite, InteropSuite::All | InteropSuite::Hysteria2);
 
     if args.require_all {
+        if need_xray && xray.is_none() {
+            bail!("--require-all set, but `xray` was not found (set --xray or XRAY_BIN)");
+        }
         if need_sb && sing_box.is_none() {
             bail!(
                 "--require-all set, but `sing-box` was not found (set --sing-box or SING_BOX_BIN)"
@@ -972,9 +982,12 @@ pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
         }
     }
 
-    if (!need_sb || sing_box.is_none()) && (!need_hy || hysteria.is_none()) {
+    if (!need_xray || xray.is_none())
+        && (!need_sb || sing_box.is_none())
+        && (!need_hy || hysteria.is_none())
+    {
         eprintln!(
-            "xtask interop: skipping (neither `sing-box` nor `hysteria` found in PATH; pass --require-all to fail)"
+            "xtask interop: skipping (no requested external peer found; pass --require-all to fail)"
         );
         return Ok(());
     }
@@ -1009,13 +1022,20 @@ pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
                     InteropSuite::Socks5 => ctx.run_socks5_suite(sb).await?,
                     InteropSuite::Ss2022 => ctx.run_ss2022_suite(sb).await?,
                     InteropSuite::Anytls => ctx.run_anytls_suite(sb).await?,
-                    InteropSuite::Hysteria2 => {}
+                    InteropSuite::Hysteria2 | InteropSuite::Vless => {}
                 }
             } else {
                 eprintln!("xtask interop: `sing-box` not found, skipping sing-box suites");
             }
         }
 
+        if need_xray {
+            if let Some(binary) = xray {
+                ctx.run_vless_suite(&binary).await?;
+            } else {
+                eprintln!("xtask interop: xray unavailable, skipping VLESS");
+            }
+        }
         if need_hy {
             if let Some(hy) = &hysteria {
                 ctx.run_hysteria2_suite(hy).await?;
