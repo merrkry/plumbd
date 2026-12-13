@@ -15,6 +15,8 @@ default = [
   "socks5-outbound",
   "ss2022-inbound",
   "ss2022-outbound",
+  "vless-inbound",
+  "vless-outbound",
   "anytls-inbound",
   "anytls-outbound",
   "hysteria2-inbound",
@@ -30,6 +32,8 @@ socks5-inbound = ["plumbd-engine/socks5-inbound"]
 socks5-outbound = ["plumbd-engine/socks5-outbound"]
 ss2022-inbound = ["plumbd-engine/ss2022-inbound"]
 ss2022-outbound = ["plumbd-engine/ss2022-outbound"]
+vless-inbound = ["plumbd-engine/vless-inbound"]
+vless-outbound = ["plumbd-engine/vless-outbound"]
 anytls-inbound = ["plumbd-engine/anytls-inbound"]
 anytls-outbound = ["plumbd-engine/anytls-outbound"]
 hysteria2-inbound = ["plumbd-engine/hysteria2-inbound"]

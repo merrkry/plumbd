@@ -447,6 +447,21 @@ pub(crate) fn tun_from_wit(
     })
 }
 
+#[cfg(any(feature = "vless-inbound", feature = "vless-outbound"))]
+fn xhttp_config(cfg: types::XhttpConfig) -> plumbd_engine::XhttpConfig {
+    use plumbd_engine::XhttpMode;
+    plumbd_engine::XhttpConfig {
+        host: cfg.host,
+        path: cfg.path,
+        mode: match cfg.mode {
+            types::XhttpMode::Auto => XhttpMode::Auto,
+            types::XhttpMode::PacketUp => XhttpMode::PacketUp,
+            types::XhttpMode::StreamUp => XhttpMode::StreamUp,
+            types::XhttpMode::StreamOne => XhttpMode::StreamOne,
+        },
+    }
+}
+
 pub(crate) fn protocol_from_wit(
     config: types::ProtocolConfig,
 ) -> Result<Protocol, types::EngineError> {
@@ -496,6 +511,22 @@ pub(crate) fn protocol_from_wit(
         #[cfg(not(feature = "ss2022-inbound"))]
         types::ProtocolConfig::Ss2022(_) => Err(types::EngineError::Other(
             "Shadowsocks 2022 inbound requires the `ss2022-inbound` feature".into(),
+        )),
+        #[cfg(feature = "vless-inbound")]
+        types::ProtocolConfig::Vless(cfg) => Ok(Protocol::Vless {
+            config: plumbd_engine::VlessServerConfig {
+                id: cfg.id,
+                decryption: cfg.decryption,
+                tls: cfg.tls.map(|tls| plumbd_engine::VlessServerTls {
+                    cert_pem: tls.cert_pem,
+                    key_pem: tls.key_pem,
+                }),
+                xhttp: cfg.xhttp.map(xhttp_config),
+            },
+        }),
+        #[cfg(not(feature = "vless-inbound"))]
+        types::ProtocolConfig::Vless(_) => Err(types::EngineError::Other(
+            "VLESS inbound requires the vless-inbound feature".into(),
         )),
         #[cfg(feature = "anytls-inbound")]
         types::ProtocolConfig::Anytls(any) => {
@@ -568,6 +599,22 @@ pub(crate) fn outbound_config_from_wit(
         #[cfg(not(feature = "ss2022-outbound"))]
         types::OutboundConfig::Ss2022(_) => Err(types::EngineError::Other(
             "Shadowsocks 2022 outbound requires the `ss2022-outbound` feature".into(),
+        )),
+        #[cfg(feature = "vless-outbound")]
+        types::OutboundConfig::Vless(cfg) => Ok(OutboundSpec::Vless {
+            config: plumbd_engine::VlessClientConfig {
+                server: endpoint_from_wit(cfg.server)?,
+                id: cfg.id,
+                encryption: cfg.encryption,
+                server_name: cfg.server_name,
+                ca_pem: cfg.ca_pem,
+                xhttp: cfg.xhttp.map(xhttp_config),
+            },
+            carrier: borrow_handle(_table, &cfg.carrier)?,
+        }),
+        #[cfg(not(feature = "vless-outbound"))]
+        types::OutboundConfig::Vless(_) => Err(types::EngineError::Other(
+            "VLESS outbound requires the vless-outbound feature".into(),
         )),
         #[cfg(feature = "anytls-outbound")]
         types::OutboundConfig::Anytls(any) => {

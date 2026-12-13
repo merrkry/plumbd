@@ -1,0 +1,43 @@
+[package]
+name = "plumbd-vless"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+inbound = ["hyper/server"]
+outbound = []
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+bytes.workspace = true
+ctr.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ml-kem.workspace = true
+parking_lot.workspace = true
+plumbd-core.workspace = true
+plumbd-proto.workspace = true
+rand.workspace = true
+ring.workspace = true
+rustls-pki-types.workspace = true
+subtle.workspace = true
+tc_blake.workspace = true
+tc_digest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

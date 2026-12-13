@@ -185,6 +185,42 @@ interface types {
         udp-idle-timeout-ms: option<u64>,
     }
 
+    /// Auto sends packet-up on clients and accepts all modes on servers.
+    enum xhttp-mode { auto, packet-up, stream-up, stream-one }
+    record xhttp-config {
+        host: string,
+        path: string,
+        mode: xhttp-mode,
+    }
+
+    record vless-server-tls {
+        cert-pem: list<u8>,
+        key-pem: list<u8>,
+    }
+
+    record vless-inbound-config {
+        id: string,
+        /// "none" or a single-key Xray vlessenc decryption string.
+        /// A lifetime of 0s disables replay-protected ticket resumption.
+        decryption: string,
+        /// Omit TLS only behind a trusted TLS terminator.
+        tls: option<vless-server-tls>,
+        xhttp: option<xhttp-config>,
+    }
+
+    /// The client verifies TLS and uses Single XUDP for UDP.
+    record vless-outbound-config {
+        server: endpoint,
+        id: string,
+        /// "none" or a single-key Xray vlessenc encryption string.
+        /// Use 1rtt to require a fresh exchange on each connection.
+        encryption: string,
+        server-name: option<string>,
+        ca-pem: option<list<u8>>,
+        xhttp: option<xhttp-config>,
+        carrier: borrow<outbound>,
+    }
+
     record anytls-inbound-config {
         password: string,
         cert-pem: list<u8>,
@@ -205,6 +241,7 @@ interface types {
         http(http-inbound-config),
         socks5(socks5-inbound-config),
         ss2022(ss2022-inbound-config),
+        vless(vless-inbound-config),
         anytls(anytls-inbound-config),
         hysteria2(hysteria2-inbound-config),
     }
@@ -256,6 +293,7 @@ interface types {
         http(http-outbound-config),
         socks5(socks5-outbound-config),
         ss2022(ss2022-outbound-config),
+        vless(vless-outbound-config),
         anytls(anytls-outbound-config),
         hysteria2(hysteria2-outbound-config),
     }

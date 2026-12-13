@@ -10,7 +10,8 @@ use parking_lot::{Mutex, RwLock};
     feature = "http-inbound",
     feature = "socks5-inbound",
     feature = "ss2022-inbound",
-    feature = "anytls-inbound"
+    feature = "anytls-inbound",
+    feature = "vless-inbound"
 ))]
 use plumbd_core::server::StreamServer;
 use plumbd_core::{
@@ -61,6 +62,8 @@ enum Service {
         Arc<plumbd_proto::socks5::server::Server>,
         Arc<EngineInboundHandler>,
     ),
+    #[cfg(feature = "vless-inbound")]
+    Vless(plumbd_vless::server::Server, Arc<dyn InboundHandler>),
     #[cfg(feature = "anytls-inbound")]
     AnyTls(Arc<plumbd_anytls::server::Server>, Arc<dyn InboundHandler>),
     #[cfg(feature = "ss2022-inbound")]
@@ -128,6 +131,21 @@ impl Server {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
                         Ok(Service::Socks5(server.clone(), prepare(source)?))
+                    }),
+                }
+            }
+            #[cfg(feature = "vless-inbound")]
+            Protocol::Vless { config } => {
+                let prepared = Arc::new(
+                    plumbd_vless::server::Prepared::new(config).map_err(crate::map_proto_error)?,
+                );
+                Self {
+                    transports: Transports::Tcp,
+                    attach: Arc::new(move |source| {
+                        Ok(Service::Vless(
+                            prepared.attach(source.graceful.work()),
+                            prepare(source)?,
+                        ))
                     }),
                 }
             }
@@ -220,6 +238,10 @@ impl Service {
             }
             #[cfg(feature = "socks5-inbound")]
             Self::Socks5(server, handler) => {
+                server.serve(ctx, admission, input, handler.clone()).await
+            }
+            #[cfg(feature = "vless-inbound")]
+            Self::Vless(server, handler) => {
                 server.serve(ctx, admission, input, handler.clone()).await
             }
             #[cfg(feature = "anytls-inbound")]
@@ -320,7 +342,8 @@ fn start_udp(
         #[cfg(any(
             feature = "http-inbound",
             feature = "socks5-inbound",
-            feature = "anytls-inbound"
+            feature = "anytls-inbound",
+            feature = "vless-inbound"
         ))]
         _ => Err(incompatible()),
     }
