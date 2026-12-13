@@ -5,9 +5,9 @@ mod network;
 mod rules;
 
 use plumbd_policy_sdk::{
-    Connection, IncomingRequest, Outcome, PolicyHandler, SessionInfo, build_http_request,
+    Connection, HttpRequest, IncomingRequest, Outcome, PolicyHandler, SessionInfo,
     default_sniff_config, engine, export_policy, forward, forwarder, handler, http_client,
-    http_types, process, read_http_response, spawn_local, types, wit_stream,
+    http_types, process, spawn_local, types, wit_stream,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -65,6 +65,9 @@ impl PolicyHandler for TestPolicy {
             .transpose()?;
 
         let outbound = types::Outbound::system()?;
+        if let Some(authority) = env_var("PLUMBD_HTTP_CLIENT") {
+            return network::http(outbound, &authority).await;
+        }
         if let Some(target) = env_var("PLUMBD_TLS_TARGET") {
             return network::outbound_io(outbound, target.parse()?).await;
         }
@@ -105,6 +108,7 @@ impl PolicyHandler for TestPolicy {
                 timeout_ms: Some(5_000),
                 cache_capacity: Some(64),
             })?;
+            network::inspect_dns(&client).await?;
             let resolver = client.resolver()?;
             drop(client);
             let resolved = resolver.resolve("wasm.local").await?;
@@ -132,13 +136,13 @@ impl PolicyHandler for TestPolicy {
 
         // Exercise HTTP interception before and after configuring default outbound.
         if let Some(http_authority) = env_var("PLUMBD_HTTP_AUTHORITY") {
-            let blocked_req = build_http_request(
+            let blocked_req = HttpRequest::new(
                 http_types::Method::Get,
                 http_types::Scheme::Http,
                 &http_authority,
                 "/should-fail",
-                None,
             )
+            .body(None)
             .map_err(|err| types::EngineError::Other(format!("build blocked req: {err:?}")))?;
             match http_client::send(blocked_req).await {
                 Err(http_types::ErrorCode::ConfigurationError) => {}
@@ -151,18 +155,20 @@ impl PolicyHandler for TestPolicy {
 
             engine::set_default_http_outbound(Some(&outbound))?;
 
-            let default_req = build_http_request(
+            let default_req = HttpRequest::new(
                 http_types::Method::Get,
                 http_types::Scheme::Http,
                 &http_authority,
                 "/via-default",
-                None,
             )
+            .body(None)
             .map_err(|err| types::EngineError::Other(format!("build default req: {err:?}")))?;
             let resp = http_client::send(default_req).await.map_err(|err| {
                 types::EngineError::Other(format!("default send failed: {err:?}"))
             })?;
-            let (status, body) = read_http_response(resp)
+            let status = resp.get_status_code();
+            let body = resp
+                .read_body(1024)
                 .await
                 .map_err(|err| types::EngineError::Other(format!("read default resp: {err:?}")))?;
             if status != 200 || body != b"ok:/via-default" {
@@ -171,20 +177,22 @@ impl PolicyHandler for TestPolicy {
                 )));
             }
 
-            let explicit_req = build_http_request(
+            let explicit_req = HttpRequest::new(
                 http_types::Method::Get,
                 http_types::Scheme::Http,
                 &http_authority,
                 "/via-explicit",
-                None,
             )
+            .body(None)
             .map_err(|err| types::EngineError::Other(format!("build explicit req: {err:?}")))?;
             let resp = engine::send_http(&outbound, explicit_req)
                 .await
                 .map_err(|err| {
                     types::EngineError::Other(format!("explicit send failed: {err:?}"))
                 })?;
-            let (status, body) = read_http_response(resp)
+            let status = resp.get_status_code();
+            let body = resp
+                .read_body(1024)
                 .await
                 .map_err(|err| types::EngineError::Other(format!("read explicit resp: {err:?}")))?;
             if status != 200 || body != b"ok:/via-explicit" {
@@ -499,18 +507,18 @@ impl PolicyHandler for TestPolicy {
         if let Some(report_authority) = env_var("PLUMBD_REPORT_AUTHORITY") {
             let events = (env_var("PLUMBD_WATCH_EVENTS").as_deref() == Some("1"))
                 .then(engine::session_events);
-            let report = build_http_request(
+            let report = HttpRequest::new(
                 http_types::Method::Post,
                 http_types::Scheme::Http,
                 &report_authority,
                 "/inbound",
-                Some(reported_address.into_bytes()),
             )
+            .body(Some(reported_address.into_bytes()))
             .map_err(|err| types::EngineError::Other(format!("build inbound report: {err:?}")))?;
             let resp = http_client::send(report).await.map_err(|err| {
                 types::EngineError::Other(format!("report inbound failed: {err:?}"))
             })?;
-            let _ = read_http_response(resp).await;
+            let _ = resp.read_body(1024).await;
 
             if let Some(mut events) = events {
                 spawn_local(async move {
@@ -526,15 +534,16 @@ impl PolicyHandler for TestPolicy {
                                 format!("/event/lagged/{skipped}")
                             }
                         };
-                        if let Ok(req) = build_http_request(
+                        if let Ok(req) = HttpRequest::new(
                             http_types::Method::Post,
                             http_types::Scheme::Http,
                             &report_authority,
                             &path,
-                            None,
-                        ) && let Ok(resp) = http_client::send(req).await
+                        )
+                        .body(None)
+                            && let Ok(resp) = http_client::send(req).await
                         {
-                            let _ = read_http_response(resp).await;
+                            let _ = resp.read_body(1024).await;
                         }
                     }
                 });
@@ -572,18 +581,18 @@ impl PolicyConfig {
         // If configured, hit an HTTP barrier inside `route()` so the test can
         // verify two concurrent route() invocations run simultaneously.
         if let Some(authority) = &self.concurrent_http_authority {
-            let req = build_http_request(
+            let req = HttpRequest::new(
                 http_types::Method::Get,
                 http_types::Scheme::Http,
                 authority,
                 &format!("/route-barrier/{}", info.id.raw),
-                None,
             )
+            .body(None)
             .map_err(|err| types::EngineError::Other(format!("build barrier req: {err:?}")))?;
             let resp = http_client::send(req).await.map_err(|err| {
                 types::EngineError::Other(format!("barrier http failed: {err:?}"))
             })?;
-            let _ = read_http_response(resp).await;
+            let _ = resp.read_body(1024).await;
         }
 
         if let Some(allow) = &self.allow {

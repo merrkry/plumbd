@@ -1,5 +1,5 @@
 use plumbd_policy_sdk::{
-    build_http_request, engine,
+    HttpRequest, engine,
     filesystem::{DescriptorFlags, OpenFlags, PathFlags},
     http_types::{Method, Scheme},
     preopens,
@@ -45,7 +45,8 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, LoadErr
 }
 
 async fn fetch(outbound: &Outbound, authority: &str, path: &str) -> Result<Geosite, LoadError> {
-    let req = build_http_request(Method::Get, Scheme::Http, authority, path, None)
+    let req = HttpRequest::new(Method::Get, Scheme::Http, authority, path)
+        .body(None)
         .map_err(|e| LoadError::Io(format!("{e:?}")))?;
     let response = engine::send_http(outbound, req)
         .await

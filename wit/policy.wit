@@ -440,7 +440,30 @@ interface engine {
         cname: func(name: string, ttl: u32) -> result<dns-response, engine-error>;
         reply: func(code: u16) -> result<dns-response, engine-error>;
     }
-    resource dns-response;
+    enum dns-section { answer, authority, additional }
+    record mail-exchange { preference: u16, exchange: string }
+    record service-location { priority: u16, weight: u16, port: u16, target: string }
+    variant dns-data {
+        address(ip-address),
+        name(string),
+        txt(list<list<u8>>),
+        mx(mail-exchange),
+        srv(service-location),
+        /// Other types encoded as standalone DNS RDATA.
+        wire(list<u8>),
+    }
+    record dns-record {
+        name: string,
+        record-type: u16,
+        dns-class: u16,
+        ttl: u32,
+        data: dns-data,
+    }
+    /// Inspect individual sections without consuming or rebuilding the message.
+    resource dns-response {
+        rcode: func() -> u16;
+        records: func(section: dns-section) -> result<list<dns-record>, engine-error>;
+    }
     new-query: func(name: string, record-type: u16) -> result<dns-query, engine-error>;
     exchange-dns: async func(client: borrow<dns-client>, query: borrow<dns-query>) -> result<dns-response, engine-error>;
     handle-dns: async func(handler: borrow<dns-handler>, query: borrow<dns-query>) -> result<option<dns-response>, engine-error>;

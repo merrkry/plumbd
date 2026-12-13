@@ -4,7 +4,7 @@ use plumbd_policy_sdk::{
     Dialer, Outcome, Request, TcpConnection, UdpConnection,
     dns::{class, rcode, record_type},
     dns_handler, domain_endpoint,
-    engine::{self, ConnectionState, DnsTarget},
+    engine::{self, ConnectionState, DnsData, DnsSection, DnsTarget},
     handler, ip_endpoint, listen, resolver, spawn_local, tcp_handler,
     types::{self, Transports},
     udp_handler,
@@ -82,6 +82,23 @@ async fn cancellation() -> Result<()> {
     Ok(())
 }
 
+pub async fn inspect_dns(client: &types::DnsClient) -> Result<()> {
+    let query = engine::new_query("wasm.local", record_type::TXT)?;
+    let response = client.exchange(&query).await?;
+    let answers = response.records(DnsSection::Answer)?;
+    assert!(
+        matches!(&answers[0].data, DnsData::Txt(parts) if *parts == [b"one".as_slice(), b"\x00\xff"])
+    );
+    let authorities = response.records(DnsSection::Authority)?;
+    assert!(matches!(&authorities[0].data, DnsData::Name(ns) if ns == "ns.wasm.local."));
+    let additional = response.records(DnsSection::Additional)?;
+    assert_eq!(additional[0].name, "ns.wasm.local.");
+    assert!(
+        matches!(additional[0].data, DnsData::Address(ip) if IpAddr::from(ip) == Ipv4Addr::LOCALHOST)
+    );
+    Ok(())
+}
+
 pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     cancellation().await?;
     let client = upstream()?;
@@ -90,7 +107,21 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
         assert_eq!(question.dns_class, class::IN);
         Ok(match question.name.as_str() {
             "drop.test." => None,
-            "upstream.test." => Some(client.exchange(&query).await?),
+            "upstream.test." => {
+                let response = client.exchange(&query).await?;
+                assert_eq!(response.rcode(), rcode::NOERROR);
+                let answers = response.records(DnsSection::Answer)?;
+                assert_eq!(answers.len(), 1);
+                let record = &answers[0];
+                assert_eq!(record.name, question.name);
+                assert_eq!(record.dns_class, class::IN);
+                assert_eq!(record.record_type, record_type::CNAME);
+                assert_eq!(record.ttl, 37);
+                assert!(matches!(&record.data, DnsData::Name(name) if name == "origin.test."));
+                assert!(response.records(DnsSection::Authority)?.is_empty());
+                assert!(response.records(DnsSection::Additional)?.is_empty());
+                Some(response)
+            }
             "local.test." => Some(query.reply_ips(
                 [
                     [192, 0, 2, 3].into(),
@@ -105,7 +136,19 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     let silent = engine::new_query("drop.test", record_type::A)?;
     assert!(engine::handle_dns(&dns, &silent).await?.is_none());
     let local = engine::new_query("local.test", record_type::A)?;
-    assert!(engine::handle_dns(&dns, &local).await?.is_some());
+    let response = engine::handle_dns(&dns, &local)
+        .await?
+        .ok_or_else(|| types::EngineError::Other("missing local DNS response".into()))?;
+    let answers = response.records(DnsSection::Answer)?;
+    assert!(
+        matches!(answers[0].data, DnsData::Address(ip) if IpAddr::from(ip) == IpAddr::from([192, 0, 2, 3]))
+    );
+    let absent = engine::new_query("absent.test", record_type::A)?;
+    let negative = engine::handle_dns(&dns, &absent)
+        .await?
+        .ok_or_else(|| types::EngineError::Other("missing absent DNS response".into()))?;
+    assert_eq!(negative.rcode(), rcode::NXDOMAIN);
+    assert!(negative.records(DnsSection::Answer)?.is_empty());
     internal_udp(&dns, &local).await?;
     let standalone = listen("127.0.0.1:0".into(), &server).await?;
     async fn intercept_dns<C>(
@@ -575,5 +618,73 @@ pub async fn outbound_io(outbound: types::Outbound, target: types::Endpoint) -> 
     assert!(
         matches!(failed.connect_tcp(target).await, Err(types::EngineError::Io(e)) if e.kind == IoErrorKind::ConnectionRefused && e.message == "dial failed")
     );
+    Ok(())
+}
+
+pub async fn http(outbound: types::Outbound, authority: &str) -> Result<()> {
+    use plumbd_policy_sdk::{
+        HttpRequest, http_client,
+        http_types::{ErrorCode, Method, Scheme},
+        wit_stream,
+    };
+
+    fn http_error(error: impl std::fmt::Debug) -> types::EngineError {
+        types::EngineError::Other(format!("HTTP: {error:?}"))
+    }
+
+    engine::set_default_http_outbound(Some(&outbound))?;
+    let request = HttpRequest::new(Method::Post, Scheme::Http, authority, "/upload");
+    request
+        .headers
+        .append("x-policy", b"stream")
+        .map_err(http_error)?;
+    request
+        .options
+        .set_first_byte_timeout(Some(5_000_000_000))
+        .map_err(http_error)?;
+    let (mut writer, reader) = wit_stream::new();
+    spawn_local(async move {
+        let _ = writer.write_all(b"hello ".to_vec()).await;
+        let _ = writer.write_all(b"world".to_vec()).await;
+    });
+    let response = http_client::send(request.stream(reader).map_err(http_error)?)
+        .await
+        .map_err(http_error)?;
+    let mut chunks = pin!(response.body_stream());
+    let mut data = Vec::new();
+    while let Some(chunk) = chunks.try_next().await.map_err(http_error)? {
+        data.extend(chunk);
+    }
+    assert_eq!(data, b"streamed");
+
+    let request = |path| {
+        HttpRequest::new(Method::Get, Scheme::Http, authority, path)
+            .body(None)
+            .map_err(http_error)
+    };
+    let response = engine::send_http(&outbound, request("/same")?)
+        .await
+        .map_err(http_error)?;
+    assert_eq!(response.read_body(4).await.map_err(http_error)?, b"same");
+    let other = types::Outbound::system()?;
+    let response = engine::send_http(&other, request("/other")?)
+        .await
+        .map_err(http_error)?;
+    assert!(response.read_body(0).await.map_err(http_error)?.is_empty());
+    assert!(other.drain(None).await);
+
+    engine::reset_pools();
+    let response = http_client::send(request("/limit")?)
+        .await
+        .map_err(http_error)?;
+    assert!(matches!(
+        response.read_body(3).await,
+        Err(ErrorCode::HttpResponseBodySize(Some(3)))
+    ));
+    let response = http_client::send(request("/truncated")?)
+        .await
+        .map_err(http_error)?;
+    assert!(response.read_body(32).await.is_err());
+    assert!(outbound.drain(None).await);
     Ok(())
 }

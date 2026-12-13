@@ -757,7 +757,10 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
 async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
     use hickory_proto::{
         op::Message,
-        rr::{RData, Record, RecordType, rdata::A},
+        rr::{
+            Name, RData, Record, RecordType,
+            rdata::{A, NS, TXT},
+        },
         serialize::binary::{BinDecodable, BinEncodable},
     };
     use std::{
@@ -765,7 +768,7 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    // Minimal authoritative UDP DNS responder returning 127.0.0.1 for A queries.
+    // Provide a multipart TXT response and count the resolver's A queries.
     let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dns_addr = dns_sock.local_addr().unwrap();
     let a_queries = Arc::new(AtomicUsize::new(0));
@@ -780,6 +783,26 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
                 reply.metadata.recursion_desired = req.metadata.recursion_desired;
                 reply.metadata.recursion_available = true;
                 reply.add_query(q.clone());
+                if q.query_type() == RecordType::TXT {
+                    let ns = Name::from_ascii("ns.wasm.local.").unwrap();
+                    reply.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        45,
+                        RData::TXT(
+                            TXT::try_new([b"one".as_slice(), b"\x00\xff"].into_iter()).unwrap(),
+                        ),
+                    ));
+                    reply.add_authority(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::NS(NS(ns.clone())),
+                    ));
+                    reply.add_additional(Record::from_rdata(
+                        ns,
+                        30,
+                        RData::A(A(Ipv4Addr::LOCALHOST)),
+                    ));
+                }
                 if q.query_type() == RecordType::A {
                     a_queries_srv.fetch_add(1, Ordering::AcqRel);
                     reply.add_answer(Record::from_rdata(
@@ -1541,4 +1564,73 @@ async fn outbound_io_preserves_datagrams_and_upgrades_tcp_to_tls() {
         .unwrap();
     assert_eq!(result.unwrap(), ShutdownOutcome::Drained);
     peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_client_reuses_only_idle_connections_on_the_same_outbound() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap();
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![("PLUMBD_HTTP_CLIENT".into(), authority.to_string())],
+            inherit_stdio: true,
+            allow_direct_network: Some(false),
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    let server = async {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let (method, path, body) = read_http_request_head_and_body(&mut first).await;
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/upload");
+        assert_eq!(body, b"hello world");
+        first.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nstream\r\n2\r\ned\r\n0\r\n\r\n").await.unwrap();
+        assert_eq!(read_http_request_head_and_body(&mut first).await.1, "/same");
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nsame")
+            .await
+            .unwrap();
+
+        let (mut other, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_http_request_head_and_body(&mut other).await.1,
+            "/other"
+        );
+        other
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        // Drain of the other outbound and the subsequent network reset each
+        // close the appropriate idle connection.
+        assert_eq!(other.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+
+        let (mut last, _) = listener.accept().await.unwrap();
+        assert_eq!(read_http_request_head_and_body(&mut last).await.1, "/limit");
+        last.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nlong\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let (mut truncated, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_http_request_head_and_body(&mut truncated).await.1,
+            "/truncated"
+        );
+        truncated
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nshort")
+            .await
+            .unwrap();
+        truncated.shutdown().await.unwrap();
+    };
+    let (_, outcome) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(server, instance.wait())
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
 }
