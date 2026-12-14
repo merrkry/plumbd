@@ -521,6 +521,7 @@ impl PolicyHandler for TestPolicy {
                     },
                 )));
                 let config = stack.routing()?;
+                config.set_rp_filter(link, types::RpFilter::Disabled)?;
                 let prefix = types::IpPrefix {
                     address: "192.0.2.1".into(),
                     prefix: 24,
@@ -535,6 +536,15 @@ impl PolicyHandler for TestPolicy {
                     }],
                 )?;
                 stack.apply(config)?;
+                let invalid = stack.routing()?;
+                invalid.set_rp_filter(
+                    types::InterfaceId { raw: u64::MAX },
+                    types::RpFilter::Strict,
+                )?;
+                assert!(matches!(
+                    stack.apply(invalid),
+                    Err(types::EngineError::InvalidConfig(_))
+                ));
                 let invalid = stack.routing()?;
                 invalid.remove_address(link, &prefix)?;
                 invalid.replace_rules(&[types::IpRule {
