@@ -13,6 +13,7 @@ use crate::{
     io::{HostTcpIo, HostUdpIo},
     network::{self, DialRequest, Peer, Resolution, StoredTcp, StoredUdp},
     socket::{HostTcpListener, HostUdpSocket, Source},
+    wireguard::WireGuard,
 };
 use bytes::Bytes;
 use core::pin::Pin;
@@ -192,6 +193,11 @@ impl types::HostIpInterface for PolicyState {
 }
 
 impl types::HostAttachedInterface for PolicyState {
+    fn duplicate(&mut self, resource: Resource<Attached>) -> wasmtime::Result<Resource<Attached>> {
+        let link = self.table.get(&resource)?.clone();
+        Ok(self.table.push(link)?)
+    }
+
     fn id(&mut self, resource: Resource<Attached>) -> wasmtime::Result<types::InterfaceId> {
         Ok(types::InterfaceId {
             raw: self.table.get(&resource)?.id().get(),
@@ -217,7 +223,7 @@ impl types::HostAttachedInterface for PolicyState {
 }
 
 impl types::HostIpStackBuilder for PolicyState {
-    fn attach(
+    fn attach_interface(
         &mut self,
         builder: Resource<IpStackBuilder>,
         link: Resource<IpInterface>,
@@ -228,6 +234,26 @@ impl types::HostIpStackBuilder for PolicyState {
             .attach(link)
             .map_err(map_engine_error)?;
         self.push(attached)
+    }
+
+    fn attach_wireguard(
+        &mut self,
+        builder: Resource<IpStackBuilder>,
+        link: Resource<WireGuard>,
+    ) -> Result<types::AttachedWireguard, types::EngineError> {
+        let device = self.take(link)?;
+        // Check both result slots before irreversibly moving I/O into the builder.
+        if self.table.max_capacity().saturating_sub(self.table.len()) < 2 {
+            return Err(types::EngineError::Other("resource table full".into()));
+        }
+        let link = self
+            .builder(&builder)?
+            .attach(device.link)
+            .map_err(map_engine_error)?;
+        Ok(types::AttachedWireguard {
+            link: self.push(link)?,
+            control: self.push(device.control)?,
+        })
     }
 
     fn drop(&mut self, resource: Resource<IpStackBuilder>) -> wasmtime::Result<()> {
@@ -400,6 +426,14 @@ fn map_dns_error(error: plumbd_engine::EngineError) -> types::EngineError {
 }
 
 impl PolicyState {
+    fn take_udp(
+        &mut self,
+        socket: Resource<HostUdpSocket>,
+    ) -> Result<plumbd_engine::UdpSocket, types::EngineError> {
+        Arc::try_unwrap(self.take(socket)?)
+            .map_err(|_| types::EngineError::Other("UDP socket is borrowed".into()))
+    }
+
     fn builder(
         &mut self,
         resource: &Resource<IpStackBuilder>,
@@ -535,6 +569,16 @@ impl wit_engine::Host for PolicyState {
         self.push(link)
     }
 
+    fn create_wireguard(
+        &mut self,
+        config: types::WireguardConfig,
+        socket: Resource<HostUdpSocket>,
+    ) -> Result<Resource<WireGuard>, types::EngineError> {
+        let socket = self.take_udp(socket)?;
+        let device = WireGuard::new(&self.engine, config, socket)?;
+        self.push(device)
+    }
+
     fn new_ip_stack(&mut self) -> Result<Resource<IpStackBuilder>, types::EngineError> {
         self.push(self.engine.ip_stack())
     }
@@ -616,9 +660,7 @@ impl wit_engine::Host for PolicyState {
         use wit_engine::BoundSockets;
         let inbound = match sockets {
             BoundSockets::Tcp(socket) => self.take(socket)?.into_inbound(),
-            BoundSockets::Udp(socket) => Arc::try_unwrap(self.take(socket)?)
-                .map_err(|_| types::EngineError::Other("UDP socket is borrowed".into()))?
-                .into_inbound(),
+            BoundSockets::Udp(socket) => self.take_udp(socket)?.into_inbound(),
             BoundSockets::Both(sockets) => self.take(sockets)?.into_inbound(),
         }
         .map_err(map_engine_error)?;

@@ -21,6 +21,7 @@ default = [
   "anytls-outbound",
   "hysteria2-inbound",
   "hysteria2-outbound",
+  "wireguard",
 ]
 cranelift = ["wasmtime/cranelift"]
 host = ["dep:plumbd-host"]
@@ -38,6 +39,7 @@ anytls-inbound = ["plumbd-engine/anytls-inbound"]
 anytls-outbound = ["plumbd-engine/anytls-outbound"]
 hysteria2-inbound = ["plumbd-engine/hysteria2-inbound"]
 hysteria2-outbound = ["plumbd-engine/hysteria2-outbound"]
+wireguard = ["plumbd-engine/wireguard"]
 
 [dependencies]
 bytes.workspace = true
