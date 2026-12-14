@@ -36,6 +36,12 @@ pub use plumbd_proto::{
 pub use plumbd_ss2022::CipherMethod as Ss2022Method;
 #[cfg(feature = "ss2022-inbound")]
 pub use plumbd_ss2022::server::{ServerConfig as Ss2022ServerConfig, UserPsk as Ss2022User};
+#[cfg(feature = "vless-outbound")]
+pub use plumbd_vless::VlessClientConfig;
+#[cfg(feature = "vless-inbound")]
+pub use plumbd_vless::server::{ServerTls as VlessServerTls, VlessServerConfig};
+#[cfg(any(feature = "vless-inbound", feature = "vless-outbound"))]
+pub use plumbd_vless::{XhttpConfig, XhttpMode};
 pub use resources::{
     DnsClientHandle, DnsClientId, DnsClientSpec, DnsHandler, DnsHandlerId, DnsTarget, Handle,
     Handler, HandlerId, Inbound, InboundAddress, InboundId, Outbound, OutboundId, OutboundSpec,
@@ -491,7 +497,11 @@ macro_rules! impl_protocol_error_map {
     };
 }
 
-#[cfg(feature = "socks5-inbound")]
+#[cfg(any(
+    feature = "socks5-inbound",
+    feature = "vless-inbound",
+    feature = "vless-outbound"
+))]
 impl_protocol_error_map!(map_proto_error, plumbd_proto::ProtoError);
 impl_protocol_error_map!(map_dns_error, DnsError);
 #[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
@@ -643,6 +653,17 @@ impl EngineInner {
                     ),
                     (Err(err), Err(_)) => return Err(EngineError::Core(err)),
                 }
+            }
+            #[cfg(feature = "vless-outbound")]
+            OutboundSpec::Vless { config, carrier } => {
+                use plumbd_proto::uot::{UotExt, Xudp};
+                let bound = carrier.bound(DialScope::Carrier)?;
+                (&bound as &dyn AnyDialer).require_tcp(&config.server)?;
+                Arc::new(
+                    plumbd_vless::VlessConnector::new(config, bound)
+                        .map_err(map_proto_error)?
+                        .with_uot(Xudp),
+                )
             }
             #[cfg(feature = "anytls-outbound")]
             OutboundSpec::AnyTls { config, carrier } => {

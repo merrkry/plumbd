@@ -1,6 +1,6 @@
 //! Only a complete New datagram can take over an association. Its worker
 //! owns the routes and polls exactly one stream at a time.
-use super::{DatagramCodec, HOST, PORT, Role, UotServer, XudpCodec};
+use super::{DatagramCodec, Role, UotServer, Xudp, XudpCodec};
 use crate::uot::server::Routes;
 use ahash::AHashMap;
 use bytes::Bytes;
@@ -73,7 +73,7 @@ impl XudpServer {
 
 impl UotServer for XudpServer {
     fn matches(&self, destination: &Endpoint) -> bool {
-        matches!(destination, Endpoint::Domain {host, port: PORT} if host.eq_ignore_ascii_case(HOST))
+        Xudp::is_destination(destination)
     }
 
     async fn serve(

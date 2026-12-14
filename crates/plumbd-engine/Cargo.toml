@@ -12,6 +12,8 @@ default = [
   "socks5-outbound",
   "ss2022-inbound",
   "ss2022-outbound",
+  "vless-inbound",
+  "vless-outbound",
   "anytls-inbound",
   "anytls-outbound",
   "hysteria2-inbound",
@@ -23,6 +25,8 @@ socks5-inbound = ["plumbd-proto/socks5-inbound"]
 socks5-outbound = ["plumbd-proto/socks5-outbound"]
 ss2022-inbound = ["dep:plumbd-ss2022", "plumbd-ss2022/inbound"]
 ss2022-outbound = ["dep:plumbd-ss2022", "plumbd-ss2022/outbound"]
+vless-inbound = ["dep:plumbd-vless", "plumbd-vless/inbound"]
+vless-outbound = ["dep:plumbd-vless", "plumbd-vless/outbound"]
 anytls-inbound = ["dep:plumbd-anytls", "plumbd-anytls/inbound"]
 anytls-outbound = ["dep:plumbd-anytls", "plumbd-anytls/outbound"]
 hysteria2-inbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/inbound"]
@@ -32,6 +36,7 @@ hysteria2-outbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/outbound"]
 ahash.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
+plumbd-vless = { workspace = true, default-features = false, optional = true }
 plumbd-anytls = { workspace = true, default-features = false, optional = true }
 plumbd-core.workspace = true
 plumbd-dns.workspace = true

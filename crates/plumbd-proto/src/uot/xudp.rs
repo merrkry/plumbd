@@ -3,13 +3,12 @@
 //! replacement stream within the same authenticated server scope.
 mod sessions;
 use super::{Association, DatagramCodec, Uot, UotServer, read_payload};
-use crate::{ProtoError, Result, authority};
+use crate::{ProtoError, Result};
 use bytes::Bytes;
 use plumbd_core::{BoxStream, Context, DomainEndpoint, Endpoint, TcpDialer};
 use ring::{hmac, rand::SystemRandom};
 pub use sessions::XudpServer;
 use std::{
-    net::SocketAddr,
     num::NonZeroU64,
     sync::{LazyLock, OnceLock},
 };
@@ -26,14 +25,17 @@ const END: u8 = 3;
 const KEEP_ALIVE: u8 = 4;
 const DATA: u8 = 1;
 const UDP: u8 = 2;
-const IPV4: u8 = 1;
-const DOMAIN: u8 = 2;
-const IPV6: u8 = 3;
-
 /// Single XUDP via a proxy that forwards the Mux.Cool reserved destination.
 /// Empty datagrams and packets above Xray's 8192-byte limit are dropped.
 #[derive(Clone, Copy, Debug)]
 pub struct Xudp;
+
+impl Xudp {
+    /// Carriers with a dedicated Mux command translate this destination before encoding.
+    pub fn is_destination(destination: &Endpoint) -> bool {
+        matches!(destination, Endpoint::Domain {host, port: PORT} if host.eq_ignore_ascii_case(HOST))
+    }
+}
 
 enum Role {
     Client(Option<NonZeroU64>),
@@ -101,25 +103,7 @@ impl DatagramCodec for XudpCodec {
         }
         let status = if new { NEW } else { KEEP };
         header.extend_from_slice(&[0, 0, 0, 0, status, DATA, UDP]);
-        header.extend_from_slice(&peer.port().to_be_bytes());
-        match peer {
-            Endpoint::Ip(SocketAddr::V4(addr)) => {
-                header.push(IPV4);
-                header.extend_from_slice(&addr.ip().octets());
-            }
-            Endpoint::Ip(SocketAddr::V6(addr)) => {
-                header.push(IPV6);
-                header.extend_from_slice(&addr.ip().octets());
-            }
-            Endpoint::Domain { host, .. } => {
-                if !authority::is_valid_hostname(host) {
-                    return Err(invalid());
-                }
-                header.push(DOMAIN);
-                header.push(u8::try_from(host.len()).map_err(|_| invalid())?);
-                header.extend_from_slice(host.as_bytes());
-            }
-        }
+        crate::vless_addr::encode(peer, header)?;
         if new && let Role::Client(Some(id)) = self.role {
             header.extend_from_slice(&id.get().to_be_bytes());
         }
@@ -193,30 +177,10 @@ impl DatagramCodec for XudpCodec {
 }
 
 fn parse_peer(meta: &[u8], new: bool) -> Result<(Endpoint, Option<NonZeroU64>)> {
-    let &[UDP, hi, lo, kind, ref addr @ ..] = meta else {
+    let &[UDP, ref addr @ ..] = meta else {
         return Err(invalid());
     };
-    let port = u16::from_be_bytes([hi, lo]);
-    let (peer, rest) = match kind {
-        IPV4 => {
-            let (ip, rest) = addr.split_first_chunk::<4>().ok_or_else(invalid)?;
-            (Endpoint::Ip((*ip, port).into()), rest)
-        }
-        IPV6 => {
-            let (ip, rest) = addr.split_first_chunk::<16>().ok_or_else(invalid)?;
-            (Endpoint::Ip((*ip, port).into()), rest)
-        }
-        DOMAIN => {
-            let (&len, addr) = addr.split_first().ok_or_else(invalid)?;
-            let (host, rest) = addr.split_at_checked(len.into()).ok_or_else(invalid)?;
-            let host = std::str::from_utf8(host).map_err(|_| invalid())?;
-            if !authority::is_valid_hostname(host) {
-                return Err(invalid());
-            }
-            (Endpoint::domain(host, port), rest)
-        }
-        _ => return Err(invalid()),
-    };
+    let (peer, rest) = crate::vless_addr::decode(addr)?;
     let id = match rest.try_into() {
         Ok(bytes) if new => NonZeroU64::new(u64::from_be_bytes(bytes)),
         _ if rest.iter().all(|b| *b == 0) => None,

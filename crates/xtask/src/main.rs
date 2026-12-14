@@ -63,7 +63,7 @@ enum Task {
     Check(Packages),
     /// Run the full nightly verification suite.
     Nightly,
-    /// Run dual-side protocol interop tests against external `sing-box` and `hysteria` binaries.
+    /// Run dual-side protocol interop tests against external `sing-box`, `xray`, and `hysteria` binaries.
     #[cfg(target_os = "linux")]
     Interop(interop::InteropArgs),
     /// Run isolated Linux netns real `/dev/net/tun` E2E tests.
@@ -143,6 +143,7 @@ fn nightly_all(root: &Path) -> Result<()> {
             interop::InteropArgs {
                 sing_box: None,
                 hysteria: None,
+                xray: None,
                 suite: interop::InteropSuite::All,
                 require_all: require_interop,
                 release: false,

@@ -127,6 +127,10 @@ pub enum Protocol {
     Shadowsocks2022 {
         config: plumbd_ss2022::server::ServerConfig,
     },
+    #[cfg(feature = "vless-inbound")]
+    Vless {
+        config: plumbd_vless::server::VlessServerConfig,
+    },
     /// AnyTLS v2 TLS + UoT v2 proxy inbound.
     #[cfg(feature = "anytls-inbound")]
     AnyTls {
@@ -149,6 +153,8 @@ impl Protocol {
             Self::Socks5 { .. } => Transports::Both,
             #[cfg(feature = "ss2022-inbound")]
             Self::Shadowsocks2022 { .. } => Transports::Both,
+            #[cfg(feature = "vless-inbound")]
+            Self::Vless { .. } => Transports::Both,
             #[cfg(feature = "anytls-inbound")]
             Self::AnyTls { .. } => Transports::Both,
             #[cfg(feature = "hysteria2-inbound")]
@@ -185,6 +191,11 @@ pub enum OutboundSpec {
         server: plumbd_core::Endpoint,
         method: plumbd_ss2022::CipherMethod,
         password: String,
+        carrier: Outbound,
+    },
+    #[cfg(feature = "vless-outbound")]
+    Vless {
+        config: plumbd_vless::VlessClientConfig,
         carrier: Outbound,
     },
     #[cfg(feature = "anytls-outbound")]

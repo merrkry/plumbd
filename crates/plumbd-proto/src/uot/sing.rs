@@ -2,7 +2,7 @@
 //! unconnected datagrams use a different address family numbering.
 use super::{
     Association, DatagramCodec, Uot, UotServer, read_payload,
-    server::{Routes, serve_fixed},
+    server::{Routes, serve_length_prefixed},
 };
 use crate::{ProtoError, Result, authority, socks5_addr};
 use bytes::Bytes;
@@ -20,7 +20,7 @@ const UOT_ATYP_DOMAIN: u8 = 2;
 #[derive(Clone, Copy, Debug)]
 pub struct SingUotV2;
 
-pub struct SingCodec(Option<Endpoint>);
+pub struct SingCodec(pub(super) Option<Endpoint>);
 
 impl<D: TcpDialer<DomainEndpoint>> Uot<D> for SingUotV2 {
     type Codec = SingCodec;
@@ -64,15 +64,7 @@ impl UotServer for SingUotV2 {
                     return;
                 };
                 if mode == CONNECTED {
-                    serve_fixed(
-                        ctx,
-                        source,
-                        stream,
-                        handler,
-                        SingCodec(Some(target.clone())),
-                        target,
-                    )
-                    .await;
+                    serve_length_prefixed(ctx, source, stream, handler, target).await;
                 } else {
                     Routes::new(ctx)
                         .serve(source, stream, handler, SingCodec(None), None)

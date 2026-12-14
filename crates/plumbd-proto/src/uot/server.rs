@@ -31,14 +31,16 @@ pub trait UotServer: Send + Sync + 'static {
     }
 }
 
-pub(super) async fn serve_fixed(
+/// Adapt a stream of big-endian u16 length-prefixed datagrams to one UDP flow.
+/// Used by VLESS UDP and connected SagerNet UoT.
+pub async fn serve_length_prefixed(
     ctx: &Context,
     source: Option<SocketAddr>,
     stream: BoxStream,
     handler: Arc<dyn InboundHandler>,
-    codec: impl DatagramCodec,
     target: Endpoint,
 ) {
+    let codec = super::sing::SingCodec(Some(target.clone()));
     let (ctx, cancel) = ctx.child();
     let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
     let (mut reader, writer) = tokio::io::split(stream);
