@@ -17,7 +17,7 @@ use std::{
 };
 
 enum Input {
-    Socket(types::Binding, types::ProtocolConfig),
+    Socket(plumbd_policy_sdk::TcpSocket, types::ProtocolConfig),
     Tun(types::IpStackBuilder, types::InterfaceId, String),
 }
 
@@ -56,6 +56,9 @@ impl PolicyHandler for TestPolicy {
         }
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
+        }
+        if env_var("PLUMBD_SOCKET_IO").is_some() {
+            return network::socket_io().await;
         }
         if env_var("PLUMBD_STACK_SOCKS5").is_some() {
             return ip_stack::socks5().await;
@@ -445,8 +448,8 @@ impl PolicyHandler for TestPolicy {
             default_destination = Some(target);
             Input::Tun(builder, link.id(), tun_name)
         } else {
-            let binding = plumbd_policy_sdk::system()
-                .bind(listen, types::Transports::Tcp)
+            let socket = plumbd_policy_sdk::system()
+                .bind_tcp(listen.parse()?)
                 .await?;
             let protocol = if env_var("PLUMBD_INBOUND_KIND").as_deref() == Some("http") {
                 default_destination = Some(target);
@@ -458,7 +461,7 @@ impl PolicyHandler for TestPolicy {
                     udp_idle_timeout_ms: None,
                 })
             };
-            Input::Socket(binding, protocol)
+            Input::Socket(socket, protocol)
         };
 
         let mut outbound = outbound;
@@ -474,17 +477,18 @@ impl PolicyHandler for TestPolicy {
                 }),
                 &route,
             )?;
-            let ss_in = plumbd_policy_sdk::listen("127.0.0.1:0".into(), &server).await?;
-            let addr = ss_in.address;
+            let ss_in = plumbd_policy_sdk::system()
+                .listen("127.0.0.1:0".parse()?, &server)
+                .await?;
             outbound = engine::create_outbound(&types::OutboundConfig::Ss2022(
                 types::Ss2022OutboundConfig {
-                    server: addr.parse::<types::Endpoint>()?,
+                    server: ss_in.local_addr()?.into(),
                     method: types::Ss2022Method::Aes128Gcm,
                     password: ss_psk,
                     carrier: &outbound,
                 },
             ))?;
-            inbounds.push(ss_in.handle);
+            inbounds.push(ss_in);
         }
 
         let concurrent_http_authority = env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY");
@@ -510,13 +514,15 @@ impl PolicyHandler for TestPolicy {
             async move |info, request| udp.route(info, request).await,
         )?;
         let (reported_address, stack) = match input {
-            Input::Socket(created, protocol) => {
+            Input::Socket(socket, protocol) => {
                 let server = engine::create_server(&protocol, &route)?;
+                let address = socket.local_addr();
+                let inbound = socket.into_inbound()?;
                 cfg.origin
-                    .set(Some(types::SessionOrigin::Inbound(created.handle.id())));
-                engine::serve(&created.handle, &server)?;
-                inbounds.push(created.handle);
-                (created.address, None)
+                    .set(Some(types::SessionOrigin::Inbound(inbound.id())));
+                inbound.serve(&server)?;
+                inbounds.push(inbound);
+                (address.to_string(), None)
             }
             Input::Tun(builder, link, name) => {
                 let stack = builder.start(route.intercept_all()?)?;

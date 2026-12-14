@@ -2,8 +2,10 @@
 //! snapshot of the service, so replacement never changes a live handshake.
 use crate::{
     DatagramSocket, DnsTarget, Engine, EngineError, EngineInner, EnginePhase, HandlerBinding,
-    Inbound, InboundId, IpStack, Protocol, Result, SessionOrigin, StreamInput, System, Transports,
-    direct, proto::EngineInboundHandler, resources::Call,
+    Inbound, InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports, direct,
+    proto::EngineInboundHandler,
+    resources::Call,
+    socket::{BoundTcp, DatagramInput},
 };
 use parking_lot::{Mutex, RwLock};
 #[cfg(any(
@@ -14,13 +16,9 @@ use parking_lot::{Mutex, RwLock};
     feature = "vless-inbound"
 ))]
 use plumbd_core::server::StreamServer;
-use plumbd_core::{
-    Context, CoreError, Endpoint, Graceful, IncomingTcp,
-    server::{StreamListener, accept_tcp},
-};
+use plumbd_core::{Context, CoreError, Endpoint, Graceful, IncomingTcp, server::accept_tcp};
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::net::{TcpListener, UdpSocket};
 
 /// A prepared protocol and its policy. Clones share protocol state, including
 /// replay protection. Preparation neither binds a socket nor starts a task.
@@ -279,37 +277,6 @@ impl Service {
     }
 }
 
-enum TcpInput {
-    Native(TcpListener),
-    Stack(plumbd_ip::TcpListener),
-}
-
-impl StreamListener for TcpInput {
-    async fn accept_stream(&mut self) -> std::io::Result<Option<StreamInput>> {
-        match self {
-            Self::Native(socket) => socket.accept_stream().await,
-            Self::Stack(socket) => match socket.accept().await {
-                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(None),
-                result => result.map(Some),
-            },
-        }
-    }
-}
-
-enum DatagramInput {
-    Native(UdpSocket),
-    Supplied(Arc<dyn DatagramSocket>),
-}
-
-impl DatagramInput {
-    fn socket(self) -> Arc<dyn DatagramSocket> {
-        match self {
-            Self::Native(socket) => Arc::new(socket),
-            Self::Supplied(socket) => socket,
-        }
-    }
-}
-
 type Selection = Arc<RwLock<Arc<Service>>>;
 
 fn start_udp(
@@ -378,11 +345,14 @@ fn incompatible() -> EngineError {
     )
 }
 
+pub(crate) enum BoundInput {
+    Tcp(BoundTcp),
+    Udp(DatagramInput),
+    Both(BoundTcp, DatagramInput),
+}
+
 enum State {
-    Bound {
-        tcp: Option<TcpInput>,
-        udp: Option<DatagramInput>,
-    },
+    Bound(BoundInput),
     Serving(Selection),
     Closed,
 }
@@ -395,6 +365,10 @@ pub struct Listener {
 }
 
 impl Inbound {
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.get()?.address)
+    }
+
     /// Start accepting traffic, or change the service for subsequent accepts.
     /// TCP snapshots the service per connection, direct UDP per peer, DNS UDP
     /// per query, Shadowsocks per association and QUIC per connection. Live UDP
@@ -419,16 +393,26 @@ impl Inbound {
                 return Ok(());
             }
             #[cfg(feature = "hysteria2-inbound")]
-            State::Bound {
-                udp: Some(DatagramInput::Supplied(_)),
-                ..
-            } if matches!(&*next, Service::Hysteria2(..)) => return Err(incompatible()),
-            State::Bound { .. } => {}
+            State::Bound(BoundInput::Udp(DatagramInput::Supplied(_)))
+                if matches!(&*next, Service::Hysteria2(..)) =>
+            {
+                return Err(incompatible());
+            }
+            State::Bound(_) => {}
             State::Closed => return Err(incompatible()),
         }
-        let State::Bound { tcp, udp } = std::mem::replace(&mut *state, State::Closed) else {
+        let State::Bound(input) = std::mem::replace(&mut *state, State::Closed) else {
             unreachable!()
         };
+        let (tcp, udp) = match input {
+            BoundInput::Tcp(tcp) => (Some(tcp), None),
+            BoundInput::Udp(udp) => (None, Some(udp)),
+            BoundInput::Both(tcp, udp) => (Some(tcp), Some(udp)),
+        };
+        let tcp = tcp
+            .map(BoundTcp::listen)
+            .transpose()
+            .map_err(CoreError::Io)?;
         let selection = Arc::new(RwLock::new(next.clone()));
         if let Some(socket) = udp {
             start_udp(socket, graceful, &next, selection.clone())?;
@@ -482,14 +466,12 @@ impl Engine {
 }
 
 impl EngineInner {
-    fn register_input(
+    pub(crate) fn register_input(
         &self,
         address: SocketAddr,
-        transports: Transports,
-        tcp: Option<TcpInput>,
-        udp: Option<DatagramInput>,
+        input: BoundInput,
         stack: Option<&Graceful>,
-    ) -> Result<(Inbound, SocketAddr)> {
+    ) -> Result<Inbound> {
         let id = self.registry.alloc_inbound_id()?;
         let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
         let listener = Listener {
@@ -499,108 +481,26 @@ impl EngineInner {
                 id: Some(id),
                 graceful: graceful.clone(),
             },
-            transports,
-            state: Mutex::new(State::Bound { tcp, udp }),
+            transports: match &input {
+                BoundInput::Tcp(_) => Transports::Tcp,
+                BoundInput::Udp(_) => Transports::Udp,
+                BoundInput::Both(..) => Transports::Both,
+            },
+            state: Mutex::new(State::Bound(input)),
         };
-        let handle = self
-            .registry
-            .commit_inbound(id, graceful, listener, stack)?;
-        Ok((handle, address))
-    }
-}
-
-impl System<'_> {
-    /// Reserve a host port. Plumbd accepts nothing until [Inbound::serve].
-    pub async fn bind(
-        &self,
-        mut listen: SocketAddr,
-        transports: Transports,
-    ) -> Result<(Inbound, SocketAddr)> {
-        let mut tcp = None;
-        let mut udp = None;
-        if transports.tcp() {
-            let socket = TcpListener::bind(listen).await.map_err(CoreError::Io)?;
-            listen = socket.local_addr().map_err(CoreError::Io)?;
-            tcp = Some(TcpInput::Native(socket));
-        }
-        if transports.udp() {
-            let socket = UdpSocket::bind(listen).await.map_err(CoreError::Io)?;
-            listen = socket.local_addr().map_err(CoreError::Io)?;
-            udp = Some(DatagramInput::Native(socket));
-        }
-        self.0.register_input(listen, transports, tcp, udp, None)
-    }
-}
-
-impl IpStack {
-    /// Reserve a port on an assigned address. With both transports, port zero
-    /// allocates a single port for TCP and UDP. The stack owns the address space.
-    #[expect(clippy::unused_async, reason = "match the host stack bind API")]
-    pub async fn bind(
-        &self,
-        mut listen: SocketAddr,
-        transports: Transports,
-    ) -> Result<(Inbound, SocketAddr)> {
-        let stack = self.get()?;
-        let mut tcp = None;
-        let mut udp = None;
-        if transports.tcp() {
-            let socket = stack.sockets.listen_tcp(listen).map_err(CoreError::Io)?;
-            listen = socket.local_addr();
-            tcp = Some(TcpInput::Stack(socket));
-        }
-        if transports.udp() {
-            let socket = stack.sockets.bind_udp(listen).map_err(CoreError::Io)?;
-            listen = socket.local_addr().map_err(CoreError::Io)?;
-            udp = Some(DatagramInput::Supplied(socket));
-        }
-        stack
-            .engine()?
-            .register_input(listen, transports, tcp, udp, Some(self.graceful()))
+        self.registry.commit_inbound(id, graceful, listener, stack)
     }
 }
 
 impl Engine {
     /// Supply an addressed datagram source for a UDP-only server. QUIC takes
     /// its own endpoint via plumbd_hysteria2 to preserve native batching.
-    pub fn bind_datagrams(&self, socket: Arc<dyn DatagramSocket>) -> Result<(Inbound, SocketAddr)> {
+    pub fn bind_datagrams(&self, socket: Arc<dyn DatagramSocket>) -> Result<Inbound> {
         let address = socket.local_addr().map_err(CoreError::Io)?;
         self.inner.register_input(
             address,
-            Transports::Udp,
-            None,
-            Some(DatagramInput::Supplied(socket)),
+            BoundInput::Udp(DatagramInput::Supplied(socket)),
             None,
         )
-    }
-
-    pub async fn listen(
-        &self,
-        listen: SocketAddr,
-        protocol: Protocol,
-        handlers: impl Into<HandlerBinding>,
-    ) -> Result<(Inbound, SocketAddr)> {
-        self.listen_with(listen, Server::new(protocol, handlers)?)
-            .await
-    }
-
-    pub async fn listen_dns(
-        &self,
-        listen: SocketAddr,
-        transports: Transports,
-        target: DnsTarget,
-    ) -> Result<(Inbound, SocketAddr)> {
-        self.listen_with(listen, Server::dns(transports, target)?)
-            .await
-    }
-
-    async fn listen_with(
-        &self,
-        listen: SocketAddr,
-        server: Server,
-    ) -> Result<(Inbound, SocketAddr)> {
-        let (handle, address) = self.system().bind(listen, server.transports).await?;
-        handle.serve(server)?;
-        Ok((handle, address))
     }
 }

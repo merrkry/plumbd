@@ -112,5 +112,7 @@ mod io;
 pub use io::TcpStream;
 mod network;
 mod session;
+mod socket;
 pub use network::*;
 pub use session::*;
+pub use socket::*;

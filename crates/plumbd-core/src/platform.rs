@@ -60,7 +60,8 @@ pub struct TunConfig {
 /// Platform-specific host capabilities injected into an engine instance.
 /// Keeps the datapath free of process-global state.
 pub trait PlatformHost: Send + Sync {
-    /// Apply routing protection and interface binding to an outbound socket before `connect`/`bind`.
+    /// Apply routing protection and interface binding before outbound use.
+    /// An explicitly bound socket requests protection on connect or first send.
     fn configure_socket(&self, socket: &Socket, hints: &SocketHints) -> Result<()> {
         DefaultPlatformHost.configure_socket(socket, hints)
     }

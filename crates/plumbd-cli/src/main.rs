@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome};
-use plumbd_engine::{Forward, Protocol, Transports};
+use plumbd_engine::{Forward, Protocol, Server, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture};
 use plumbd_policy::{
     DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
@@ -132,17 +132,16 @@ impl EngineLauncher for DirectLauncher {
         Box::pin(async move {
             let outbound = engine.system().outbound()?;
 
-            let (inbound, address) = engine
-                .listen(
-                    listen,
-                    Protocol::Direct {
-                        destination: Endpoint::Ip(target),
-                        transports,
-                        udp_idle_timeout: None,
-                    },
-                    Forward::new(outbound),
-                )
-                .await?;
+            let server = Server::new(
+                Protocol::Direct {
+                    destination: Endpoint::Ip(target),
+                    transports,
+                    udp_idle_timeout: None,
+                },
+                Forward::new(outbound),
+            )?;
+            let inbound = engine.system().listen(listen, server).await?;
+            let address = inbound.local_addr()?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
             Ok(plumbd_host::hold_until_shutdown(inbound))
         })

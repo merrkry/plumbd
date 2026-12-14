@@ -1,11 +1,11 @@
 use super::lifecycle::get;
 use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt, future::select_ok};
 use plumbd_policy_sdk::{
-    Dialer, Outcome, Request, TcpConnection, UdpConnection,
+    Dialer, Outcome, Request, TcpConnection, TcpSocket, UdpConnection, UdpSocket,
     dns::{class, rcode, record_type},
     dns_handler, domain_endpoint,
     engine::{self, ConnectionState, DnsData, DnsSection, DnsTarget},
-    handler, ip_endpoint, listen, resolver, spawn_local, tcp_handler,
+    handler, ip_endpoint, resolver, spawn_local, tcp_handler,
     types::{self, Transports},
     udp_handler,
 };
@@ -17,6 +17,70 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, types::EngineError>;
+
+pub(super) async fn tcp_exchange(tcp: TcpSocket, outgoing: TcpSocket) -> Result<()> {
+    let address = tcp.local_addr();
+    let source = outgoing.local_addr();
+    let conn = outgoing.prepare_connect(address)?;
+    assert_eq!(conn.info().state, ConnectionState::Lazy);
+    let listener = tcp.listen()?;
+    assert_eq!(listener.local_addr(), address);
+    let conn = conn.establish().await?;
+    let accepted = listener.accept().await?;
+    assert_eq!(accepted.local, Some(address));
+    assert_eq!(accepted.peer, Some(source));
+    drop(listener);
+    let io = conn.into_io().await?;
+    let peer = accepted.stream.into_io().await?;
+    io.write(vec![17]).await?;
+    assert_eq!(peer.read(1).await?, [17]);
+    peer.write(vec![23]).await?;
+    assert_eq!(io.read(1).await?, [23]);
+    Ok(())
+}
+
+pub(super) async fn udp_exchange(udp: UdpSocket, peers: [UdpSocket; 2]) -> Result<()> {
+    let addr = udp.local_addr();
+    // A short receive buffer truncates just this datagram.
+    let mut buf = [0; 4];
+    for other in peers {
+        let remote = other.local_addr();
+        assert_eq!(other.send_to(b"ping!", addr).await?, 5);
+        assert_eq!(udp.recv_from(&mut buf).await?, (4, remote));
+        assert_eq!(&buf[..4], b"ping");
+        udp.send_to(&[], remote).await?;
+        assert_eq!(other.recv_from(&mut buf).await?, (0, addr));
+    }
+    let input = udp.into_inbound()?;
+    assert_eq!(input.local_addr()?, addr);
+    assert!(input.drain(None).await);
+    Ok(())
+}
+
+pub async fn socket_io() -> Result<()> {
+    let host = plumbd_policy_sdk::system();
+    let local = "127.0.0.1:0".parse()?;
+    tcp_exchange(host.bind_tcp(local).await?, host.bind_tcp(local).await?).await?;
+    let udp = host.bind_udp(local).await?;
+    let addr = udp.local_addr();
+    assert!(
+        matches!(host.bind_udp(addr).await, Err(types::EngineError::Io(e))
+        if e.kind == types::IoErrorKind::AddrInUse)
+    );
+    udp_exchange(
+        udp,
+        [host.bind_udp(local).await?, host.bind_udp(local).await?],
+    )
+    .await?;
+    drop(host.bind_udp(addr).await?);
+    let both = host.bind_both(local).await?;
+    let address = both.local_addr();
+    assert_ne!(address.port(), 0);
+    let input = both.into_inbound()?;
+    assert_eq!(input.local_addr()?, address);
+    assert!(input.drain(None).await);
+    Ok(())
+}
 
 /// Run an upstream over a supplied stream. No port is bound for this service.
 fn upstream() -> Result<types::DnsClient> {
@@ -150,7 +214,9 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     assert_eq!(negative.rcode(), rcode::NXDOMAIN);
     assert!(negative.records(DnsSection::Answer)?.is_empty());
     internal_udp(&dns, &local).await?;
-    let standalone = listen("127.0.0.1:0".into(), &server).await?;
+    let standalone = plumbd_policy_sdk::system()
+        .listen("127.0.0.1:0".parse()?, &server)
+        .await?;
     async fn intercept_dns<C>(
         input: &engine::Incoming,
         dns: &types::DnsHandler,
@@ -183,14 +249,16 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
         }),
         &intercept,
     )?;
-    let intercepted = listen("127.0.0.1:0".into(), &direct).await?;
+    let intercepted = plumbd_policy_sdk::system()
+        .listen("127.0.0.1:0".parse()?, &direct)
+        .await?;
     for binding in [&standalone, &intercepted] {
-        let addr = &binding.address;
+        let addr = binding.local_addr()?;
         get(&system, &report, &format!("/{addr}")).await?;
     }
     engine::shutdown_requested().await;
-    intercepted.handle.drain(None).await;
-    standalone.handle.drain(None).await;
+    intercepted.drain(None).await;
+    standalone.drain(None).await;
     Ok(())
 }
 
@@ -204,7 +272,7 @@ async fn internal_udp(dns: &types::DnsHandler, query: &engine::DnsQuery) -> Resu
     )
     .await?;
     let server = engine::create_dns_server(Transports::Udp, DnsTarget::Handler(dns.clone()))?;
-    engine::serve(&binding.handle, &server)?;
+    binding.serve(&server)?;
     let socket = std::cell::Cell::new(Some(client));
     let carrier = Dialer::default()
         .ip_udp(async move |_| {
@@ -221,7 +289,7 @@ async fn internal_udp(dns: &types::DnsHandler, query: &engine::DnsQuery) -> Resu
         cache_capacity: Some(0),
     })?;
     client.exchange(query).await?;
-    assert!(binding.handle.drain(None).await);
+    assert!(binding.drain(None).await);
     Ok(())
 }
 

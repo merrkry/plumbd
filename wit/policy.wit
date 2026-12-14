@@ -23,6 +23,7 @@ interface types {
 
     resource inbound {
         id: func() -> inbound-id;
+        local-address: func() -> result<socket-address, engine-error>;
         duplicate: func() -> inbound;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
@@ -160,7 +161,6 @@ interface types {
 
     record interface-id { raw: u64 }
     record ip-stack-id { raw: u64 }
-    record binding { handle: inbound, address: string }
 
     resource ip-interface {
         name: func() -> string;
@@ -184,8 +184,6 @@ interface types {
     resource ip-stack {
         id: func() -> ip-stack-id;
         duplicate: func() -> ip-stack;
-        /// Reserve a port on an assigned address. Serve starts processing.
-        bind: async func(address: string, protocols: transports) -> result<binding, engine-error>;
         /// Dial using the stack's current rules for locally generated traffic.
         outbound: func() -> result<outbound, engine-error>;
         routing: func() -> result<ip-routing, engine-error>;
@@ -468,7 +466,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
-        ip-interface, ip-routing, ip-stack-builder, ip-stack, binding, socket-hints,
+        ip-interface, ip-routing, ip-stack-builder, ip-stack, socket-hints,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
@@ -648,10 +646,33 @@ interface engine {
     resource server { transports: func() -> transports; }
     create-server: func(config: protocol-config, handler: borrow<session-handler>) -> result<server, engine-error>;
     create-dns-server: func(protocols: transports, target: dns-target) -> result<server, engine-error>;
-    /// Reserve a host port.
-    bind-system: async func(address: string, protocols: transports) -> result<binding, engine-error>;
     /// Dial IP addresses using host sockets.
     system-outbound: func(hints: socket-hints) -> result<outbound, engine-error>;
+    variant bind-source { system, stack(borrow<ip-stack>) }
+    resource tcp-socket { local-address: func() -> socket-address; }
+    resource tcp-listener { local-address: func() -> socket-address; }
+    resource udp-socket { local-address: func() -> socket-address; }
+    resource tcp-udp-sockets { local-address: func() -> socket-address; }
+
+    /// Reserve a local port without starting a TCP handshake or accepting connections.
+    bind-tcp: async func(source: bind-source, address: socket-address) -> result<tcp-socket, engine-error>;
+    /// An addressed UDP socket can receive from any peer as soon as it is bound.
+    bind-udp: async func(source: bind-source, address: socket-address) -> result<udp-socket, engine-error>;
+    /// Reserve the same port for both transports, including when the requested port is zero.
+    bind-both: async func(source: bind-source, address: socket-address) -> result<tcp-udp-sockets, engine-error>;
+
+    /// Start listening immediately. Accept returns one established stream.
+    listen-tcp: func(socket: tcp-socket) -> result<tcp-listener, engine-error>;
+    accept-tcp: async func(listener: borrow<tcp-listener>) -> result<stream-input, engine-error>;
+    /// Retain the bound port. Establishment starts the handshake.
+    prepare-connect: func(socket: tcp-socket, peer: socket-address) -> result<tcp-connection, engine-error>;
+    send-to: async func(socket: borrow<udp-socket>, data: list<u8>, peer: socket-address) -> result<u32, engine-error>;
+    record datagram { data: list<u8>, peer: socket-address }
+    recv-from: async func(socket: borrow<udp-socket>, max-bytes: u32) -> result<datagram, engine-error>;
+
+    variant bound-sockets { tcp(tcp-socket), udp(udp-socket), both(tcp-udp-sockets) }
+    /// Transfer the sockets without starting a service.
+    into-inbound: func(sockets: bound-sockets) -> result<inbound, engine-error>;
     /// Start processing or replace the server for new traffic while existing sessions keep their service.
     serve: func(input: borrow<inbound>, service: borrow<server>) -> result<_, engine-error>;
 
@@ -665,7 +686,7 @@ interface engine {
     udp-pair: func() -> result<tuple<udp-connection, udp-connection>, engine-error>;
     /// A supplied UDP flow represents one peer. The addresses describe the
     /// flow to the server and do not bind an OS socket.
-    bind-datagrams: async func(input: udp-connection, peer: socket-address, local: socket-address) -> result<binding, engine-error>;
+    bind-datagrams: async func(input: udp-connection, peer: socket-address, local: socket-address) -> result<inbound, engine-error>;
 
     record stream-input {
         %stream: tcp-connection,
@@ -674,6 +695,8 @@ interface engine {
     }
     /// Run the protocol on one supplied stream. Its destination comes from
     /// the protocol. Memory streams can omit either transport address.
+    /// An accepted stream retains its stack's UDP relay capability only
+    /// when passed with both original addresses.
     serve-stream: async func(service: borrow<server>, input: stream-input) -> result<_, engine-error>;
 
     variant request-input {

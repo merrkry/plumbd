@@ -8,6 +8,7 @@ mod host_storage;
 mod http_transport;
 mod io;
 mod network;
+mod socket;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
 use plumbd_core::{CancelCause, CancelHandle, Context, ShutdownOutcome};

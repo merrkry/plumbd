@@ -300,6 +300,30 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
     }
 }
 
+impl<T> Handle<(), T> {
+    /// A bound socket stops accepting new work at prepare_connect. Keep its
+    /// reservation and the network it needs alive until the dial lease ends.
+    pub(crate) fn into_connection(self) -> Result<(ConnLease, Weak<T>)> {
+        let lease = ConnLease::new(self.graceful().work())?;
+        if !self.is_admitting() {
+            return Err(EngineError::Closed);
+        }
+        let control = &self.owner.control;
+        let registry = control.registry.upgrade().ok_or(EngineError::Stopped)?;
+        let mut state = registry.state.lock();
+        if !state.accepting {
+            return Err(EngineError::Stopped);
+        }
+        let entry = state
+            .entries
+            .get_mut(&control.id)
+            .ok_or(EngineError::Closed)?;
+        debug_assert_eq!(entry.tier, Tier::EntryPoint);
+        entry.tier = Tier::Service;
+        Ok((lease, self.owner.value.clone()))
+    }
+}
+
 pub(crate) struct Call {
     pub(crate) ctx: Context,
     _link: CancelGuard,
@@ -551,6 +575,22 @@ impl Registry {
         }
         drop(state);
         Ok(InboundId::from_raw(self.alloc_id()?))
+    }
+
+    pub(crate) fn socket<T: Send + 'static>(
+        self: &Arc<Self>,
+        stack: Option<&Graceful>,
+        socket: T,
+    ) -> Result<Handle<(), Mutex<Option<T>>>> {
+        let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
+        self.insert(
+            self.control(self.alloc_id()?, graceful),
+            |_| (),
+            Arc::new(Mutex::new(Some(socket))),
+            Tier::EntryPoint,
+            None,
+            stack,
+        )
     }
 
     pub(crate) fn commit_inbound(

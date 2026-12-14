@@ -18,8 +18,8 @@ use bytes::Bytes;
 use plumbd_core::{BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome};
 use plumbd_engine::{
     AnyTlsClientConfig, AnyTlsServerConfig, Engine, Forward, Handlers, Hysteria2ClientConfig,
-    Hysteria2ServerConfig, OutboundSpec, Outcome, Protocol, Result, SniffConfig, SniffProtocol,
-    Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler, TcpSession,
+    Hysteria2ServerConfig, OutboundSpec, Outcome, Protocol, Result, Server, SniffConfig,
+    SniffProtocol, Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler, TcpSession,
 };
 use std::{
     net::SocketAddr,
@@ -166,31 +166,37 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let srv_sys = srv_engine.system().outbound().unwrap();
 
-    let (_socks_addr_inbound, socks_addr) = srv_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Socks5 {
-                credentials: None,
-                udp_idle_timeout: None,
-            },
-            Forward::new(srv_sys.clone()),
-        )
+    let server = Server::new(
+        Protocol::Socks5 {
+            credentials: None,
+            udp_idle_timeout: None,
+        },
+        Forward::new(srv_sys.clone()),
+    )
+    .unwrap();
+    let socks_inbound = srv_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let socks_addr = socks_inbound.local_addr().unwrap();
 
     let mut ss_cfg = Ss2022ServerConfig::single_user(Ss2022Method::Aes128Gcm, srv_psk);
     ss_cfg.users.push(Ss2022User {
         name: "alice".into(),
         password: user_psk,
     });
-    let (ss_inbound, ss_addr) = srv_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Shadowsocks2022 { config: ss_cfg },
-            Forward::new(srv_sys.clone()),
-        )
+    let server = Server::new(
+        Protocol::Shadowsocks2022 { config: ss_cfg },
+        Forward::new(srv_sys.clone()),
+    )
+    .unwrap();
+    let ss_inbound = srv_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let ss_addr = ss_inbound.local_addr().unwrap();
 
     // Client engine chains Shadowsocks 2022 over SOCKS5 over System.
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
@@ -253,7 +259,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         Ss2022ServerConfig::single_user(Ss2022Method::Aes128Gcm, BASE64.encode([0x33u8; 16]));
     ss_inbound
         .serve(
-            plumbd_engine::Server::new(
+            Server::new(
                 Protocol::Shadowsocks2022 {
                     config: replacement,
                 },
@@ -298,17 +304,20 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         observed_sniff: Mutex::default(),
     });
     let srv_cfg = AnyTlsServerConfig::new("anytls-pass", cert_pem.clone(), key_pem);
-    let (_anytls_addr_inbound, anytls_addr) = srv_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::AnyTls { config: srv_cfg },
-            Handlers::Both {
-                tcp: srv_policy.clone(),
-                udp: Arc::new(Forward::new(srv_sys)),
-            },
-        )
+    let server = Server::new(
+        Protocol::AnyTls { config: srv_cfg },
+        Handlers::Both {
+            tcp: srv_policy.clone(),
+            udp: Arc::new(Forward::new(srv_sys)),
+        },
+    )
+    .unwrap();
+    let anytls_inbound = srv_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let anytls_addr = anytls_inbound.local_addr().unwrap();
 
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let cli_sys = cli_engine.system().outbound().unwrap();
@@ -401,30 +410,36 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let srv_sys = srv_engine.system().outbound().unwrap();
 
-    let (_socks_addr_inbound, socks_addr) = srv_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Socks5 {
-                credentials: None,
-                udp_idle_timeout: None,
-            },
-            Forward::new(srv_sys.clone()),
-        )
+    let server = Server::new(
+        Protocol::Socks5 {
+            credentials: None,
+            udp_idle_timeout: None,
+        },
+        Forward::new(srv_sys.clone()),
+    )
+    .unwrap();
+    let socks_inbound = srv_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let socks_addr = socks_inbound.local_addr().unwrap();
 
     let mut hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
     hy2_srv_cfg.obfs_password = Some("salamander-key".into());
-    let (hy2_inbound, hy2_addr) = srv_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Hysteria2 {
-                config: hy2_srv_cfg.clone(),
-            },
-            Forward::new(srv_sys.clone()),
-        )
+    let server = Server::new(
+        Protocol::Hysteria2 {
+            config: hy2_srv_cfg.clone(),
+        },
+        Forward::new(srv_sys.clone()),
+    )
+    .unwrap();
+    let hy2_inbound = srv_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let hy2_addr = hy2_inbound.local_addr().unwrap();
 
     // Chain Hysteria 2 (with Salamander) over SOCKS5 UDP over System.
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
@@ -469,7 +484,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     // A replacement can change authentication but not the socket framing.
     let replace = |config| {
         hy2_inbound.serve(
-            plumbd_engine::Server::new(
+            Server::new(
                 Protocol::Hysteria2 { config },
                 Forward::new(srv_sys.clone()),
             )
@@ -536,16 +551,19 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     let srv_sys = srv_engine.system().outbound().unwrap();
 
     let hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
-    let (_hy2_addr_inbound, hy2_addr) = srv_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Hysteria2 {
-                config: hy2_srv_cfg,
-            },
-            Forward::new(srv_sys),
-        )
+    let server = Server::new(
+        Protocol::Hysteria2 {
+            config: hy2_srv_cfg,
+        },
+        Forward::new(srv_sys),
+    )
+    .unwrap();
+    let hy2_inbound = srv_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let hy2_addr = hy2_inbound.local_addr().unwrap();
 
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let cli_sys = cli_engine.system().outbound().unwrap();

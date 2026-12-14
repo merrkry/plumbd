@@ -94,15 +94,21 @@ impl StreamInput {
 /// A listener supplies the accepted stream and any related transport capabilities.
 /// Return `Ok(None)` on closure or an error to retry after checking admission.
 pub trait StreamListener: Send + 'static {
-    fn accept_stream(&mut self) -> impl Future<Output = io::Result<Option<StreamInput>>> + Send;
+    fn poll_accept_stream(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<Option<StreamInput>>>;
 }
 
 impl StreamListener for TcpListener {
-    async fn accept_stream(&mut self) -> io::Result<Option<StreamInput>> {
-        let (tcp, peer) = self.accept().await?;
+    fn poll_accept_stream(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<Option<StreamInput>>> {
+        let (tcp, peer) = std::task::ready!(self.poll_accept(cx))?;
         let local = tcp.local_addr().ok();
         let _ = tcp.set_nodelay(true);
-        Ok(Some(StreamInput {
+        Poll::Ready(Ok(Some(StreamInput {
             stream: Box::pin(tcp),
             peer: Some(peer),
             local,
@@ -111,7 +117,7 @@ impl StreamListener for TcpListener {
                     Ok(Arc::new(UdpSocket::bind(addr).await?) as Arc<dyn DatagramSocket>)
                 })
             })),
-        }))
+        })))
     }
 }
 
@@ -128,7 +134,7 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
             let accepted = tokio::select! {
                 biased;
                 _ = admission.cancelled() => break,
-                res = listener.accept_stream() => res,
+                res = poll_fn(|cx| listener.poll_accept_stream(cx)) => res,
             };
             let mut input = match accepted {
                 Ok(Some(input)) => input,

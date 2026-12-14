@@ -166,14 +166,6 @@ pub fn system() -> System {
 }
 
 impl System {
-    pub async fn bind(
-        &self,
-        address: String,
-        protocols: types::Transports,
-    ) -> Result<types::Binding> {
-        engine::bind_system(address, protocols).await
-    }
-
     /// Use [types::Outbound::with_resolver] to dial domain targets as well.
     pub fn outbound(&self) -> Result<types::Outbound> {
         self.outbound_with_hints(&crate::default_socket_hints())
@@ -275,13 +267,6 @@ impl engine::Server {
         )
         .await
     }
-}
-
-/// Reserve a port and start accepting with a prepared server.
-pub async fn listen(address: String, server: &engine::Server) -> Result<types::Binding> {
-    let binding = system().bind(address, server.transports()).await?;
-    engine::serve(&binding.handle, server)?;
-    Ok(binding)
 }
 
 impl From<SocketAddr> for types::SocketAddress {

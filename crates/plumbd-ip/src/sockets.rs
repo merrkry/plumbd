@@ -11,12 +11,13 @@ use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, Endpoint, TcpConn, TcpDialer,
     UdpConn, UdpDialer, UdpFlow, queue,
-    server::{DatagramSocket, StreamInput},
+    server::{DatagramSocket, StreamInput, StreamListener},
 };
 use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
+    task::{Context as TaskContext, Poll, ready},
 };
 use tokio::sync::oneshot;
 
@@ -29,7 +30,8 @@ type Datagram = (Bytes, SocketAddr);
 
 #[derive(Default)]
 struct Bindings {
-    // Active opens reserve a port until the TCP state (including TIME_WAIT) expires.
+    // A reserved port only has a sender while listening. An active open
+    // keeps its reservation until the TCP state (including TIME_WAIT) expires.
     tcp: AHashMap<SocketAddr, Option<Arc<queue::Sender<Accepted>>>>,
     udp: AHashMap<SocketAddr, Arc<UdpBinding>>,
 }
@@ -173,28 +175,21 @@ impl IpSockets {
         }
     }
 
-    fn reserve_tcp(
-        &self,
-        addr: SocketAddr,
-        tx: Option<Arc<queue::Sender<Accepted>>>,
-    ) -> io::Result<TcpPort> {
+    /// Reserve an exact local address without accepting connections.
+    /// Port zero requests an ephemeral port.
+    pub fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpSocket> {
+        self.link(addr.ip())?;
+        self.reserve_tcp(addr)
+    }
+
+    fn reserve_tcp(&self, addr: SocketAddr) -> io::Result<TcpSocket> {
         let ports = self.ports()?;
         let mut guard = ports.bindings.lock();
-        let local = allocate(&mut guard.as_mut().ok_or_else(closed)?.tcp, addr, tx)?;
-        Ok(TcpPort {
+        let local = allocate(&mut guard.as_mut().ok_or_else(closed)?.tcp, addr, None)?;
+        Ok(TcpSocket {
             bound: None,
             sockets: self.clone(),
             local,
-        })
-    }
-
-    /// Bind an exact local address. Port zero requests an ephemeral port.
-    pub fn listen_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener> {
-        self.link(addr.ip())?;
-        let (tx, incoming) = queue::channel(128 * std::mem::size_of::<(Accepted, usize)>(), |_| 0);
-        Ok(TcpListener {
-            port: self.reserve_tcp(addr, Some(Arc::new(tx)))?,
-            incoming,
         })
     }
 
@@ -238,13 +233,68 @@ impl Drop for TcpOwner {
     }
 }
 
-pub(crate) struct TcpPort {
+/// A TCP reservation. Listening and connecting consume it exclusively.
+pub struct TcpSocket {
     sockets: IpSockets,
-    pub local: SocketAddr,
-    pub bound: Option<usize>,
+    local: SocketAddr,
+    pub(crate) bound: Option<usize>,
 }
 
-impl Drop for TcpPort {
+impl TcpSocket {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    pub fn listen(self) -> io::Result<TcpListener> {
+        let ports = self.sockets.ports()?;
+        let mut guard = ports.bindings.lock();
+        let slot = guard
+            .as_mut()
+            .and_then(|b| b.tcp.get_mut(&self.local))
+            .ok_or_else(closed)?;
+        debug_assert!(slot.is_none());
+        let (tx, incoming) = queue::channel(128 * std::mem::size_of::<(Accepted, usize)>(), |_| 0);
+        *slot = Some(Arc::new(tx));
+        Ok(TcpListener {
+            port: self,
+            incoming,
+        })
+    }
+
+    /// Open using this reservation and the route in effect at connect time.
+    pub async fn connect(self, peer: SocketAddr) -> io::Result<BoxStream> {
+        let (index, _) = self
+            .sockets
+            .routed_dialer()
+            .with_source(self.local.ip())?
+            .local(peer)?;
+        self.open(index, peer).await
+    }
+
+    async fn open(self, index: usize, peer: SocketAddr) -> io::Result<BoxStream> {
+        let flow = FlowKey {
+            source: peer,
+            destination: self.local,
+        };
+        let inbox = {
+            let ports = self.sockets.ports()?;
+            let link = &ports.links[index];
+            link.inboxes[link.owner(RouteKey::tcp(flow))].clone()
+        };
+        let (result, rx) = oneshot::channel();
+        inbox
+            .send(Forwarded::connect(Connect {
+                flow,
+                port: self,
+                result,
+            }))
+            .await
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+}
+
+impl Drop for TcpSocket {
     fn drop(&mut self) {
         if let Ok(ports) = self.sockets.ports()
             && let Some(bindings) = ports.bindings.lock().as_mut()
@@ -255,7 +305,7 @@ impl Drop for TcpPort {
 }
 
 pub struct TcpListener {
-    port: TcpPort,
+    port: TcpSocket,
     incoming: queue::Receiver<Accepted>,
 }
 
@@ -265,22 +315,35 @@ impl TcpListener {
     }
 
     pub async fn accept(&mut self) -> io::Result<StreamInput> {
-        let (stream, peer) = self.incoming.recv().await.ok_or_else(closed)?;
+        std::future::poll_fn(|cx| self.poll_accept_stream(cx))
+            .await?
+            .ok_or_else(closed)
+    }
+}
+
+impl StreamListener for TcpListener {
+    fn poll_accept_stream(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<Option<StreamInput>>> {
+        let Some((stream, peer)) = ready!(self.incoming.poll_recv(cx)) else {
+            return Poll::Ready(Ok(None));
+        };
         let sockets = self.port.sockets.clone();
-        Ok(StreamInput {
+        Poll::Ready(Ok(Some(StreamInput {
             stream,
             local: Some(self.port.local),
             peer: Some(peer),
             bind_udp: Some(Box::new(move |addr| {
                 Box::pin(async move { sockets.bind_udp(addr) })
             })),
-        })
+        })))
     }
 }
 
 pub(crate) struct Connect {
     pub flow: FlowKey,
-    pub port: TcpPort,
+    pub port: TcpSocket,
     pub result: oneshot::Sender<io::Result<BoxStream>>,
 }
 
@@ -318,23 +381,9 @@ impl IpDialer {
     /// Open a TCP stream through the selected interface.
     pub async fn connect(&self, peer: SocketAddr) -> io::Result<BoxStream> {
         let (index, local) = self.local(peer)?;
-        let mut port = self.sockets.reserve_tcp(local, None)?;
+        let mut port = self.sockets.reserve_tcp(local)?;
         port.bound = self.index;
-        let flow = FlowKey {
-            source: peer,
-            destination: port.local,
-        };
-        let inbox = {
-            let ports = self.sockets.ports()?;
-            let link = &ports.links[index];
-            link.inboxes[link.owner(RouteKey::tcp(flow))].clone()
-        };
-        let (result, rx) = oneshot::channel();
-        inbox
-            .send(Forwarded::connect(Connect { flow, port, result }))
-            .await
-            .map_err(|_| closed())?;
-        rx.await.map_err(|_| closed())?
+        port.open(index, peer).await
     }
 }
 

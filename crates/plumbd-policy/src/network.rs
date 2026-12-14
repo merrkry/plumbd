@@ -6,10 +6,11 @@ use crate::{
     dispatch::Delivery,
 };
 use plumbd_core::{
-    AnyDialer, BoxFuture, ConnState, Context, CoreError, DomainEndpoint, Endpoint, ResolveEvent,
-    ResolveSender, ResolveStream, Resolver, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    AnyDialer, BoxFuture, ConnMeta, ConnState, Context, CoreError, DomainEndpoint, Endpoint,
+    ResolveEvent, ResolveSender, ResolveStream, Resolver, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    server::BindDatagram,
 };
-use plumbd_engine::{Outcome, Transports};
+use plumbd_engine::{Outcome, StreamInput, Transports};
 use std::{
     io,
     net::SocketAddr,
@@ -62,6 +63,14 @@ pub struct Stored<C> {
     conn: Arc<Mutex<C>>,
     // The Rust SDK borrows exclusively, but WIT also permits shared queries.
     during_call: Option<Box<wit::ConnectionInfo>>,
+    relay: Option<Box<Relay>>,
+}
+
+// Guest-supplied addresses alone cannot grant permission to bind a relay.
+struct Relay {
+    local: SocketAddr,
+    peer: SocketAddr,
+    bind: BindDatagram,
 }
 
 pub(crate) trait ConnectionInfo {
@@ -71,18 +80,66 @@ pub(crate) trait ConnectionInfo {
 pub type StoredTcp = Stored<TcpConn>;
 pub type StoredUdp = Stored<UdpConn>;
 
-impl PolicyState {
-    pub(crate) fn push_conn<C: Send + 'static>(&mut self, conn: C) -> Result<Resource<Stored<C>>> {
-        self.push(Stored {
+impl<C> Stored<C> {
+    fn new(conn: C) -> Self {
+        Self {
             conn: Arc::new(Mutex::new(conn)),
             during_call: None,
+            relay: None,
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Result<&mut C> {
+        Arc::get_mut(&mut self.conn)
+            .map(Mutex::get_mut)
+            .ok_or_else(|| types::EngineError::Other("connection is borrowed".into()))
+    }
+
+    fn into_conn(self) -> Result<C> {
+        Arc::try_unwrap(self.conn)
+            .map(Mutex::into_inner)
+            .map_err(|_| types::EngineError::Other("connection is borrowed".into()))
+    }
+}
+
+impl PolicyState {
+    pub(crate) fn push_accepted(&mut self, input: StreamInput) -> Result<wit::StreamInput> {
+        let meta = ConnMeta {
+            remote_addr: input.peer,
+            ..ConnMeta::default()
+        };
+        let mut stored = Stored::new(TcpConn::established(input.stream, meta));
+        if let (Some(local), Some(peer), Some(bind)) = (input.local, input.peer, input.bind_udp) {
+            stored.relay = Some(Box::new(Relay { local, peer, bind }));
+        }
+        Ok(wit::StreamInput {
+            stream: self.push(stored)?,
+            local: input.local.map(Into::into),
+            peer: input.peer.map(Into::into),
         })
     }
 
+    pub(crate) fn take_stream(
+        &mut self,
+        stream: Resource<StoredTcp>,
+        local: Option<SocketAddr>,
+        peer: Option<SocketAddr>,
+    ) -> Result<(TcpConn, Option<BindDatagram>)> {
+        let mut stored = self.take(stream)?;
+        let bind = stored
+            .relay
+            .take()
+            .filter(|relay| Some(relay.local) == local && Some(relay.peer) == peer)
+            .map(|relay| relay.bind);
+        Ok((stored.into_conn()?, bind))
+    }
+
+    pub(crate) fn push_conn<C: Send + 'static>(&mut self, conn: C) -> Result<Resource<Stored<C>>> {
+        self.push(Stored::new(conn))
+    }
+
     pub(crate) fn take_conn<C: Send + 'static>(&mut self, r: Resource<Stored<C>>) -> Result<C> {
-        Arc::try_unwrap(self.take(r)?.conn)
-            .map(Mutex::into_inner)
-            .map_err(|_| types::EngineError::Other("connection is borrowed".into()))
+        self.take(r)?.into_conn()
     }
 
     pub(crate) fn borrow_conn<C: ConnectionInfo + Send + 'static>(

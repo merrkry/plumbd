@@ -12,7 +12,7 @@ use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
-    Engine, EngineError, Forward, IpCidr, IpInterface, Route, RouteTable, Routing, Rule,
+    Engine, EngineError, Forward, IpCidr, IpInterface, Route, RouteTable, Routing, Rule, Server,
     SessionOrigin, TableId, Transports,
 };
 #[cfg(unix)]
@@ -191,9 +191,11 @@ async fn attached_interface_only_dials_while_its_stack_is_running() {
     let stack = builder.start(routing).unwrap();
     let routed = stack.outbound().unwrap();
     let direct = link.outbound().unwrap();
-    let (listener, _) = stack
-        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+    let listener = stack
+        .bind_both("192.0.2.1:0".parse().unwrap())
         .await
+        .unwrap()
+        .into_inbound()
         .unwrap();
     let (ctx, _cancel) = plumbd_core::Context::root();
     let target: SocketAddr = "192.0.2.2:53".parse().unwrap();
@@ -265,9 +267,11 @@ async fn entry_point_drain_keeps_stack_services_available_to_the_shutdown_hook()
     let (stack, link, mut peer) = local_stack(&engine);
     let routed = stack.outbound().unwrap();
     let direct = link.outbound().unwrap();
-    let (listener, _) = stack
-        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+    let listener = stack
+        .bind_both("192.0.2.1:0".parse().unwrap())
         .await
+        .unwrap()
+        .into_inbound()
         .unwrap();
     assert!(engine.drain_entry_points(None).await);
     assert!(!listener.is_admitting());
@@ -322,13 +326,59 @@ async fn engine_drain_allows_an_admitted_connection_to_use_the_stack() {
 }
 
 #[tokio::test]
+async fn engine_drain_keeps_the_stack_running_for_a_prepared_socket() {
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
+    let (stack, _, (mut packets, replies)) = local_stack(&engine);
+    let out = stack.outbound().unwrap();
+    let local = "192.0.2.1:41234".parse().unwrap();
+    let remote = "192.0.2.2:443".parse().unwrap();
+    let socket = stack.bind_tcp(local).await.unwrap();
+    let mut conn = socket.prepare_connect(remote).unwrap();
+    let draining = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.drain(None).await }
+    });
+    out.pool_invalidated().await;
+    assert!(!out.is_admitting());
+
+    // Delivery of the peer's refusal proves the prepared socket could still
+    // use the network after admission closed.
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    let mut open = std::pin::pin!(conn.establish(&ctx));
+    let packet = tokio::select! {
+        packet = packets.recv() => packet.unwrap(),
+        result = &mut open => panic!("connect finished before the SYN was sent: {result:?}"),
+    };
+    let (syn, _) = decode_ipv4_tcp(&packet);
+    assert_eq!(syn.control, TcpControl::Syn);
+    assert_eq!(syn.src_port, local.port());
+    replies
+        .send(encode_ipv4_tcp(
+            remote,
+            local,
+            9,
+            Some(syn.seq_number.0.wrapping_add(1)),
+            TcpControl::Rst,
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(open.await, Err(plumbd_core::CoreError::Io(error))
+        if error.kind() == std::io::ErrorKind::ConnectionRefused));
+    assert_eq!(draining.await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
 async fn losing_the_interface_closes_stack_services() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (stack, link, peer) = local_stack(&engine);
     let out = link.outbound().unwrap();
-    let (listener, _) = stack
-        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+    let listener = stack
+        .bind_both("192.0.2.1:0".parse().unwrap())
         .await
+        .unwrap()
+        .into_inbound()
         .unwrap();
     let closed = out.pool_invalidated();
     drop(peer);
@@ -345,17 +395,17 @@ async fn partial_bind_failure_releases_only_the_new_reservation() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (stack, _, _peer) = local_stack(&engine);
     let addr = "192.0.2.1:53".parse().unwrap();
-    let (udp, _) = stack.bind(addr, Transports::Udp).await.unwrap();
-    assert!(matches!(stack.bind(addr, Transports::Both).await,
+    let udp = stack.bind_udp(addr).await.unwrap();
+    assert!(matches!(stack.bind_both(addr).await,
         Err(EngineError::Core(plumbd_core::CoreError::Io(error))) if error.kind() == std::io::ErrorKind::AddrInUse));
-    let (tcp, _) = stack.bind(addr, Transports::Tcp).await.unwrap();
-    assert!(stack.bind(addr, Transports::Udp).await.is_err());
-    tcp.drain(None).await;
-    assert!(udp.is_admitting());
-    udp.drain(None).await;
-    let (both, _) = stack.bind(addr, Transports::Both).await.unwrap();
+    let tcp = stack.bind_tcp(addr).await.unwrap();
+    assert!(stack.bind_udp(addr).await.is_err());
+    drop(tcp);
+    assert_eq!(udp.local_addr(), addr);
+    drop(udp);
+    let both = stack.bind_both(addr).await.unwrap();
     stack.drain(None).await;
-    assert!(!both.is_admitting());
+    assert!(matches!(both.into_inbound(), Err(EngineError::Closed)));
     assert_eq!(engine.resource_count(), 0);
 }
 
@@ -367,11 +417,13 @@ async fn stack_abort_revokes_prepared_connections_and_serving_inputs() {
     let out = stack.outbound().unwrap();
     let target = Endpoint::Ip("192.0.2.2:80".parse().unwrap());
     let mut conn = out.dial_udp(&ctx, &target).await.unwrap();
-    let (listener, _) = stack
-        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+    let listener = stack
+        .bind_both("192.0.2.1:0".parse().unwrap())
         .await
+        .unwrap()
+        .into_inbound()
         .unwrap();
-    let server = plumbd_engine::Server::new(
+    let server = Server::new(
         plumbd_engine::Protocol::Direct {
             destination: target,
             transports: Transports::Both,

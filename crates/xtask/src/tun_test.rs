@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use plumbd_core::{BoxFuture, DefaultPlatformHost};
 use plumbd_engine::{
-    Engine, Forward, Handlers, OutboundSpec, Outcome, Protocol, TcpHandler, TcpSession, UdpHandler,
-    UdpSession,
+    Engine, Forward, Handlers, OutboundSpec, Outcome, Protocol, Server, TcpHandler, TcpSession,
+    UdpHandler, UdpSession,
 };
 use serde_json::Value;
 use std::{
@@ -477,18 +477,19 @@ pub(crate) async fn start_in_process_socks5(
         forward: Forward::new(outbound),
         routed_count: AtomicU64::new(0),
     });
-    let (inbound, addr) = engine
-        .listen(
-            "127.0.0.1:0".parse()?,
-            Protocol::Socks5 {
-                credentials: None,
-                udp_idle_timeout: None,
-            },
-            Handlers::shared(policy.clone()),
-        )
+    let server = Server::new(
+        Protocol::Socks5 {
+            credentials: None,
+            udp_idle_timeout: None,
+        },
+        Handlers::shared(policy.clone()),
+    )?;
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse()?, server)
         .await?;
-    let bound = addr;
-    Ok((engine, inbound, bound, policy))
+    let addr = inbound.local_addr()?;
+    Ok((engine, inbound, addr, policy))
 }
 
 /// Verify TUN -> SOCKS5 outbound -> in-process Rust SOCKS5 server -> direct echo

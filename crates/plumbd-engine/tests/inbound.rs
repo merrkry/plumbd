@@ -216,13 +216,19 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
 #[tokio::test]
 async fn switch_protocol_on_bound_port_mid_handshake() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let (inbound, addr) = engine
+    let tcp = engine
         .system()
-        .bind("127.0.0.1:0".parse().unwrap(), Transports::Tcp)
+        .bind_tcp("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let mut client = TcpStream::connect(addr).await.unwrap();
-    client.write_all(&[5, 1, 0]).await.unwrap();
+    let addr = tcp.local_addr();
+    assert!(engine.system().bind_tcp(addr).await.is_err());
+    let inbound = tcp.into_inbound().unwrap();
+    assert_eq!(inbound.local_addr().unwrap(), addr);
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
     assert!(TcpListener::bind(addr).await.is_err());
     let incompatible = Server::new(
         Protocol::Direct {
@@ -234,7 +240,13 @@ async fn switch_protocol_on_bound_port_mid_handshake() {
     )
     .unwrap();
     assert!(inbound.serve(incompatible.clone()).is_err());
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
     inbound.serve(socks()).unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
     assert_eq!(client.read_u16().await.unwrap(), 0x0500);
     inbound
         .serve(
@@ -257,6 +269,9 @@ async fn switch_protocol_on_bound_port_mid_handshake() {
     assert_eq!(client.read_u16().await.unwrap(), 0x0502);
     inbound.drain(None).await;
     assert!(inbound.serve(socks()).is_err());
+    let rebound = engine.system().bind_tcp(addr).await.unwrap();
+    assert!(engine.system().bind_tcp(addr).await.is_err());
+    drop(rebound);
     let _rebound = TcpListener::bind(addr).await.unwrap();
 }
 
@@ -329,8 +344,8 @@ async fn memory_dns_selects_a_handler_per_datagram_and_preserves_peer_addresses(
         requests: parking_lot::Mutex::new(requests),
         replies,
     });
-    let (inbound, address) = engine.bind_datagrams(socket).unwrap();
-    assert_eq!(address, local());
+    let inbound = engine.bind_datagrams(socket).unwrap();
+    assert_eq!(inbound.local_addr().unwrap(), local());
     let mut query = Message::new(42, MessageType::Query, OpCode::Query);
     query.add_query(Query::query(
         Name::from_utf8("example.org.").unwrap(),
