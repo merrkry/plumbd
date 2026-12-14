@@ -80,7 +80,8 @@ fn closed() -> io::Error {
 
 pub(crate) struct Ports {
     pub links: Vec<Egress>,
-    router: crate::Router,
+    pub router: crate::Router,
+    tcp_owners: Arc<Mutex<AHashMap<FlowKey, usize>>>,
     bindings: Mutex<Option<Bindings>>,
 }
 
@@ -89,6 +90,7 @@ impl Ports {
         Self {
             links,
             router,
+            tcp_owners: Default::default(),
             bindings: Mutex::new(Some(Bindings::default())),
         }
     }
@@ -96,6 +98,20 @@ impl Ports {
     pub fn stop(&self) {
         let bindings = self.bindings.lock().take();
         drop(bindings);
+    }
+
+    /// Keep processing on the queue that opened the connection. Only a
+    /// miss on the receiving worker needs to consult this stack-wide index.
+    pub fn claim_tcp(&self, flow: FlowKey, index: usize) -> Result<TcpOwner, usize> {
+        let mut owners = self.tcp_owners.lock();
+        if let Some(&owner) = owners.get(&flow) {
+            return Err(owner);
+        }
+        owners.insert(flow, index);
+        Ok(TcpOwner {
+            flow,
+            owners: self.tcp_owners.clone(),
+        })
     }
 
     pub fn listener(&self, addr: SocketAddr) -> Option<Listener> {
@@ -148,7 +164,7 @@ impl IpSockets {
         })
     }
 
-    /// Select the interface and source from one routing snapshot at active open.
+    /// Select the source at open and route subsequent sends to the current egress.
     pub fn routed_dialer(&self) -> IpDialer {
         IpDialer {
             sockets: self.clone(),
@@ -166,6 +182,7 @@ impl IpSockets {
         let mut guard = ports.bindings.lock();
         let local = allocate(&mut guard.as_mut().ok_or_else(closed)?.tcp, addr, tx)?;
         Ok(TcpPort {
+            bound: None,
             sockets: self.clone(),
             local,
         })
@@ -182,36 +199,49 @@ impl IpSockets {
     }
 
     /// Bind an addressed socket for a server or a multi-destination client.
-    /// Sends use the first interface configured with the bound IP address.
+    /// Each send follows the current route to its destination.
     pub fn bind_udp(&self, addr: SocketAddr) -> io::Result<Arc<dyn DatagramSocket>> {
-        Ok(Arc::new(self.udp(self.link(addr.ip())?, addr, None)?))
+        self.link(addr.ip())?;
+        Ok(Arc::new(self.udp(None, addr, None)?))
     }
 
     fn udp(
         &self,
-        index: usize,
+        bound: Option<usize>,
         addr: SocketAddr,
         peer: Option<SocketAddr>,
     ) -> io::Result<UdpSocket> {
         let ports = self.ports()?;
         let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |(data, _): &Datagram| data.len());
-        let binding = Arc::new(UdpBinding::new(peer, tx));
+        let binding = Arc::new(UdpBinding::new(peer, bound, tx));
         let weak = Arc::downgrade(&binding);
         let mut guard = ports.bindings.lock();
         let local = allocate(&mut guard.as_mut().ok_or_else(closed)?.udp, addr, binding)?;
         Ok(UdpSocket {
             binding: weak,
             sockets: self.clone(),
-            index,
             local,
             incoming: Mutex::new(rx),
         })
     }
 }
 
+pub(crate) struct TcpOwner {
+    flow: FlowKey,
+    owners: Arc<Mutex<AHashMap<FlowKey, usize>>>,
+}
+
+impl Drop for TcpOwner {
+    fn drop(&mut self) {
+        let removed = self.owners.lock().remove(&self.flow);
+        debug_assert!(removed.is_some());
+    }
+}
+
 pub(crate) struct TcpPort {
     sockets: IpSockets,
     pub local: SocketAddr,
+    pub bound: Option<usize>,
 }
 
 impl Drop for TcpPort {
@@ -262,7 +292,7 @@ pub struct IpDialer {
 }
 
 impl IpDialer {
-    /// Override automatic selection with an address on this interface.
+    /// Select a stack address, constrained to the bound interface if present.
     pub fn with_source(mut self, address: IpAddr) -> io::Result<Self> {
         let ports = self.sockets.ports()?;
         let valid = match self.index {
@@ -288,7 +318,8 @@ impl IpDialer {
     /// Open a TCP stream through the selected interface.
     pub async fn connect(&self, peer: SocketAddr) -> io::Result<BoxStream> {
         let (index, local) = self.local(peer)?;
-        let port = self.sockets.reserve_tcp(local, None)?;
+        let mut port = self.sockets.reserve_tcp(local, None)?;
+        port.bound = self.index;
         let flow = FlowKey {
             source: peer,
             destination: port.local,
@@ -352,8 +383,8 @@ impl UdpDialer<SocketAddr> for IpDialer {
             }
             Ok(UdpConn::lazy(meta(addr), move |_, conn| {
                 Box::pin(async move {
-                    let (index, local) = dialer.local(addr)?;
-                    let socket = dialer.sockets.udp(index, local, Some(addr))?;
+                    let (_, local) = dialer.local(addr)?;
+                    let socket = dialer.sockets.udp(dialer.index, local, Some(addr))?;
                     let flow = UdpFlow::from_packet_io(&conn, Connected(socket, addr))?;
                     Ok((flow, Some(addr)))
                 })

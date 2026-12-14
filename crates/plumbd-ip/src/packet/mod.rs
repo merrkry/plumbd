@@ -41,8 +41,14 @@ pub(crate) struct FlowKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TcpKey {
+    pub flow: FlowKey,
+    pub local: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum FlowId {
-    Tcp(FlowKey, u64),
+    Tcp(TcpKey, u64),
     Udp(FlowKey, u64),
 }
 

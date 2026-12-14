@@ -9,6 +9,7 @@ fn stack(local: SocketAddr, queues: Vec<memory::Interface>) -> IpStack {
     routing
         .add_address(link.id(), host_address(local.ip()))
         .unwrap();
+    routing.replace_table(crate::TableId::MAIN, defaults(link.id()));
     let stack = IpStack::new(vec![link]).unwrap();
     stack.router().apply(&routing).unwrap();
     stack
@@ -410,4 +411,355 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
     assert_eq!(sent.destination, from);
     assert_eq!(payload, b"right");
     running.drain().await;
+}
+
+fn defaults(id: crate::InterfaceId) -> crate::RouteTable {
+    let mut routes = crate::RouteTable::new();
+    routes.add(crate::Route::default_v4(id));
+    routes.add(crate::Route::default_v6(id));
+    routes
+}
+
+#[tokio::test]
+async fn udp_routes_each_destination_and_keeps_source_across_replacement() {
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 53, 5300);
+        let other = if ipv6 {
+            "[2001:db8:1::1]:53"
+        } else {
+            "203.0.113.1:53"
+        }
+        .parse::<SocketAddr>()
+        .unwrap();
+        let ((mut first, _a), a) = memory::pair(16);
+        let ((mut second, _b), b) = memory::pair(16);
+        let a = IpInterface::new("a", 1500, vec![a]);
+        let b = IpInterface::new("b", 1280, vec![b]);
+        let (left, right) = (a.id(), b.id());
+        let (sockets, running) = run(IpStack::new(vec![a, b]).unwrap());
+        let mut routing = Routing::default();
+        routing
+            .add_address(left, host_address(flow.destination.ip()))
+            .unwrap();
+        let mut routes = defaults(left);
+        routes.add(crate::Route::new(host_address(other.ip()), right));
+        routing.replace_table(crate::TableId::MAIN, routes);
+        running.router.apply(&routing).unwrap();
+        let udp = sockets.bind_udp(flow.destination).unwrap();
+        let (ctx, _cancel) = Context::root();
+        let open = async |dialer: crate::IpDialer| {
+            dialer
+                .dial_udp(&ctx, &flow.source)
+                .await
+                .unwrap()
+                .into_datapath(&ctx)
+                .await
+                .unwrap()
+        };
+        let mut connected = open(sockets.routed_dialer()).await;
+        let mut pinned = open(sockets.dialer(left).unwrap()).await;
+        let mut decoder = Decoder::default();
+        let mut receive = async |wire: &mut memory::Receiver, peer, tag| {
+            let frame = wire.recv().await.unwrap();
+            let packet = decoder.decode(&frame, Instant::now()).unwrap();
+            let (sent, data) = packet.udp().unwrap();
+            assert_eq!(sent.source.ip(), flow.destination.ip());
+            assert_eq!(sent.destination, peer);
+            assert_eq!(data, &[tag]);
+            sent.source
+        };
+        udp.send_to(&[1], flow.source).await.unwrap();
+        assert_eq!(receive(&mut first, flow.source, 1).await, flow.destination);
+        udp.send_to(&[2], other).await.unwrap();
+        assert_eq!(receive(&mut second, other, 2).await, flow.destination);
+        connected.send(Bytes::from_static(&[3])).await.unwrap();
+        let local = receive(&mut first, flow.source, 3).await;
+        routing.replace_table(crate::TableId::MAIN, defaults(right));
+        running.router.apply(&routing).unwrap();
+        connected.send(Bytes::from_static(&[4])).await.unwrap();
+        assert_eq!(receive(&mut second, flow.source, 4).await, local);
+        pinned.send(Bytes::from_static(&[5])).await.unwrap();
+        receive(&mut first, flow.source, 5).await;
+        routing.replace_table(crate::TableId::MAIN, crate::RouteTable::new());
+        running.router.apply(&routing).unwrap();
+        assert_eq!(
+            udp.try_send_to(&[6], other).unwrap_err().kind(),
+            ErrorKind::NetworkUnreachable
+        );
+        running.drain().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_tcp_reorders_across_interfaces_and_retransmits_on_the_new_route() {
+    use crate::{RpFilter, TableId};
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 443, 0);
+        let (left, mut first, a) = memory_queues(2);
+        let (right, mut second, b) = memory_queues(3);
+        let a = IpInterface::new("a", 1500, a);
+        let b = IpInterface::new("b", 1280, b);
+        let (a_id, b_id) = (a.id(), b.id());
+        let (sockets, running) = run(IpStack::new(vec![a, b]).unwrap());
+        let mut routing = Routing::default();
+        routing
+            .add_address(a_id, host_address(flow.destination.ip()))
+            .unwrap();
+        routing.replace_table(TableId::MAIN, defaults(a_id));
+        routing.set_rp_filter(b_id, RpFilter::Loose);
+        running.router.apply(&routing).unwrap();
+        let dial = sockets.routed_dialer();
+        let open = tokio::spawn(async move { dial.connect(flow.source).await });
+        let (syn, repr) = recv_tcp(&mut first).await;
+        let reply = FlowKey {
+            source: syn.destination,
+            destination: syn.source,
+        };
+        let ack = Some(repr.seq_number.0.wrapping_add(1));
+        right[2]
+            .send(build_tcp_segment(reply, 40, ack, TcpControl::Syn, &[]))
+            .await
+            .unwrap();
+        let mut stream = open.await.unwrap().unwrap();
+        let (tuple, accepted) = recv_tcp(&mut first).await;
+        assert_eq!(tuple, syn);
+        assert_eq!(accepted.ack_number, Some(TcpSeqNumber(41)));
+
+        // The out-of-order segment elicits a duplicate ACK on the original egress.
+        right[0]
+            .send(build_tcp_segment(reply, 42, ack, TcpControl::None, b"y"))
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_tcp(&mut first).await.1.ack_number,
+            Some(TcpSeqNumber(41))
+        );
+        left[1]
+            .send(build_tcp_segment(reply, 41, ack, TcpControl::None, b"x"))
+            .await
+            .unwrap();
+        let mut buf = [0; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"xy");
+
+        // Lose the first transmission, then change path before the RTO.
+        stream.write_all(b"lost").await.unwrap();
+        let lost = loop {
+            let (tuple, packet) = recv_tcp(&mut first).await;
+            assert_eq!(tuple, syn);
+            if !packet.payload.is_empty() {
+                break packet;
+            }
+        };
+        assert_eq!(lost.payload, b"lost");
+        routing.replace_table(TableId::MAIN, defaults(b_id));
+        running.router.apply(&routing).unwrap();
+        let (tuple, retry) = recv_tcp(&mut second).await;
+        assert_eq!(tuple, syn);
+        assert_eq!(retry.seq_number, lost.seq_number);
+        assert_eq!(retry.payload, b"lost");
+        let ack = Some(retry.seq_number.0.wrapping_add(4));
+        right[1]
+            .send(build_tcp_segment(reply, 43, ack, TcpControl::None, b"z"))
+            .await
+            .unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'z');
+        stream.write_all(&[7; 1440]).await.unwrap();
+        let mut data = Vec::new();
+        while data.len() < 1440 {
+            let frame = second.recv().await.unwrap();
+            assert!(frame.len() <= 1280);
+            let (tuple, repr) = parse_tcp_frame(&frame);
+            assert_eq!(tuple, syn);
+            if !repr.payload.is_empty() {
+                let seq = retry.seq_number.0.wrapping_add(4 + data.len() as i32);
+                assert_eq!(repr.seq_number, TcpSeqNumber(seq));
+                data.extend_from_slice(repr.payload);
+                let ack = Some(seq.wrapping_add(repr.payload.len() as i32));
+                right[2]
+                    .send(build_tcp_segment(reply, 44, ack, TcpControl::None, &[]))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(data.len(), 1440);
+        assert!(data.iter().all(|&b| b == 7));
+        running.scope.abort().await;
+        running.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rerouting_wakes_udp_blocked_on_a_full_egress() {
+    let flow = test_flow(false, 53, 5300);
+    let (_peer_a, a) = memory::pair(1);
+    let (_peer_b, b) = memory::pair(1);
+    let a = IpInterface::new("a", 1500, vec![a]);
+    let b = IpInterface::new("b", 1280, vec![b]);
+    let (first, second) = (a.id(), b.id());
+    let stack = IpStack::new(vec![a, b]).unwrap();
+    let mut routing = Routing::default();
+    routing
+        .add_address(first, host_address(flow.destination.ip()))
+        .unwrap();
+    routing.replace_table(crate::TableId::MAIN, defaults(first));
+    stack.router().apply(&routing).unwrap();
+    let udp = stack.sockets().bind_udp(flow.destination).unwrap();
+    let data = [1; 1200];
+    while udp.try_send_to(&data, flow.source).is_ok() {}
+    let send = udp.send_to(&data, flow.source);
+    tokio::pin!(send);
+    // Publish the replacement on the first pending poll. No transmitter runs,
+    // so the only possible wake comes from the route change.
+    let mut switched = false;
+    let sent = std::future::poll_fn(|cx| {
+        let result = send.as_mut().poll(cx);
+        if !switched {
+            assert!(result.is_pending());
+            switched = true;
+            routing.replace_table(crate::TableId::MAIN, defaults(second));
+            stack.router().apply(&routing).unwrap();
+        }
+        result
+    })
+    .await;
+    assert_eq!(sent.unwrap(), data.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn passive_socket_survives_route_loss_and_uses_another_link_during_drain() {
+    let flow = test_flow(false, 42000, 8080);
+    let ((mut first, left), a) = memory::pair(16);
+    let ((mut second, right), b) = memory::pair(16);
+    let a = IpInterface::new("a", 1500, vec![a]);
+    let b = IpInterface::new("b", 1280, vec![b]);
+    let (a_id, b_id) = (a.id(), b.id());
+    let mut routing = Routing::default();
+    routing
+        .add_address(a_id, host_address(flow.destination.ip()))
+        .unwrap();
+    routing.replace_table(crate::TableId::MAIN, defaults(a_id));
+    let (sockets, running) = run(IpStack::new(vec![a, b]).unwrap());
+    running.router.apply(&routing).unwrap();
+    let mut listener = sockets.listen_tcp(flow.destination).unwrap();
+    left.send(build_tcp_segment(flow, 99, None, TcpControl::Syn, &[]))
+        .await
+        .unwrap();
+    let (tuple, syn_ack) = recv_tcp(&mut first).await;
+    let ack = Some(syn_ack.seq_number.0.wrapping_add(1));
+    left.send(build_tcp_segment(flow, 100, ack, TcpControl::None, &[]))
+        .await
+        .unwrap();
+    let mut accepted = listener.accept().await.unwrap();
+    // Consume the window update sent when the handshake completes.
+    assert_eq!(
+        recv_tcp(&mut first).await.1.ack_number,
+        Some(TcpSeqNumber(100))
+    );
+
+    routing.replace_table(crate::TableId::MAIN, crate::RouteTable::new());
+    running.router.apply(&routing).unwrap();
+    assert_eq!(
+        sockets
+            .routed_dialer()
+            .connect(flow.source)
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::NetworkUnreachable
+    );
+    // Filling the hole makes the receiver ACK immediately, with no route.
+    left.send(build_tcp_segment(flow, 101, ack, TcpControl::None, b"b"))
+        .await
+        .unwrap();
+    left.send(build_tcp_segment(flow, 100, ack, TcpControl::None, b"a"))
+        .await
+        .unwrap();
+    let mut data = [0; 2];
+    accepted.stream.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"ab");
+
+    running.scope.begin_drain();
+    assert!(listener.accept().await.is_err());
+    routing.replace_table(crate::TableId::MAIN, defaults(b_id));
+    running.router.apply(&routing).unwrap();
+    accepted.stream.write_all(b"reply").await.unwrap();
+    let reply = loop {
+        let (sent, packet) = recv_tcp(&mut second).await;
+        assert_eq!(sent, tuple);
+        if !packet.payload.is_empty() {
+            break packet;
+        }
+    };
+    assert_eq!(reply.payload, b"reply");
+    assert_eq!(reply.ack_number, Some(TcpSeqNumber(102)));
+    let ack = Some(reply.seq_number.0.wrapping_add(5));
+    right
+        .send(build_tcp_segment(flow, 102, ack, TcpControl::Fin, &[]))
+        .await
+        .unwrap();
+    assert_eq!(accepted.stream.read(&mut data).await.unwrap(), 0);
+    accepted.stream.shutdown().await.unwrap();
+    loop {
+        let (_, packet) = recv_tcp(&mut second).await;
+        if packet.control == TcpControl::Fin {
+            right
+                .send(build_tcp_segment(
+                    flow,
+                    103,
+                    Some(packet.seq_number.0.wrapping_add(1)),
+                    TcpControl::None,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            break;
+        }
+    }
+    running.drain().await;
+    assert!(first.recv().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pinned_tcp_accepts_an_asymmetric_reply_and_keeps_its_egress() {
+    let flow = test_flow(true, 443, 0);
+    let ((mut first, _left), a) = memory::pair(16);
+    let ((_second, right), b) = memory::pair(16);
+    let a = IpInterface::new("a", 1500, vec![a]);
+    let b = IpInterface::new("b", 1280, vec![b]);
+    let (a_id, b_id) = (a.id(), b.id());
+    let mut routing = Routing::default();
+    routing
+        .add_address(a_id, host_address(flow.destination.ip()))
+        .unwrap();
+    routing.replace_table(crate::TableId::MAIN, defaults(b_id));
+    routing.set_rp_filter(b_id, crate::RpFilter::Strict);
+    let (sockets, running) = run(IpStack::new(vec![a, b]).unwrap());
+    running.router.apply(&routing).unwrap();
+    let dialer = sockets.dialer(a_id).unwrap();
+    let open = tokio::spawn(async move { dialer.connect(flow.source).await });
+    let (tuple, syn) = recv_tcp(&mut first).await;
+    let reply = FlowKey {
+        source: tuple.destination,
+        destination: tuple.source,
+    };
+    let ack = Some(syn.seq_number.0.wrapping_add(1));
+    right
+        .send(build_tcp_segment(reply, 9, ack, TcpControl::Syn, &[]))
+        .await
+        .unwrap();
+    let mut stream = open.await.unwrap().unwrap();
+    assert_eq!(
+        recv_tcp(&mut first).await.1.ack_number,
+        Some(TcpSeqNumber(10))
+    );
+    routing.replace_table(crate::TableId::MAIN, crate::RouteTable::new());
+    running.router.apply(&routing).unwrap();
+    stream.write_all(b"pinned").await.unwrap();
+    let (sent, packet) = recv_tcp(&mut first).await;
+    assert_eq!(sent, tuple);
+    assert_eq!(packet.payload, b"pinned");
+    running.scope.abort().await;
+    running.task.await.unwrap().unwrap();
 }

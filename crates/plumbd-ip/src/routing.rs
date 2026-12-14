@@ -5,11 +5,21 @@ use parking_lot::RwLock;
 use plumbd_netstack::wire::IpAddress;
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
+
+/// Validate incoming source addresses against the stack's current originated routes.
+/// Loose accepts any unicast return path. Strict requires the receiving interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RpFilter {
+    #[default]
+    Disabled,
+    Loose,
+    Strict,
+}
 
 /// A policy-chosen number in one stack. Replacing a table preserves its ID.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -135,6 +145,7 @@ impl<H> Rule<H> {
 /// matching rule. Exhausting the rules drops the packet.
 #[derive(Clone)]
 pub struct Routing<H> {
+    filters: HashMap<InterfaceId, RpFilter>,
     addresses: Vec<(InterfaceId, IpCidr)>,
     tables: BTreeMap<TableId, RouteTable>,
     rules: Vec<Rule<H>>,
@@ -143,6 +154,7 @@ pub struct Routing<H> {
 impl<H> Default for Routing<H> {
     fn default() -> Self {
         Self {
+            filters: Default::default(),
             addresses: Vec::new(),
             tables: BTreeMap::new(),
             rules: vec![
@@ -158,6 +170,14 @@ impl<H> Routing<H> {
         let mut routing = Self::default();
         routing.replace_rules([Rule::all().intercept(handler)]);
         routing
+    }
+
+    pub fn set_rp_filter(&mut self, interface: InterfaceId, filter: RpFilter) {
+        self.filters.insert(interface, filter);
+    }
+
+    pub fn rp_filter(&self, interface: InterfaceId) -> RpFilter {
+        self.filters.get(&interface).copied().unwrap_or_default()
     }
 
     pub fn addresses(&self) -> &[(InterfaceId, IpCidr)] {
@@ -202,12 +222,28 @@ impl<H> Routing<H> {
 }
 
 struct Compiled {
+    filters: Vec<RpFilter>,
     addresses: Vec<Vec<IpAddress>>,
     tables: BTreeMap<TableId, Vec<(IpCidr, usize)>>,
     rules: Vec<Rule<Handler>>,
 }
 
 impl Compiled {
+    fn egress(&self, peer: IpAddress) -> Option<usize> {
+        match self.lookup(Origin::Originated, peer) {
+            Decision::Forward(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn accepts(&self, ingress: usize, source: IpAddress) -> bool {
+        match self.filters[ingress] {
+            RpFilter::Disabled => true,
+            RpFilter::Loose => self.egress(source).is_some(),
+            RpFilter::Strict => self.egress(source) == Some(ingress),
+        }
+    }
+
     fn lookup(&self, origin: Origin, destination: IpAddress) -> Decision {
         for rule in &self.rules {
             if (rule.origin != Origin::All && rule.origin != origin)
@@ -218,7 +254,7 @@ impl Compiled {
                 continue;
             }
             match &rule.action {
-                Action::Drop => return Decision::Drop,
+                Action::Drop => return Decision::Reject,
                 Action::Intercept(handler) => return Decision::Intercept(handler.clone()),
                 Action::Lookup(TableId::LOCAL) => {
                     if self
@@ -248,11 +284,13 @@ impl Compiled {
 pub struct Router {
     interfaces: Arc<[InterfaceId]>,
     current: Arc<RwLock<Compiled>>,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl Router {
     pub(crate) fn new(interfaces: Arc<[InterfaceId]>) -> Self {
         let current = Compiled {
+            filters: vec![RpFilter::Disabled; interfaces.len()],
             addresses: vec![Vec::new(); interfaces.len()],
             tables: BTreeMap::new(),
             rules: Vec::new(),
@@ -260,6 +298,7 @@ impl Router {
         Self {
             interfaces,
             current: Arc::new(RwLock::new(current)),
+            changes: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -286,10 +325,14 @@ impl Router {
                 .ok_or_else(|| format!("unknown IP interface {}", id.get()))
         };
         let mut next = Compiled {
+            filters: vec![RpFilter::Disabled; self.interfaces.len()],
             addresses: vec![Vec::new(); self.interfaces.len()],
             tables: BTreeMap::new(),
             rules: Vec::with_capacity(routing.rules.len()),
         };
+        for (&id, &filter) in &routing.filters {
+            next.filters[index(id)?] = filter;
+        }
         for (&id, table) in &routing.tables {
             if id == TableId::LOCAL {
                 return Err("the local table is derived from assigned addresses".into());
@@ -339,14 +382,52 @@ impl Router {
             });
         }
         let old = std::mem::replace(&mut *self.current.write(), next);
+        self.changes.send_replace(());
         drop(old);
         Ok(())
     }
 
-    pub(crate) fn lookup(&self, ingress: usize, destination: IpAddress) -> Decision {
+    pub(crate) fn ingress(
+        &self,
+        ingress: usize,
+        source: IpAddress,
+        destination: IpAddress,
+    ) -> Decision {
+        let config = self.current.read();
+        if !config.accepts(ingress, source) {
+            return Decision::Reject;
+        }
+        config.lookup(Origin::From(self.interfaces[ingress]), destination)
+    }
+
+    pub(crate) fn egress(&self, peer: IpAddr) -> io::Result<usize> {
         self.current
             .read()
-            .lookup(Origin::From(self.interfaces[ingress]), destination)
+            .egress(peer.into())
+            .ok_or(io::ErrorKind::NetworkUnreachable.into())
+    }
+
+    /// Subscribe before rechecking the path so an update cannot strand a
+    /// socket on the old queue. Pinned sockets only wait for queue capacity.
+    pub(crate) fn writable(
+        &self,
+        tx: plumbd_core::queue::Sender<crate::transmit::Transmit>,
+        bytes: usize,
+        routed_peer: Option<IpAddr>,
+        index: Option<usize>,
+    ) -> plumbd_core::BoxFuture<'static, io::Result<()>> {
+        let mut changes = self.changes.subscribe();
+        if let Some(peer) = routed_peer
+            && self.egress(peer).ok() != index
+        {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        Box::pin(async move {
+            tokio::select! {
+                permit = tx.reserve(bytes) => permit.map(|_| ()).map_err(|_| io::ErrorKind::NotConnected.into()),
+                _ = changes.changed(), if routed_peer.is_some() => Ok(()),
+            }
+        })
     }
 
     pub(crate) fn owner(&self, ip: IpAddr) -> Option<usize> {
@@ -370,11 +451,20 @@ impl Router {
         let current = self.current.read();
         let index = match bound {
             Some(index) => index,
-            None => match current.lookup(Origin::Originated, peer.into()) {
-                Decision::Forward(index) => index,
-                _ => return Err(io::ErrorKind::NetworkUnreachable.into()),
-            },
+            None => current
+                .egress(peer.into())
+                .ok_or(io::ErrorKind::NetworkUnreachable)?,
         };
+        if let Some(ip) = preferred
+            && bound.is_none()
+            && ip.is_ipv4() == peer.is_ipv4()
+            && current
+                .addresses
+                .iter()
+                .any(|addresses| addresses.contains(&ip.into()))
+        {
+            return Ok((index, ip));
+        }
         let source = current.addresses[index]
             .iter()
             .copied()

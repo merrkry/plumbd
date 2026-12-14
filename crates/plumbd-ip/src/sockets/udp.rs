@@ -16,21 +16,27 @@ use tokio::io::ReadBuf;
 
 pub(super) struct UdpBinding {
     pub peer: Option<SocketAddr>,
+    pub bound: Option<usize>,
     pub incoming: queue::Sender<Datagram>,
     writable: Mutex<Option<Writable>>,
 }
 
 struct Writable {
-    queue: usize,
+    path: (usize, usize),
     size: usize,
     ready: BoxFuture<'static, io::Result<()>>,
     waker: std::task::Waker,
 }
 
 impl UdpBinding {
-    pub fn new(peer: Option<SocketAddr>, incoming: queue::Sender<Datagram>) -> Self {
+    pub fn new(
+        peer: Option<SocketAddr>,
+        bound: Option<usize>,
+        incoming: queue::Sender<Datagram>,
+    ) -> Self {
         Self {
             peer,
+            bound,
             incoming,
             writable: Mutex::new(None),
         }
@@ -50,7 +56,6 @@ pub(super) struct UdpSocket {
     pub binding: Weak<UdpBinding>,
     pub sockets: IpSockets,
     pub local: SocketAddr,
-    pub index: usize,
     pub incoming: Mutex<queue::Receiver<Datagram>>,
 }
 
@@ -79,16 +84,22 @@ impl UdpSocket {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
         let ports = self.sockets.ports()?;
-        let link = &ports.links[self.index];
+
         let flow = FlowKey {
             source: peer,
             destination: self.local,
         };
-        let queue = link.owner(RouteKey::udp(flow));
-        let tx = &link.queues[queue];
+
         let binding = self.binding.upgrade().ok_or_else(closed)?;
         let size = Transmit::datagram_size(len);
         loop {
+            let index = match binding.bound {
+                Some(index) => index,
+                None => ports.router.egress(peer.ip())?,
+            };
+            let link = &ports.links[index];
+            let queue = link.owner(RouteKey::udp(flow));
+            let tx = &link.queues[queue];
             match tx.try_reserve(size) {
                 Ok(permit) => {
                     if cx.is_some() {
@@ -111,21 +122,20 @@ impl UdpSocket {
                     let mut writable = binding.writable.lock();
                     if writable
                         .as_ref()
-                        .is_some_and(|w| w.queue != queue || w.size != size)
+                        .is_some_and(|w| w.path != (index, queue) || w.size != size)
                     {
                         *writable = None;
                     }
-                    let wait = writable.get_or_insert_with(|| {
-                        let tx = tx.clone();
-                        Writable {
-                            queue,
+                    let wait = writable.get_or_insert_with(|| Writable {
+                        path: (index, queue),
+                        size,
+                        waker: cx.waker().clone(),
+                        ready: ports.router.writable(
+                            tx.clone(),
                             size,
-                            waker: cx.waker().clone(),
-                            ready: Box::pin(async move {
-                                tx.reserve(size).await.map_err(|_| closed())?;
-                                Ok(())
-                            }),
-                        }
+                            binding.bound.is_none().then_some(peer.ip()),
+                            Some(index),
+                        ),
                     });
                     wait.waker.clone_from(cx.waker());
                     let result = ready!(wait.ready.as_mut().poll(cx));
