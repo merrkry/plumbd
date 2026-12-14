@@ -21,33 +21,18 @@ The same WireGuard interface can carry transit traffic, replies to local dials, 
 
 - Give each tunnel its own inbound and outbound, with forwarding as a session outcome.
 - Let guest code decide how to handle each IP packet or the first packet of each flow.
-- Attach bidirectional interfaces to an IP stack and let policy install a router that the native datapath executes.
+- Let policy compose IP interfaces and supply routing rules for the native datapath.
 
 ## Decision Outcome
 
-Policy attaches bidirectional interfaces to an IP stack and builds a router before serving traffic. The native datapath applies the routing rules before it opens a new local transport session. Policy can replace the router while the stack runs.
+Allow policy to use the same IP interface for inbound, outbound, and forwarded traffic. Policy can attach interfaces to a common IP stack to share local addresses and ports, or use separate stacks for isolation.
 
-### Interfaces and stacks
+Policy defines routing rules that select which traffic to deliver locally, intercept for a proxy, forward, or drop. The native datapath applies the rules without calling the guest for each packet or new IP flow. Only traffic selected for proxy handling enters the session model in [ADR-0003](0003-separate-protocol-and-internal-boundaries.md).
 
-An IP interface sends and receives packets. A TUN interface exchanges packets with the host. When the router selects a WireGuard interface, WireGuard chooses the peer by destination address. On receipt, WireGuard checks the packet's source address against the authenticated peer's allowed addresses before passing the packet to the stack.
-
-Policy chooses which interfaces to attach to each IP stack. Interfaces on one stack share a local address space, ports, and transport state. Separate stacks can use the same addresses and ports independently. Assigning an address to a host TUN device and assigning an address to Plumbd's stack are separate decisions.
-
-### Packet and session handling
-
-The router can deliver packets locally, forward them through another interface, or drop them. Policy can also select traffic for transparent interception, where the stack accepts TCP or UDP on behalf of the original destination. For example, the router can forward TUN traffic for one subnet through WireGuard and intercept the remaining TCP and UDP traffic. The same choices apply to traffic arriving through WireGuard.
-
-Forwarding requires no listener, upstream dial, or session callback. For local traffic, the stack delivers replies to existing sockets and directs new requests to the selected service. A listener can serve a proxy protocol inside the stack, and an outbound can dial through that same stack. This extends the separation of I/O and protocol serving in [ADR-0005](0005-separate-external-io-from-protocol-serving.md).
-
-### Route replacement
-
-New routing decisions, including those for subsequent transit packets, use the replacement rules. Existing local and intercepted sessions keep their transport state and service. A route change cannot turn an intercepted TCP connection into a forwarded packet stream.
-
-Replacing routes preserves interfaces, WireGuard peer state, and bound sockets. Removing a route can still make a peer unreachable. As in [ADR-0004](0004-manage-resource-lifetimes-through-ownership.md), draining a listener stops new admissions while accepted work continues.
+Policy can change routes without restarting interfaces or discarding established sessions. Subsequent transit packets follow the new routes. A route change can still make a peer unreachable.
 
 ### Consequences
 
-- Each stack needs rules for source address selection, listener scope, and return paths when several interfaces share it.
-- Routing decisions can use only information available before transport processing. For example, a handler can use a TLS server name to choose an upstream proxy after interception. By then it cannot choose IP forwarding.
-- The guest cannot run arbitrary code for each packet or new IP flow. Per-packet callbacks would put guest scheduling on the forwarding path. Caching a decision per flow would require rules for identifying flows and expiring decisions even for fragmented traffic.
-- Connection migration between stacks and full OS network namespace emulation are out of scope. Installing routes on a stack leaves host routing and DNS settings unchanged.
+- Policy must choose between forwarding and interception before the proxy accepts a connection. A TLS server name learned after interception can still guide the choice of upstream proxy.
+- Rules limit what policy can express at the IP layer. In return, forwarding never waits for the guest or requires a definition of flow identity and expiry for every IP protocol.
+- Connection migration between stacks and full OS network namespace emulation are out of scope. Routing within Plumbd leaves host routes and DNS settings unchanged.
