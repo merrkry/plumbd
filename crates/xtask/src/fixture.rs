@@ -4,9 +4,7 @@
 
 use anyhow::{Context as AnyhowContext, Result, bail};
 use clap::Args;
-use plumbd_core::{
-    DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints, TunAddress, TunConfig,
-};
+use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, TunAddress, TunConfig};
 use plumbd_engine::{Engine, Forward, OutboundSpec};
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
@@ -60,9 +58,7 @@ impl EngineLauncher for NativeTunLauncher {
         let config = self.config.clone();
         let via_socks5 = self.via_socks5;
         Box::pin(async move {
-            let system = engine.create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })?;
+            let system = engine.system().outbound()?;
             let outbound = match via_socks5 {
                 Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
                     server: Endpoint::Ip(server),

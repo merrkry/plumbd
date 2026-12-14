@@ -4,7 +4,8 @@ use crate::{
         borrow_handle, dns_client_config_from_wit, endpoint_from_wit, inbound_id_to_wit,
         interface_id_from_wit, map_engine_error, outbound_config_from_wit, outbound_id_to_wit,
         prefix_from_wit, protocol_from_wit, session_event_to_wit, session_id_from_wit,
-        session_snapshot_to_wit, stack_id_to_wit, tun_from_wit, types, wit_engine,
+        session_snapshot_to_wit, socket_hints_from_wit, stack_id_to_wit, tun_from_wit, types,
+        wit_engine,
     },
     dispatch::{self, Request},
     dns::{DnsRequest, Query, Response},
@@ -18,8 +19,8 @@ use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
 use plumbd_core::{ConnMeta, CoreError, Resolver, ShutdownOutcome, TcpConn, UdpConn};
 use plumbd_engine::{
-    DnsClientHandle, Handler, Inbound, IpAction, IpInterface, IpStack, IpStackBuilder, Origin,
-    Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server, TableId,
+    Attached, DnsClientHandle, Handler, Inbound, IpAction, IpInterface, IpStack, IpStackBuilder,
+    Origin, Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server, TableId,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -117,7 +118,7 @@ where
 impl types::Host for PolicyState {}
 
 macro_rules! host_handle {
-    ($host:ident, $store:ident, $native:ty $(, $id:ty, $convert:ident)? $(; $method:item)*) => {
+    ($host:ident, $store:ident, $native:ty $(, $id:ty, $convert:ident)? $(; $method:item)* $(=> $store_method:item)*) => {
         impl types::$host for PolicyState {
             $($method)*
             fn drop(&mut self, resource: Resource<$native>) -> wasmtime::Result<()> {
@@ -141,6 +142,7 @@ macro_rules! host_handle {
         }
 
         impl types::$store<PolicyState> for HasSelf<PolicyState> {
+            $($store_method)*
             async fn drain(
                 accessor: &Accessor<PolicyState, Self>,
                 resource: Resource<$native>,
@@ -184,18 +186,43 @@ impl types::HostIpInterface for PolicyState {
     }
 }
 
+impl types::HostAttachedInterface for PolicyState {
+    fn id(&mut self, resource: Resource<Attached>) -> wasmtime::Result<types::InterfaceId> {
+        Ok(types::InterfaceId {
+            raw: self.table.get(&resource)?.id().get(),
+        })
+    }
+
+    fn outbound(
+        &mut self,
+        resource: Resource<Attached>,
+    ) -> Result<Resource<Outbound>, types::EngineError> {
+        let link = self
+            .table
+            .get(&resource)
+            .map_err(|err| types::EngineError::Closed(err.to_string()))?;
+        let outbound = link.outbound().map_err(map_engine_error)?;
+        self.push(outbound)
+    }
+
+    fn drop(&mut self, resource: Resource<Attached>) -> wasmtime::Result<()> {
+        self.table.delete(resource)?;
+        Ok(())
+    }
+}
+
 impl types::HostIpStackBuilder for PolicyState {
     fn attach(
         &mut self,
         builder: Resource<IpStackBuilder>,
         link: Resource<IpInterface>,
-    ) -> Result<types::InterfaceId, types::EngineError> {
+    ) -> Result<Resource<Attached>, types::EngineError> {
         let link = self.take(link)?;
-        let id = self
+        let attached = self
             .builder(&builder)?
             .attach(link)
             .map_err(map_engine_error)?;
-        Ok(types::InterfaceId { raw: id.get() })
+        self.push(attached)
     }
 
     fn drop(&mut self, resource: Resource<IpStackBuilder>) -> wasmtime::Result<()> {
@@ -210,6 +237,10 @@ host_handle!(
     IpStack,
     types::IpStackId,
     stack_id_to_wit;
+    fn outbound(&mut self, stack: Resource<IpStack>) -> Result<Resource<Outbound>, types::EngineError> {
+        let outbound = borrow_handle(&self.table, &stack)?.outbound().map_err(map_engine_error)?;
+        self.push(outbound)
+    };
     fn routing(&mut self, stack: Resource<IpStack>) -> Result<Resource<Routing>, types::EngineError> {
         let config = borrow_handle(&self.table, &stack)?.routing().map_err(map_engine_error)?;
         self.push(config)
@@ -217,6 +248,16 @@ host_handle!(
     fn apply(&mut self, stack: Resource<IpStack>, config: Resource<Routing>) -> Result<(), types::EngineError> {
         let routing = self.take(config)?;
         borrow_handle(&self.table, &stack)?.apply(routing).map_err(map_engine_error)
+    }
+    => async fn bind(
+        accessor: &Accessor<PolicyState, Self>,
+        stack: Resource<IpStack>,
+        address: String,
+        protocols: types::Transports,
+    ) -> Result<types::Binding, types::EngineError> {
+        let stack = accessor.with(|mut store| borrow_handle(&store.get().table, &stack))?;
+        let bound = stack.bind(socket(&address)?, network::transports(protocols)).await.map_err(map_engine_error)?;
+        accessor.with(|mut store| store.get().binding(bound))
     }
 );
 
@@ -391,9 +432,9 @@ impl PolicyState {
     fn binding(
         &mut self,
         (inbound, addr): (Inbound, std::net::SocketAddr),
-    ) -> Result<wit_engine::Binding, types::EngineError> {
+    ) -> Result<types::Binding, types::EngineError> {
         let address = addr.to_string();
-        Ok(wit_engine::Binding {
+        Ok(types::Binding {
             handle: self.push(inbound)?,
             address,
         })
@@ -570,6 +611,18 @@ impl wit_engine::Host for PolicyState {
         ))
     }
 
+    fn system_outbound(
+        &mut self,
+        hints: types::SocketHints,
+    ) -> Result<Resource<Outbound>, types::EngineError> {
+        let outbound = self
+            .engine
+            .system()
+            .outbound_with_hints(socket_hints_from_wit(hints))
+            .map_err(map_engine_error)?;
+        self.push(outbound)
+    }
+
     fn create_outbound(
         &mut self,
         config: types::OutboundConfig,
@@ -727,14 +780,15 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         })
     }
 
-    async fn bind_socket(
+    async fn bind_system(
         accessor: &Accessor<PolicyState, Self>,
         address: String,
         protocols: types::Transports,
-    ) -> Result<wit_engine::Binding, types::EngineError> {
+    ) -> Result<types::Binding, types::EngineError> {
         let engine = accessor.with(|mut store| store.get().engine.clone());
         let bound = engine
-            .bind_socket(socket(&address)?, network::transports(protocols))
+            .system()
+            .bind(socket(&address)?, network::transports(protocols))
             .await
             .map_err(map_engine_error)?;
         accessor.with(|mut store| store.get().binding(bound))
@@ -745,7 +799,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         input: Resource<StoredUdp>,
         peer: types::SocketAddress,
         local: types::SocketAddress,
-    ) -> Result<wit_engine::Binding, types::EngineError> {
+    ) -> Result<types::Binding, types::EngineError> {
         let (engine, ctx, input) = accessor.with(|mut store| {
             let state = store.get();
             state

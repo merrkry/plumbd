@@ -29,7 +29,9 @@ pub(super) async fn get(outbound: &types::Outbound, authority: &str, path: &str)
 }
 
 pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
-    let inbound = engine::bind_socket("127.0.0.1:0".into(), types::Transports::Tcp).await?;
+    let inbound = plumbd_policy_sdk::system()
+        .bind("127.0.0.1:0".into(), types::Transports::Tcp)
+        .await?;
     let address = inbound.address;
     let nested = address.clone();
     let carrier = outbound.clone();

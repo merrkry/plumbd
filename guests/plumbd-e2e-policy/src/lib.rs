@@ -96,7 +96,7 @@ fn xhttp() -> Result<Option<types::XhttpConfig>, types::EngineError> {
 }
 
 fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
-    let system = types::Outbound::system()?;
+    let system = plumbd_policy_sdk::system().outbound()?;
     let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
     match kind.as_str() {
         "system" => Ok(system),

@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
-use plumbd_core::{BoxFuture, DefaultPlatformHost, SocketHints};
+use plumbd_core::{BoxFuture, DefaultPlatformHost};
 use plumbd_engine::{
     Engine, Forward, Handlers, OutboundSpec, Outcome, Protocol, TcpHandler, TcpSession, UdpHandler,
     UdpSession,
@@ -464,9 +464,7 @@ pub(crate) async fn start_in_process_socks5(
     Arc<StaticForwardPolicy>,
 )> {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let system = engine.create_outbound(OutboundSpec::System {
-        hints: SocketHints::default(),
-    })?;
+    let system = engine.system().outbound()?;
     let outbound = match via {
         Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
             server: plumbd_core::Endpoint::Ip(server),

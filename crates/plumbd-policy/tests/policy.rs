@@ -754,6 +754,52 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
     assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
 }
 
+#[cfg(all(unix, feature = "socks5-inbound", feature = "socks5-outbound"))]
+#[tokio::test]
+async fn wasi_socks5_connect_and_udp_associate_between_userspace_stacks() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    struct Link {
+        client: Arc<OwnedFd>,
+        proxy: Arc<OwnedFd>,
+    }
+
+    impl plumbd_core::PlatformHost for Link {
+        fn external_tun_fd(
+            &self,
+            config: &plumbd_core::TunConfig,
+        ) -> plumbd_core::Result<Option<Arc<OwnedFd>>> {
+            let fd = match config.name.as_str() {
+                "client" => &self.client,
+                "proxy" => &self.proxy,
+                name => panic!("unexpected interface {name}"),
+            };
+            Ok(Some(fd.clone()))
+        }
+    }
+
+    let (client, proxy) = UnixDatagram::pair().unwrap();
+    let host = HostRuntime::new(
+        Arc::new(Link {
+            client: Arc::new(client.into()),
+            proxy: Arc::new(proxy.into()),
+        }),
+        HostConfig {
+            shutdown_timeout: Duration::from_secs(5),
+        },
+    );
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let launcher = runtime.launcher(
+        PolicySource::Bytes(test_policy_wasm()),
+        PolicyInstanceConfig {
+            env: vec![("PLUMBD_STACK_SOCKS5".into(), "1".into())],
+            ..Default::default()
+        },
+    );
+    let instance = host.start(launcher).await.unwrap();
+    assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn wasi_policy_attaches_tun_to_ip_stack_and_maps_platform_and_config_errors() {

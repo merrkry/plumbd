@@ -2158,6 +2158,7 @@ dependencies = [
  "plumbd-engine",
  "plumbd-host",
  "plumbd-policy",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

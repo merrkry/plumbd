@@ -55,7 +55,9 @@ mod generated {
             "plumbd:policy/engine.finish-dial": trappable,
             "plumbd:policy/engine.finish-dns": trappable,
             "plumbd:policy/engine.[method]server.transports": trappable,
-            "plumbd:policy/engine.bind-socket": store,
+            "plumbd:policy/engine.bind-system": store,
+            "plumbd:policy/types.[method]ip-stack.bind": store,
+            "plumbd:policy/types.[method]attached-interface.id": trappable,
             "plumbd:policy/engine.bind-datagrams": store,
             "plumbd:policy/engine.handle-dns": store,
             "plumbd:policy/engine.serve-stream": store,
@@ -148,6 +150,7 @@ mod generated {
             "plumbd:policy/types.outbound": plumbd_engine::Outbound,
             "plumbd:policy/types.inbound": plumbd_engine::Inbound,
             "plumbd:policy/types.ip-interface": plumbd_engine::IpInterface,
+            "plumbd:policy/types.attached-interface": plumbd_engine::Attached,
             "plumbd:policy/types.ip-stack-builder": plumbd_engine::IpStackBuilder,
             "plumbd:policy/types.ip-stack": plumbd_engine::IpStack,
             "plumbd:policy/types.ip-routing": plumbd_engine::Routing,
@@ -388,7 +391,7 @@ pub(crate) fn endpoint_from_wit(endpoint: types::Endpoint) -> Result<Endpoint, t
     }
 }
 
-fn socket_hints_from_wit(hints: types::SocketHints) -> SocketHints {
+pub(crate) fn socket_hints_from_wit(hints: types::SocketHints) -> SocketHints {
     SocketHints {
         interface: hints.bind_interface,
         mark: hints.mark,
@@ -625,9 +628,6 @@ pub(crate) fn outbound_config_from_wit(
     config: types::OutboundConfig,
 ) -> Result<OutboundSpec, types::EngineError> {
     match config {
-        types::OutboundConfig::System(sys) => Ok(OutboundSpec::System {
-            hints: socket_hints_from_wit(sys.hints),
-        }),
         #[cfg(feature = "http-outbound")]
         types::OutboundConfig::Http(http) => Ok(OutboundSpec::Http {
             server: endpoint_from_wit(http.server)?,

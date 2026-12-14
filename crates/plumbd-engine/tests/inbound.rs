@@ -217,7 +217,8 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
 async fn switch_protocol_on_bound_port_mid_handshake() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (inbound, addr) = engine
-        .bind_socket("127.0.0.1:0".parse().unwrap(), Transports::Tcp)
+        .system()
+        .bind("127.0.0.1:0".parse().unwrap(), Transports::Tcp)
         .await
         .unwrap();
     let mut client = TcpStream::connect(addr).await.unwrap();

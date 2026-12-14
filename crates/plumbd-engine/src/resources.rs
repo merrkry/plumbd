@@ -3,7 +3,7 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, CancelCause, CancelGuard, CancelHandle, ConnLease, ConnectionPool, Context,
-    CoreError, Graceful, ShutdownOutcome, SocketHints, WorkGuard,
+    CoreError, Graceful, ShutdownOutcome, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
 #[cfg(any(
@@ -73,6 +73,7 @@ pub enum DnsTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tier {
     EntryPoint,
+    Network,
     Handler,
     Service,
 }
@@ -154,10 +155,6 @@ impl Protocol {
 }
 
 pub enum OutboundSpec {
-    /// Direct IP-only host network outbound (OS sockets).
-    System {
-        hints: SocketHints,
-    },
     /// Composes a registered DNS resolver with an IP-dialing carrier outbound
     /// to provide domain dialing (incremental RFC 8305 Happy Eyeballs for TCP).
     Resolve {
@@ -217,6 +214,15 @@ pub struct Handle<I, T: ?Sized> {
     owner: Arc<Owner<I, T>>,
 }
 
+pub(crate) struct WeakHandle<I, T: ?Sized>(Weak<Owner<I, T>>);
+
+impl<I, T: ?Sized> WeakHandle<I, T> {
+    pub(crate) fn upgrade(&self) -> Result<Handle<I, T>> {
+        let owner = self.0.upgrade().ok_or(EngineError::Closed)?;
+        Ok(Handle { owner })
+    }
+}
+
 impl<I, T: ?Sized> Clone for Handle<I, T> {
     fn clone(&self) -> Self {
         Self {
@@ -232,6 +238,10 @@ impl<I: std::fmt::Debug, T: ?Sized> std::fmt::Debug for Handle<I, T> {
 }
 
 impl<I: Copy, T: ?Sized> Handle<I, T> {
+    pub(crate) fn downgrade(&self) -> WeakHandle<I, T> {
+        WeakHandle(Arc::downgrade(&self.owner))
+    }
+
     pub fn id(&self) -> I {
         self.owner.id
     }
@@ -253,6 +263,10 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
 
     pub(crate) fn graceful(&self) -> &Graceful {
         &self.owner.control.graceful
+    }
+
+    pub(crate) fn retire_when_idle(&self) {
+        self.owner.control.retire_when_idle();
     }
 
     pub(crate) fn get(&self) -> Result<Arc<T>> {
@@ -418,6 +432,17 @@ struct Control {
 }
 
 impl Control {
+    fn retire_when_idle(&self) {
+        self.graceful.begin_drain();
+        let registry = self.registry.clone();
+        let id = self.id;
+        self.graceful.work().after_idle(move || {
+            if let Some(registry) = registry.upgrade() {
+                registry.retire(id);
+            }
+        });
+    }
+
     fn retire(&self) {
         if let Some(registry) = self.registry.upgrade() {
             registry.retire(self.id);
@@ -439,22 +464,14 @@ struct Owner<I, T: ?Sized> {
     value: Weak<T>,
     services: Context,
     control: Control,
+    _stack_drain: Option<CancelGuard>,
 }
 
 impl<I, T: ?Sized> Drop for Owner<I, T> {
     fn drop(&mut self) {
-        let graceful = &self.control.graceful;
-        if !graceful.is_admitting() {
-            return;
+        if self.control.graceful.is_admitting() {
+            self.control.retire_when_idle();
         }
-        graceful.begin_drain();
-        let registry = self.control.registry.clone();
-        let id = self.control.id;
-        graceful.work().after_idle(move || {
-            if let Some(registry) = registry.upgrade() {
-                registry.retire(id);
-            }
-        });
     }
 }
 
@@ -541,14 +558,30 @@ impl Registry {
         id: InboundId,
         graceful: Graceful,
         listener: crate::inbound::Listener,
+        stack: Option<&Graceful>,
     ) -> Result<Inbound> {
         self.insert(
-            id.0,
+            self.control(id.0, graceful),
             InboundId,
-            graceful,
             Arc::new(listener),
             Tier::EntryPoint,
             None,
+            stack,
+        )
+    }
+
+    pub(crate) fn stack_outbound(
+        self: &Arc<Self>,
+        stack: &Graceful,
+        dialer: plumbd_ip::IpDialer,
+    ) -> Result<Outbound> {
+        self.insert(
+            self.control(self.alloc_id()?, Graceful::new(stack.work())),
+            OutboundId,
+            Arc::new(dialer) as Arc<dyn AnyDialer>,
+            Tier::Service,
+            None,
+            Some(stack),
         )
     }
 
@@ -559,11 +592,11 @@ impl Registry {
         tier: Tier,
     ) -> Result<Handle<I, T>> {
         self.insert(
-            self.alloc_id()?,
+            self.control(self.alloc_id()?, Graceful::new(&self.root)),
             id,
-            Graceful::new(&self.root),
             value,
             tier,
+            None,
             None,
         )
     }
@@ -587,12 +620,12 @@ impl Registry {
             }
         });
         self.insert(
-            self.alloc_id()?,
+            self.control(self.alloc_id()?, graceful),
             id,
-            graceful,
             value,
             Tier::Service,
             registration,
+            None,
         )
         .inspect_err(|_| {
             if let Some(pool) = pool {
@@ -601,20 +634,24 @@ impl Registry {
         })
     }
 
+    fn control(self: &Arc<Self>, id: NonZeroU64, graceful: Graceful) -> Control {
+        Control {
+            id,
+            registry: Arc::downgrade(self),
+            graceful,
+        }
+    }
+
     fn insert<I, T: ?Sized + Send + Sync + 'static>(
         self: &Arc<Self>,
-        raw: NonZeroU64,
+        control: Control,
         id: fn(NonZeroU64) -> I,
-        graceful: Graceful,
         value: Arc<T>,
         tier: Tier,
         pool: Option<PoolRegistration>,
+        stack: Option<&Graceful>,
     ) -> Result<Handle<I, T>> {
-        let control = Control {
-            id: raw,
-            registry: Arc::downgrade(self),
-            graceful,
-        };
+        let raw = control.id;
         let weak = Arc::downgrade(&value);
         let mut state = self.state.lock();
         if !state.accepting {
@@ -630,12 +667,26 @@ impl Registry {
             },
         );
         debug_assert!(previous.is_none());
+        drop(state);
+        // A stack can already be closing. The callback may retire this entry
+        // synchronously, so install it only after publishing and unlocking.
+        let stack_drain = stack.map(|stack| {
+            let child = control.clone();
+            stack
+                .admission()
+                .after_cancel(move |_| child.retire_when_idle())
+        });
+        if stack.is_some_and(|stack| !stack.is_admitting()) {
+            control.retire_when_idle();
+            return Err(EngineError::Closed);
+        }
         Ok(Handle {
             owner: Arc::new(Owner {
                 id: id(raw),
                 value: weak,
                 control,
                 services: self.services.clone(),
+                _stack_drain: stack_drain,
             }),
         })
     }
@@ -660,17 +711,19 @@ impl Registry {
         }
     }
 
-    pub(crate) async fn drain_tier(&self, tier: Tier) {
-        let controls: Vec<_> = self
-            .state
+    fn controls(&self, tier: Tier) -> Vec<Control> {
+        self.state
             .lock()
             .entries
             .values()
             .filter(|e| e.tier == tier)
             .map(|e| e.control.clone())
-            .collect();
+            .collect()
+    }
+
+    pub(crate) async fn drain_tier(&self, tier: Tier) {
         let mut tasks = JoinSet::new();
-        for control in controls {
+        for control in self.controls(tier) {
             control.graceful.begin_drain();
             tasks.spawn(async move {
                 control.close(None, false).await;
@@ -684,6 +737,12 @@ impl Registry {
         // waiting for leases, then stop pooling while accepted work finishes.
         self.drain_tier(Tier::Handler).await;
         self.stop_services.cancel_with(CancelCause::Draining);
+        // An admitted operation can still open a connection through a carrier.
+        // Keep the packet workers alive until those operations release their leases.
+        for service in self.controls(Tier::Service) {
+            service.graceful.work().wait().await;
+        }
+        self.drain_tier(Tier::Network).await;
         self.root.wait().await;
         self.drain_tier(Tier::Service).await;
     }

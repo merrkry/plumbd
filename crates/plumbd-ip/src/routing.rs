@@ -48,18 +48,18 @@ pub struct Route {
 }
 
 impl Route {
-    pub fn new(destination: IpCidr, interface: InterfaceId) -> Self {
+    pub fn new(destination: IpCidr, interface: impl Into<InterfaceId>) -> Self {
         Self {
             destination,
-            interface,
+            interface: interface.into(),
         }
     }
 
-    pub fn default_v4(interface: InterfaceId) -> Self {
+    pub fn default_v4(interface: impl Into<InterfaceId>) -> Self {
         Self::new(IpCidr::new(Ipv4Addr::UNSPECIFIED.into(), 0), interface)
     }
 
-    pub fn default_v6(interface: InterfaceId) -> Self {
+    pub fn default_v6(interface: impl Into<InterfaceId>) -> Self {
         Self::new(IpCidr::new(Ipv6Addr::UNSPECIFIED.into(), 0), interface)
     }
 }
@@ -114,9 +114,9 @@ impl<H> Rule<H> {
         }
     }
 
-    pub fn from(interface: InterfaceId) -> Self {
+    pub fn from(interface: impl Into<InterfaceId>) -> Self {
         Self {
-            origin: Origin::From(interface),
+            origin: Origin::From(interface.into()),
             ..Self::all()
         }
     }
@@ -176,19 +176,27 @@ impl<H> Routing<H> {
         routing
     }
 
-    pub fn set_rp_filter(&mut self, interface: InterfaceId, filter: RpFilter) {
-        self.filters.insert(interface, filter);
+    pub fn set_rp_filter(&mut self, interface: impl Into<InterfaceId>, filter: RpFilter) {
+        self.filters.insert(interface.into(), filter);
     }
 
-    pub fn rp_filter(&self, interface: InterfaceId) -> RpFilter {
-        self.filters.get(&interface).copied().unwrap_or_default()
+    pub fn rp_filter(&self, interface: impl Into<InterfaceId>) -> RpFilter {
+        self.filters
+            .get(&interface.into())
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn addresses(&self) -> &[(InterfaceId, IpCidr)] {
         &self.addresses
     }
 
-    pub fn add_address(&mut self, interface: InterfaceId, prefix: IpCidr) -> Result<(), String> {
+    pub fn add_address(
+        &mut self,
+        interface: impl Into<InterfaceId>,
+        prefix: IpCidr,
+    ) -> Result<(), String> {
+        let interface = interface.into();
         if !unicast(prefix.address()) {
             return Err("local IP address must be unicast".into());
         }
@@ -203,7 +211,8 @@ impl<H> Routing<H> {
         Ok(())
     }
 
-    pub fn remove_address(&mut self, interface: InterfaceId, prefix: IpCidr) {
+    pub fn remove_address(&mut self, interface: impl Into<InterfaceId>, prefix: IpCidr) {
+        let interface = interface.into();
         self.addresses.retain(|entry| *entry != (interface, prefix));
     }
 

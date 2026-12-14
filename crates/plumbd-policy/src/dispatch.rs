@@ -442,8 +442,7 @@ mod tests {
     #[cfg(feature = "http-inbound")]
     #[tokio::test]
     async fn route_reply_cancels_pending_guest_sniff_before_relay() {
-        use plumbd_core::SocketHints;
-        use plumbd_engine::{OutboundSpec, Protocol};
+        use plumbd_engine::Protocol;
         use std::time::Duration;
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -451,11 +450,7 @@ mod tests {
         };
 
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
-        let system = engine
-            .create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })
-            .unwrap();
+        let system = engine.system().outbound().unwrap();
         let (handlers, Requests(mut routes)) = channel(types::Transports::Tcp);
         let (_inbound, addr) = engine
             .listen(

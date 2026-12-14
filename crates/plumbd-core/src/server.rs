@@ -91,9 +91,33 @@ impl StreamInput {
     }
 }
 
+/// A listener supplies the accepted stream and any related transport capabilities.
+/// Return `Ok(None)` on closure or an error to retry after checking admission.
+pub trait StreamListener: Send + 'static {
+    fn accept_stream(&mut self) -> impl Future<Output = io::Result<Option<StreamInput>>> + Send;
+}
+
+impl StreamListener for TcpListener {
+    async fn accept_stream(&mut self) -> io::Result<Option<StreamInput>> {
+        let (tcp, peer) = self.accept().await?;
+        let local = tcp.local_addr().ok();
+        let _ = tcp.set_nodelay(true);
+        Ok(Some(StreamInput {
+            stream: Box::pin(tcp),
+            peer: Some(peer),
+            local,
+            bind_udp: Some(Box::new(|addr| {
+                Box::pin(async move {
+                    Ok(Arc::new(UdpSocket::bind(addr).await?) as Arc<dyn DatagramSocket>)
+                })
+            })),
+        }))
+    }
+}
+
 /// Select the service synchronously on accept, before scheduling the connection task.
 pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
-    listener: TcpListener,
+    mut listener: impl StreamListener,
     graceful: &Graceful,
     serve: impl Fn(Context, Context, StreamInput) -> F + Send + 'static,
 ) -> Result<(), CancelCause> {
@@ -104,30 +128,22 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
             let accepted = tokio::select! {
                 biased;
                 _ = admission.cancelled() => break,
-                res = listener.accept() => res,
+                res = listener.accept_stream() => res,
             };
-            let (tcp, peer) = match accepted {
-                Ok(pair) => pair,
+            let mut input = match accepted {
+                Ok(Some(input)) => input,
+                Ok(None) => break,
                 Err(error) => {
                     tracing::debug!(%error, "TCP accept failed");
                     continue;
                 }
             };
-            let local = tcp.local_addr().ok();
-            let _ = tcp.set_nodelay(true);
             let (ctx, cancel) = work.child();
             let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-            let Ok(stream) = ScopedStream::new(&ctx, tcp) else {
+            let Ok(stream) = ScopedStream::new(&ctx, input.stream) else {
                 break;
             };
-            let mut input = StreamInput::new(Box::pin(stream));
-            input.peer = Some(peer);
-            input.local = local;
-            input.bind_udp = Some(Box::new(|addr| {
-                Box::pin(async move {
-                    Ok(Arc::new(UdpSocket::bind(addr).await?) as Arc<dyn DatagramSocket>)
-                })
-            }));
+            input.stream = Box::pin(stream);
             let request = serve(ctx.clone(), admission.clone(), input);
             let _ = ctx.spawn(async move {
                 let _guard = guard;

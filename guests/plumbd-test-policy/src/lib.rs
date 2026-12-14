@@ -1,5 +1,6 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
+mod ip_stack;
 mod lifecycle;
 mod network;
 mod rules;
@@ -16,7 +17,7 @@ use std::{
 };
 
 enum Input {
-    Socket(engine::Binding, types::ProtocolConfig),
+    Socket(types::Binding, types::ProtocolConfig),
     Tun(types::IpStackBuilder, types::InterfaceId, String),
 }
 
@@ -56,6 +57,9 @@ impl PolicyHandler for TestPolicy {
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }
+        if env_var("PLUMBD_STACK_SOCKS5").is_some() {
+            return ip_stack::socks5().await;
+        }
         if let Some(target) = env_var("PLUMBD_DIRECT_TCP") {
             return network::direct(&target, env_var("PLUMBD_DIRECT_UDP")).await;
         }
@@ -76,7 +80,7 @@ impl PolicyHandler for TestPolicy {
             .map(str::parse)
             .transpose()?;
 
-        let outbound = types::Outbound::system()?;
+        let outbound = plumbd_policy_sdk::system().outbound()?;
         if let Some(authority) = env_var("PLUMBD_HTTP_CLIENT") {
             return network::http(outbound, &authority).await;
         }
@@ -233,7 +237,7 @@ impl PolicyHandler for TestPolicy {
             invalid_req
                 .set_path_with_query(Some("/invalid-target"))
                 .map_err(|()| types::EngineError::Other("set_path_with_query failed".to_owned()))?;
-            let closed = types::Outbound::system()?;
+            let closed = plumbd_policy_sdk::system().outbound()?;
             closed.clone().abort().await;
             if !matches!(
                 engine::send_http(&closed, invalid_req).await,
@@ -439,9 +443,11 @@ impl PolicyHandler for TestPolicy {
                 return network::affinity(builder, outbound, port).await;
             }
             default_destination = Some(target);
-            Input::Tun(builder, link, tun_name)
+            Input::Tun(builder, link.id(), tun_name)
         } else {
-            let binding = engine::bind_socket(listen, types::Transports::Tcp).await?;
+            let binding = plumbd_policy_sdk::system()
+                .bind(listen, types::Transports::Tcp)
+                .await?;
             let protocol = if env_var("PLUMBD_INBOUND_KIND").as_deref() == Some("http") {
                 default_destination = Some(target);
                 types::ProtocolConfig::Http(types::HttpInboundConfig { credentials: None })
@@ -700,7 +706,7 @@ impl PolicyConfig {
         let mut destination = self.default_destination.clone();
         if self.swap_on_second_route && n >= 2 {
             if n == 2 {
-                let next_out = types::Outbound::system()?;
+                let next_out = plumbd_policy_sdk::system().outbound()?;
                 engine::set_default_http_outbound(Some(&next_out))?;
                 let previous = self.outbound.replace(next_out);
                 if !previous.drain(Some(5_000)).await {

@@ -215,11 +215,7 @@ async fn ice_peers_resume_on_discovered_endpoints_after_session_closure() {
         .unwrap();
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let ((output, input), device) = memory::pair(16);
     let tun = IpInterface::new("ice0", 1500, vec![device]);
     let mut builder = engine.ip_stack();

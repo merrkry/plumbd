@@ -516,7 +516,8 @@ pub async fn direct(target: &str, udp: Option<String>) -> Result<()> {
         ));
         assert!(matches!(tcp, Err(e) if e.kind() == ErrorKind::PermissionDenied));
         assert!(matches!(socket, Err(e) if e.kind() == ErrorKind::PermissionDenied));
-        let io = types::Outbound::system()?
+        let io = plumbd_policy_sdk::system()
+            .outbound()?
             .connect_tcp(target.parse()?)
             .await?
             .into_io()
@@ -665,7 +666,7 @@ pub async fn http(outbound: types::Outbound, authority: &str) -> Result<()> {
         .await
         .map_err(http_error)?;
     assert_eq!(response.read_body(4).await.map_err(http_error)?, b"same");
-    let other = types::Outbound::system()?;
+    let other = plumbd_policy_sdk::system().outbound()?;
     let response = engine::send_http(&other, request("/other")?)
         .await
         .map_err(http_error)?;
@@ -734,7 +735,7 @@ pub async fn affinity(
     }
 
     let (retired, notification) = abortable(std::future::pending::<()>());
-    let split = types::Outbound::system()?;
+    let split = plumbd_policy_sdk::system().outbound()?;
     let selections = Rc::new(AffinityMap::new());
     let choices = selections.clone();
     let calls = Cell::new(0);

@@ -160,19 +160,34 @@ interface types {
 
     record interface-id { raw: u64 }
     record ip-stack-id { raw: u64 }
+    record binding { handle: inbound, address: string }
 
     resource ip-interface {
         name: func() -> string;
     }
 
     resource ip-stack-builder {
-        /// Attaching consumes the interface. Its ID is valid only in this stack.
-        attach: func(link: ip-interface) -> result<interface-id, engine-error>;
+        /// Transfer packet I/O to the stack. Its ID is valid only in this stack.
+        attach: func(link: ip-interface) -> result<attached-interface, engine-error>;
     }
 
+    /// Dropping this handle leaves the interface attached.
+    resource attached-interface {
+        id: func() -> interface-id;
+        /// Requires a running stack. Force this egress even if originated
+        /// rules would drop the packet. Ingress checks still apply to replies.
+        outbound: func() -> result<outbound, engine-error>;
+    }
+
+    /// Keep a stack handle while using its listeners and outbounds.
+    /// Dropping the last stack handle drains the stack and its services.
     resource ip-stack {
         id: func() -> ip-stack-id;
         duplicate: func() -> ip-stack;
+        /// Reserve a port on an assigned address. Serve starts processing.
+        bind: async func(address: string, protocols: transports) -> result<binding, engine-error>;
+        /// Dial using the stack's current rules for locally generated traffic.
+        outbound: func() -> result<outbound, engine-error>;
         routing: func() -> result<ip-routing, engine-error>;
         /// Publish the complete snapshot atomically. Live sessions keep their handler.
         apply: func(config: ip-routing) -> result<_, engine-error>;
@@ -312,10 +327,6 @@ interface types {
         hysteria2(hysteria2-inbound-config),
     }
 
-    record system-outbound-config {
-        hints: socket-hints,
-    }
-
     record http-outbound-config {
         server: endpoint,
         credentials: option<credentials>,
@@ -355,7 +366,6 @@ interface types {
     }
 
     variant outbound-config {
-        system(system-outbound-config),
         http(http-outbound-config),
         socks5(socks5-outbound-config),
         ss2022(ss2022-outbound-config),
@@ -458,7 +468,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
-        ip-interface, ip-routing, ip-stack-builder, ip-stack,
+        ip-interface, ip-routing, ip-stack-builder, ip-stack, binding, socket-hints,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
@@ -638,10 +648,11 @@ interface engine {
     resource server { transports: func() -> transports; }
     create-server: func(config: protocol-config, handler: borrow<session-handler>) -> result<server, engine-error>;
     create-dns-server: func(protocols: transports, target: dns-target) -> result<server, engine-error>;
-    record binding { handle: inbound, address: string }
-    /// Binding reserves the source. Serve starts processing or replaces the
-    /// server for new traffic while existing sessions keep their service.
-    bind-socket: async func(address: string, protocols: transports) -> result<binding, engine-error>;
+    /// Reserve a host port.
+    bind-system: async func(address: string, protocols: transports) -> result<binding, engine-error>;
+    /// Dial IP addresses using host sockets.
+    system-outbound: func(hints: socket-hints) -> result<outbound, engine-error>;
+    /// Start processing or replace the server for new traffic while existing sessions keep their service.
     serve: func(input: borrow<inbound>, service: borrow<server>) -> result<_, engine-error>;
 
     /// TUN addresses configure the host only. The userspace interface starts unnumbered.
