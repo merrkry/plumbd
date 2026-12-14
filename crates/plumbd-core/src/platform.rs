@@ -32,9 +32,9 @@ pub struct TunAddress {
     pub prefix: u8,
 }
 
-/// TCP congestion control algorithm for the TUN userspace stack.
+/// TCP congestion control algorithm for the userspace IP stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TunCongestionControl {
+pub enum TcpCongestionControl {
     /// Disable congestion control (still bounded by peer `rwnd` flow control
     /// and local buffer limits). Suitable for host-local TUN interfaces where
     /// traffic stays in-memory without a lossy physical hop.
@@ -54,7 +54,7 @@ pub struct TunConfig {
     /// Idle lifetime for UDP flows. Defaults to 60 seconds when `None`.
     pub udp_idle_timeout: Option<Duration>,
     /// TCP congestion control algorithm used on the TUN side.
-    pub congestion_control: TunCongestionControl,
+    pub congestion_control: TcpCongestionControl,
 }
 
 /// Platform-specific host capabilities injected into an engine instance.

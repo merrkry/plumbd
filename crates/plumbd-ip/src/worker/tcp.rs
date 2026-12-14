@@ -1,7 +1,6 @@
 use super::{BlockedToken, Worker};
 use crate::{
-    Result,
-    endpoint::TunContext,
+    endpoint::IpContext,
     packet::{FlowId, FlowKey, Packet, RouteKey},
     tcp,
 };
@@ -18,11 +17,7 @@ pub(super) struct TcpEntry {
     pub _tracking: Option<WorkGuard>,
 }
 
-fn spawn_tcp_handler(
-    context: &TunContext,
-    flow: FlowKey,
-    stream: tcp::Stream,
-) -> Option<WorkGuard> {
+fn spawn_tcp_handler(context: &IpContext, flow: FlowKey, stream: tcp::Stream) -> Option<WorkGuard> {
     let (session_ctx, session_cancel) = context.work.child();
     let tracking = session_ctx.track().ok()?;
     let handler = context.handler.clone();
@@ -113,7 +108,7 @@ impl Worker {
         frame: Option<&crate::Received>,
         verified: bool,
         now: Instant,
-    ) -> Result<bool> {
+    ) -> std::io::Result<bool> {
         let Some((flow, repr)) = packet.tcp_with_checksum(verified) else {
             return Ok(false);
         };

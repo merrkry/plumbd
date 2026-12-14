@@ -8,12 +8,13 @@ mod ice;
 
 use bytes::Bytes;
 
-use plumbd_core::{
-    DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints, TunAddress,
-    TunConfig,
-};
+use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
+#[cfg(unix)]
+use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{Engine, Forward, InboundAddress, OutboundSpec, TunSource};
+#[cfg(unix)]
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
+use plumbd_ip::memory;
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
     wire::{
@@ -21,44 +22,12 @@ use plumbd_netstack::{
         TcpSeqNumber, UdpPacket,
     },
 };
-use plumbd_tun::{CustomTun, PacketReceive, PacketSend, ReceiveBuffer, Received};
-use std::{
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    task::{Context as TaskContext, Poll},
-    time::Duration,
-};
+use plumbd_tun::CustomTun;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
-    sync::mpsc,
 };
-
-struct MemRx(mpsc::Receiver<Bytes>);
-impl PacketReceive for MemRx {
-    fn poll_frame(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        _: &mut ReceiveBuffer,
-    ) -> Poll<io::Result<Received>> {
-        match self.0.poll_recv(cx) {
-            Poll::Ready(Some(bytes)) => {
-                let len = bytes.len();
-                Poll::Ready(Ok(Received::new(bytes, len)))
-            }
-            Poll::Ready(None) | Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-struct MemTx(mpsc::UnboundedSender<Bytes>);
-impl PacketSend for MemTx {
-    fn poll_send(&mut self, _: &mut TaskContext<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let _ = self.0.send(Bytes::copy_from_slice(bytes));
-        Poll::Ready(Ok(bytes.len()))
-    }
-}
 
 fn encode_ipv4_tcp(
     src: SocketAddr,
@@ -213,17 +182,10 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
         tcp: forward(tcp_echo_addr),
         udp: forward(udp_echo_addr),
     };
-    let (in_tx, in_rx) = mpsc::channel(256);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let ((mut out_rx, in_tx), device) = memory::pair(256);
     let (inbound, addr) = engine
         .bind_tun(TunSource::Custom(
-            CustomTun::new(
-                "memtun0",
-                1500,
-                Some(Duration::from_secs(30)),
-                vec![(MemRx(in_rx), MemTx(out_tx))],
-            )
-            .unwrap(),
+            CustomTun::new("memtun0", 1500, Some(Duration::from_secs(30)), vec![device]).unwrap(),
         ))
         .unwrap();
     assert_eq!(addr, InboundAddress::Tun("memtun0".into()));
@@ -365,9 +327,8 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
             })
             .unwrap()
     };
-    let (input, rx) = mpsc::channel(16);
-    let (tx, mut output) = mpsc::unbounded_channel();
-    let tun = CustomTun::new("udp0", 1500, None, vec![(MemRx(rx), MemTx(tx))]).unwrap();
+    let ((mut output, input), device) = memory::pair(16);
+    let tun = CustomTun::new("udp0", 1500, None, vec![device]).unwrap();
     let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
     let original = system();
     inbound.serve_tun(Forward::new(original.clone())).unwrap();
@@ -487,9 +448,8 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
             hints: SocketHints::default(),
         })
         .unwrap();
-    let (input, rx) = mpsc::channel(16);
-    let (tx, mut output) = mpsc::unbounded_channel();
-    let tun = CustomTun::new("udp0", 1500, None, vec![(MemRx(rx), MemTx(tx))]).unwrap();
+    let ((mut output, input), device) = memory::pair(16);
+    let tun = CustomTun::new("udp0", 1500, None, vec![device]).unwrap();
     let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
     let peers = [
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
@@ -605,7 +565,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                             prefix: 24,
                         }],
                         udp_idle_timeout: Some(Duration::from_secs(30)),
-                        congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                        congestion_control: plumbd_core::TcpCongestionControl::Cubic,
                     }),
                     forward,
                 )?;
@@ -717,8 +677,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
             destination: Some(Endpoint::Ip(target_addr)),
         };
 
-        let (in_tx, in_rx) = mpsc::channel(64);
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let ((mut out_rx, in_tx), device) = memory::pair(64);
         let (_inbound, _) = engine
             .open_tun(
                 TunSource::Custom(
@@ -726,7 +685,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
                         "abort-tun",
                         1500,
                         Some(Duration::from_secs(30)),
-                        vec![(MemRx(in_rx), MemTx(out_tx))],
+                        vec![device],
                     )
                     .unwrap(),
                 ),
@@ -828,7 +787,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
 async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
     use plumbd_core::CoreError;
     use plumbd_engine::EngineError;
-    use std::os::fd::OwnedFd;
+    use std::{io, os::fd::OwnedFd};
 
     struct DeniedTunPlatform;
     impl PlatformHost for DeniedTunPlatform {
@@ -868,7 +827,7 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
                     prefix: 24,
                 }],
                 udp_idle_timeout: None,
-                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
             }),
             handler,
         )
@@ -924,7 +883,7 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
                     prefix: 24,
                 }],
                 udp_idle_timeout: None,
-                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
             }),
             handler,
         )

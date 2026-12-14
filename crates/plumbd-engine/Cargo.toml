@@ -40,6 +40,7 @@ plumbd-vless = { workspace = true, default-features = false, optional = true }
 plumbd-anytls = { workspace = true, default-features = false, optional = true }
 plumbd-core.workspace = true
 plumbd-dns.workspace = true
+plumbd-ip.workspace = true
 plumbd-hysteria2 = { workspace = true, default-features = false, optional = true }
 plumbd-proto = { workspace = true, default-features = false }
 plumbd-ss2022 = { workspace = true, default-features = false, optional = true }
@@ -54,6 +55,7 @@ base64.workspace = true
 hickory-proto.workspace = true
 is.workspace = true
 plumbd-host.workspace = true
+plumbd-ip = { workspace = true, features = ["test-util"] }
 plumbd-netstack.workspace = true
 proptest.workspace = true
 quinn.workspace = true

@@ -63,10 +63,10 @@ impl UdpDirectHandoff for Handoff {
         let cancel_on_drop = self.cancel.cancel_on_drop(CancelCause::Cancelled);
         Box::pin(async move {
             let _cancel_on_drop = cancel_on_drop;
-            result.map_err(|_| io::Error::other("TUN worker stopped"))?;
+            result.map_err(|_| io::Error::other("IP worker stopped"))?;
             completion
                 .await
-                .map_err(|_| io::Error::other("TUN UDP transfer stopped"))
+                .map_err(|_| io::Error::other("IP UDP transfer stopped"))
         })
     }
 }

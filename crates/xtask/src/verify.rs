@@ -258,6 +258,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         "plumbd-address",
         "plumbd-rules",
         "plumbd-netstack",
+        "plumbd-ip",
         "plumbd-tun",
         "plumbd-proto",
         "plumbd-dns",

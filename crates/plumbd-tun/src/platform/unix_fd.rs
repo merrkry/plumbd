@@ -5,7 +5,8 @@
 //! descriptor remains open and reusable across engine restarts after `AsyncFd`
 //! deregisters on shutdown.
 
-use crate::{BoundTun, PacketReceive, PacketSend, ReceiveBuffer, Received, Result, TunContext};
+use crate::{BoundTun, IpContext, Result};
+use plumbd_ip::{PacketReceive, PacketSend, ReceiveBuffer, Received};
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{Errno, read, write, writev},
@@ -48,10 +49,7 @@ impl PacketReceive for ExternalReceiver {
     ) -> Poll<io::Result<Received>> {
         loop {
             let mut guard = ready!(self.fd.poll_read_ready(cx))?;
-            let lease = buffer
-                .lease
-                .get_or_insert_with(|| buffer.pool.acquire(65535));
-            match read(&*self.fd.get_ref().0, lease.as_mut()) {
+            match read(&*self.fd.get_ref().0, buffer.prepare(65535)) {
                 Ok(0) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -138,7 +136,7 @@ pub fn bind_external_fd(
     name: String,
     mtu: usize,
     fd: Arc<OwnedFd>,
-    context: TunContext,
+    context: IpContext,
 ) -> Result<BoundTun> {
     crate::validate_runtime_params(mtu, context.udp_idle_timeout, 1)?;
     let flags = fcntl_getfl(&*fd).map_err(io::Error::from)?;
@@ -156,22 +154,14 @@ pub fn bind_external_fd(
     // always returns the same descriptor.
     let async_fd = Arc::new(unsafe { AsyncFd::register(SharedFd(fd)) }.map_err(io::Error::from)?);
 
-    let open = move || {
-        Ok((
-            ExternalReceiver {
-                fd: async_fd.clone(),
-            },
-            ExternalSender { fd: async_fd },
-        ))
-    };
-
+    let queue = (
+        ExternalReceiver {
+            fd: async_fd.clone(),
+        },
+        ExternalSender { fd: async_fd },
+    );
     Ok(BoundTun {
         name,
-        run: Box::pin(crate::endpoint::run_workers(
-            vec![open],
-            mtu,
-            context,
-            false,
-        )),
+        run: Box::pin(plumbd_ip::run(vec![queue], mtu, context)),
     })
 }

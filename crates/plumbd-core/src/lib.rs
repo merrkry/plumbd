@@ -35,7 +35,7 @@ pub use io::{
     is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
 };
 pub use platform::{
-    DefaultPlatformHost, PlatformHost, SocketHints, TunAddress, TunConfig, TunCongestionControl,
+    DefaultPlatformHost, PlatformHost, SocketHints, TcpCongestionControl, TunAddress, TunConfig,
 };
 pub use resolve::{ResolveEvent, ResolveSender, ResolveStream, Resolver};
 pub use util::ExpiringTable;

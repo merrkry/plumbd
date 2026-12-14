@@ -1,0 +1,36 @@
+[package]
+name = "plumbd-ip"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+test-util = ["dep:tokio-util"]
+
+[dependencies]
+ahash.workspace = true
+bytes.workspace = true
+crossbeam-queue.workspace = true
+fearless_simd.workspace = true
+futures-util.workspace = true
+plumbd-core.workspace = true
+plumbd-netstack.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tokio-util = { workspace = true, optional = true }
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-util.workspace = true
+
+[lints]
+workspace = true
