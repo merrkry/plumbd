@@ -150,6 +150,7 @@ mod generated {
             "plumbd:policy/types.ip-interface": plumbd_engine::IpInterface,
             "plumbd:policy/types.ip-stack-builder": plumbd_engine::IpStackBuilder,
             "plumbd:policy/types.ip-stack": plumbd_engine::IpStack,
+            "plumbd:policy/types.ip-routing": plumbd_engine::Routing,
             "plumbd:policy/types.dns-client": plumbd_engine::DnsClientHandle,
             "plumbd:policy/types.resolver": plumbd_engine::ResolverHandle,
             "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,

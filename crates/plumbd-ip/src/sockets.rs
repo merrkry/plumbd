@@ -80,13 +80,15 @@ fn closed() -> io::Error {
 
 pub(crate) struct Ports {
     pub links: Vec<Egress>,
+    router: crate::Router,
     bindings: Mutex<Option<Bindings>>,
 }
 
 impl Ports {
-    pub fn new(links: Vec<Egress>) -> Self {
+    pub fn new(links: Vec<Egress>, router: crate::Router) -> Self {
         Self {
             links,
+            router,
             bindings: Mutex::new(Some(Bindings::default())),
         }
     }
@@ -126,9 +128,8 @@ impl IpSockets {
 
     fn link(&self, ip: IpAddr) -> io::Result<usize> {
         self.ports()?
-            .links
-            .iter()
-            .position(|link| link.has_address(ip))
+            .router
+            .owner(ip)
             .ok_or(io::ErrorKind::AddrNotAvailable.into())
     }
 
@@ -137,15 +138,23 @@ impl IpSockets {
     pub fn dialer(&self, interface: crate::InterfaceId) -> io::Result<IpDialer> {
         let index = self
             .ports()?
-            .links
-            .iter()
-            .position(|link| link.id() == interface)
+            .router
+            .index(interface)
             .ok_or(io::ErrorKind::NotFound)?;
         Ok(IpDialer {
             sockets: self.clone(),
-            index,
+            index: Some(index),
             source: None,
         })
+    }
+
+    /// Select the interface and source from one routing snapshot at active open.
+    pub fn routed_dialer(&self) -> IpDialer {
+        IpDialer {
+            sockets: self.clone(),
+            index: None,
+            source: None,
+        }
     }
 
     fn reserve_tcp(
@@ -248,41 +257,45 @@ pub(crate) struct Connect {
 #[derive(Clone)]
 pub struct IpDialer {
     sockets: IpSockets,
-    index: usize,
+    index: Option<usize>,
     source: Option<IpAddr>,
 }
 
 impl IpDialer {
     /// Override automatic selection with an address on this interface.
     pub fn with_source(mut self, address: IpAddr) -> io::Result<Self> {
-        if !self.sockets.ports()?.links[self.index].has_address(address) {
+        let ports = self.sockets.ports()?;
+        let valid = match self.index {
+            Some(index) => ports.router.has_address(index, address),
+            None => ports.router.owner(address).is_some(),
+        };
+        if !valid {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         self.source = Some(address);
         Ok(self)
     }
 
-    fn local(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+    fn local(&self, peer: SocketAddr) -> io::Result<(usize, SocketAddr)> {
         if !valid_peer(peer) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let ports = self.sockets.ports()?;
-        let source = ports.links[self.index]
-            .source(peer.ip(), self.source)
-            .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        Ok(SocketAddr::new(source, 0))
+        let (index, source) = ports.router.select(self.index, peer.ip(), self.source)?;
+        Ok((index, SocketAddr::new(source, 0)))
     }
 
     /// Open a TCP stream through the selected interface.
     pub async fn connect(&self, peer: SocketAddr) -> io::Result<BoxStream> {
-        let port = self.sockets.reserve_tcp(self.local(peer)?, None)?;
+        let (index, local) = self.local(peer)?;
+        let port = self.sockets.reserve_tcp(local, None)?;
         let flow = FlowKey {
             source: peer,
             destination: port.local,
         };
         let inbox = {
             let ports = self.sockets.ports()?;
-            let link = &ports.links[self.index];
+            let link = &ports.links[index];
             link.inboxes[link.owner(RouteKey::tcp(flow))].clone()
         };
         let (result, rx) = oneshot::channel();
@@ -339,10 +352,8 @@ impl UdpDialer<SocketAddr> for IpDialer {
             }
             Ok(UdpConn::lazy(meta(addr), move |_, conn| {
                 Box::pin(async move {
-                    let socket =
-                        dialer
-                            .sockets
-                            .udp(dialer.index, dialer.local(addr)?, Some(addr))?;
+                    let (index, local) = dialer.local(addr)?;
+                    let socket = dialer.sockets.udp(index, local, Some(addr))?;
                     let flow = UdpFlow::from_packet_io(&conn, Connected(socket, addr))?;
                     Ok((flow, Some(addr)))
                 })

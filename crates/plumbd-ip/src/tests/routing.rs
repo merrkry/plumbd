@@ -1,5 +1,7 @@
 use super::*;
-use crate::{Action, Handler, IpCidr, IpMeta, transmit::Transmit};
+use crate::{
+    Handler, InterfaceId, IpCidr, IpMeta, Route, RouteTable, Rule, TableId, transmit::Transmit,
+};
 use plumbd_core::queue;
 
 fn link(name: &str) -> (memory::Interface, IpInterface) {
@@ -7,12 +9,24 @@ fn link(name: &str) -> (memory::Interface, IpInterface) {
     (peer, IpInterface::new(name, 1280, vec![device]))
 }
 
-fn forward(input: crate::InterfaceId, output: crate::InterfaceId) -> Route<Handler> {
-    Route {
-        ingress: Some(input),
-        destination: None,
-        action: Action::Forward(output),
+fn forward(paths: &[(InterfaceId, InterfaceId)]) -> Routing<Handler> {
+    let mut config = Routing::default();
+    let mut rules = Vec::new();
+    for (number, &(input, output)) in paths.iter().enumerate() {
+        let table = TableId::new(number as u32);
+        let mut routes = RouteTable::new();
+        routes.add(Route::default_v4(output));
+        routes.add(Route::default_v6(output));
+        config.replace_table(table, routes);
+        rules.push(Rule::from(input).lookup(table));
     }
+    config.replace_rules(rules);
+    config
+}
+
+fn start(stack: IpStack, routing: Routing<Handler>) -> Running {
+    stack.router().apply(&routing).unwrap();
+    Running::start(stack)
 }
 
 fn opaque(flow: FlowKey, hops: u8, size: usize) -> Bytes {
@@ -32,6 +46,112 @@ fn opaque(flow: FlowKey, hops: u8, size: usize) -> Bytes {
     packet.into()
 }
 
+#[test]
+fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit() {
+    use crate::stack::Decision;
+    let (_peer_a, a) = link("a");
+    let (_peer_b, b) = link("b");
+    let (a_id, b_id) = (a.id(), b.id());
+    let stack = IpStack::new(vec![a, b]).unwrap();
+    let router = stack.router();
+    for ipv6 in [false, true] {
+        let local = test_flow(ipv6, 0, 0).destination.ip();
+        let peer: std::net::IpAddr = if ipv6 { "2001:db8::8" } else { "198.51.100.8" }
+            .parse()
+            .unwrap();
+        let prefix = IpCidr::new(local.into(), if ipv6 { 64 } else { 24 });
+        let mut config = Routing::default();
+        config.add_address(b_id, prefix).unwrap();
+        router.apply(&config).unwrap();
+        assert!(matches!(router.lookup(0, local.into()), Decision::Local));
+        assert!(matches!(router.lookup(0, peer.into()), Decision::Drop));
+        assert_eq!(router.select(None, peer, None).unwrap(), (1, local));
+
+        let mut explicit = RouteTable::new();
+        explicit.add(Route::new(prefix, a_id));
+        config.replace_table(TableId::MAIN, explicit);
+        config.replace_rules([
+            Rule::all().lookup(TableId::LOCAL),
+            Rule::all().lookup(TableId::MAIN),
+        ]);
+        router.apply(&config).unwrap();
+        assert!(matches!(
+            router.lookup(1, peer.into()),
+            Decision::Forward(0)
+        ));
+        config.replace_table(TableId::MAIN, RouteTable::new());
+        router.apply(&config).unwrap();
+        assert!(matches!(
+            router.lookup(0, peer.into()),
+            Decision::Forward(1)
+        ));
+
+        config.remove_address(b_id, prefix);
+        router.apply(&config).unwrap();
+        assert!(matches!(router.lookup(0, local.into()), Decision::Drop));
+        assert_eq!(
+            router.select(None, peer, None).unwrap_err().kind(),
+            std::io::ErrorKind::NetworkUnreachable
+        );
+    }
+}
+
+#[test]
+fn ordered_lookups_use_longest_prefix_within_each_table_and_separate_family_defaults() {
+    use crate::stack::Decision;
+    let (_peer_a, a) = link("a");
+    let (_peer_b, b) = link("b");
+    let (a_id, b_id) = (a.id(), b.id());
+    let stack = IpStack::new(vec![a, b]).unwrap();
+    let router = stack.router();
+    let mut config = Routing::default();
+    let local = test_flow(false, 0, 0).destination.ip();
+    let v6 = test_flow(true, 0, 0).destination.ip();
+    let remote = test_flow(false, 0, 0).source.ip();
+    config.add_address(a_id, host_address(local)).unwrap();
+    config.add_address(b_id, host_address(v6)).unwrap();
+    let mut main = RouteTable::new();
+    main.add(Route::default_v4(a_id));
+    main.add(Route::default_v6(b_id));
+    config.replace_table(TableId::MAIN, main);
+    let custom = TableId::new(100);
+    let subnet = IpCidr::new(local.into(), 24);
+    let mut routes = RouteTable::new();
+    routes.add(Route::new(IpCidr::new(local.into(), 16), a_id));
+    routes.add(Route::new(subnet, b_id));
+    config.replace_table(custom, routes);
+    config.replace_rules([
+        Rule::from(a_id).to(subnet).lookup(custom),
+        Rule::all().lookup(TableId::LOCAL),
+        Rule::all().lookup(TableId::new(101)),
+        Rule::all().lookup(custom),
+        Rule::all().lookup(TableId::MAIN),
+    ]);
+    router.apply(&config).unwrap();
+    // A successful lookup takes precedence even over a later host route.
+    assert!(matches!(
+        router.lookup(0, local.into()),
+        Decision::Forward(1)
+    ));
+    assert!(matches!(router.lookup(1, local.into()), Decision::Local));
+    assert!(matches!(router.lookup(0, v6.into()), Decision::Local));
+    assert_eq!(router.select(None, remote, None).unwrap(), (0, local));
+    let remote_v6 = test_flow(true, 0, 0).source.ip();
+    assert_eq!(router.select(None, remote_v6, None).unwrap(), (1, v6));
+    assert!(matches!(
+        router.lookup(0, remote.into()),
+        Decision::Forward(0)
+    ));
+    assert!(matches!(
+        router.lookup(0, remote_v6.into()),
+        Decision::Forward(1)
+    ));
+
+    config.replace_table(TableId::LOCAL, RouteTable::new());
+    assert!(router.apply(&config).is_err());
+    assert!(matches!(router.lookup(1, local.into()), Decision::Local));
+}
+
 #[tokio::test]
 async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
     for ipv6 in [false, true] {
@@ -40,16 +160,13 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         let ((mut second, _other), c) = link("c");
         let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
         let stack = IpStack::new(vec![a, b, c]).unwrap();
-        let running = Running::start(stack, vec![forward(a_id, b_id), forward(b_id, a_id)]);
+        let running = start(stack, forward(&[(a_id, b_id), (b_id, a_id)]));
         let flow = test_flow(ipv6, 1000, 2000);
         // A failed update must not publish the valid first rule either.
         assert!(
             running
                 .router
-                .replace(vec![
-                    forward(a_id, c_id),
-                    forward(b_id, link("missing").1.id())
-                ])
+                .apply(&forward(&[(a_id, c_id), (b_id, link("missing").1.id())]))
                 .is_err()
         );
         input.send(opaque(flow, 1, 16)).await.unwrap();
@@ -63,7 +180,7 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         reverse.send(opaque(reply, 64, 16)).await.unwrap();
         assert_eq!(replies.recv().await.unwrap(), opaque(reply, 63, 16));
 
-        running.router.replace(vec![forward(a_id, c_id)]).unwrap();
+        running.router.apply(&forward(&[(a_id, c_id)])).unwrap();
         input.send(opaque(flow, 32, 20)).await.unwrap();
         assert_eq!(second.recv().await.unwrap(), opaque(flow, 31, 20));
         let fragments = udp::Encoder::new(1280)
@@ -98,21 +215,17 @@ async fn local_delivery_uses_stack_addresses_and_isolates_overlapping_stacks() {
     let mut stacks = Vec::new();
     for _ in 0..2 {
         let (peer, a) = link("a");
-        let (other, mut b) = link("b");
-        b.add_address(host_address(flow.destination.ip())).unwrap();
+        let (other, b) = link("b");
+        let mut routing = Routing::default();
+        routing
+            .add_address(b.id(), host_address(flow.destination.ip()))
+            .unwrap();
         let b_id = b.id();
         let mut stack = IpStack::new(vec![a, b]).unwrap();
         let (tx, rx) = queue::channel(4096, |frame: &Received| frame.allocation_size);
         stack.deliver_local_to(tx);
-        let rules = vec![
-            Route {
-                ingress: Some(b_id),
-                destination: None,
-                action: Action::Drop,
-            },
-            Route::all(Action::Local),
-        ];
-        stacks.push((Running::start(stack, rules), peer, other, rx));
+        routing.replace_rules([Rule::from(b_id), Rule::all().lookup(TableId::LOCAL)]);
+        stacks.push((start(stack, routing), peer, other, rx));
     }
     for (i, (_, (_, input), (_, other), _)) in stacks.iter().enumerate() {
         let mut remote = flow;
@@ -139,15 +252,12 @@ async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() 
         let (a_id, b_id) = (a.id(), b.id());
         let flow = test_flow(ipv6, 48000, 443);
         let handler = EchoHandler::new();
-        let rule = Route {
-            ingress: Some(a_id),
-            destination: Some(IpCidr::new(
-                flow.destination.ip().into(),
-                if ipv6 { 128 } else { 32 },
-            )),
-            action: Action::Intercept(handler.clone() as Handler),
-        };
-        let running = Running::start(IpStack::new(vec![a, b]).unwrap(), vec![rule]);
+        let rule = Rule::from(a_id)
+            .to(host_address(flow.destination.ip()))
+            .intercept(handler.clone() as Handler);
+        let mut routing = Routing::default();
+        routing.replace_rules([rule]);
+        let running = start(IpStack::new(vec![a, b]).unwrap(), routing);
         input
             .send(build_tcp_segment(flow, 10, None, TcpControl::Syn, &[]))
             .await
@@ -155,7 +265,7 @@ async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() 
         let (_, synack) = recv_tcp(&mut replies).await;
         assert_eq!(synack.control, TcpControl::Syn);
         // Even a half-open connection has committed to interception.
-        running.router.replace(vec![forward(a_id, b_id)]).unwrap();
+        running.router.apply(&forward(&[(a_id, b_id)])).unwrap();
         let seq = synack.seq_number.0 + 1;
         input
             .send(build_tcp_segment(
@@ -180,7 +290,7 @@ async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() 
             .await
             .unwrap();
         assert_eq!(recv_tcp(&mut transit).await.0, next);
-        running.router.replace(vec![]).unwrap();
+        running.router.apply(&Routing::default()).unwrap();
         input
             .send(build_tcp_segment(
                 flow,
@@ -257,9 +367,9 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
         let (a_id, b_id) = (a.id(), b.id());
         let flow = test_flow(ipv6, 47000, 53);
         let handler = EchoHandler::new();
-        let running = Running::start(
+        let running = start(
             IpStack::new(vec![a, b]).unwrap(),
-            vec![Route::all(Action::Intercept(handler.clone()))],
+            Routing::intercept_all(handler.clone() as Handler),
         );
         let encoder = udp::Encoder::new(1280);
         let first = encoder
@@ -277,7 +387,7 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
                 .1,
             b"hello"
         );
-        running.router.replace(vec![forward(a_id, b_id)]).unwrap();
+        running.router.apply(&forward(&[(a_id, b_id)])).unwrap();
 
         for (port, output) in [(47000, &mut replies), (47001, &mut transit)] {
             let flow = test_flow(ipv6, port, 53);
@@ -312,13 +422,13 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
 #[tokio::test]
 async fn local_tcp_rejects_closed_ports_only_for_owned_addresses() {
     let ((mut replies, input), a) = link("a");
-    let (_other, mut b) = link("b");
+    let (_other, b) = link("b");
     let flow = test_flow(false, 44000, 80);
-    b.add_address(host_address(flow.destination.ip())).unwrap();
-    let running = Running::start(
-        IpStack::new(vec![a, b]).unwrap(),
-        vec![Route::all(Action::Local)],
-    );
+    let mut routing = Routing::default();
+    routing
+        .add_address(b.id(), host_address(flow.destination.ip()))
+        .unwrap();
+    let running = start(IpStack::new(vec![a, b]).unwrap(), routing);
     let mut remote = flow;
     remote.destination.set_ip("198.51.100.10".parse().unwrap());
     for destination in [remote, flow] {

@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use plumbd_core::{Context, DefaultPlatformHost, TcpDialer, UdpDialer};
 use plumbd_engine::{Engine, Forward, OutboundSpec, Protocol, Server};
-use plumbd_ip::{Action, IpInterface, IpStack, Route, memory};
+use plumbd_ip::{IpInterface, IpStack, Routing, memory};
 use plumbd_proto::socks5::Socks5Connector;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -24,24 +24,23 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (a, b) = memory::pair(32);
     let start = |ip: IpAddr, queue| {
-        let mut link = IpInterface::new("link", 1280, vec![queue]);
+        let link = IpInterface::new("link", 1280, vec![queue]);
         let id = link.id();
-        link.add_address(plumbd_ip::IpCidr::new(
-            ip.into(),
-            if ip.is_ipv4() { 32 } else { 128 },
-        ))
-        .unwrap();
-        let stack = IpStack::new(vec![link]).unwrap();
-        stack
-            .router()
-            .replace(vec![Route::all(Action::Local)])
+        let mut routing = Routing::default();
+        routing
+            .add_address(
+                id,
+                plumbd_ip::IpCidr::new(ip.into(), if ip.is_ipv4() { 24 } else { 64 }),
+            )
             .unwrap();
+        let stack = IpStack::new(vec![link]).unwrap();
+        stack.router().apply(&routing).unwrap();
         let sockets = stack.sockets();
         let task = tokio::spawn(stack.run(ctx.clone(), ctx.clone()));
-        (sockets, id, task)
+        (sockets, task)
     };
-    let (local, client_id, client_task) = start(client, a);
-    let (remote, proxy_id, proxy_task) = start(proxy, b);
+    let (local, client_task) = start(client, a);
+    let (remote, proxy_task) = start(proxy, b);
 
     // Put both echo services on the client stack. The proxy must dial back
     // across the same link, with no system socket or resolver available.
@@ -51,7 +50,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let mut listener = remote.listen_tcp(SocketAddr::new(proxy, 1080)).unwrap();
     let outbound = engine
         .create_outbound(OutboundSpec::Custom {
-            dialer: Arc::new(remote.dialer(proxy_id).unwrap()),
+            dialer: Arc::new(remote.routed_dialer()),
         })
         .unwrap();
     let server = Server::new(
@@ -62,7 +61,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         Forward::new(outbound),
     )
     .unwrap();
-    let carrier = local.dialer(client_id).unwrap();
+    let carrier = local.routed_dialer();
     let connector = Socks5Connector::new(listener.local_addr(), None, carrier.clone(), carrier);
     let serve = async {
         for _ in 0..2 {

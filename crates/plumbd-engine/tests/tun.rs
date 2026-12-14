@@ -12,7 +12,8 @@ use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
-    Engine, Forward, IpAction, IpCidr, IpInterface, IpRoute, OutboundSpec, SessionOrigin,
+    Engine, Forward, IpCidr, IpInterface, OutboundSpec, Route, RouteTable, Routing, Rule,
+    SessionOrigin, TableId,
 };
 #[cfg(unix)]
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
@@ -174,39 +175,45 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
     let right = builder
         .attach(IpInterface::new("right", 1500, vec![right]))
         .unwrap();
-    let rule = |output| IpRoute {
-        ingress: Some(left),
-        destination: Some(IpCidr::new(IpAddress::Ipv4([203, 0, 113, 0].into()), 24)),
-        action: IpAction::Forward(output),
+    let table = |output| {
+        let mut table = RouteTable::new();
+        table.add(Route::new(
+            IpCidr::new(IpAddress::Ipv4([203, 0, 113, 0].into()), 24),
+            output,
+        ));
+        table
     };
     let address = IpCidr::new(IpAddress::Ipv4([192, 0, 2, 1].into()), 24);
-    builder.add_address(left, address).unwrap();
+    let mut config = Routing::default();
+    config.add_address(left, address).unwrap();
+    config.replace_table(TableId::MAIN, table(right));
+    config.replace_rules([Rule::from(left).lookup(TableId::MAIN)]);
     let mut other = engine.ip_stack();
     let (_peer, device) = memory::pair(8);
     let foreign = other
         .attach(IpInterface::new("left", 1500, vec![device]))
         .unwrap();
-    assert!(other.add_address(left, address).is_err());
-    let other = other.start(vec![]).unwrap();
-    other.add_address(foreign, address).unwrap();
-    let stack = builder.start(vec![rule(right)]).unwrap();
+    let other = other.start(Routing::default()).unwrap();
+    let mut overlapping = other.routing().unwrap();
+    overlapping.add_address(foreign, address).unwrap();
+    other.apply(overlapping.clone()).unwrap();
+    let stack = builder.start(config).unwrap();
     assert_ne!(stack.id(), other.id());
-    assert!(stack.add_address(foreign, address).is_err());
+    assert!(stack.apply(overlapping).is_err());
+    let mut invalid = stack.routing().unwrap();
+    invalid.remove_address(left, address);
+    invalid.replace_table(TableId::MAIN, table(foreign));
     assert!(matches!(
-        stack.replace_routes(vec![rule(foreign)]),
+        stack.apply(invalid),
         Err(plumbd_engine::EngineError::InvalidConfig(_))
     ));
-    assert!(
-        stack
-            .replace_routes(vec![IpRoute {
-                ingress: Some(foreign),
-                ..rule(right)
-            }])
-            .is_err()
-    );
+    let mut invalid = stack.routing().unwrap();
+    assert_eq!(invalid.addresses(), &[(left, address)]);
+    invalid.replace_rules([Rule::from(foreign).lookup(TableId::MAIN)]);
+    assert!(stack.apply(invalid).is_err());
     other.abort().await;
     assert!(matches!(
-        other.replace_routes(vec![]),
+        other.routing(),
         Err(plumbd_engine::EngineError::Closed)
     ));
     let src = "192.0.2.1:5000".parse().unwrap();
@@ -256,10 +263,10 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     link.udp_idle_timeout = Duration::from_secs(30);
     let interface = builder.attach(link).unwrap();
     let stack = builder
-        .start(vec![IpRoute::intercept_all(Forward {
+        .start(Routing::intercept_all(Forward {
             outbound: actual_out.clone(),
             destination: Some(Endpoint::Ip(tcp_echo_addr)),
-        })])
+        }))
         .unwrap();
 
     // 1. TCP session over TUN -> SystemOutbound (takes zero-hop `take_over` path!).
@@ -320,9 +327,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     assert_eq!(snaps[0].traffic.rx_bytes, 13);
 
     // Change the destination for new UDP flows while the TCP relay is active.
-    stack
-        .replace_routes(vec![IpRoute::intercept_all(handlers)])
-        .unwrap();
+    stack.apply(Routing::intercept_all(handlers)).unwrap();
     assert_eq!(engine.sessions()[0].id, snaps[0].id);
     let client_udp: SocketAddr = "198.18.0.2:42000".parse().unwrap();
     let remote_udp: SocketAddr = "203.0.113.20:53".parse().unwrap();
@@ -408,7 +413,7 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     builder.attach(tun).unwrap();
     let original = system();
     let stack = builder
-        .start(vec![IpRoute::intercept_all(Forward::new(original.clone()))])
+        .start(Routing::intercept_all(Forward::new(original.clone())))
         .unwrap();
     let client = "192.0.2.1:43000".parse().unwrap();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -443,7 +448,7 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     }
     // A replacement System outbound has its own routing and socket hints.
     stack
-        .replace_routes(vec![IpRoute::intercept_all(Forward::new(system()))])
+        .apply(Routing::intercept_all(Forward::new(system())))
         .unwrap();
     assert_ne!(send(&c).await, mapped);
     let session = engine
@@ -532,7 +537,7 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
     let tun = IpInterface::new("udp0", 1500, vec![device]);
     let mut builder = engine.ip_stack();
     builder.attach(tun).unwrap();
-    let stack = builder.start(vec![]).unwrap();
+    let stack = builder.start(Routing::default()).unwrap();
     let peers = [
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
@@ -549,10 +554,10 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
         // New policy applies to new flows. Live flows keep their first route.
         let expected = *active[client][target].get_or_insert(&peers[selected]);
         stack
-            .replace_routes(vec![IpRoute::intercept_all(Forward {
+            .apply(Routing::intercept_all(Forward {
                 outbound: outbound.clone(),
                 destination: Some(Endpoint::Ip(peers[selected].local_addr().unwrap())),
-            })])
+            }))
             .unwrap();
         let payload = tag.to_be_bytes();
         input
@@ -652,9 +657,11 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                 let mut builder = engine.ip_stack();
                 let id = builder.attach(tun)?;
                 // The host address is available for explicit assignment in the userspace stack.
-                builder
-                    .add_address(id, IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24))?;
-                let stack = builder.start(vec![IpRoute::intercept_all(forward)])?;
+                let mut routing = Routing::intercept_all(forward);
+                routing
+                    .add_address(id, IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24))
+                    .map_err(plumbd_engine::EngineError::InvalidConfig)?;
+                let stack = builder.start(routing)?;
                 Ok(plumbd_host::hold_until_shutdown(stack))
             })
         }
@@ -767,9 +774,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         let mut link = IpInterface::new("abort-tun", 1500, vec![device]);
         link.udp_idle_timeout = Duration::from_secs(30);
         builder.attach(link).unwrap();
-        let _stack = builder
-            .start(vec![IpRoute::intercept_all(forward)])
-            .unwrap();
+        let _stack = builder.start(Routing::intercept_all(forward)).unwrap();
 
         let client: SocketAddr = "198.18.0.2:44000".parse().unwrap();
         let remote: SocketAddr = "203.0.113.40:80".parse().unwrap();

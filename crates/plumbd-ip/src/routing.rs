@@ -1,0 +1,386 @@
+//! Configuration is compiled before publication. Packet lookup and socket
+//! source selection each read one consistent view of the stack.
+use crate::{Handler, InterfaceId, IpCidr, stack::Decision, unicast};
+use parking_lot::RwLock;
+use plumbd_netstack::wire::IpAddress;
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+};
+
+/// A policy-chosen number in one stack. Replacing a table preserves its ID.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TableId(u32);
+
+impl TableId {
+    pub const LOCAL: Self = Self(255);
+    pub const MAIN: Self = Self(254);
+
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Route {
+    pub destination: IpCidr,
+    pub interface: InterfaceId,
+}
+
+impl Route {
+    pub fn new(destination: IpCidr, interface: InterfaceId) -> Self {
+        Self {
+            destination,
+            interface,
+        }
+    }
+
+    pub fn default_v4(interface: InterfaceId) -> Self {
+        Self::new(IpCidr::new(Ipv4Addr::UNSPECIFIED.into(), 0), interface)
+    }
+
+    pub fn default_v6(interface: InterfaceId) -> Self {
+        Self::new(IpCidr::new(Ipv6Addr::UNSPECIFIED.into(), 0), interface)
+    }
+}
+
+/// Longest prefix wins. Equally specific routes retain insertion order.
+#[derive(Clone, Default)]
+pub struct RouteTable(Vec<Route>);
+
+impl RouteTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, route: Route) {
+        self.0.push(route);
+    }
+
+    pub fn routes(&self) -> &[Route] {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    All,
+    From(InterfaceId),
+    Originated,
+}
+
+#[derive(Clone)]
+pub enum Action<H> {
+    Lookup(TableId),
+    Intercept(H),
+    Drop,
+}
+
+/// A matching rule drops traffic unless given a lookup or interception action.
+/// Interception applies only to ingress, even with an all-origins selector.
+#[derive(Clone)]
+pub struct Rule<H> {
+    pub origin: Origin,
+    pub destination: Option<IpCidr>,
+    pub action: Action<H>,
+}
+
+impl<H> Rule<H> {
+    pub fn all() -> Self {
+        Self {
+            origin: Origin::All,
+            destination: None,
+            action: Action::Drop,
+        }
+    }
+
+    pub fn from(interface: InterfaceId) -> Self {
+        Self {
+            origin: Origin::From(interface),
+            ..Self::all()
+        }
+    }
+
+    pub fn originated() -> Self {
+        Self {
+            origin: Origin::Originated,
+            ..Self::all()
+        }
+    }
+
+    pub fn to(mut self, prefix: IpCidr) -> Self {
+        self.destination = Some(prefix);
+        self
+    }
+
+    pub fn lookup(mut self, table: TableId) -> Self {
+        self.action = Action::Lookup(table);
+        self
+    }
+
+    pub fn intercept(mut self, handler: impl Into<H>) -> Self {
+        self.action = Action::Intercept(handler.into());
+        self
+    }
+}
+
+/// A complete configuration. An unsuccessful lookup continues to the next
+/// matching rule. Exhausting the rules drops the packet.
+#[derive(Clone)]
+pub struct Routing<H> {
+    addresses: Vec<(InterfaceId, IpCidr)>,
+    tables: BTreeMap<TableId, RouteTable>,
+    rules: Vec<Rule<H>>,
+}
+
+impl<H> Default for Routing<H> {
+    fn default() -> Self {
+        Self {
+            addresses: Vec::new(),
+            tables: BTreeMap::new(),
+            rules: vec![
+                Rule::all().lookup(TableId::LOCAL),
+                Rule::originated().lookup(TableId::MAIN),
+            ],
+        }
+    }
+}
+
+impl<H> Routing<H> {
+    pub fn intercept_all(handler: impl Into<H>) -> Self {
+        let mut routing = Self::default();
+        routing.replace_rules([Rule::all().intercept(handler)]);
+        routing
+    }
+
+    pub fn addresses(&self) -> &[(InterfaceId, IpCidr)] {
+        &self.addresses
+    }
+
+    pub fn add_address(&mut self, interface: InterfaceId, prefix: IpCidr) -> Result<(), String> {
+        if !unicast(prefix.address()) {
+            return Err("local IP address must be unicast".into());
+        }
+        if self
+            .addresses
+            .iter()
+            .any(|(id, addr)| *id == interface && addr.address() == prefix.address())
+        {
+            return Err("duplicate local IP address on interface".into());
+        }
+        self.addresses.push((interface, prefix));
+        Ok(())
+    }
+
+    pub fn remove_address(&mut self, interface: InterfaceId, prefix: IpCidr) {
+        self.addresses.retain(|entry| *entry != (interface, prefix));
+    }
+
+    pub fn table(&self, id: TableId) -> Option<&RouteTable> {
+        self.tables.get(&id)
+    }
+
+    /// Only explicit routes are replaced. Address-derived routes are rebuilt on apply.
+    pub fn replace_table(&mut self, id: TableId, table: RouteTable) {
+        self.tables.insert(id, table);
+    }
+
+    pub fn rules(&self) -> &[Rule<H>] {
+        &self.rules
+    }
+
+    pub fn replace_rules(&mut self, rules: impl IntoIterator<Item = Rule<H>>) {
+        self.rules = rules.into_iter().collect();
+    }
+}
+
+struct Compiled {
+    addresses: Vec<Vec<IpAddress>>,
+    tables: BTreeMap<TableId, Vec<(IpCidr, usize)>>,
+    rules: Vec<Rule<Handler>>,
+}
+
+impl Compiled {
+    fn lookup(&self, origin: Origin, destination: IpAddress) -> Decision {
+        for rule in &self.rules {
+            if (rule.origin != Origin::All && rule.origin != origin)
+                || rule
+                    .destination
+                    .is_some_and(|p| !p.contains_addr(&destination))
+            {
+                continue;
+            }
+            match &rule.action {
+                Action::Drop => return Decision::Drop,
+                Action::Intercept(handler) => return Decision::Intercept(handler.clone()),
+                Action::Lookup(TableId::LOCAL) => {
+                    if self
+                        .addresses
+                        .iter()
+                        .any(|addresses| addresses.contains(&destination))
+                    {
+                        return Decision::Local;
+                    }
+                }
+                Action::Lookup(id) => {
+                    if let Some((_, index)) = self.tables.get(id).and_then(|routes| {
+                        routes
+                            .iter()
+                            .find(|(prefix, _)| prefix.contains_addr(&destination))
+                    }) {
+                        return Decision::Forward(*index);
+                    }
+                }
+            }
+        }
+        Decision::Drop
+    }
+}
+
+#[derive(Clone)]
+pub struct Router {
+    interfaces: Arc<[InterfaceId]>,
+    current: Arc<RwLock<Compiled>>,
+}
+
+impl Router {
+    pub(crate) fn new(interfaces: Arc<[InterfaceId]>) -> Self {
+        let current = Compiled {
+            addresses: vec![Vec::new(); interfaces.len()],
+            tables: BTreeMap::new(),
+            rules: Vec::new(),
+        };
+        Self {
+            interfaces,
+            current: Arc::new(RwLock::new(current)),
+        }
+    }
+
+    pub fn interfaces(&self) -> impl Iterator<Item = InterfaceId> + '_ {
+        self.interfaces.iter().copied()
+    }
+
+    pub(crate) fn index(&self, id: InterfaceId) -> Option<usize> {
+        self.interfaces().position(|i| i == id)
+    }
+
+    pub fn apply(&self, routing: &Routing<Handler>) -> Result<(), String> {
+        self.apply_with(routing, |handler, _| handler.clone())
+    }
+
+    /// Bind intercepted sessions to their actual ingress at publication time.
+    pub fn apply_with<H>(
+        &self,
+        routing: &Routing<H>,
+        bind: impl Fn(&H, InterfaceId) -> Handler,
+    ) -> Result<(), String> {
+        let index = |id| {
+            self.index(id)
+                .ok_or_else(|| format!("unknown IP interface {}", id.get()))
+        };
+        let mut next = Compiled {
+            addresses: vec![Vec::new(); self.interfaces.len()],
+            tables: BTreeMap::new(),
+            rules: Vec::with_capacity(routing.rules.len()),
+        };
+        for (&id, table) in &routing.tables {
+            if id == TableId::LOCAL {
+                return Err("the local table is derived from assigned addresses".into());
+            }
+            let entries = next.tables.entry(id).or_default();
+            for route in table.routes() {
+                entries.push((route.destination, index(route.interface)?));
+            }
+        }
+        for &(id, prefix) in &routing.addresses {
+            let i = index(id)?;
+            next.addresses[i].push(prefix.address());
+            next.tables
+                .entry(TableId::MAIN)
+                .or_default()
+                .push((prefix, i));
+        }
+        for entries in next.tables.values_mut() {
+            entries.sort_by_key(|(prefix, _)| Reverse(prefix.prefix_len()));
+        }
+        for rule in routing.rules() {
+            if let Origin::From(id) = rule.origin {
+                index(id)?;
+            }
+            let action = match &rule.action {
+                Action::Lookup(id) => Action::Lookup(*id),
+                Action::Drop => Action::Drop,
+                Action::Intercept(handler) => match rule.origin {
+                    Origin::Originated => {
+                        return Err("only incoming packets can be intercepted".into());
+                    }
+                    Origin::All => {
+                        next.rules.extend(self.interfaces().map(|id| Rule {
+                            origin: Origin::From(id),
+                            destination: rule.destination,
+                            action: Action::Intercept(bind(handler, id)),
+                        }));
+                        continue;
+                    }
+                    Origin::From(id) => Action::Intercept(bind(handler, id)),
+                },
+            };
+            next.rules.push(Rule {
+                origin: rule.origin,
+                destination: rule.destination,
+                action,
+            });
+        }
+        let old = std::mem::replace(&mut *self.current.write(), next);
+        drop(old);
+        Ok(())
+    }
+
+    pub(crate) fn lookup(&self, ingress: usize, destination: IpAddress) -> Decision {
+        self.current
+            .read()
+            .lookup(Origin::From(self.interfaces[ingress]), destination)
+    }
+
+    pub(crate) fn owner(&self, ip: IpAddr) -> Option<usize> {
+        self.current
+            .read()
+            .addresses
+            .iter()
+            .position(|a| a.contains(&ip.into()))
+    }
+
+    pub(crate) fn has_address(&self, index: usize, ip: IpAddr) -> bool {
+        self.current.read().addresses[index].contains(&ip.into())
+    }
+
+    pub(crate) fn select(
+        &self,
+        bound: Option<usize>,
+        peer: IpAddr,
+        preferred: Option<IpAddr>,
+    ) -> io::Result<(usize, IpAddr)> {
+        let current = self.current.read();
+        let index = match bound {
+            Some(index) => index,
+            None => match current.lookup(Origin::Originated, peer.into()) {
+                Decision::Forward(index) => index,
+                _ => return Err(io::ErrorKind::NetworkUnreachable.into()),
+            },
+        };
+        let source = current.addresses[index]
+            .iter()
+            .copied()
+            .map(IpAddr::from)
+            .find(|ip| ip.is_ipv4() == peer.is_ipv4() && preferred.is_none_or(|addr| addr == *ip))
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        Ok((index, source))
+    }
+}
