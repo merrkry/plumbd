@@ -1,12 +1,20 @@
 # Architecture Decision Records
 
-This directory records architectural decisions that are hard to reverse, surprising without context, and the outcome of a real trade-off among genuine alternatives. Explicit non-goals and rejected approaches belong here so they are not accidentally reintroduced.
+Record architectural decisions that are hard to reverse, surprising without context, and involve a real trade-off among viable alternatives.
+
+## What belongs in an ADR
+
+Use the decision named in the title to set the scope. Explain why the choice matters, why it fits Plumbd better than the alternatives, and which costs and limitations we accept. Record explicit non-goals so future readers know what the decision leaves out.
+
+Keep the decision outcome focused on the choice and its rationale. Use the consequences section for lasting trade-offs. Even a proposed ADR should leave API specifications, detailed behavior, and implementation plans to other documents.
+
+When reviewing a detail, ask whether it could change without revisiting the decision. If so, omit it unless it helps explain the trade-off.
 
 ## Conventions
 
 - Format: [MADR 4.0](https://adr.github.io/madr/), using `-` list markers and unwrapped paragraphs to match the rest of the repository.
 - Naming: `NNNN-slug.md`, named after the decision rather than a module or subsystem.
-- Lifecycle: the wording of an accepted ADR may evolve with the implementation as long as the decision and its underlying trade-offs still hold. If the decision or its trade-offs change materially, add a new ADR and update the old one's `status` to `superseded by ADR-NNNN`. Valid statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
+- Lifecycle: clarify an accepted ADR in place. If the decision or its trade-offs change materially, add a new ADR and update the old one's `status` to `superseded by ADR-NNNN`. Valid statuses: `proposed`, `accepted`, `deprecated`, `superseded by ADR-NNNN`.
 
 ## Index
 
@@ -18,3 +26,4 @@ This directory records architectural decisions that are hard to reverse, surpris
 - [0006: Run policy as a long-lived program](0006-run-policy-as-a-long-lived-program.md) (`accepted`)
 - [0007: Provide persistence as a policy capability](0007-provide-persistence-as-a-policy-capability.md) (`accepted`)
 - [0008: Separate IP routing from session handling](0008-separate-ip-routing-from-session-handling.md) (`proposed`)
+- [0009: Model userspace IP stacks on operating system networking](0009-model-userspace-ip-stacks-on-operating-system-networking.md) (`proposed`)
