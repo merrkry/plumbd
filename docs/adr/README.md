@@ -27,3 +27,5 @@ When reviewing a detail, ask whether it could change without revisiting the deci
 - [0007: Provide persistence as a policy capability](0007-provide-persistence-as-a-policy-capability.md) (`accepted`)
 - [0008: Separate IP routing from session handling](0008-separate-ip-routing-from-session-handling.md) (`proposed`)
 - [0009: Model userspace IP stacks on operating system networking](0009-model-userspace-ip-stacks-on-operating-system-networking.md) (`proposed`)
+- [0010: Give first-class support only to Rust guests using the SDK](0010-give-first-class-support-only-to-rust-guests-using-the-sdk.md) (`accepted`)
+- [0011: Trust policy code as part of the host](0011-trust-policy-code-as-part-of-the-host.md) (`accepted`)
