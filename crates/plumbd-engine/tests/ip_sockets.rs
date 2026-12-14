@@ -23,9 +23,14 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let (ctx, cancel) = Context::root();
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (a, b) = memory::pair(32);
-    let start = |ip, queue| {
+    let start = |ip: IpAddr, queue| {
         let mut link = IpInterface::new("link", 1280, vec![queue]);
-        link.addresses.push(ip);
+        let id = link.id();
+        link.add_address(plumbd_ip::IpCidr::new(
+            ip.into(),
+            if ip.is_ipv4() { 32 } else { 128 },
+        ))
+        .unwrap();
         let stack = IpStack::new(vec![link]).unwrap();
         stack
             .router()
@@ -33,10 +38,10 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
             .unwrap();
         let sockets = stack.sockets();
         let task = tokio::spawn(stack.run(ctx.clone(), ctx.clone()));
-        (sockets, task)
+        (sockets, id, task)
     };
-    let (local, client_task) = start(client, a);
-    let (remote, proxy_task) = start(proxy, b);
+    let (local, client_id, client_task) = start(client, a);
+    let (remote, proxy_id, proxy_task) = start(proxy, b);
 
     // Put both echo services on the client stack. The proxy must dial back
     // across the same link, with no system socket or resolver available.
@@ -46,7 +51,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let mut listener = remote.listen_tcp(SocketAddr::new(proxy, 1080)).unwrap();
     let outbound = engine
         .create_outbound(OutboundSpec::Custom {
-            dialer: Arc::new(remote.dialer("link").unwrap()),
+            dialer: Arc::new(remote.dialer(proxy_id).unwrap()),
         })
         .unwrap();
     let server = Server::new(
@@ -57,7 +62,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         Forward::new(outbound),
     )
     .unwrap();
-    let carrier = local.dialer("link").unwrap();
+    let carrier = local.dialer(client_id).unwrap();
     let connector = Socks5Connector::new(listener.local_addr(), None, carrier.clone(), carrier);
     let serve = async {
         for _ in 0..2 {

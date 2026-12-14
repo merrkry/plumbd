@@ -50,6 +50,7 @@ macro_rules! define_id {
 pub(crate) use define_id;
 
 define_id!(InboundId);
+define_id!(IpStackId);
 define_id!(OutboundId);
 define_id!(DnsClientId);
 define_id!(ResolverId);
@@ -76,12 +77,6 @@ pub(crate) enum Tier {
     Service,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InboundAddress {
-    Socket(SocketAddr),
-    Ip(Vec<String>),
-}
-
 /// Session transports an inbound delivers to its handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transports {
@@ -98,11 +93,6 @@ impl Transports {
     pub(crate) fn udp(self) -> bool {
         matches!(self, Self::Udp | Self::Both)
     }
-}
-
-pub enum IpSource {
-    Tun(plumbd_core::TunConfig),
-    Custom(plumbd_ip::IpInterface),
 }
 
 pub enum Protocol {
@@ -528,13 +518,13 @@ impl Registry {
         self.state.lock().entries.len()
     }
 
-    pub(crate) fn inbound_address(&self, id: InboundId) -> Option<InboundAddress> {
+    pub(crate) fn inbound_address(&self, id: InboundId) -> Option<SocketAddr> {
         let state = self.state.lock();
         let entry = state.entries.get(&id.0)?;
         let listener = entry
             .payload
             .downcast_ref::<Arc<crate::inbound::Listener>>()?;
-        Some(listener.address.clone())
+        Some(listener.address)
     }
 
     pub(crate) fn alloc_inbound_id(&self) -> Result<InboundId> {

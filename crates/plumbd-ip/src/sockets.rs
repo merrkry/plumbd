@@ -128,18 +128,18 @@ impl IpSockets {
         self.ports()?
             .links
             .iter()
-            .position(|link| link.addresses.contains(&ip))
+            .position(|link| link.has_address(ip))
             .ok_or(io::ErrorKind::AddrNotAvailable.into())
     }
 
     /// Choose an egress explicitly. The first configured address of the
     /// destination family supplies the source unless overridden.
-    pub fn dialer(&self, interface: &str) -> io::Result<IpDialer> {
+    pub fn dialer(&self, interface: crate::InterfaceId) -> io::Result<IpDialer> {
         let index = self
             .ports()?
             .links
             .iter()
-            .position(|link| link.name == interface)
+            .position(|link| link.id() == interface)
             .ok_or(io::ErrorKind::NotFound)?;
         Ok(IpDialer {
             sockets: self.clone(),
@@ -255,10 +255,7 @@ pub struct IpDialer {
 impl IpDialer {
     /// Override automatic selection with an address on this interface.
     pub fn with_source(mut self, address: IpAddr) -> io::Result<Self> {
-        if !self.sockets.ports()?.links[self.index]
-            .addresses
-            .contains(&address)
-        {
+        if !self.sockets.ports()?.links[self.index].has_address(address) {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         self.source = Some(address);
@@ -271,12 +268,7 @@ impl IpDialer {
         }
         let ports = self.sockets.ports()?;
         let source = ports.links[self.index]
-            .addresses
-            .iter()
-            .copied()
-            .find(|addr| {
-                addr.is_ipv4() == peer.is_ipv4() && self.source.is_none_or(|ip| ip == *addr)
-            })
+            .source(peer.ip(), self.source)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         Ok(SocketAddr::new(source, 0))
     }

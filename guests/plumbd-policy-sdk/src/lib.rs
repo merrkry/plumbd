@@ -88,8 +88,15 @@ macro_rules! clone_handle {
     };
 }
 
+impl types::IpStackBuilder {
+    pub fn start(self, routes: &[types::IpRoute<'_>]) -> Result<types::IpStack, EngineError> {
+        engine::start_ip_stack(self, routes)
+    }
+}
+
 clone_handle!(
     Inbound,
+    IpStack,
     Outbound,
     DnsClient,
     Resolver,

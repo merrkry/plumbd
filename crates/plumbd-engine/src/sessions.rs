@@ -1,4 +1,4 @@
-use crate::{InboundId, OutboundId, SessionInfo, resources::define_id};
+use crate::{OutboundId, SessionInfo, SessionOrigin, resources::define_id};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
@@ -19,7 +19,7 @@ define_id!(SessionId);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshot {
     pub id: SessionId,
-    pub inbound: Option<InboundId>,
+    pub origin: Option<SessionOrigin>,
     /// `None` while policy routing is in flight; `Some` once assigned to an outbound.
     pub outbound: Option<OutboundId>,
     pub protocol: TransportProtocol,
@@ -35,7 +35,7 @@ pub enum EngineEvent {
 }
 
 struct ActiveSession {
-    inbound: Option<InboundId>,
+    origin: Option<SessionOrigin>,
     outbound: Option<OutboundId>,
     protocol: TransportProtocol,
     source: Option<SocketAddr>,
@@ -48,7 +48,7 @@ impl ActiveSession {
     fn snapshot(&self, id: SessionId) -> SessionSnapshot {
         SessionSnapshot {
             id,
-            inbound: self.inbound,
+            origin: self.origin,
             outbound: self.outbound,
             protocol: self.protocol,
             source: self.source,
@@ -108,7 +108,7 @@ impl SessionRegistry {
         cancel: CancelHandle,
     ) -> SessionGuard {
         let session = ActiveSession {
-            inbound: info.inbound,
+            origin: info.origin,
             outbound: None,
             protocol: info.protocol,
             source: info.source,
@@ -216,7 +216,9 @@ mod tests {
         let id = registry.next_id();
         let info = SessionInfo {
             id,
-            inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
+            origin: Some(SessionOrigin::Inbound(crate::InboundId::from_raw(
+                NonZeroU64::new(1).unwrap(),
+            ))),
             protocol: TransportProtocol::Tcp,
             source: Some("127.0.0.1:1000".parse().unwrap()),
             destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
@@ -246,7 +248,9 @@ mod tests {
                 let id = writer_reg.next_id();
                 let info = SessionInfo {
                     id,
-                    inbound: Some(InboundId::from_raw(NonZeroU64::new(1).unwrap())),
+                    origin: Some(SessionOrigin::Inbound(crate::InboundId::from_raw(
+                        NonZeroU64::new(1).unwrap(),
+                    ))),
                     protocol: TransportProtocol::Tcp,
                     source: Some("127.0.0.1:1000".parse().unwrap()),
                     destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),

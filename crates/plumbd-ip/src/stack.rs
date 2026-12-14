@@ -1,5 +1,5 @@
-//! An IP stack owns its interfaces and local addresses. Only the routing table
-//! changes after startup. Intercepted traffic replies through its ingress link.
+//! An IP stack owns its interfaces and local addresses. Intercepted
+//! traffic replies through its ingress link.
 
 use crate::{
     DEFAULT_UDP_IDLE_TIMEOUT, IpContext, PacketReceive, PacketSend, Received,
@@ -13,7 +13,16 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::RwLock;
 use plumbd_core::{BoxFuture, Context, InboundHandler, TcpCongestionControl, queue};
 use plumbd_netstack::wire::{IpAddress, IpCidr};
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 pub type Handler = Arc<dyn InboundHandler>;
 
@@ -21,7 +30,7 @@ pub type Handler = Arc<dyn InboundHandler>;
 /// Unmatched traffic is dropped.
 #[derive(Clone)]
 pub struct Route<H> {
-    pub ingress: Option<String>,
+    pub ingress: Option<InterfaceId>,
     pub destination: Option<IpCidr>,
     pub action: Action<H>,
 }
@@ -30,26 +39,13 @@ pub struct Route<H> {
 pub enum Action<H> {
     Local,
     Intercept(H),
-    Forward(String),
+    Forward(InterfaceId),
     Drop,
 }
 
 impl<H> Route<H> {
     pub fn intercept_all(handler: impl Into<H>) -> Self {
         Self::all(Action::Intercept(handler.into()))
-    }
-
-    pub fn try_map_handler<U, E>(self, map: impl FnOnce(H) -> Result<U, E>) -> Result<Route<U>, E> {
-        Ok(Route {
-            ingress: self.ingress,
-            destination: self.destination,
-            action: match self.action {
-                Action::Local => Action::Local,
-                Action::Intercept(handler) => Action::Intercept(map(handler)?),
-                Action::Forward(name) => Action::Forward(name),
-                Action::Drop => Action::Drop,
-            },
-        })
     }
 
     pub fn all(action: Action<H>) -> Self {
@@ -68,11 +64,57 @@ pub(crate) struct Inputs {
 
 type Runner = Box<dyn FnOnce(IpContext, Vec<Inputs>) -> BoxFuture<'static, io::Result<()>> + Send>;
 
+/// Identity of one interface. Only the stack that owns it can use it in a route.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct InterfaceId(NonZeroU64);
+
+impl InterfaceId {
+    pub fn from_raw(id: NonZeroU64) -> Self {
+        Self(id)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1));
+        let Some(id) = id.ok().and_then(NonZeroU64::new) else {
+            panic!("IP interface IDs exhausted");
+        };
+        Self(id)
+    }
+}
+
+struct InterfaceAddresses {
+    id: InterfaceId,
+    prefixes: RwLock<Vec<IpCidr>>,
+}
+
+impl InterfaceAddresses {
+    fn contains(&self, address: IpAddress) -> bool {
+        self.prefixes.read().iter().any(|a| a.address() == address)
+    }
+
+    fn add(&self, address: IpCidr) -> Result<(), String> {
+        if !unicast(address.address()) {
+            return Err("local IP address must be unicast".into());
+        }
+        let mut prefixes = self.prefixes.write();
+        if prefixes.iter().any(|a| a.address() == address.address()) {
+            return Err("duplicate local IP address on interface".into());
+        }
+        prefixes.push(address);
+        Ok(())
+    }
+}
+
 pub struct IpInterface {
     name: String,
     mtu: usize,
     queues: usize,
-    pub addresses: Vec<IpAddr>,
+    addresses: Arc<InterfaceAddresses>,
     pub udp_idle_timeout: Duration,
     pub congestion_control: TcpCongestionControl,
     run: Runner,
@@ -114,13 +156,24 @@ impl IpInterface {
             name,
             mtu,
             queues: queues.len(),
-            addresses: Vec::new(),
+            addresses: Arc::new(InterfaceAddresses {
+                id: InterfaceId::next(),
+                prefixes: RwLock::default(),
+            }),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             congestion_control: TcpCongestionControl::default(),
             run: Box::new(move |context, packets| {
                 Box::pin(run_workers(queues, mtu, context, dedicated, packets))
             }),
         }
+    }
+
+    pub fn id(&self) -> InterfaceId {
+        self.addresses.id
+    }
+
+    pub fn add_address(&mut self, address: IpCidr) -> Result<(), String> {
+        self.addresses.add(address)
     }
 
     pub fn name(&self) -> &str {
@@ -153,27 +206,34 @@ struct Rule {
 
 #[derive(Clone)]
 pub struct Router {
-    names: Arc<[String]>,
-    addresses: Arc<[IpAddress]>,
+    interfaces: Arc<[Arc<InterfaceAddresses>]>,
     rules: Arc<RwLock<Vec<Rule>>>,
 }
 
 impl Router {
+    pub fn interfaces(&self) -> impl Iterator<Item = InterfaceId> + '_ {
+        self.interfaces.iter().map(|link| link.id)
+    }
+
+    fn index(&self, id: InterfaceId) -> Result<usize, String> {
+        self.interfaces()
+            .position(|i| i == id)
+            .ok_or_else(|| format!("unknown IP interface {}", id.get()))
+    }
+
+    pub fn add_address(&self, id: InterfaceId, address: IpCidr) -> Result<(), String> {
+        self.interfaces[self.index(id)?].add(address)
+    }
+
     /// Resolve every interface before publishing. Failed updates leave the old table intact.
     pub fn replace(&self, routes: Vec<Route<Handler>>) -> Result<(), String> {
-        let index = |name: String| {
-            self.names
-                .iter()
-                .position(|n| n == &name)
-                .ok_or_else(|| format!("unknown IP interface {name}"))
-        };
         let mut rules = Vec::with_capacity(routes.len());
         for route in routes {
-            let ingress = route.ingress.map(index).transpose()?;
+            let ingress = route.ingress.map(|id| self.index(id)).transpose()?;
             let decision = match route.action {
                 Action::Local => Decision::Local,
                 Action::Intercept(handler) => Decision::Intercept(handler),
-                Action::Forward(name) => Decision::Forward(index(name)?),
+                Action::Forward(id) => Decision::Forward(self.index(id)?),
                 Action::Drop => Decision::Drop,
             };
             rules.push(Rule {
@@ -197,7 +257,14 @@ impl Router {
                 continue;
             }
             return match &rule.decision {
-                Decision::Local if !self.addresses.contains(&destination) => Decision::Drop,
+                Decision::Local
+                    if !self
+                        .interfaces
+                        .iter()
+                        .any(|link| link.contains(destination)) =>
+                {
+                    Decision::Drop
+                }
                 decision => decision.clone(),
             };
         }
@@ -214,8 +281,7 @@ pub struct IpStack {
 }
 
 pub(crate) struct Egress {
-    pub name: String,
-    pub addresses: Vec<IpAddr>,
+    addresses: Arc<InterfaceAddresses>,
     hash: ahash::RandomState,
     pub inboxes: Vec<queue::Sender<Forwarded>>,
     mtu: usize,
@@ -238,7 +304,6 @@ impl Egress {
             .collect();
         (
             Self {
-                name: link.name.clone(),
                 addresses: link.addresses.clone(),
                 hash: ahash::RandomState::new(),
                 inboxes,
@@ -247,6 +312,23 @@ impl Egress {
             },
             inputs,
         )
+    }
+
+    pub fn id(&self) -> InterfaceId {
+        self.addresses.id
+    }
+
+    pub fn has_address(&self, ip: IpAddr) -> bool {
+        self.addresses.contains(ip.into())
+    }
+
+    pub fn source(&self, peer: IpAddr, preferred: Option<IpAddr>) -> Option<IpAddr> {
+        self.addresses
+            .prefixes
+            .read()
+            .iter()
+            .map(|a| IpAddr::from(a.address()))
+            .find(|ip| ip.is_ipv4() == peer.is_ipv4() && preferred.is_none_or(|addr| addr == *ip))
     }
 
     // Active opens and received segments must reach the same TCP state.
@@ -288,29 +370,21 @@ impl IpStack {
         if interfaces.is_empty() {
             return Err("an IP stack needs at least one interface".into());
         }
-        let mut names = Vec::new();
-        let mut addresses = Vec::new();
+        let mut names = std::collections::HashSet::new();
         for interface in &interfaces {
             validate_runtime_params(interface.mtu, interface.udp_idle_timeout, interface.queues)?;
-            if interface.name.is_empty() || names.contains(&interface.name) {
+            if interface.name.is_empty() || !names.insert(&interface.name) {
                 return Err("IP interface names must be nonempty and unique within a stack".into());
             }
-            names.push(interface.name.clone());
-            for &address in &interface.addresses {
-                if !unicast(address.into()) {
-                    return Err("local IP address must be unicast".into());
-                }
-                addresses.push(IpAddress::from(address));
-            }
         }
+        let attached = interfaces.iter().map(|i| i.addresses.clone()).collect();
         let (links, inputs) = interfaces.iter().map(Egress::new).unzip();
         Ok(Self {
             inputs,
             ports: Arc::new(Ports::new(links)),
             interfaces,
             router: Router {
-                names: names.into(),
-                addresses: addresses.into(),
+                interfaces: attached,
                 rules: Default::default(),
             },
             local: None,

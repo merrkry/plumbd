@@ -16,7 +16,8 @@ pub use handler::{
     Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
 pub use inbound::Server;
-pub use plumbd_ip::{Action as IpAction, IpCidr, IpInterface};
+pub use ip::{IpStack, IpStackBuilder};
+pub use plumbd_ip::{Action as IpAction, InterfaceId, IpCidr, IpInterface};
 pub type IpRoute = plumbd_ip::Route<HandlerBinding>;
 #[cfg(feature = "anytls-outbound")]
 pub use plumbd_anytls::AnyTlsClientConfig;
@@ -46,8 +47,8 @@ pub use plumbd_vless::server::{ServerTls as VlessServerTls, VlessServerConfig};
 pub use plumbd_vless::{XhttpConfig, XhttpMode};
 pub use resources::{
     DnsClientHandle, DnsClientId, DnsClientSpec, DnsHandler, DnsHandlerId, DnsTarget, Handle,
-    Handler, HandlerId, Inbound, InboundAddress, InboundId, IpSource, Outbound, OutboundId,
-    OutboundSpec, Protocol, ResolverHandle, ResolverId, Transports,
+    Handler, HandlerId, Inbound, InboundId, IpStackId, Outbound, OutboundId, OutboundSpec,
+    Protocol, ResolverHandle, ResolverId, Transports,
 };
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
@@ -110,11 +111,20 @@ pub enum EnginePhase {
     Stopped,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionOrigin {
+    Inbound(InboundId),
+    Intercept {
+        stack: IpStackId,
+        interface: InterfaceId,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub id: SessionId,
-    /// Present for a registered input, absent for direct calls and individual streams.
-    pub inbound: Option<InboundId>,
+    /// Absent for direct calls and individual streams.
+    pub origin: Option<SessionOrigin>,
     pub source: Option<SocketAddr>,
     pub protocol: TransportProtocol,
     pub destination: Endpoint,
@@ -175,7 +185,7 @@ impl Engine {
         self.inner.sessions.close(id)
     }
 
-    pub fn inbound_address(&self, id: InboundId) -> Option<InboundAddress> {
+    pub fn inbound_address(&self, id: InboundId) -> Option<SocketAddr> {
         self.inner.registry.inbound_address(id)
     }
 

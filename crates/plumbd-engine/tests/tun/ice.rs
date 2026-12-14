@@ -222,9 +222,10 @@ async fn ice_peers_resume_on_discovered_endpoints_after_session_closure() {
         .unwrap();
     let ((output, input), device) = memory::pair(16);
     let tun = IpInterface::new("ice0", 1500, vec![device]);
-    let (inbound, _) = engine.bind_ip(vec![IpSource::Custom(tun)]).unwrap();
-    inbound
-        .serve_ip(vec![IpRoute::intercept_all(Forward::new(outbound))])
+    let mut builder = engine.ip_stack();
+    builder.attach(tun).unwrap();
+    let _stack = builder
+        .start(vec![IpRoute::intercept_all(Forward::new(outbound))])
         .unwrap();
     tokio::time::timeout(limit, call(Network::Tun { input, output }, Some(&engine)))
         .await

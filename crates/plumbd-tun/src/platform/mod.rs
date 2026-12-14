@@ -55,11 +55,6 @@ pub(crate) fn validate_config(options: &TunConfig) -> Result<()> {
 pub fn bind(options: TunConfig, platform: &dyn PlatformHost) -> Result<IpInterface> {
     validate_config(&options)?;
     let mut link = open(&options, platform)?;
-    link.addresses = options
-        .addresses
-        .into_iter()
-        .map(|addr| addr.address)
-        .collect();
     link.udp_idle_timeout = options.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
     link.congestion_control = options.congestion_control;
     Ok(link)

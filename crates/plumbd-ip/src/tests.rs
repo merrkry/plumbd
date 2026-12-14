@@ -946,3 +946,7 @@ async fn run(queues: Vec<memory::Interface>, mtu: u16, context: EchoConfig) -> s
         .unwrap();
     stack.run(context.admission, context.work).await
 }
+
+fn host_address(ip: std::net::IpAddr) -> crate::IpCidr {
+    crate::IpCidr::new(ip.into(), if ip.is_ipv4() { 32 } else { 128 })
+}

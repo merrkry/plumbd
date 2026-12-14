@@ -7,11 +7,11 @@ fn link(name: &str) -> (memory::Interface, IpInterface) {
     (peer, IpInterface::new(name, 1280, vec![device]))
 }
 
-fn forward(input: &str, output: &str) -> Route<Handler> {
+fn forward(input: crate::InterfaceId, output: crate::InterfaceId) -> Route<Handler> {
     Route {
-        ingress: Some(input.into()),
+        ingress: Some(input),
         destination: None,
-        action: Action::Forward(output.into()),
+        action: Action::Forward(output),
     }
 }
 
@@ -38,14 +38,18 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         let ((mut replies, input), a) = link("a");
         let ((mut first, reverse), b) = link("b");
         let ((mut second, _other), c) = link("c");
+        let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
         let stack = IpStack::new(vec![a, b, c]).unwrap();
-        let running = Running::start(stack, vec![forward("a", "b"), forward("b", "a")]);
+        let running = Running::start(stack, vec![forward(a_id, b_id), forward(b_id, a_id)]);
         let flow = test_flow(ipv6, 1000, 2000);
         // A failed update must not publish the valid first rule either.
         assert!(
             running
                 .router
-                .replace(vec![forward("a", "c"), forward("b", "missing")])
+                .replace(vec![
+                    forward(a_id, c_id),
+                    forward(b_id, link("missing").1.id())
+                ])
                 .is_err()
         );
         input.send(opaque(flow, 1, 16)).await.unwrap();
@@ -59,7 +63,7 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         reverse.send(opaque(reply, 64, 16)).await.unwrap();
         assert_eq!(replies.recv().await.unwrap(), opaque(reply, 63, 16));
 
-        running.router.replace(vec![forward("a", "c")]).unwrap();
+        running.router.replace(vec![forward(a_id, c_id)]).unwrap();
         input.send(opaque(flow, 32, 20)).await.unwrap();
         assert_eq!(second.recv().await.unwrap(), opaque(flow, 31, 20));
         let fragments = udp::Encoder::new(1280)
@@ -95,13 +99,14 @@ async fn local_delivery_uses_stack_addresses_and_isolates_overlapping_stacks() {
     for _ in 0..2 {
         let (peer, a) = link("a");
         let (other, mut b) = link("b");
-        b.addresses.push(flow.destination.ip());
+        b.add_address(host_address(flow.destination.ip())).unwrap();
+        let b_id = b.id();
         let mut stack = IpStack::new(vec![a, b]).unwrap();
         let (tx, rx) = queue::channel(4096, |frame: &Received| frame.allocation_size);
         stack.deliver_local_to(tx);
         let rules = vec![
             Route {
-                ingress: Some("b".into()),
+                ingress: Some(b_id),
                 destination: None,
                 action: Action::Drop,
             },
@@ -131,10 +136,11 @@ async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() 
     for ipv6 in [false, true] {
         let ((mut replies, input), a) = link("a");
         let ((mut transit, _other), b) = link("b");
+        let (a_id, b_id) = (a.id(), b.id());
         let flow = test_flow(ipv6, 48000, 443);
         let handler = EchoHandler::new();
         let rule = Route {
-            ingress: Some("a".into()),
+            ingress: Some(a_id),
             destination: Some(IpCidr::new(
                 flow.destination.ip().into(),
                 if ipv6 { 128 } else { 32 },
@@ -149,7 +155,7 @@ async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() 
         let (_, synack) = recv_tcp(&mut replies).await;
         assert_eq!(synack.control, TcpControl::Syn);
         // Even a half-open connection has committed to interception.
-        running.router.replace(vec![forward("a", "b")]).unwrap();
+        running.router.replace(vec![forward(a_id, b_id)]).unwrap();
         let seq = synack.seq_number.0 + 1;
         input
             .send(build_tcp_segment(
@@ -248,6 +254,7 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
         let (inputs, mut replies, queues) = memory_queues(2);
         let a = IpInterface::new("a", 1280, queues);
         let ((mut transit, _other), b) = link("b");
+        let (a_id, b_id) = (a.id(), b.id());
         let flow = test_flow(ipv6, 47000, 53);
         let handler = EchoHandler::new();
         let running = Running::start(
@@ -270,7 +277,7 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
                 .1,
             b"hello"
         );
-        running.router.replace(vec![forward("a", "b")]).unwrap();
+        running.router.replace(vec![forward(a_id, b_id)]).unwrap();
 
         for (port, output) in [(47000, &mut replies), (47001, &mut transit)] {
             let flow = test_flow(ipv6, port, 53);
@@ -307,7 +314,7 @@ async fn local_tcp_rejects_closed_ports_only_for_owned_addresses() {
     let ((mut replies, input), a) = link("a");
     let (_other, mut b) = link("b");
     let flow = test_flow(false, 44000, 80);
-    b.addresses.push(flow.destination.ip());
+    b.add_address(host_address(flow.destination.ip())).unwrap();
     let running = Running::start(
         IpStack::new(vec![a, b]).unwrap(),
         vec![Route::all(Action::Local)],

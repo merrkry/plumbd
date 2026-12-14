@@ -7,8 +7,8 @@ use plumbd_core::{
     BoxFuture, Context, DefaultPlatformHost, Endpoint, IncomingTcp, TcpConn, UdpConn, UdpFlow,
 };
 use plumbd_engine::{
-    Engine, EngineEvent, Handlers, InboundAddress, Outcome, Result, Server, TcpHandler, TcpSession,
-    Transports, UdpHandler, UdpSession,
+    Engine, EngineEvent, Handlers, Outcome, Result, Server, TcpHandler, TcpSession, Transports,
+    UdpHandler, UdpSession,
 };
 #[cfg(feature = "socks5-inbound")]
 use plumbd_engine::{Protocol, StreamInput};
@@ -73,7 +73,7 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
         let EngineEvent::SessionOpened(open) = events.try_recv().unwrap() else {
             panic!()
         };
-        assert_eq!(open.inbound, None);
+        assert_eq!(open.origin, None);
         assert_eq!(open.source, Some(peer()));
         assert_eq!(open.destination, Endpoint::Ip(local()));
         assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
@@ -207,7 +207,7 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
         open.destination,
         Endpoint::Ip("192.0.2.3:80".parse().unwrap())
     );
-    assert_eq!(open.inbound, None);
+    assert_eq!(open.origin, None);
     assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
     assert!(events.is_empty());
 }
@@ -216,13 +216,10 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
 #[tokio::test]
 async fn switch_protocol_on_bound_port_mid_handshake() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let (inbound, InboundAddress::Socket(addr)) = engine
+    let (inbound, addr) = engine
         .bind_socket("127.0.0.1:0".parse().unwrap(), Transports::Tcp)
         .await
-        .unwrap()
-    else {
-        panic!()
-    };
+        .unwrap();
     let mut client = TcpStream::connect(addr).await.unwrap();
     client.write_all(&[5, 1, 0]).await.unwrap();
     assert!(TcpListener::bind(addr).await.is_err());
@@ -332,7 +329,7 @@ async fn memory_dns_selects_a_handler_per_datagram_and_preserves_peer_addresses(
         replies,
     });
     let (inbound, address) = engine.bind_datagrams(socket).unwrap();
-    assert_eq!(address, InboundAddress::Socket(local()));
+    assert_eq!(address, local());
     let mut query = Message::new(42, MessageType::Query, OpCode::Query);
     query.add_query(Query::query(
         Name::from_utf8("example.org.").unwrap(),

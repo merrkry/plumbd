@@ -158,21 +158,40 @@ interface types {
         congestion-control: option<tun-congestion-control>,
     }
 
-    variant ip-interface {
-        tun(tun-config),
+    record interface-id { raw: u64 }
+    record ip-stack-id { raw: u64 }
+
+    resource ip-interface {
+        name: func() -> string;
+    }
+
+    resource ip-stack-builder {
+        /// Attaching consumes the interface. Its ID is valid only in this stack.
+        attach: func(link: ip-interface) -> result<interface-id, engine-error>;
+        add-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
+    }
+
+    resource ip-stack {
+        id: func() -> ip-stack-id;
+        duplicate: func() -> ip-stack;
+        add-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
+        /// Replace all routes atomically. Existing sessions keep their handler.
+        replace-routes: func(routes: list<ip-route>) -> result<_, engine-error>;
+        drain: async func(timeout-ms: option<u64>) -> bool;
+        abort: async func();
     }
 
     variant ip-action {
         local,
         intercept(borrow<session-handler>),
-        forward(string),
+        forward(interface-id),
         drop,
     }
 
     /// The first matching rule wins. Missing fields match any interface or
     /// destination. Local delivery requires an address assigned to the stack.
     record ip-route {
-        ingress: option<string>,
+        ingress: option<interface-id>,
         destination: option<ip-prefix>,
         action: ip-action,
     }
@@ -345,9 +364,14 @@ interface types {
         cache-capacity: option<u64>,
     }
 
-    variant inbound-address {
-        socket(string),
-        ip(list<string>),
+    record intercept-origin {
+        stack: ip-stack-id,
+        link: interface-id,
+    }
+
+    variant session-origin {
+        inbound(inbound-id),
+        intercept(intercept-origin),
     }
 
     /// IP addresses are unsigned integers in network order, high half first.
@@ -364,13 +388,13 @@ interface types {
 
     record session-info {
         id: session-id,
-        inbound-id: option<inbound-id>,
+        origin: option<session-origin>,
         protocol: transport-protocol,
     }
 
     record session-snapshot {
         id: session-id,
-        inbound-id: option<inbound-id>,
+        origin: option<session-origin>,
         outbound-id: option<outbound-id>,
         protocol: transport-protocol,
         source: option<socket-address>,
@@ -405,9 +429,10 @@ interface types {
 
 interface engine {
     use types.{
-        dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, ip-interface, ip-route,
+        dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
+        ip-interface, ip-route, ip-stack-builder, ip-stack,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
-        inbound, inbound-address, session-info, log-level, outbound-config, outbound, outbound-id,
+        inbound, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
@@ -585,15 +610,16 @@ interface engine {
     resource server { transports: func() -> transports; }
     create-server: func(config: protocol-config, handler: borrow<session-handler>) -> result<server, engine-error>;
     create-dns-server: func(protocols: transports, target: dns-target) -> result<server, engine-error>;
-    record binding { handle: inbound, address: inbound-address }
+    record binding { handle: inbound, address: string }
     /// Binding reserves the source. Serve starts processing or replaces the
     /// server for new traffic while existing sessions keep their service.
     bind-socket: async func(address: string, protocols: transports) -> result<binding, engine-error>;
-    bind-ip: func(interfaces: list<ip-interface>) -> result<binding, engine-error>;
     serve: func(input: borrow<inbound>, service: borrow<server>) -> result<_, engine-error>;
-    /// Start an IP stack or replace all routes atomically. Unmatched packets
-    /// are dropped. Existing proxy sessions keep their original handler.
-    serve-ip: func(input: borrow<inbound>, routes: list<ip-route>) -> result<_, engine-error>;
+
+    /// TUN addresses configure the host only. The userspace interface starts unnumbered.
+    create-tun: func(config: tun-config) -> result<ip-interface, engine-error>;
+    new-ip-stack: func() -> result<ip-stack-builder, engine-error>;
+    start-ip-stack: func(builder: ip-stack-builder, routes: list<ip-route>) -> result<ip-stack, engine-error>;
 
     tcp-pair: func() -> result<tuple<tcp-connection, tcp-connection>, engine-error>;
     udp-pair: func() -> result<tuple<udp-connection, udp-connection>, engine-error>;

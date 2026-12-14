@@ -185,9 +185,7 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     )?;
     let intercepted = listen("127.0.0.1:0".into(), &direct).await?;
     for binding in [&standalone, &intercepted] {
-        let types::InboundAddress::Socket(addr) = &binding.address else {
-            unreachable!()
-        };
+        let addr = &binding.address;
         get(&system, &report, &format!("/{addr}")).await?;
     }
     engine::shutdown_requested().await;
@@ -290,7 +288,7 @@ pub async fn happy_eyeballs(system: types::Outbound, gate: String, port: u16) ->
         })
         .register()?;
     let route = tcp_handler(async move |info, request| {
-        assert!(info.inbound_id.is_none());
+        assert!(info.origin.is_none());
         assert_eq!(request.source, None);
         plumbd_policy_sdk::forward(&outbound, request).await
     })?;
@@ -714,7 +712,7 @@ async fn check_initialization(affinity: &plumbd_policy_sdk::UdpAffinity) {
 }
 
 pub async fn affinity(
-    inbound: types::Inbound,
+    builder: types::IpStackBuilder,
     system: types::Outbound,
     split_port: u16,
 ) -> Result<()> {
@@ -797,9 +795,9 @@ pub async fn affinity(
             forward(&chosen.outbound, request).await
         },
     )?;
-    engine::serve_ip(&inbound, &[route.intercept_all()])?;
+    let stack = builder.start(&[route.intercept_all()])?;
     engine::shutdown_requested().await;
-    inbound.drain(None).await;
+    stack.drain(None).await;
     // The map stays live. Only affinity expiry can release its choice.
     assert!(retired.await.is_err());
     drop(selections);
