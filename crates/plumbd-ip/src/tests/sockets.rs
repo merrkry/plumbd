@@ -1,19 +1,21 @@
 use super::*;
-use crate::{Action, IpSockets};
+use crate::IpSockets;
 use plumbd_core::UdpDialer;
 use std::io::ErrorKind;
 
 fn stack(local: SocketAddr, queues: Vec<memory::Interface>) -> IpStack {
-    let mut link = IpInterface::new("link", 1280, queues);
-    link.add_address(host_address(local.ip())).unwrap();
-    IpStack::new(vec![link]).unwrap()
+    let link = IpInterface::new("link", 1280, queues);
+    let mut routing = Routing::default();
+    routing
+        .add_address(link.id(), host_address(local.ip()))
+        .unwrap();
+    let stack = IpStack::new(vec![link]).unwrap();
+    stack.router().apply(&routing).unwrap();
+    stack
 }
 
 fn run(stack: IpStack) -> (IpSockets, Running) {
-    (
-        stack.sockets(),
-        Running::start(stack, vec![Route::all(Action::Local)]),
-    )
+    (stack.sockets(), Running::start(stack))
 }
 
 #[test]
@@ -75,8 +77,10 @@ async fn assigning_an_address_enables_local_delivery_and_socket_binding() {
     );
     assert!(dialer.clone().with_source(local.ip()).is_err());
     let address = crate::IpCidr::new(local.ip().into(), 24);
-    running.router.add_address(id, address).unwrap();
-    assert!(running.router.add_address(id, address).is_err());
+    let mut routing = Routing::default();
+    routing.add_address(id, address).unwrap();
+    assert!(routing.add_address(id, address).is_err());
+    running.router.apply(&routing).unwrap();
     dialer.with_source(local.ip()).unwrap();
     let _listener = sockets.listen_tcp(local).unwrap();
     let udp = sockets.bind_udp(local).unwrap();
@@ -89,24 +93,36 @@ async fn assigning_an_address_enables_local_delivery_and_socket_binding() {
     let mut buf = [0; 5];
     assert_eq!(udp.recv_from(&mut buf).await.unwrap(), (5, flow.source));
     assert_eq!(&buf, b"local");
+    routing.remove_address(id, address);
+    running.router.apply(&routing).unwrap();
+    assert_eq!(
+        sockets
+            .bind_udp(SocketAddr::new(local.ip(), 0))
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::AddrNotAvailable
+    );
     running.drain().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn active_open_selects_source_and_dispatches_replies_across_queues() {
     let (inputs, mut wire, queues) = memory_queues(3);
-    let mut link = IpInterface::new("uplink", 1280, queues);
+    let link = IpInterface::new("uplink", 1280, queues);
     let peer = test_flow(false, 443, 0).source;
     let source = test_flow(false, 443, 0).destination.ip();
     let id = link.id();
+    let mut routing = Routing::default();
     for ip in [
         "2001:db8::1".parse().unwrap(),
         "192.0.2.9".parse().unwrap(),
         source,
     ] {
-        link.add_address(host_address(ip)).unwrap();
+        routing.add_address(id, host_address(ip)).unwrap();
     }
     let (sockets, running) = run(IpStack::new(vec![link]).unwrap());
+    running.router.apply(&routing).unwrap();
     let dialer = sockets.dialer(id).unwrap().with_source(source).unwrap();
     let open = tokio::spawn(async move { dialer.connect(peer).await });
     let (syn, repr) = parse_tcp_frame(&wire.recv().await.unwrap());
@@ -346,15 +362,18 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
     let flow = test_flow(true, 53, 5300);
     let ((_wire, input), left) = memory::pair(8);
     let ((mut output, _sender), right) = memory::pair(8);
-    let mut left = IpInterface::new("left", 1280, vec![left]);
-    left.add_address(host_address("192.0.2.1".parse().unwrap()))
+    let left = IpInterface::new("left", 1280, vec![left]);
+    let mut routing = Routing::default();
+    routing
+        .add_address(left.id(), host_address("192.0.2.1".parse().unwrap()))
         .unwrap();
-    let mut right = IpInterface::new("right", 1280, vec![right]);
+    let right = IpInterface::new("right", 1280, vec![right]);
     for ip in ["192.0.2.2".parse().unwrap(), flow.destination.ip()] {
-        right.add_address(host_address(ip)).unwrap();
+        routing.add_address(right.id(), host_address(ip)).unwrap();
     }
     let (left_id, right_id) = (left.id(), right.id());
     let (sockets, running) = run(IpStack::new(vec![left, right]).unwrap());
+    running.router.apply(&routing).unwrap();
     let socket = sockets.bind_udp(flow.destination).unwrap();
     let encoder = udp::Encoder::new(1280);
     for packet in encoder

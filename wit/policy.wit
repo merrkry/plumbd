@@ -168,32 +168,52 @@ interface types {
     resource ip-stack-builder {
         /// Attaching consumes the interface. Its ID is valid only in this stack.
         attach: func(link: ip-interface) -> result<interface-id, engine-error>;
-        add-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
     }
 
     resource ip-stack {
         id: func() -> ip-stack-id;
         duplicate: func() -> ip-stack;
-        add-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
-        /// Replace all routes atomically. Existing sessions keep their handler.
-        replace-routes: func(routes: list<ip-route>) -> result<_, engine-error>;
+        routing: func() -> result<ip-routing, engine-error>;
+        /// Publish the complete snapshot atomically. Live sessions keep their handler.
+        apply: func(config: ip-routing) -> result<_, engine-error>;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
     }
 
+    /// Table 255 holds local addresses. Table 254 includes connected prefixes.
+    record table-id { raw: u32 }
+    record ip-route {
+        destination: ip-prefix,
+        link: interface-id,
+    }
+
+    variant ip-origin {
+        all,
+        %from(interface-id),
+        originated,
+    }
+
     variant ip-action {
-        local,
+        lookup(table-id),
         intercept(borrow<session-handler>),
-        forward(interface-id),
         drop,
     }
 
-    /// The first matching rule wins. Missing fields match any interface or
-    /// destination. Local delivery requires an address assigned to the stack.
-    record ip-route {
-        ingress: option<interface-id>,
+    record ip-rule {
+        origin: ip-origin,
         destination: option<ip-prefix>,
         action: ip-action,
+    }
+
+    /// Edits are private until startup or apply. By default all packets look up
+    /// local addresses, then only locally generated packets look up the main table.
+    resource ip-routing {
+        add-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
+        remove-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
+        /// Longest prefix wins. Explicit routes precede equally specific connected routes.
+        replace-table: func(id: table-id, routes: list<ip-route>) -> result<_, engine-error>;
+        /// A missed lookup continues with the next rule. Unmatched packets are dropped.
+        replace-rules: func(rules: list<ip-rule>) -> result<_, engine-error>;
     }
 
     record http-inbound-config {
@@ -430,7 +450,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
-        ip-interface, ip-route, ip-stack-builder, ip-stack,
+        ip-interface, ip-routing, ip-stack-builder, ip-stack,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
@@ -619,7 +639,8 @@ interface engine {
     /// TUN addresses configure the host only. The userspace interface starts unnumbered.
     create-tun: func(config: tun-config) -> result<ip-interface, engine-error>;
     new-ip-stack: func() -> result<ip-stack-builder, engine-error>;
-    start-ip-stack: func(builder: ip-stack-builder, routes: list<ip-route>) -> result<ip-stack, engine-error>;
+    new-ip-routing: func() -> result<ip-routing, engine-error>;
+    start-ip-stack: func(builder: ip-stack-builder, config: ip-routing) -> result<ip-stack, engine-error>;
 
     tcp-pair: func() -> result<tuple<tcp-connection, tcp-connection>, engine-error>;
     udp-pair: func() -> result<tuple<udp-connection, udp-connection>, engine-error>;

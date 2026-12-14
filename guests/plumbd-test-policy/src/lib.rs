@@ -513,17 +513,41 @@ impl PolicyHandler for TestPolicy {
                 (created.address, None)
             }
             Input::Tun(builder, link, name) => {
-                let stack = builder.start(&[route.intercept_all()])?;
+                let stack = builder.start(route.intercept_all()?)?;
                 cfg.origin.set(Some(types::SessionOrigin::Intercept(
                     types::InterceptOrigin {
                         stack: stack.id(),
                         link,
                     },
                 )));
-                let mut invalid = route.intercept_all();
-                invalid.ingress = Some(types::InterfaceId { raw: u64::MAX });
+                let config = stack.routing()?;
+                let prefix = types::IpPrefix {
+                    address: "192.0.2.1".into(),
+                    prefix: 24,
+                };
+                config.add_address(link, &prefix)?;
+                let table = types::TableId::new(100);
+                config.replace_table(
+                    table,
+                    &[types::IpRoute {
+                        destination: prefix.clone(),
+                        link,
+                    }],
+                )?;
+                stack.apply(config)?;
+                let invalid = stack.routing()?;
+                invalid.remove_address(link, &prefix)?;
+                invalid.replace_rules(&[types::IpRule {
+                    origin: types::IpOrigin::From(types::InterfaceId { raw: u64::MAX }),
+                    destination: None,
+                    action: types::IpAction::Lookup(table),
+                }])?;
                 assert!(matches!(
-                    stack.replace_routes(&[invalid]),
+                    stack.apply(invalid),
+                    Err(types::EngineError::InvalidConfig(_))
+                ));
+                assert!(matches!(
+                    stack.routing()?.add_address(link, &prefix),
                     Err(types::EngineError::InvalidConfig(_))
                 ));
                 (name, Some(stack))

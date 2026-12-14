@@ -18,8 +18,8 @@ use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
 use plumbd_core::{ConnMeta, CoreError, Resolver, ShutdownOutcome, TcpConn, UdpConn};
 use plumbd_engine::{
-    DnsClientHandle, Handler, Inbound, IpInterface, IpStack, IpStackBuilder, Outbound,
-    ResolverHandle, Server,
+    DnsClientHandle, Handler, Inbound, IpAction, IpInterface, IpStack, IpStackBuilder, Origin,
+    Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server, TableId,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -198,17 +198,6 @@ impl types::HostIpStackBuilder for PolicyState {
         Ok(types::InterfaceId { raw: id.get() })
     }
 
-    fn add_address(
-        &mut self,
-        builder: Resource<IpStackBuilder>,
-        link: types::InterfaceId,
-        address: types::IpPrefix,
-    ) -> Result<(), types::EngineError> {
-        self.builder(&builder)?
-            .add_address(interface_id_from_wit(link)?, prefix_from_wit(address)?)
-            .map_err(map_engine_error)
-    }
-
     fn drop(&mut self, resource: Resource<IpStackBuilder>) -> wasmtime::Result<()> {
         self.table.delete(resource)?;
         Ok(())
@@ -221,26 +210,91 @@ host_handle!(
     IpStack,
     types::IpStackId,
     stack_id_to_wit;
+    fn routing(&mut self, stack: Resource<IpStack>) -> Result<Resource<Routing>, types::EngineError> {
+        let config = borrow_handle(&self.table, &stack)?.routing().map_err(map_engine_error)?;
+        self.push(config)
+    };
+    fn apply(&mut self, stack: Resource<IpStack>, config: Resource<Routing>) -> Result<(), types::EngineError> {
+        let routing = self.take(config)?;
+        borrow_handle(&self.table, &stack)?.apply(routing).map_err(map_engine_error)
+    }
+);
+
+impl types::HostIpRouting for PolicyState {
     fn add_address(
         &mut self,
-        stack: Resource<IpStack>,
+        config: Resource<Routing>,
         link: types::InterfaceId,
         address: types::IpPrefix,
     ) -> Result<(), types::EngineError> {
-        borrow_handle(&self.table, &stack)?
+        self.routing_mut(&config)?
             .add_address(interface_id_from_wit(link)?, prefix_from_wit(address)?)
-            .map_err(map_engine_error)
-    };
-    fn replace_routes(
+            .map_err(types::EngineError::InvalidConfig)
+    }
+
+    fn remove_address(
         &mut self,
-        stack: Resource<IpStack>,
+        config: Resource<Routing>,
+        link: types::InterfaceId,
+        address: types::IpPrefix,
+    ) -> Result<(), types::EngineError> {
+        self.routing_mut(&config)?
+            .remove_address(interface_id_from_wit(link)?, prefix_from_wit(address)?);
+        Ok(())
+    }
+
+    fn replace_table(
+        &mut self,
+        config: Resource<Routing>,
+        id: types::TableId,
         routes: Vec<types::IpRoute>,
     ) -> Result<(), types::EngineError> {
-        borrow_handle(&self.table, &stack)?
-            .replace_routes(self.ip_routes(routes)?)
-            .map_err(map_engine_error)
+        let mut table = RouteTable::new();
+        for route in routes {
+            table.add(Route::new(
+                prefix_from_wit(route.destination)?,
+                interface_id_from_wit(route.link)?,
+            ));
+        }
+        self.routing_mut(&config)?
+            .replace_table(TableId::new(id.raw), table);
+        Ok(())
     }
-);
+
+    fn replace_rules(
+        &mut self,
+        config: Resource<Routing>,
+        rules: Vec<types::IpRule>,
+    ) -> Result<(), types::EngineError> {
+        let mut next = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let origin = match rule.origin {
+                types::IpOrigin::All => Origin::All,
+                types::IpOrigin::From(link) => Origin::From(interface_id_from_wit(link)?),
+                types::IpOrigin::Originated => Origin::Originated,
+            };
+            let action = match rule.action {
+                types::IpAction::Lookup(id) => IpAction::Lookup(TableId::new(id.raw)),
+                types::IpAction::Intercept(handler) => {
+                    IpAction::Intercept(borrow_handle(&self.table, &handler)?.into())
+                }
+                types::IpAction::Drop => IpAction::Drop,
+            };
+            next.push(Rule {
+                origin,
+                destination: rule.destination.map(prefix_from_wit).transpose()?,
+                action,
+            });
+        }
+        self.routing_mut(&config)?.replace_rules(next);
+        Ok(())
+    }
+
+    fn drop(&mut self, resource: Resource<Routing>) -> wasmtime::Result<()> {
+        self.table.delete(resource)?;
+        Ok(())
+    }
+}
 
 host_handle!(
     HostOutbound,
@@ -308,29 +362,13 @@ impl PolicyState {
             .map_err(|err| types::EngineError::Closed(err.to_string()))
     }
 
-    fn ip_routes(
-        &self,
-        routes: Vec<types::IpRoute>,
-    ) -> Result<Vec<plumbd_engine::IpRoute>, types::EngineError> {
-        use plumbd_engine::{IpAction, IpRoute};
-        let mut rules = Vec::with_capacity(routes.len());
-        for route in routes {
-            let destination = route.destination.map(prefix_from_wit).transpose()?;
-            let action = match route.action {
-                types::IpAction::Local => IpAction::Local,
-                types::IpAction::Intercept(handler) => {
-                    IpAction::Intercept(borrow_handle(&self.table, &handler)?.into())
-                }
-                types::IpAction::Forward(id) => IpAction::Forward(interface_id_from_wit(id)?),
-                types::IpAction::Drop => IpAction::Drop,
-            };
-            rules.push(IpRoute {
-                ingress: route.ingress.map(interface_id_from_wit).transpose()?,
-                destination,
-                action,
-            });
-        }
-        Ok(rules)
+    fn routing_mut(
+        &mut self,
+        config: &Resource<Routing>,
+    ) -> Result<&mut Routing, types::EngineError> {
+        self.table
+            .get_mut(config)
+            .map_err(|err| types::EngineError::Closed(err.to_string()))
     }
 
     fn binding(
@@ -465,14 +503,18 @@ impl wit_engine::Host for PolicyState {
         self.push(self.engine.ip_stack())
     }
 
+    fn new_ip_routing(&mut self) -> Result<Resource<Routing>, types::EngineError> {
+        self.push(Routing::default())
+    }
+
     fn start_ip_stack(
         &mut self,
         builder: Resource<IpStackBuilder>,
-        routes: Vec<types::IpRoute>,
+        config: Resource<Routing>,
     ) -> Result<Resource<IpStack>, types::EngineError> {
         let builder = self.take(builder)?;
         let stack = builder
-            .start(self.ip_routes(routes)?)
+            .start(self.take(config)?)
             .map_err(map_engine_error)?;
         tracing::info!(target: "plumbd::policy", event = "inbound_listening", stack = stack.id().get(), "IP stack started");
         self.push(stack)

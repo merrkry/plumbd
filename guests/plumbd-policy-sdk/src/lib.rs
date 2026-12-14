@@ -88,9 +88,18 @@ macro_rules! clone_handle {
     };
 }
 
+impl types::TableId {
+    pub const LOCAL: Self = Self { raw: 255 };
+    pub const MAIN: Self = Self { raw: 254 };
+
+    pub const fn new(raw: u32) -> Self {
+        Self { raw }
+    }
+}
+
 impl types::IpStackBuilder {
-    pub fn start(self, routes: &[types::IpRoute<'_>]) -> Result<types::IpStack, EngineError> {
-        engine::start_ip_stack(self, routes)
+    pub fn start(self, config: types::IpRouting) -> Result<types::IpStack, EngineError> {
+        engine::start_ip_stack(self, config)
     }
 }
 

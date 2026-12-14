@@ -6,6 +6,7 @@ mod forward;
 mod fragments;
 mod packet;
 mod reassembly;
+mod routing;
 mod sockets;
 mod stack;
 mod storage;
@@ -21,8 +22,9 @@ pub use endpoint::{
 };
 pub use packet::{IpMeta, TransportProtocol, unicast};
 pub use plumbd_netstack::wire::IpCidr;
+pub use routing::{Action, Origin, Route, RouteTable, Router, Routing, Rule, TableId};
 pub use sockets::{IpDialer, IpSockets, TcpListener};
-pub use stack::{Action, Handler, InterfaceId, IpInterface, IpStack, Route, Router};
+pub use stack::{Handler, InterfaceId, IpInterface, IpStack};
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod memory;

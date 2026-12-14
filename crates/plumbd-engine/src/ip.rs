@@ -1,10 +1,11 @@
 use crate::{
-    Engine, EngineError, EngineInner, InterfaceId, IpAction, IpCidr, IpInterface, IpRoute,
-    IpStackId, Result, SessionOrigin, Tier, Transports, proto::EngineInboundHandler,
-    resources::Handle, sessions::SessionRegistry,
+    Engine, EngineError, EngineInner, InterfaceId, IpAction, IpInterface, IpStackId, Result,
+    Routing, SessionOrigin, Tier, Transports, proto::EngineInboundHandler, resources::Handle,
+    sessions::SessionRegistry,
 };
+use parking_lot::Mutex;
 use plumbd_core::{CoreError, TunConfig};
-use plumbd_ip::{Action, Handler, Route, Router};
+use plumbd_ip::Router;
 use plumbd_tun::TunError;
 use std::sync::{Arc, Weak};
 
@@ -25,6 +26,7 @@ pub struct IpStackBuilder {
 
 pub struct Stack {
     router: Router,
+    routing: Mutex<Routing>,
     sessions: Arc<SessionRegistry>,
 }
 
@@ -60,28 +62,20 @@ impl IpStackBuilder {
         Ok(id)
     }
 
-    pub fn add_address(&mut self, id: InterfaceId, address: IpCidr) -> Result<()> {
-        self.interfaces
-            .iter_mut()
-            .find(|i| i.id() == id)
-            .ok_or_else(|| EngineError::InvalidConfig("unknown IP interface".into()))?
-            .add_address(address)
-            .map_err(EngineError::InvalidConfig)
-    }
-
     /// Publish the initial routes before accepting any packets.
-    pub fn start(self, routes: Vec<IpRoute>) -> Result<IpStack> {
+    pub fn start(self, routing: Routing) -> Result<IpStack> {
         let engine = self.engine.upgrade().ok_or(EngineError::Stopped)?;
         let stack = plumbd_ip::IpStack::new(self.interfaces).map_err(EngineError::InvalidConfig)?;
         let control = Stack {
             router: stack.router(),
+            routing: Mutex::default(),
             sessions: engine.sessions.clone(),
         };
         let handle =
             engine
                 .registry
                 .register(IpStackId::from_raw, Arc::new(control), Tier::EntryPoint)?;
-        handle.replace_routes(routes)?;
+        handle.apply(routing)?;
         let graceful = handle.graceful();
         let run = stack.run(graceful.admission().clone(), graceful.work().clone());
         graceful
@@ -97,72 +91,42 @@ impl IpStackBuilder {
 }
 
 impl IpStack {
-    pub fn add_address(&self, id: InterfaceId, address: IpCidr) -> Result<()> {
-        let _work = self
-            .graceful()
-            .work()
-            .track()
-            .map_err(|_| EngineError::Closed)?;
-        self.get()?
-            .router
-            .add_address(id, address)
-            .map_err(EngineError::InvalidConfig)
+    /// Return an independent, editable snapshot of the explicit configuration.
+    pub fn routing(&self) -> Result<Routing> {
+        Ok(self.get()?.routing.lock().clone())
     }
 
-    /// Compile wildcard interceptions for each ingress so sessions retain their
-    /// actual origin even after a route replacement.
-    pub fn replace_routes(&self, routes: Vec<IpRoute>) -> Result<()> {
+    /// Publish the complete configuration or leave the active snapshot unchanged.
+    pub fn apply(&self, routing: Routing) -> Result<()> {
         let _work = self
             .graceful()
             .work()
             .track()
             .map_err(|_| EngineError::Closed)?;
         let stack = self.get()?;
-        let mut rules = Vec::with_capacity(routes.len());
-        for route in routes {
-            let IpRoute {
-                ingress,
-                destination,
-                action,
-            } = route;
-            let action = match action {
-                IpAction::Local => Action::Local,
-                IpAction::Drop => Action::Drop,
-                IpAction::Forward(id) => Action::Forward(id),
-                IpAction::Intercept(handlers) => {
-                    handlers.get()?.require(Transports::Both)?;
-                    let bind = |interface| {
-                        Arc::new(EngineInboundHandler {
-                            sessions: stack.sessions.clone(),
-                            origin: Some(SessionOrigin::Intercept {
-                                stack: self.id(),
-                                interface,
-                            }),
-                            handlers: handlers.clone(),
-                            graceful: self.graceful().clone(),
-                        }) as Handler
-                    };
-                    if let Some(id) = ingress {
-                        Action::Intercept(bind(id))
-                    } else {
-                        rules.extend(stack.router.interfaces().map(|id| Route {
-                            ingress: Some(id),
-                            destination,
-                            action: Action::Intercept(bind(id)),
-                        }));
-                        continue;
-                    }
-                }
-            };
-            rules.push(Route {
-                ingress,
-                destination,
-                action,
-            });
+        for rule in routing.rules() {
+            if let IpAction::Intercept(handlers) = &rule.action {
+                handlers.get()?.require(Transports::Both)?;
+            }
         }
+        let mut current = stack.routing.lock();
         stack
             .router
-            .replace(rules)
-            .map_err(EngineError::InvalidConfig)
+            .apply_with(&routing, |handlers, interface| {
+                Arc::new(EngineInboundHandler {
+                    sessions: stack.sessions.clone(),
+                    origin: Some(SessionOrigin::Intercept {
+                        stack: self.id(),
+                        interface,
+                    }),
+                    handlers: handlers.clone(),
+                    graceful: self.graceful().clone(),
+                })
+            })
+            .map_err(EngineError::InvalidConfig)?;
+        let old = std::mem::replace(&mut *current, routing);
+        drop(current);
+        drop(old);
+        Ok(())
     }
 }

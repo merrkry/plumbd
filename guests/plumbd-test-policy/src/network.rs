@@ -795,7 +795,7 @@ pub async fn affinity(
             forward(&chosen.outbound, request).await
         },
     )?;
-    let stack = builder.start(&[route.intercept_all()])?;
+    let stack = builder.start(route.intercept_all()?)?;
     engine::shutdown_requested().await;
     stack.drain(None).await;
     // The map stays live. Only affinity expiry can release its choice.

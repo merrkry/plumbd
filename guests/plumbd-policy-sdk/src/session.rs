@@ -108,13 +108,15 @@ mod wire {
 }
 
 impl types::SessionHandler {
-    /// Intercept all TCP and UDP traffic reaching this rule.
-    pub fn intercept_all(&self) -> types::IpRoute<'_> {
-        types::IpRoute {
-            ingress: None,
+    /// Build a configuration that intercepts incoming traffic on every interface.
+    pub fn intercept_all(&self) -> Result<types::IpRouting> {
+        let config = engine::new_ip_routing()?;
+        config.replace_rules(&[types::IpRule {
+            origin: types::IpOrigin::All,
             destination: None,
             action: types::IpAction::Intercept(self),
-        }
+        }])?;
+        Ok(config)
     }
 
     /// Borrow an established input for one decision. On return or cancellation,

@@ -225,7 +225,7 @@ async fn ice_peers_resume_on_discovered_endpoints_after_session_closure() {
     let mut builder = engine.ip_stack();
     builder.attach(tun).unwrap();
     let _stack = builder
-        .start(vec![IpRoute::intercept_all(Forward::new(outbound))])
+        .start(Routing::intercept_all(Forward::new(outbound)))
         .unwrap();
     tokio::time::timeout(limit, call(Network::Tun { input, output }, Some(&engine)))
         .await

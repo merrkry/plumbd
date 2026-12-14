@@ -76,9 +76,9 @@ impl EngineLauncher for NativeTunLauncher {
             let address = tun.name().to_owned();
             let mut builder = engine.ip_stack();
             builder.attach(tun)?;
-            let stack = builder.start(vec![plumbd_engine::IpRoute::intercept_all(
-                Forward::new(outbound),
-            )])?;
+            let stack = builder.start(plumbd_engine::Routing::intercept_all(Forward::new(
+                outbound,
+            )))?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
             Ok(plumbd_host::hold_until_shutdown(stack))
         })

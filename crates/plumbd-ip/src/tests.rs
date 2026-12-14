@@ -3,7 +3,7 @@ mod sockets;
 mod udp_lifecycle;
 
 use crate::{
-    IpInterface, IpStack, Received, Route,
+    IpInterface, IpStack, Received, Routing,
     fragments::Routes,
     memory,
     packet::{self, Decoder, FlowKey, RouteKey},
@@ -38,11 +38,11 @@ struct Running {
 }
 
 impl Running {
-    fn start(stack: IpStack, rules: Vec<Route<crate::Handler>>) -> Self {
+    fn start(stack: IpStack) -> Self {
         let (root, _cancel) = Context::root();
         let scope = Graceful::new(&root);
         let router = stack.router();
-        router.replace(rules).unwrap();
+
         let task = tokio::spawn(stack.run(scope.admission().clone(), scope.work().clone()));
         Self {
             router,
@@ -942,7 +942,7 @@ async fn run(queues: Vec<memory::Interface>, mtu: u16, context: EchoConfig) -> s
     let stack = IpStack::new(vec![link]).unwrap();
     stack
         .router()
-        .replace(vec![Route::all(crate::Action::Intercept(context.handler))])
+        .apply(&Routing::intercept_all(context.handler))
         .unwrap();
     stack.run(context.admission, context.work).await
 }

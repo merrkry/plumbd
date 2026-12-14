@@ -210,7 +210,7 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
             })?;
             let builder = engine::new_ip_stack()?;
             builder.attach(link)?;
-            let stack = builder.start(&[handler.intercept_all()])?;
+            let stack = builder.start(handler.intercept_all()?)?;
             engine::shutdown_requested().await;
             stack.drain(None).await;
             return Ok(());
