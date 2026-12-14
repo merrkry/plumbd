@@ -757,6 +757,45 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
 #[cfg(all(unix, feature = "socks5-inbound", feature = "socks5-outbound"))]
 #[tokio::test]
 async fn wasi_socks5_connect_and_udp_associate_between_userspace_stacks() {
+    stack_guest(tun_pair(), "PLUMBD_STACK_SOCKS5", "1").await;
+}
+
+#[cfg(all(
+    unix,
+    feature = "wireguard",
+    feature = "socks5-inbound",
+    feature = "socks5-outbound"
+))]
+#[tokio::test]
+async fn wasi_wireguard_runs_a_proxy_over_userspace_udp() {
+    stack_guest(tun_pair(), "PLUMBD_WIREGUARD", "proxy").await;
+}
+
+#[cfg(all(target_os = "linux", feature = "wireguard"))]
+#[tokio::test]
+async fn wasi_wireguard_recovers_after_a_peer_dns_change() {
+    stack_guest(Arc::new(DefaultPlatformHost), "PLUMBD_WIREGUARD", "dns").await;
+}
+
+#[cfg(feature = "wireguard")]
+#[tokio::test]
+async fn wasi_wireguard_releases_the_socket_on_invalid_config_and_failed_start() {
+    stack_guest(Arc::new(DefaultPlatformHost), "PLUMBD_WIREGUARD", "invalid").await;
+}
+
+#[cfg(not(feature = "wireguard"))]
+#[tokio::test]
+async fn wasi_wireguard_disabled_releases_the_socket() {
+    stack_guest(
+        Arc::new(DefaultPlatformHost),
+        "PLUMBD_WIREGUARD",
+        "disabled",
+    )
+    .await;
+}
+
+#[cfg(all(unix, feature = "socks5-inbound", feature = "socks5-outbound"))]
+fn tun_pair() -> Arc<dyn plumbd_core::PlatformHost> {
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
 
     struct Link {
@@ -779,25 +818,38 @@ async fn wasi_socks5_connect_and_udp_associate_between_userspace_stacks() {
     }
 
     let (client, proxy) = UnixDatagram::pair().unwrap();
+    Arc::new(Link {
+        client: Arc::new(client.into()),
+        proxy: Arc::new(proxy.into()),
+    })
+}
+
+async fn stack_guest(platform: Arc<dyn plumbd_core::PlatformHost>, name: &str, value: &str) {
     let host = HostRuntime::new(
-        Arc::new(Link {
-            client: Arc::new(client.into()),
-            proxy: Arc::new(proxy.into()),
-        }),
+        platform,
         HostConfig {
             shutdown_timeout: Duration::from_secs(5),
         },
     );
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
+        allow_direct_network: false,
+        ..Default::default()
+    })
+    .unwrap();
     let launcher = runtime.launcher(
         PolicySource::Bytes(test_policy_wasm()),
         PolicyInstanceConfig {
-            env: vec![("PLUMBD_STACK_SOCKS5".into(), "1".into())],
+            env: vec![(name.into(), value.into())],
             ..Default::default()
         },
     );
     let instance = host.start(launcher).await.unwrap();
-    assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), instance.wait())
+        .await
+        .expect("stack policy timed out")
+        .unwrap();
+    assert_eq!(outcome, ShutdownOutcome::Drained);
+    assert_eq!(instance.engine.resource_count(), 0);
 }
 
 #[cfg(unix)]

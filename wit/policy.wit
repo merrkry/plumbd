@@ -159,6 +159,49 @@ interface types {
         congestion-control: option<tun-congestion-control>,
     }
 
+    /// Keys contain exactly 32 raw bytes.
+    type wireguard-key = list<u8>;
+    record wireguard-peer {
+        public-key: wireguard-key,
+        preshared-key: option<wireguard-key>,
+        allowed-ips: list<ip-prefix>,
+        /// A passive peer can learn this from its first handshake.
+        endpoint: option<socket-address>,
+        /// Omit to disable persistent keepalives. The interval must be nonzero.
+        persistent-keepalive-secs: option<u16>,
+    }
+    record wireguard-config {
+        name: string,
+        mtu: u16,
+        private-key: wireguard-key,
+        peers: list<wireguard-peer>,
+    }
+    /// Byte counters include handshakes and do not imply outer UDP delivery.
+    record wireguard-peer-info {
+        public-key: wireguard-key,
+        endpoint: option<socket-address>,
+        time-since-last-handshake-ms: option<u64>,
+        tx-bytes: u64,
+        rx-bytes: u64,
+    }
+
+    resource wireguard;
+
+    /// Control handles do not keep the interface alive. Calls return closed
+    /// before the stack starts and once it stops accepting work.
+    resource wireguard-control {
+        duplicate: func() -> wireguard-control;
+        /// Return snapshots in configuration order.
+        peers: async func() -> result<list<wireguard-peer-info>, engine-error>;
+        /// Preserve the session. Later authenticated traffic may move the peer again.
+        update-endpoint: async func(key: wireguard-key, endpoint: socket-address) -> result<_, engine-error>;
+    }
+
+    record attached-wireguard {
+        link: attached-interface,
+        control: wireguard-control,
+    }
+
     record interface-id { raw: u64 }
     record ip-stack-id { raw: u64 }
 
@@ -168,12 +211,14 @@ interface types {
 
     resource ip-stack-builder {
         /// Transfer packet I/O to the stack. Its ID is valid only in this stack.
-        attach: func(link: ip-interface) -> result<attached-interface, engine-error>;
+        attach-interface: func(link: ip-interface) -> result<attached-interface, engine-error>;
+        attach-wireguard: func(link: wireguard) -> result<attached-wireguard, engine-error>;
     }
 
     /// Dropping this handle leaves the interface attached.
     resource attached-interface {
         id: func() -> interface-id;
+        duplicate: func() -> attached-interface;
         /// Requires a running stack. Force this egress even if originated
         /// rules would drop the packet. Ingress checks still apply to replies.
         outbound: func() -> result<outbound, engine-error>;
@@ -466,7 +511,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
-        ip-interface, ip-routing, ip-stack-builder, ip-stack, socket-hints,
+        ip-interface, ip-routing, ip-stack-builder, ip-stack, wireguard, wireguard-config, socket-hints,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
@@ -678,6 +723,9 @@ interface engine {
 
     /// TUN addresses configure the host only. The userspace interface starts unnumbered.
     create-tun: func(config: tun-config) -> result<ip-interface, engine-error>;
+    /// Consume a bound UDP socket. A userspace transport needs its own live stack.
+    /// AllowedIPs selects peers within the interface and installs no stack routes.
+    create-wireguard: func(config: wireguard-config, socket: udp-socket) -> result<wireguard, engine-error>;
     new-ip-stack: func() -> result<ip-stack-builder, engine-error>;
     new-ip-routing: func() -> result<ip-routing, engine-error>;
     start-ip-stack: func(builder: ip-stack-builder, config: ip-routing) -> result<ip-stack, engine-error>;

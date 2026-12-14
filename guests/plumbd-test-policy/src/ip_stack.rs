@@ -1,4 +1,5 @@
 use plumbd_policy_sdk::{
+    Attachable, Attached, IpStack,
     dns::record_type,
     dns_handler,
     engine::{self, DnsData, DnsSection, DnsTarget},
@@ -7,10 +8,7 @@ use plumbd_policy_sdk::{
 };
 use std::net::{IpAddr, Ipv4Addr};
 
-fn stack(
-    name: &str,
-    address: &str,
-) -> Result<(types::IpStack, types::AttachedInterface), EngineError> {
+pub(super) fn stack(name: &str, address: &str) -> Result<(types::IpStack, Attached), EngineError> {
     let tun = engine::create_tun(&types::TunConfig {
         name: name.into(),
         mtu: 1500,
@@ -18,8 +16,15 @@ fn stack(
         udp_idle_timeout_ms: None,
         congestion_control: None,
     })?;
+    start(tun, address)
+}
+
+pub(super) fn start<I: Attachable>(
+    device: I,
+    address: &str,
+) -> Result<(IpStack, Attached<I>), EngineError> {
     let builder = engine::new_ip_stack()?;
-    let link = builder.attach(tun)?;
+    let link = builder.attach(device)?;
     assert!(matches!(link.outbound(), Err(EngineError::Closed(_))));
     let config = engine::new_ip_routing()?;
     config.add_address(
@@ -64,6 +69,14 @@ async fn query(
 pub async fn socks5() -> Result<(), EngineError> {
     let (client, link) = stack("client", "192.0.2.1")?;
     let (proxy, _proxy_link) = stack("proxy", "192.0.2.2")?;
+    exercise_proxy(client, link, proxy).await
+}
+
+pub(super) async fn exercise_proxy<I: Attachable>(
+    client: IpStack,
+    link: Attached<I>,
+    proxy: IpStack,
+) -> Result<(), EngineError> {
     let local = "192.0.2.1:0".parse()?;
     let remote = "192.0.2.2:0".parse()?;
     super::network::tcp_exchange(proxy.bind_tcp(remote).await?, client.bind_tcp(local).await?)

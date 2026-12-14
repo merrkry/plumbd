@@ -88,15 +88,11 @@ impl types::TableId {
     }
 }
 
-impl types::IpStackBuilder {
-    pub fn start(self, config: types::IpRouting) -> Result<types::IpStack, EngineError> {
-        engine::start_ip_stack(self, config)
-    }
-}
-
 clone_handle!(
     Inbound,
     IpStack,
+    AttachedInterface,
+    WireguardControl,
     Outbound,
     DnsClient,
     Resolver,
@@ -110,6 +106,8 @@ mod address;
 pub use address::*;
 mod io;
 pub use io::TcpStream;
+mod ip;
+pub use ip::*;
 mod network;
 mod session;
 mod socket;
