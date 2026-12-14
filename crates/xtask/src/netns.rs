@@ -78,68 +78,64 @@ pub fn in_isolated_netns() -> Result<bool> {
 /// Re-executes the current `xtask` binary with the same arguments inside an
 /// isolated Linux network namespace, trying unprivileged `unshare -Urn` first
 /// and falling back to `unshare --net` (when root) or `sudo -n unshare --net`.
-pub fn reexec_in_isolated_netns(extra_env: &[(&str, &str)]) -> Result<()> {
+pub fn reexec_in_isolated_netns() -> Result<()> {
+    run_in_isolated_netns(
+        env::args().skip(1),
+        &[
+            "sh",
+            "-c",
+            "ip link set lo up && sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null && ip tuntap add mode tun dev probe0 && ip link del probe0",
+        ],
+    )
+}
+
+/// Launch just the selected test, even when called from the nightly suite.
+pub fn run_in_isolated_netns(
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    probe: &[&str],
+) -> Result<()> {
     let parent = current_netns_id()?;
     let exe = env::current_exe().context("resolve current xtask executable")?;
-    let args: Vec<String> = env::args().skip(1).collect();
-
     // SAFETY: `geteuid` has no preconditions and never fails.
     let is_root = unsafe { libc::geteuid() == 0 };
-
-    let (program, cmd_args) = if is_root {
-        let mut cmd_args = vec!["--net".to_owned(), "--".to_owned()];
-        cmd_args.push(exe.to_string_lossy().into_owned());
-        cmd_args.extend(args.iter().cloned());
-        ("unshare", cmd_args)
+    let mut cmd = if is_root {
+        let mut cmd = Command::new("unshare");
+        cmd.arg("--net");
+        cmd
+    } else if Command::new("unshare")
+        .arg("-Urn")
+        .args(probe)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let mut cmd = Command::new("unshare");
+        cmd.arg("-Urn");
+        cmd
     } else {
-        let unpriv_ok = Command::new("unshare")
-            .args([
-                "-Urn",
-                "sh",
-                "-c",
-                "ip link set lo up && sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null && ip tuntap add mode tun dev probe0 && ip link del probe0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-
-        if unpriv_ok {
-            let mut cmd_args = vec!["-Urn".to_owned(), "--".to_owned()];
-            cmd_args.push(exe.to_string_lossy().into_owned());
-            cmd_args.extend(args.iter().cloned());
-            ("unshare", cmd_args)
-        } else {
-            let mut cmd_args = vec![
-                "-n".to_owned(),
-                "env".to_owned(),
-                format!("{PARENT_NETNS_ENV}={parent}"),
-            ];
-            for (k, v) in extra_env {
-                cmd_args.push(format!("{k}={v}"));
-            }
-            cmd_args.extend([
-                "unshare".to_owned(),
-                "--net".to_owned(),
-                "--".to_owned(),
-                exe.to_string_lossy().into_owned(),
-            ]);
-            cmd_args.extend(args.iter().cloned());
-            ("sudo", cmd_args)
-        }
+        let mut cmd = Command::new("sudo");
+        cmd.args([
+            "-n",
+            "env",
+            &format!("{PARENT_NETNS_ENV}={parent}"),
+            "unshare",
+            "--net",
+        ]);
+        cmd
     };
 
-    let mut cmd = Command::new(program);
-    cmd.args(&cmd_args).env(PARENT_NETNS_ENV, &parent);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     let status = cmd
+        .arg("--")
+        .arg(exe)
+        .args(args)
+        .env(PARENT_NETNS_ENV, parent)
         .status()
-        .with_context(|| format!("failed to launch isolated netns via `{program}`"))?;
-    if !status.success() {
-        bail!("isolated netns command exited with {status}");
-    }
+        .context("failed to launch isolated netns")?;
+    ensure!(
+        status.success(),
+        "isolated netns command exited with {status}"
+    );
     Ok(())
 }
 

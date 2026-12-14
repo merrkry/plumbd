@@ -547,7 +547,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         args.release || (args.profile != BenchProfile::Smoke && !args.udp_churn_check);
     if !in_isolated_netns()? {
         let _ = build_e2e_artifacts(root, use_release)?;
-        return reexec_in_isolated_netns(&[]);
+        return reexec_in_isolated_netns();
     }
 
     let artifacts = TunArtifacts::resolve(root, use_release)?;

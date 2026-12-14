@@ -29,6 +29,7 @@ bytes.workspace = true
 libc.workspace = true
 plumbd-proto = { workspace = true, features = ["socks5-inbound"] }
 rcgen.workspace = true
+x25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

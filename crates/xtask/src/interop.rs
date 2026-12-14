@@ -1,8 +1,7 @@
-//! Pure-Rust dual-side protocol interoperability suite against external
-//! `sing-box`, `xray`, and `hysteria` binaries, exercising real `plumbd run --policy`
-//! WASI 0.3 daemons end-to-end.
+//! Interoperability with independent protocol implementations.
 
 pub(crate) mod udp;
+mod wireguard;
 mod xray;
 
 use crate::netns::{PlumbdDaemon, build_e2e_policy_wasm, build_host_packages, built_binary_path};
@@ -38,6 +37,7 @@ pub enum InteropSuite {
     Anytls,
     Vless,
     Hysteria2,
+    Wireguard,
 }
 
 #[derive(Debug, Args)]
@@ -51,10 +51,13 @@ pub struct InteropArgs {
     /// Path to Xray-core (also discovered via XRAY_BIN or PATH).
     #[arg(long)]
     pub xray: Option<PathBuf>,
+    /// Path to WireGuard's `wg` tool (also discovered via WG_BIN or PATH).
+    #[arg(long)]
+    pub wg: Option<PathBuf>,
     /// Protocol suite to execute.
     #[arg(long, value_enum, default_value_t = InteropSuite::All)]
     pub suite: InteropSuite,
-    /// Fail if any required external peer binary (`sing-box`, `xray`, `hysteria`) is missing.
+    /// Fail if a requested external peer binary is missing.
     #[arg(long, default_value_t = false)]
     pub require_all: bool,
     /// Build release `plumbd` and WASI policy binaries instead of debug.
@@ -951,6 +954,18 @@ pub(super) fn find_sing_box(explicit: Option<&PathBuf>) -> Option<PathBuf> {
 }
 
 pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
+    if matches!(args.suite, InteropSuite::All | InteropSuite::Wireguard) {
+        if let Some(wg) = find_binary(args.wg.as_ref(), "WG_BIN", "wg") {
+            wireguard::run(&wg)?;
+        } else if args.require_all {
+            bail!("--require-all set, but `wg` was not found (set --wg or WG_BIN)");
+        } else {
+            eprintln!("xtask interop: `wg` not found, skipping WireGuard");
+        }
+        if args.suite == InteropSuite::Wireguard {
+            return Ok(());
+        }
+    }
     let sing_box = find_sing_box(args.sing_box.as_ref());
     let hysteria = find_binary(args.hysteria.as_ref(), "HYSTERIA_BIN", "hysteria");
 
@@ -1022,7 +1037,7 @@ pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
                     InteropSuite::Socks5 => ctx.run_socks5_suite(sb).await?,
                     InteropSuite::Ss2022 => ctx.run_ss2022_suite(sb).await?,
                     InteropSuite::Anytls => ctx.run_anytls_suite(sb).await?,
-                    InteropSuite::Hysteria2 | InteropSuite::Vless => {}
+                    InteropSuite::Hysteria2 | InteropSuite::Vless | InteropSuite::Wireguard => {}
                 }
             } else {
                 eprintln!("xtask interop: `sing-box` not found, skipping sing-box suites");

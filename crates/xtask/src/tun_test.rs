@@ -232,7 +232,7 @@ fn mtus_for(profile: TunProfile) -> &'static [u16] {
 pub fn run(root: &Path, args: TunTestArgs) -> Result<()> {
     if !in_isolated_netns()? {
         let _ = build_e2e_artifacts(root, args.release)?;
-        return reexec_in_isolated_netns(&[]);
+        return reexec_in_isolated_netns();
     }
 
     let artifacts = TunArtifacts::resolve(root, args.release)?;

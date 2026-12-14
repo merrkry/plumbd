@@ -136,7 +136,7 @@ async fn measure(label: &str, path: ClientPath, primary: IpAddr, alternate: IpAd
 pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
     if !in_isolated_netns()? {
         build_e2e_artifacts(root, false)?;
-        return reexec_in_isolated_netns(&[]);
+        return reexec_in_isolated_netns();
     }
     configure_isolated_network("20000 65535")?;
     // Linux normally selects each local destination as its own source. Use
