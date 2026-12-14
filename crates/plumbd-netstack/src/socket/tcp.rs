@@ -1480,6 +1480,11 @@ impl<B: Buffer> Socket<B> {
         }
 
         self.state = state;
+        // No more application data can carry the ACK for the peer's FIN.
+        // Make it dispatchable even if a delayed ACK was already pending.
+        if state == State::TimeWait {
+            self.ack_delay_timer = AckDelayTimer::Immediate;
+        }
 
         {
             // Wake all tasks waiting. Even if we haven't received/sent data, this
