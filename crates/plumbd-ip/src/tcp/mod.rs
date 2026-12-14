@@ -511,13 +511,6 @@ impl Connection {
                 self.shared.writer.wake();
             }
         }
-        if self.socket.state() == State::TimeWait && stopping && self.direct.is_none() {
-            self.closed_normally = true;
-            return Turn {
-                progress: Progress::Closed,
-                accepted,
-            };
-        }
         let checksum_offload = self.checksum_offload;
         for _ in 0..32 {
             let mut sent = false;
@@ -555,7 +548,11 @@ impl Connection {
                 }
                 Ok(()) => {}
             }
-            if self.socket.state() == State::Closed {
+            // During drain we can skip the TIME_WAIT interval once the final
+            // ACK is queued. A full transmit queue still needs a retry.
+            if self.socket.state() == State::Closed
+                || (stopping && self.socket.state() == State::TimeWait && self.direct.is_none())
+            {
                 return Turn {
                     progress: Progress::Closed,
                     accepted,

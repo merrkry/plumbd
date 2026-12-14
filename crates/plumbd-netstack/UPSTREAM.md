@@ -16,6 +16,7 @@ The retained modules include all applicable upstream fixes through [`7de3776`](h
 3. **`TIME-WAIT` 4-tuple reuse**: `time_wait_reuse` checks whether a fresh bare SYN can safely reuse a `TIME-WAIT` tuple with no unread payload and computes a fresh initial sequence number.
 4. **Zero-window probe termination**: stops the zero-window probe timer once the transmit buffer drains (`fb6e96b`).
 5. **Out-of-order `FIN` buffering**: preserves out-of-order `FIN` delivery across gap reassembly (`e1a4c74`).
+6. **Final TCP acknowledgment**. Entering `TIME-WAIT` makes the ACK for the peer's FIN immediately eligible for transmission, even when the FIN carries data.
 
 ## Trimmed Scope
 

@@ -18,6 +18,7 @@ default = [
   "anytls-outbound",
   "hysteria2-inbound",
   "hysteria2-outbound",
+  "wireguard",
 ]
 http-inbound = ["plumbd-proto/http-inbound"]
 http-outbound = ["plumbd-proto/http-outbound"]
@@ -31,6 +32,7 @@ anytls-inbound = ["dep:plumbd-anytls", "plumbd-anytls/inbound"]
 anytls-outbound = ["dep:plumbd-anytls", "plumbd-anytls/outbound"]
 hysteria2-inbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/inbound"]
 hysteria2-outbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/outbound"]
+wireguard = ["dep:plumbd-wireguard"]
 
 [dependencies]
 ahash.workspace = true
@@ -45,6 +47,7 @@ plumbd-hysteria2 = { workspace = true, default-features = false, optional = true
 plumbd-proto = { workspace = true, default-features = false }
 plumbd-ss2022 = { workspace = true, default-features = false, optional = true }
 plumbd-tun.workspace = true
+plumbd-wireguard = { workspace = true, optional = true }
 socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
@@ -55,13 +58,13 @@ base64.workspace = true
 hickory-proto.workspace = true
 is.workspace = true
 plumbd-host.workspace = true
-plumbd-ip = { workspace = true, features = ["test-util"] }
 plumbd-netstack.workspace = true
 proptest.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-rustls.workspace = true
+x25519-dalek.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

@@ -43,7 +43,11 @@ impl Running {
         let scope = Graceful::new(&root);
         let router = stack.router();
 
-        let task = tokio::spawn(stack.run(scope.admission().clone(), scope.work().clone()));
+        let task = tokio::spawn(
+            stack
+                .start(scope.admission().clone(), scope.work().clone())
+                .unwrap(),
+        );
         Self {
             router,
             scope,
@@ -367,6 +371,15 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
 
 #[tokio::test]
 async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
+    active_close(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_drain_acknowledges_payload_on_the_final_fin() {
+    active_close(true).await;
+}
+
+async fn active_close(drain: bool) {
     struct ImmediateCloseHandler;
     impl plumbd_core::InboundHandler for ImmediateCloseHandler {
         fn handle_tcp(
@@ -458,6 +471,24 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
         }
     }
     assert_eq!(&body, b"bye");
+
+    if drain {
+        graceful.begin_drain();
+        in_txs[0]
+            .send(build_tcp_segment(
+                flow,
+                client_seq,
+                Some(server_seq),
+                TcpControl::Fin,
+                b"last",
+            ))
+            .await
+            .unwrap();
+        runner.await.unwrap().unwrap();
+        let (_, ack) = parse_tcp_frame(&out_rx.recv().await.expect("final ACK"));
+        assert_eq!(ack.ack_number, Some(TcpSeqNumber(client_seq + 5)));
+        return;
+    }
 
     // Client ACKs server FIN and sends its own FIN -> server transitions to `TimeWait`.
     in_txs[0]
@@ -944,7 +975,7 @@ async fn run(queues: Vec<memory::Interface>, mtu: u16, context: EchoConfig) -> s
         .router()
         .apply(&Routing::intercept_all(context.handler))
         .unwrap();
-    stack.run(context.admission, context.work).await
+    stack.start(context.admission, context.work)?.await
 }
 
 fn host_address(ip: std::net::IpAddr) -> crate::IpCidr {

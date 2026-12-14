@@ -19,7 +19,11 @@ pub use handler::{
 pub use inbound::Server;
 pub use ip::{Attached, IpStack, IpStackBuilder};
 pub use plumbd_ip::{
-    InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
+    Attachable, InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
+};
+#[cfg(feature = "wireguard")]
+pub use plumbd_wireguard::{
+    WireGuard, WireGuardConfig, WireGuardControl, WireGuardPeer, WireGuardPeerInfo,
 };
 pub use socket::{TcpListener, TcpSocket, TcpUdpSockets, UdpSocket};
 pub use system::System;

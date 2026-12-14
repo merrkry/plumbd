@@ -1,4 +1,4 @@
-//! Bounded, full-duplex IP links for tests. Either end can drive a worker queue.
+//! Bounded, full-duplex IP links. Either end can drive a worker queue.
 
 use crate::{PacketReceive, PacketSend, ReceiveBuffer, Received};
 use bytes::Bytes;
@@ -45,6 +45,17 @@ impl PacketReceive for Receiver {
 }
 
 impl Sender {
+    pub fn try_send(&self, packet: Bytes) -> io::Result<()> {
+        self.0
+            .get_ref()
+            .ok_or(io::ErrorKind::BrokenPipe)?
+            .try_send(packet)
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
+            })
+    }
+
     pub async fn send(&self, packet: Bytes) -> io::Result<()> {
         self.0
             .get_ref()

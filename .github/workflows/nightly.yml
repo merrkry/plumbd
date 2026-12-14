@@ -44,6 +44,10 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           scope: guests
+      - name: Install WireGuard tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wireguard-tools
       - name: Cache external interop peer binaries
         id: interop-cache
         uses: actions/cache@v6

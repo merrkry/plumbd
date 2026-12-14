@@ -29,6 +29,8 @@ pub(crate) struct Inputs {
 }
 
 type Runner = Box<dyn FnOnce(IpContext, Vec<Inputs>) -> BoxFuture<'static, io::Result<()>> + Send>;
+type Driver =
+    Box<dyn FnOnce(&Context, &Context) -> io::Result<BoxFuture<'static, io::Result<()>>> + Send>;
 
 /// Identity of one interface. Only the stack that owns it can use it in a route.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -53,6 +55,22 @@ impl InterfaceId {
     }
 }
 
+/// Split a device into the packet I/O owned by the stack and the operations
+/// available to its caller after attachment. A control must not keep I/O alive.
+pub trait Attachable {
+    type Control;
+
+    fn into_parts(self) -> (IpInterface, Self::Control);
+}
+
+impl Attachable for IpInterface {
+    type Control = ();
+
+    fn into_parts(self) -> (IpInterface, ()) {
+        (self, ())
+    }
+}
+
 pub struct IpInterface {
     name: String,
     mtu: usize,
@@ -61,6 +79,7 @@ pub struct IpInterface {
     pub udp_idle_timeout: Duration,
     pub congestion_control: TcpCongestionControl,
     run: Runner,
+    driver: Option<Driver>,
 }
 
 impl IpInterface {
@@ -75,6 +94,33 @@ impl IpInterface {
             queues.into_iter().map(|queue| move || Ok(queue)).collect(),
             false,
         )
+    }
+
+    /// Run a packet protocol alongside the interface workers. Startup claims
+    /// its transport synchronously. Admission closes to new control requests
+    /// on drain. Work continues until the last worker closes its sender or
+    /// the stack aborts.
+    pub fn driven<F>(
+        name: impl Into<String>,
+        mtu: u16,
+        capacity: usize,
+        start: impl FnOnce(&Context, &Context, crate::memory::Interface) -> io::Result<F>
+        + Send
+        + 'static,
+    ) -> Self
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let (worker, packets) = crate::memory::pair(capacity);
+        let mut interface = Self::new(name, mtu, vec![worker]);
+        interface.driver = Some(Box::new(move |admission, work| {
+            let run = start(admission, work, packets)?;
+            let work = work.clone();
+            Ok(Box::pin(
+                async move { work.run(run).await.unwrap_or(Ok(())) },
+            ))
+        }));
+        interface
     }
 
     /// Open each queue inside its own runtime so the readiness driver and
@@ -102,6 +148,7 @@ impl IpInterface {
             id: InterfaceId::next(),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             congestion_control: TcpCongestionControl::default(),
+            driver: None,
             run: Box::new(move |context, packets| {
                 Box::pin(run_workers(queues, mtu, context, dedicated, packets))
             }),
@@ -257,12 +304,19 @@ impl IpStack {
         self.local = Some(receiver);
     }
 
-    pub async fn run(self, admission: Context, work: Context) -> io::Result<()> {
+    pub fn start(
+        self,
+        admission: Context,
+        work: Context,
+    ) -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static> {
         let (work, cancel) = work.child();
         let mut tasks = FuturesUnordered::new();
         let drained = Arc::new(tokio::sync::Barrier::new(self.interfaces.len()));
         for (index, (interface, inputs)) in self.interfaces.into_iter().zip(self.inputs).enumerate()
         {
+            if let Some(start) = interface.driver {
+                tasks.push(start(&admission, &work)?);
+            }
             let ingress = Ingress {
                 index,
                 drained: drained.clone(),
@@ -280,13 +334,15 @@ impl IpStack {
         }
         // Only receive workers retain senders, so transmitters drain on shutdown.
         drop(self.ports);
-        let mut result = Ok(());
-        while let Some(done) = tasks.next().await {
-            if done.is_err() && result.is_ok() {
-                result = done;
-                cancel.cancel_with(plumbd_core::CancelCause::Aborted);
+        Ok(async move {
+            let mut result = Ok(());
+            while let Some(done) = tasks.next().await {
+                if done.is_err() && result.is_ok() {
+                    result = done;
+                    cancel.cancel_with(plumbd_core::CancelCause::Aborted);
+                }
             }
-        }
-        result
+            result
+        })
     }
 }

@@ -24,6 +24,11 @@ allow = [
   "0BSD",
   "CDLA-Permissive-2.0",
 ]
+exceptions = [
+  { crate = "gotatun-crypto", allow = ["MPL-2.0"] },
+  { crate = "gotatun-noise", allow = ["MPL-2.0"] },
+  { crate = "gotatun-packet", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "allow"
