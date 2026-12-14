@@ -12,17 +12,16 @@ async fn wait_for_event(
     lines: &mut Lines<BufReader<ChildStderr>>,
     event: &str,
     timeout: Duration,
-    mut on_line: impl FnMut(&str),
-) {
+) -> serde_json::Value {
     let deadline = Instant::now() + timeout;
-    let needle = format!("\"event\":\"{event}\"");
     let mut captured = Vec::new();
     loop {
         match tokio::time::timeout_at(deadline, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
-                on_line(&line);
-                if line.contains(&needle) {
-                    return;
+                if let Ok(mut entry) = serde_json::from_str::<serde_json::Value>(&line)
+                    && entry["fields"]["event"] == event
+                {
+                    return entry["fields"].take();
                 }
                 captured.push(line);
             }
@@ -83,26 +82,11 @@ async fn cli_direct_emits_lifecycle_events_and_shuts_down_on_sigterm() {
     let stderr = child.stderr.take().unwrap();
     let mut lines = BufReader::new(stderr).lines();
 
-    let mut listen_addr = None;
-    wait_for_event(
-        &mut lines,
-        "inbound_listening",
-        Duration::from_secs(15),
-        |line| {
-            if line.contains("\"event\":\"inbound_listening\"")
-                && let Some(start) = line.find("Socket(")
-            {
-                let rest = &line[start + 7..];
-                if let Some(end) = rest.find(')') {
-                    listen_addr = Some(rest[..end].to_string());
-                }
-            }
-        },
-    )
-    .await;
-    let listen_addr = listen_addr.expect("CLI did not log listening address");
-
-    let mut client = TcpStream::connect(&listen_addr).await.unwrap();
+    let fields = wait_for_event(&mut lines, "inbound_listening", Duration::from_secs(15)).await;
+    let listen_addr = fields["address"]
+        .as_str()
+        .expect("CLI did not log listening address");
+    let mut client = TcpStream::connect(listen_addr).await.unwrap();
     client.write_all(b"hello-cli").await.unwrap();
     client.shutdown().await.unwrap();
     let mut resp = Vec::new();
@@ -118,13 +102,7 @@ async fn cli_direct_emits_lifecycle_events_and_shuts_down_on_sigterm() {
         .unwrap();
     assert!(kill_status.success());
 
-    wait_for_event(
-        &mut lines,
-        "engine_stopped",
-        Duration::from_secs(15),
-        |_| {},
-    )
-    .await;
+    wait_for_event(&mut lines, "engine_stopped", Duration::from_secs(15)).await;
     let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
         .await
         .unwrap()
@@ -200,13 +178,7 @@ async fn cli_run_loads_wasi_policy_and_shuts_down_cleanly_on_sigterm() {
 
     // Debug-mode Wasmtime Cranelift JIT compilation of the guest component can
     // take >15s on loaded CI runners; allow a generous startup budget.
-    wait_for_event(
-        &mut lines,
-        "inbound_listening",
-        Duration::from_secs(60),
-        |_| {},
-    )
-    .await;
+    wait_for_event(&mut lines, "inbound_listening", Duration::from_secs(60)).await;
 
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
     client.write_all(b"hello-wasi-cli").await.unwrap();
@@ -224,13 +196,7 @@ async fn cli_run_loads_wasi_policy_and_shuts_down_cleanly_on_sigterm() {
         .unwrap();
     assert!(kill_status.success());
 
-    wait_for_event(
-        &mut lines,
-        "engine_stopped",
-        Duration::from_secs(15),
-        |_| {},
-    )
-    .await;
+    wait_for_event(&mut lines, "engine_stopped", Duration::from_secs(15)).await;
     let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
         .await
         .unwrap()
