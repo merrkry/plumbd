@@ -8,7 +8,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Validate incoming source addresses against the stack's current originated routes.
@@ -285,6 +288,7 @@ impl Compiled {
 pub struct Router {
     interfaces: Arc<[InterfaceId]>,
     current: Arc<RwLock<Compiled>>,
+    can_reject: Arc<AtomicBool>,
     changes: tokio::sync::watch::Sender<()>,
 }
 
@@ -299,6 +303,7 @@ impl Router {
         Self {
             interfaces,
             current: Arc::new(RwLock::new(current)),
+            can_reject: Arc::new(AtomicBool::new(false)),
             changes: tokio::sync::watch::Sender::new(()),
         }
     }
@@ -382,10 +387,34 @@ impl Router {
                 action,
             });
         }
-        let old = std::mem::replace(&mut *self.current.write(), next);
+        let can_reject = next.filters.iter().any(|f| *f != RpFilter::Disabled)
+            || next
+                .rules
+                .iter()
+                .any(|rule| matches!(rule.action, Action::Drop));
+        let old = {
+            let mut current = self.current.write();
+            let old = std::mem::replace(&mut *current, next);
+            // Publish under the same lock so concurrent updates cannot reorder the flag.
+            self.can_reject.store(can_reject, Ordering::Release);
+            old
+        };
         self.changes.send_replace(());
         drop(old);
         Ok(())
+    }
+
+    /// Only explicit drops and source validation can override a live interception.
+    pub(crate) fn rejects_interception(
+        &self,
+        ingress: usize,
+        ip: &plumbd_netstack::wire::IpRepr,
+    ) -> bool {
+        self.can_reject.load(Ordering::Acquire)
+            && matches!(
+                self.ingress(ingress, ip.src_addr(), ip.dst_addr()),
+                Decision::Reject
+            )
     }
 
     pub(crate) fn ingress(

@@ -303,17 +303,21 @@ impl Worker {
                 self.forward_raw(frame, owner);
                 return Ok(());
             }
+            if self.active(key) {
+                let ingress = &self.context.ingress;
+                if !ingress
+                    .ports
+                    .router
+                    .rejects_interception(ingress.index, &meta.ip)
+                    && let Some(packet) = parsed.decode(decoder, now)
+                {
+                    self.packet(packet, Some(&frame), None, false, now)?;
+                }
+                return Ok(());
+            }
         }
         let decision = self.context.ingress.lookup(&meta.ip);
         if matches!(decision, Decision::Reject) {
-            return Ok(());
-        }
-        if let Some(key) = key
-            && self.active(key)
-        {
-            if let Some(packet) = parsed.decode(decoder, now) {
-                self.packet(packet, Some(&frame), None, false, now)?;
-            }
             return Ok(());
         }
 
