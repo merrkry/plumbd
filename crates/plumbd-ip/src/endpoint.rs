@@ -335,14 +335,19 @@ where
         runtimes.spawn(&mut workers, id, dedicated, work)?;
     }
 
+    let drained = local_context.ingress.drained.clone();
     drop(local_context);
     let result = async {
         let mut remaining = count;
-        while remaining > 0 {
+        // An idle interface may still carry packets for another worker's socket.
+        let all_drained = drained.wait();
+        tokio::pin!(all_drained);
+        loop {
             tokio::select! {
                 biased;
                 _ = local_work.cancelled() => return Ok(()),
-                Some(_) = drains.recv() => remaining -= 1,
+                Some(_) = drains.recv(), if remaining > 0 => remaining -= 1,
+                _ = &mut all_drained, if remaining == 0 => break,
                 () = shared.fragments.expire() => {},
                 result = workers.join_next() => {
                     match result {

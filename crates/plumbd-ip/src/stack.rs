@@ -10,7 +10,7 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use plumbd_core::{BoxFuture, Context, InboundHandler, TcpCongestionControl, queue};
-use plumbd_netstack::wire::IpAddress;
+use plumbd_netstack::wire::IpRepr;
 use std::{
     io,
     num::NonZeroU64,
@@ -122,7 +122,10 @@ pub(crate) enum Decision {
     Local,
     Intercept(Handler),
     Forward(usize),
+    /// No matching rule. Existing intercepted sessions retain their handler.
     Drop,
+    /// Explicit policy denial or failed source validation, including live traffic.
+    Reject,
 }
 
 impl Decision {
@@ -145,7 +148,9 @@ pub struct IpStack {
 pub(crate) struct Egress {
     hash: ahash::RandomState,
     pub inboxes: Vec<queue::Sender<Forwarded>>,
-    mtu: usize,
+    pub mtu: usize,
+    pub congestion_control: TcpCongestionControl,
+    pub capabilities: Vec<std::sync::OnceLock<crate::tcp::Link>>,
     pub queues: Vec<queue::Sender<Transmit>>,
 }
 
@@ -168,6 +173,8 @@ impl Egress {
                 hash: ahash::RandomState::new(),
                 inboxes,
                 mtu: link.mtu,
+                congestion_control: link.congestion_control,
+                capabilities: (0..link.queues).map(|_| Default::default()).collect(),
                 queues,
             },
             inputs,
@@ -176,6 +183,9 @@ impl Egress {
 
     // Active opens and received segments must reach the same TCP state.
     pub fn owner(&self, key: crate::packet::RouteKey) -> usize {
+        if self.inboxes.len() == 1 {
+            return 0;
+        }
         debug_assert!(!self.inboxes.is_empty());
         (self.hash.hash_one(key) as usize) % self.inboxes.len()
     }
@@ -183,15 +193,17 @@ impl Egress {
 
 #[derive(Clone)]
 pub(crate) struct Ingress {
-    index: usize,
-    router: Router,
+    pub index: usize,
+    pub drained: Arc<tokio::sync::Barrier>,
     pub ports: Arc<Ports>,
     pub local: Option<queue::Sender<Received>>,
 }
 
 impl Ingress {
-    pub fn lookup(&self, destination: IpAddress) -> Decision {
-        self.router.lookup(self.index, destination)
+    pub fn lookup(&self, ip: &IpRepr) -> Decision {
+        self.ports
+            .router
+            .ingress(self.index, ip.src_addr(), ip.dst_addr())
     }
 
     pub fn link(&self) -> &Egress {
@@ -248,11 +260,12 @@ impl IpStack {
     pub async fn run(self, admission: Context, work: Context) -> io::Result<()> {
         let (work, cancel) = work.child();
         let mut tasks = FuturesUnordered::new();
+        let drained = Arc::new(tokio::sync::Barrier::new(self.interfaces.len()));
         for (index, (interface, inputs)) in self.interfaces.into_iter().zip(self.inputs).enumerate()
         {
             let ingress = Ingress {
                 index,
-                router: self.router.clone(),
+                drained: drained.clone(),
                 ports: self.ports.clone(),
                 local: self.local.clone(),
             };

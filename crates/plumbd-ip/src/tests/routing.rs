@@ -55,6 +55,7 @@ fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit
     let stack = IpStack::new(vec![a, b]).unwrap();
     let router = stack.router();
     for ipv6 in [false, true] {
+        let source = test_flow(ipv6, 0, 0).source.ip().into();
         let local = test_flow(ipv6, 0, 0).destination.ip();
         let peer: std::net::IpAddr = if ipv6 { "2001:db8::8" } else { "198.51.100.8" }
             .parse()
@@ -63,8 +64,14 @@ fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit
         let mut config = Routing::default();
         config.add_address(b_id, prefix).unwrap();
         router.apply(&config).unwrap();
-        assert!(matches!(router.lookup(0, local.into()), Decision::Local));
-        assert!(matches!(router.lookup(0, peer.into()), Decision::Drop));
+        assert!(matches!(
+            router.ingress(0, source, local.into()),
+            Decision::Local
+        ));
+        assert!(matches!(
+            router.ingress(0, source, peer.into()),
+            Decision::Drop
+        ));
         assert_eq!(router.select(None, peer, None).unwrap(), (1, local));
 
         let mut explicit = RouteTable::new();
@@ -76,19 +83,22 @@ fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit
         ]);
         router.apply(&config).unwrap();
         assert!(matches!(
-            router.lookup(1, peer.into()),
+            router.ingress(1, source, peer.into()),
             Decision::Forward(0)
         ));
         config.replace_table(TableId::MAIN, RouteTable::new());
         router.apply(&config).unwrap();
         assert!(matches!(
-            router.lookup(0, peer.into()),
+            router.ingress(0, source, peer.into()),
             Decision::Forward(1)
         ));
 
         config.remove_address(b_id, prefix);
         router.apply(&config).unwrap();
-        assert!(matches!(router.lookup(0, local.into()), Decision::Drop));
+        assert!(matches!(
+            router.ingress(0, source, local.into()),
+            Decision::Drop
+        ));
         assert_eq!(
             router.select(None, peer, None).unwrap_err().kind(),
             std::io::ErrorKind::NetworkUnreachable
@@ -104,6 +114,7 @@ fn ordered_lookups_use_longest_prefix_within_each_table_and_separate_family_defa
     let (a_id, b_id) = (a.id(), b.id());
     let stack = IpStack::new(vec![a, b]).unwrap();
     let router = stack.router();
+    let source = test_flow(false, 0, 0).source.ip().into();
     let mut config = Routing::default();
     let local = test_flow(false, 0, 0).destination.ip();
     let v6 = test_flow(true, 0, 0).destination.ip();
@@ -130,26 +141,35 @@ fn ordered_lookups_use_longest_prefix_within_each_table_and_separate_family_defa
     router.apply(&config).unwrap();
     // A successful lookup takes precedence even over a later host route.
     assert!(matches!(
-        router.lookup(0, local.into()),
+        router.ingress(0, source, local.into()),
         Decision::Forward(1)
     ));
-    assert!(matches!(router.lookup(1, local.into()), Decision::Local));
-    assert!(matches!(router.lookup(0, v6.into()), Decision::Local));
+    assert!(matches!(
+        router.ingress(1, source, local.into()),
+        Decision::Local
+    ));
+    assert!(matches!(
+        router.ingress(0, source, v6.into()),
+        Decision::Local
+    ));
     assert_eq!(router.select(None, remote, None).unwrap(), (0, local));
     let remote_v6 = test_flow(true, 0, 0).source.ip();
     assert_eq!(router.select(None, remote_v6, None).unwrap(), (1, v6));
     assert!(matches!(
-        router.lookup(0, remote.into()),
+        router.ingress(0, source, remote.into()),
         Decision::Forward(0)
     ));
     assert!(matches!(
-        router.lookup(0, remote_v6.into()),
+        router.ingress(0, source, remote_v6.into()),
         Decision::Forward(1)
     ));
 
     config.replace_table(TableId::LOCAL, RouteTable::new());
     assert!(router.apply(&config).is_err());
-    assert!(matches!(router.lookup(1, local.into()), Decision::Local));
+    assert!(matches!(
+        router.ingress(1, source, local.into()),
+        Decision::Local
+    ));
 }
 
 #[tokio::test]
@@ -284,6 +304,49 @@ async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() 
                 break;
             }
         }
+        // A single receive queue orders each rejected RST before a forwarded
+        // marker. Its arrival lets us safely replace the rules again.
+        let mut marker = flow;
+        marker.destination.set_ip(
+            if ipv6 { "2001:db8:1::1" } else { "203.0.113.1" }
+                .parse()
+                .unwrap(),
+        );
+        marker.source.set_ip(
+            if ipv6 { "2001:db8:1::2" } else { "203.0.113.2" }
+                .parse()
+                .unwrap(),
+        );
+        for strict in [true, false] {
+            let mut rules = forward(&[(a_id, b_id)]);
+            let forward_rule = rules.rules()[0].clone();
+            if strict {
+                rules.set_rp_filter(a_id, crate::RpFilter::Strict);
+                let mut back = RouteTable::new();
+                back.add(Route::new(host_address(marker.source.ip()), a_id));
+                rules.replace_table(TableId::MAIN, back);
+                rules.replace_rules([forward_rule, Rule::originated().lookup(TableId::MAIN)]);
+            } else {
+                rules.replace_rules([
+                    Rule::from(a_id).to(host_address(flow.destination.ip())),
+                    forward_rule,
+                ]);
+            }
+            running.router.apply(&rules).unwrap();
+            input
+                .send(build_tcp_segment(
+                    flow,
+                    16,
+                    Some(seq.wrapping_add(5)),
+                    TcpControl::Rst,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            input.send(opaque(marker, 10, 4)).await.unwrap();
+            assert_eq!(transit.recv().await.unwrap(), opaque(marker, 9, 4));
+        }
+        running.router.apply(&forward(&[(a_id, b_id)])).unwrap();
         let next = test_flow(ipv6, 48001, 443);
         input
             .send(build_tcp_segment(next, 20, None, TcpControl::Syn, &[]))
@@ -425,6 +488,9 @@ async fn local_tcp_rejects_closed_ports_only_for_owned_addresses() {
     let (_other, b) = link("b");
     let flow = test_flow(false, 44000, 80);
     let mut routing = Routing::default();
+    let mut routes = RouteTable::new();
+    routes.add(Route::default_v4(a.id()));
+    routing.replace_table(TableId::MAIN, routes);
     routing
         .add_address(b.id(), host_address(flow.destination.ip()))
         .unwrap();
@@ -462,4 +528,70 @@ fn full_egress_drops_a_packet_and_recovers_when_capacity_returns() {
     assert!(!crate::forward::send(frame(), 1280, &tx));
     rx.try_recv().unwrap();
     assert!(crate::forward::send(frame(), 1280, &tx));
+}
+
+#[test]
+fn reverse_path_validation_follows_originated_rules_without_selecting_a_source() {
+    use crate::{RpFilter, stack::Decision};
+    let (_wire_a, a) = link("a");
+    let (_wire_b, b) = link("b");
+    let (a_id, b_id) = (a.id(), b.id());
+    let stack = IpStack::new(vec![a, b]).unwrap();
+    let router = stack.router();
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 0, 0);
+        let incoming =
+            |index| router.ingress(index, flow.source.ip().into(), flow.destination.ip().into());
+        let mut config = Routing::default();
+        config
+            .add_address(a_id, host_address(flow.destination.ip()))
+            .unwrap();
+        assert_eq!(config.rp_filter(b_id), RpFilter::Disabled);
+        router.apply(&config).unwrap();
+        assert!(matches!(incoming(1), Decision::Local));
+        config.set_rp_filter(b_id, RpFilter::Loose);
+        router.apply(&config).unwrap();
+        assert!(matches!(incoming(1), Decision::Reject));
+        assert!(matches!(incoming(0), Decision::Local));
+
+        let mut routes = RouteTable::new();
+        let prefix = host_address(flow.source.ip());
+        routes.add(Route::new(prefix, a_id));
+        config.replace_table(TableId::MAIN, routes);
+        router.apply(&config).unwrap();
+        assert!(matches!(incoming(1), Decision::Local));
+        config.set_rp_filter(b_id, RpFilter::Strict);
+        router.apply(&config).unwrap();
+        assert!(matches!(incoming(1), Decision::Reject));
+
+        let mut via_b = RouteTable::new();
+        via_b.add(Route::new(prefix, b_id));
+        let table = TableId::new(1);
+        config.replace_table(table, via_b);
+        config.replace_rules([
+            Rule::all().lookup(TableId::LOCAL),
+            Rule::originated().lookup(TableId::new(2)),
+            Rule::originated().lookup(table),
+            Rule::originated().lookup(TableId::MAIN),
+        ]);
+        router.apply(&config).unwrap();
+        assert!(matches!(incoming(1), Decision::Local));
+        assert_eq!(
+            router
+                .select(None, flow.source.ip(), Some(flow.destination.ip()))
+                .unwrap(),
+            (1, flow.destination.ip())
+        );
+        let mut invalid = config.clone();
+        invalid.set_rp_filter(link("foreign").1.id(), RpFilter::Loose);
+        assert!(router.apply(&invalid).is_err());
+        assert!(matches!(incoming(1), Decision::Local));
+        config.replace_rules([
+            Rule::originated(),
+            Rule::all().lookup(TableId::LOCAL),
+            Rule::all().lookup(table),
+        ]);
+        router.apply(&config).unwrap();
+        assert!(matches!(incoming(1), Decision::Reject));
+    }
 }

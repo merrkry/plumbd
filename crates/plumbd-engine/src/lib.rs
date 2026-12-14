@@ -17,7 +17,9 @@ pub use handler::{
 };
 pub use inbound::Server;
 pub use ip::{IpStack, IpStackBuilder};
-pub use plumbd_ip::{InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, TableId};
+pub use plumbd_ip::{
+    InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
+};
 pub type Rule = plumbd_ip::Rule<HandlerBinding>;
 pub type Routing = plumbd_ip::Routing<HandlerBinding>;
 pub type IpAction = plumbd_ip::Action<HandlerBinding>;

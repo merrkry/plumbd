@@ -6,7 +6,8 @@ use crate::{
     PacketReceive,
     endpoint::IpContext,
     packet::{
-        Decoder, FlowId, FlowKey, IpMeta, Packet, ReassemblyLimits, RouteKey, TransportProtocol,
+        Decoder, FlowId, FlowKey, IpMeta, Packet, ReassemblyLimits, RouteKey, TcpKey,
+        TransportProtocol,
     },
     stack::{Decision, Handler},
     tcp::Link,
@@ -67,6 +68,7 @@ impl Forwarded {
         match &self.packet {
             ForwardedPacket::Connect(_) => 0,
             ForwardedPacket::Frame(frame) => frame.allocation_size,
+            ForwardedPacket::LocalTcp(batch) => batch.size(),
             ForwardedPacket::Reassembled(packet) => packet.storage_size(),
             ForwardedPacket::Fragments(delivery) => delivery.size(),
         }
@@ -77,6 +79,7 @@ enum ForwardedPacket {
     Connect(crate::sockets::Connect),
     Frame(crate::Received),
     Reassembled(Packet<'static>),
+    LocalTcp(tcp::Batch),
     Fragments(crate::fragments::Delivery),
 }
 
@@ -163,18 +166,18 @@ impl BlockedQueue {
 
 struct Worker {
     id: usize,
-    link: Link,
     context: IpContext,
     shared: Arc<Shared>,
     limits: FlowLimits,
-    tcp: HashMap<FlowKey, TcpEntry>,
+    tcp: HashMap<TcpKey, TcpEntry>,
+    remote: Option<(usize, tcp::Batch)>,
     half_open_tcp: usize,
     udp: HashMap<FlowKey, UdpEntry>,
     udp_transfers: mpsc::UnboundedSender<udp_direct::Transfer>,
     done: mpsc::UnboundedSender<(FlowKey, u64)>,
     output: queue::Sender<Transmit>,
     ready: mpsc::UnboundedSender<FlowId>,
-    timers: BTreeMap<(Instant, u64), FlowKey>,
+    timers: BTreeMap<(Instant, u64), TcpKey>,
     blocked: BlockedQueue,
     pool: Pool,
     arena: crate::storage::PacketArena,
@@ -239,17 +242,6 @@ impl Worker {
         self.pool.trim();
     }
 
-    fn abort_all_tcp(&mut self, now: Instant) {
-        self.clear_udp();
-        for (_, mut entry) in self.tcp.drain() {
-            entry
-                .connection
-                .abort_and_emit(now, &self.output, &mut self.arena);
-        }
-        self.half_open_tcp = 0;
-        self.timers.clear();
-    }
-
     fn drive(&mut self, id: FlowId, now: Instant, from_runnable: bool) -> bool {
         match id {
             FlowId::Tcp(flow, generation) => {
@@ -265,14 +257,15 @@ impl Worker {
         forwarded: Forwarded,
         decoder: &mut Decoder,
         now: Instant,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<usize> {
         match forwarded.packet {
             ForwardedPacket::Connect(request) => self.open_tcp(request, now),
+            ForwardedPacket::LocalTcp(batch) => return self.receive_local(batch, now),
             ForwardedPacket::Frame(frame) => self.route(frame, decoder, now)?,
             ForwardedPacket::Reassembled(packet) => self.reassembled(packet, now)?,
             ForwardedPacket::Fragments(delivery) => self.fragments(delivery, decoder, now)?,
         }
-        Ok(())
+        Ok(1)
     }
 
     fn frame(
@@ -311,14 +304,23 @@ impl Worker {
                 return Ok(());
             }
             if self.active(key) {
-                if let Some(packet) = parsed.decode(decoder, now) {
-                    self.packet(packet, Some(&frame), None, now)?;
+                let ingress = &self.context.ingress;
+                if !ingress
+                    .ports
+                    .router
+                    .rejects_interception(ingress.index, &meta.ip)
+                    && let Some(packet) = parsed.decode(decoder, now)
+                {
+                    self.packet(packet, Some(&frame), None, false, now)?;
                 }
                 return Ok(());
             }
         }
+        let decision = self.context.ingress.lookup(&meta.ip);
+        if matches!(decision, Decision::Reject) {
+            return Ok(());
+        }
 
-        let decision = self.context.ingress.lookup(meta.ip.dst_addr());
         if let Some(RouteKey::Fragment(key)) = key {
             if !self.needs_transport(&decision) && !self.shared.fragments.may_own(meta) {
                 self.raw(frame, &decision);
@@ -360,18 +362,20 @@ impl Worker {
         } else if key.is_some()
             && let Some(packet) = parsed.decode(decoder, now)
         {
-            self.packet(packet, Some(&frame), decision.handler(), now)?;
+            let local = matches!(decision, Decision::Local);
+            self.packet(packet, Some(&frame), decision.handler(), local, now)?;
         }
         Ok(())
     }
 
     fn active(&self, key: RouteKey) -> bool {
         match key {
-            RouteKey::Flow(TransportProtocol::Tcp, flow) => {
-                self.tcp.get(&flow).is_some_and(|entry| {
+            RouteKey::Flow(TransportProtocol::Tcp, flow) => self
+                .tcp
+                .get(&TcpKey { flow, local: false })
+                .is_some_and(|entry| {
                     !entry.connection.is_closed() && !entry.connection.is_time_wait()
-                })
-            }
+                }),
             RouteKey::Flow(TransportProtocol::Udp, flow) => self
                 .udp
                 .get(&flow)
@@ -404,7 +408,7 @@ impl Worker {
                     self.stats.capacity_drops += 1;
                 }
             }
-            Decision::Drop => {}
+            Decision::Drop | Decision::Reject => {}
             Decision::Intercept(_) => unreachable!(),
         }
     }
@@ -416,11 +420,11 @@ impl Worker {
         now: Instant,
     ) -> std::io::Result<()> {
         debug_assert_eq!(delivery.owner, self.id);
-        if !self.active(delivery.flow)
-            && let Some(meta) = &delivery.frame.ip
-        {
-            let decision = self.context.ingress.lookup(meta.ip.dst_addr());
-            if !self.needs_transport(&decision) {
+        if let Some(meta) = &delivery.frame.ip {
+            let decision = self.context.ingress.lookup(&meta.ip);
+            if matches!(decision, Decision::Reject)
+                || (!self.active(delivery.flow) && !self.needs_transport(&decision))
+            {
                 self.shared.fragments.settle_transit(&delivery);
                 if let Some(pending) = &mut delivery.pending {
                     for frame in pending.frames.drain(..) {
@@ -488,13 +492,18 @@ impl Worker {
     }
 
     fn reassembled(&mut self, packet: Packet<'_>, now: Instant) -> std::io::Result<()> {
-        let decision = self.context.ingress.lookup(packet.ip.dst_addr());
+        let decision = self.context.ingress.lookup(&packet.ip);
         // A table swap cannot turn an already reassembled packet back into
         // transit traffic. Only an existing session can consume it in that case.
-        if !self.needs_transport(&decision) && !packet.route().is_some_and(|key| self.active(key)) {
+        if matches!(decision, Decision::Reject) {
             return Ok(());
         }
-        self.packet(packet, None, decision.handler(), now)
+        let active = packet.route().is_some_and(|key| self.active(key));
+        if !self.needs_transport(&decision) && !active {
+            return Ok(());
+        }
+        let local = !active && matches!(decision, Decision::Local);
+        self.packet(packet, None, decision.handler(), local, now)
     }
 
     fn packet(
@@ -502,13 +511,14 @@ impl Worker {
         packet: Packet<'_>,
         frame: Option<&crate::Received>,
         handler: Option<Handler>,
+        local: bool,
         now: Instant,
     ) -> std::io::Result<()> {
         let verified =
             frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
         let processed = match packet.transport() {
             Some(TransportProtocol::Tcp) => {
-                self.handle_tcp(packet, frame, verified, handler, now)?
+                self.handle_tcp(packet, frame, verified, handler, local, now)?
             }
             Some(TransportProtocol::Udp) if !self.stopping => {
                 self.handle_udp(packet, frame, verified, handler, now)?
@@ -536,6 +546,8 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     context: IpContext,
     output: queue::Sender<Transmit>,
 ) -> std::io::Result<()> {
+    let registered = context.ingress.link().capabilities[id].set(link);
+    debug_assert!(registered.is_ok());
     let (done, mut completed) = mpsc::unbounded_channel();
     let (udp_transfers, mut transfer_events) = mpsc::unbounded_channel();
     let mut pressure = shared.reassembly.pressure();
@@ -544,11 +556,11 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     let limits = shared.limits;
     let mut worker = Worker {
         id,
-        link,
         context,
         shared: shared.clone(),
         limits,
         tcp: HashMap::new(),
+        remote: None,
         half_open_tcp: 0,
         udp: HashMap::new(),
         udp_transfers,
@@ -726,14 +738,12 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         let now = Instant::now();
         match event {
             Input::Forwarded(forwarded) => {
-                worker.forwarded(forwarded, &mut decoder, now)?;
-                for _ in 0..31 {
-                    let Ok(forwarded) = inbox.try_recv() else {
-                        break;
-                    };
-                    worker.forwarded(forwarded, &mut decoder, now)?;
-                    turns += 1;
+                let mut processed = worker.forwarded(forwarded, &mut decoder, now)?;
+                while processed < 32 {
+                    let Ok(next) = inbox.try_recv() else { break };
+                    processed += worker.forwarded(next, &mut decoder, now)?;
                 }
+                turns += processed - 1;
             }
             Input::Read(frame) => {
                 worker.frame(frame, &mut decoder, now)?;
@@ -751,5 +761,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
             }
         }
+        // Never wait for another read to deliver the last segment of a burst.
+        worker.flush_remote();
     }
 }

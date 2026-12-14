@@ -13,6 +13,13 @@ pub(crate) fn view(source: &Bytes, data: &[u8]) -> Option<Bytes> {
     (end <= source.len()).then(|| source.slice(start..end))
 }
 
+/// Avoid retaining a large receive frame for a small slice of TCP payload.
+pub(crate) fn tcp_view(source: Option<&Bytes>, data: &[u8]) -> Option<Bytes> {
+    source
+        .filter(|source| data.len() >= source.len() / 4)
+        .and_then(|source| view(source, data))
+}
+
 #[derive(Default)]
 pub(crate) struct PacketArena {
     tail: BytesMut,

@@ -221,6 +221,23 @@ host_handle!(
 );
 
 impl types::HostIpRouting for PolicyState {
+    fn set_rp_filter(
+        &mut self,
+        config: Resource<Routing>,
+        link: types::InterfaceId,
+        filter: types::RpFilter,
+    ) -> Result<(), types::EngineError> {
+        use plumbd_engine::RpFilter;
+        let filter = match filter {
+            types::RpFilter::Disabled => RpFilter::Disabled,
+            types::RpFilter::Loose => RpFilter::Loose,
+            types::RpFilter::Strict => RpFilter::Strict,
+        };
+        self.routing_mut(&config)?
+            .set_rp_filter(interface_id_from_wit(link)?, filter);
+        Ok(())
+    }
+
     fn add_address(
         &mut self,
         config: Resource<Routing>,

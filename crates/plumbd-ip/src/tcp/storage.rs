@@ -255,11 +255,7 @@ impl RxStorage {
 
     fn write_unallocated(&mut self, offset: usize, data: &[u8]) -> usize {
         if !data.is_empty() {
-            let view = self
-                .source
-                .as_ref()
-                .filter(|source| data.len() >= source.len() / 4)
-                .and_then(|source| crate::storage::view(source, data));
+            let view = crate::storage::tcp_view(self.source.as_ref(), data);
             self.insert(self.head + self.length + offset, data, view);
         }
         data.len()

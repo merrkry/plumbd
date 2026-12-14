@@ -9,7 +9,7 @@ mod stream;
 pub(crate) use stream::Stream;
 
 use crate::{
-    packet::{FlowId, FlowKey},
+    packet::{FlowId, TcpKey},
     storage::PacketArena,
     transmit::Transmit,
 };
@@ -174,13 +174,14 @@ pub(crate) struct Turn {
 
 impl Connection {
     pub fn new(
-        flow: FlowKey,
+        key: TcpKey,
         link: Link,
         ready: mpsc::UnboundedSender<FlowId>,
         generation: u64,
         pool: Pool,
         open: Open,
     ) -> io::Result<Self> {
+        let flow = key.flow;
         let rx_counters = Counters::new(INITIAL);
         let tx_counters = Counters::new(INITIAL);
         let shared = Arc::new(Shared {
@@ -198,7 +199,7 @@ impl Connection {
             retired: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             ready,
-            id: FlowId::Tcp(flow, generation),
+            id: FlowId::Tcp(key, generation),
             pool: pool.clone(),
         });
         let rx = Storage::rx(pool.clone(), rx_counters);
@@ -266,6 +267,12 @@ impl Connection {
         self.socket.state() == State::TimeWait
     }
 
+    pub fn set_link(&mut self, link: Link) {
+        self.host.mtu = link.mtu;
+        self.host.gso = link.gso;
+        self.checksum_offload = link.checksum_offload;
+    }
+
     pub fn is_closed(&self) -> bool {
         self.socket.state() == State::Closed
     }
@@ -275,7 +282,7 @@ impl Connection {
     pub fn abort_and_emit(
         &mut self,
         now: Instant,
-        output: &queue::Sender<Transmit>,
+        output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) {
         if let Some(direct) = self.direct.take() {
@@ -289,6 +296,7 @@ impl Connection {
         }
         self.refresh(now);
         self.socket.abort();
+        let Some(output) = output else { return };
         let checksum_offload = self.checksum_offload;
         let _ = self.socket.dispatch_scattered(
             &mut self.host,
@@ -354,7 +362,7 @@ impl Connection {
         ip: &IpRepr,
         repr: &TcpRepr<'_>,
         now: Instant,
-        output: &queue::Sender<Transmit>,
+        output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) {
         self.refresh(now);
@@ -362,7 +370,9 @@ impl Connection {
             return;
         }
         let previous = self.socket.state();
-        if let Some((ip, repr)) = self.socket.process(&mut self.host, ip, repr) {
+        if let Some((ip, repr)) = self.socket.process(&mut self.host, ip, repr)
+            && let Some(output) = output
+        {
             let _ = emit::emit(arena, output, ip, repr);
         }
         if self.socket.state() == State::TimeWait
@@ -383,16 +393,16 @@ impl Connection {
 
     pub fn input_owned(
         &mut self,
-        packet: &crate::packet::Packet<'_>,
+        ip: &IpRepr,
         repr: &TcpRepr<'_>,
         source: Option<Bytes>,
         now: Instant,
-        output: &queue::Sender<Transmit>,
+        output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) {
         self.socket
             .receive_context(|storage| storage.as_rx_mut().source = source);
-        self.input(&packet.ip, repr, now, output, arena);
+        self.input(ip, repr, now, output, arena);
         self.socket
             .receive_context(|storage| storage.as_rx_mut().source = None);
     }
@@ -401,7 +411,7 @@ impl Connection {
         &mut self,
         now: Instant,
         stopping: bool,
-        output: &queue::Sender<Transmit>,
+        output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) -> Turn {
         self.refresh(now);
@@ -514,6 +524,9 @@ impl Connection {
             let result = self.socket.dispatch_scattered(
                 &mut self.host,
                 |_, meta, (ip, repr), storage, range| {
+                    // A missing route loses this segment. TCP can retransmit
+                    // after the route returns without changing its endpoints.
+                    let Some(output) = output else { return Ok(()) };
                     let result = emit::emit_scattered(
                         arena,
                         output,

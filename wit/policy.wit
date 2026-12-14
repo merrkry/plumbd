@@ -205,14 +205,22 @@ interface types {
         action: ip-action,
     }
 
+    /// Check the route back to the source against locally originated rules.
+    /// Strict requires the ingress link. Loose accepts any link.
+    enum rp-filter { disabled, loose, strict }
+
     /// Edits are private until startup or apply. By default all packets look up
     /// local addresses, then only locally generated packets look up the main table.
     resource ip-routing {
+        /// Disabled by default for both IP families.
+        set-rp-filter: func(link: interface-id, filter: rp-filter) -> result<_, engine-error>;
         add-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
         remove-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
         /// Longest prefix wins. Explicit routes precede equally specific connected routes.
         replace-table: func(id: table-id, routes: list<ip-route>) -> result<_, engine-error>;
-        /// A missed lookup continues with the next rule. Unmatched packets are dropped.
+        /// A missed lookup continues with the next rule. Unmatched traffic
+        /// is dropped except for existing interceptions. Explicit drops
+        /// and reverse path checks also apply to existing interceptions.
         replace-rules: func(rules: list<ip-rule>) -> result<_, engine-error>;
     }
 

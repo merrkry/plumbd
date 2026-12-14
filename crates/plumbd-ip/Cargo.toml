@@ -35,3 +35,8 @@ tokio-util.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "multilink"
+harness = false
+required-features = ["test-util"]
