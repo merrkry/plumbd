@@ -1,0 +1,369 @@
+//! Stack-local ports. All flow keys use the direction of incoming packets,
+//! including replies to active opens.
+use crate::{
+    packet::{FlowKey, RouteKey},
+    stack::Egress,
+    worker::Forwarded,
+};
+use ahash::AHashMap;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use plumbd_core::{
+    AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, Endpoint, TcpConn, TcpDialer,
+    UdpConn, UdpDialer, UdpFlow, queue,
+    server::{DatagramSocket, StreamInput},
+};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Weak},
+};
+use tokio::sync::oneshot;
+
+mod udp;
+use udp::{Connected, UdpBinding, UdpSocket};
+
+type Accepted = (BoxStream, SocketAddr);
+pub(crate) type Listener = Weak<queue::Sender<Accepted>>;
+type Datagram = (Bytes, SocketAddr);
+
+#[derive(Default)]
+struct Bindings {
+    // Active opens reserve a port until the TCP state (including TIME_WAIT) expires.
+    tcp: AHashMap<SocketAddr, Option<Arc<queue::Sender<Accepted>>>>,
+    udp: AHashMap<SocketAddr, Arc<UdpBinding>>,
+}
+
+impl Drop for Bindings {
+    fn drop(&mut self) {
+        // Unaccepted streams must not keep the receive workers draining forever.
+        for tx in self.tcp.values().flatten() {
+            tx.close_handle().close();
+        }
+    }
+}
+
+fn allocate<T>(
+    table: &mut AHashMap<SocketAddr, T>,
+    mut addr: SocketAddr,
+    value: T,
+) -> io::Result<SocketAddr> {
+    // Only the address and port appear on the virtual wire.
+    if addr != SocketAddr::new(addr.ip(), addr.port()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if addr.port() == 0 {
+        let start = rand::random::<u16>();
+        for offset in 0..16384 {
+            addr.set_port(49152 | start.wrapping_add(offset));
+            if !table.contains_key(&addr) {
+                break;
+            }
+        }
+    }
+    if table.contains_key(&addr) {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    table.insert(addr, value);
+    Ok(addr)
+}
+
+fn valid_peer(peer: SocketAddr) -> bool {
+    peer.port() != 0
+        && crate::unicast(peer.ip().into())
+        && peer == SocketAddr::new(peer.ip(), peer.port())
+}
+
+fn closed() -> io::Error {
+    io::ErrorKind::NotConnected.into()
+}
+
+pub(crate) struct Ports {
+    pub links: Vec<Egress>,
+    bindings: Mutex<Option<Bindings>>,
+}
+
+impl Ports {
+    pub fn new(links: Vec<Egress>) -> Self {
+        Self {
+            links,
+            bindings: Mutex::new(Some(Bindings::default())),
+        }
+    }
+
+    pub fn stop(&self) {
+        let bindings = self.bindings.lock().take();
+        drop(bindings);
+    }
+
+    pub fn listener(&self, addr: SocketAddr) -> Option<Listener> {
+        let guard = self.bindings.lock();
+        Some(Arc::downgrade(guard.as_ref()?.tcp.get(&addr)?.as_ref()?))
+    }
+
+    pub fn udp(&self, flow: FlowKey) -> Option<queue::Sender<Datagram>> {
+        let guard = self.bindings.lock();
+        let binding = guard.as_ref()?.udp.get(&flow.destination)?;
+        if binding.peer.is_some_and(|peer| peer != flow.source) {
+            return None;
+        }
+        Some(binding.incoming.clone())
+    }
+}
+
+/// A handle to one stack's address and port space.
+#[derive(Clone)]
+pub struct IpSockets(Weak<Ports>);
+
+impl IpSockets {
+    pub(crate) fn new(ports: &Arc<Ports>) -> Self {
+        Self(Arc::downgrade(ports))
+    }
+
+    fn ports(&self) -> io::Result<Arc<Ports>> {
+        self.0.upgrade().ok_or_else(closed)
+    }
+
+    fn link(&self, ip: IpAddr) -> io::Result<usize> {
+        self.ports()?
+            .links
+            .iter()
+            .position(|link| link.addresses.contains(&ip))
+            .ok_or(io::ErrorKind::AddrNotAvailable.into())
+    }
+
+    /// Choose an egress explicitly. The first configured address of the
+    /// destination family supplies the source unless overridden.
+    pub fn dialer(&self, interface: &str) -> io::Result<IpDialer> {
+        let index = self
+            .ports()?
+            .links
+            .iter()
+            .position(|link| link.name == interface)
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(IpDialer {
+            sockets: self.clone(),
+            index,
+            source: None,
+        })
+    }
+
+    fn reserve_tcp(
+        &self,
+        addr: SocketAddr,
+        tx: Option<Arc<queue::Sender<Accepted>>>,
+    ) -> io::Result<TcpPort> {
+        let ports = self.ports()?;
+        let mut guard = ports.bindings.lock();
+        let local = allocate(&mut guard.as_mut().ok_or_else(closed)?.tcp, addr, tx)?;
+        Ok(TcpPort {
+            sockets: self.clone(),
+            local,
+        })
+    }
+
+    /// Bind an exact local address. Port zero requests an ephemeral port.
+    pub fn listen_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener> {
+        self.link(addr.ip())?;
+        let (tx, incoming) = queue::channel(128 * std::mem::size_of::<(Accepted, usize)>(), |_| 0);
+        Ok(TcpListener {
+            port: self.reserve_tcp(addr, Some(Arc::new(tx)))?,
+            incoming,
+        })
+    }
+
+    /// Bind an addressed socket for a server or a multi-destination client.
+    /// Sends use the first interface configured with the bound IP address.
+    pub fn bind_udp(&self, addr: SocketAddr) -> io::Result<Arc<dyn DatagramSocket>> {
+        Ok(Arc::new(self.udp(self.link(addr.ip())?, addr, None)?))
+    }
+
+    fn udp(
+        &self,
+        index: usize,
+        addr: SocketAddr,
+        peer: Option<SocketAddr>,
+    ) -> io::Result<UdpSocket> {
+        let ports = self.ports()?;
+        let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |(data, _): &Datagram| data.len());
+        let binding = Arc::new(UdpBinding::new(peer, tx));
+        let weak = Arc::downgrade(&binding);
+        let mut guard = ports.bindings.lock();
+        let local = allocate(&mut guard.as_mut().ok_or_else(closed)?.udp, addr, binding)?;
+        Ok(UdpSocket {
+            binding: weak,
+            sockets: self.clone(),
+            index,
+            local,
+            incoming: Mutex::new(rx),
+        })
+    }
+}
+
+pub(crate) struct TcpPort {
+    sockets: IpSockets,
+    pub local: SocketAddr,
+}
+
+impl Drop for TcpPort {
+    fn drop(&mut self) {
+        if let Ok(ports) = self.sockets.ports()
+            && let Some(bindings) = ports.bindings.lock().as_mut()
+        {
+            bindings.tcp.remove(&self.local);
+        }
+    }
+}
+
+pub struct TcpListener {
+    port: TcpPort,
+    incoming: queue::Receiver<Accepted>,
+}
+
+impl TcpListener {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.port.local
+    }
+
+    pub async fn accept(&mut self) -> io::Result<StreamInput> {
+        let (stream, peer) = self.incoming.recv().await.ok_or_else(closed)?;
+        let sockets = self.port.sockets.clone();
+        Ok(StreamInput {
+            stream,
+            local: Some(self.port.local),
+            peer: Some(peer),
+            bind_udp: Some(Box::new(move |addr| {
+                Box::pin(async move { sockets.bind_udp(addr) })
+            })),
+        })
+    }
+}
+
+pub(crate) struct Connect {
+    pub flow: FlowKey,
+    pub port: TcpPort,
+    pub result: oneshot::Sender<io::Result<BoxStream>>,
+}
+
+#[derive(Clone)]
+pub struct IpDialer {
+    sockets: IpSockets,
+    index: usize,
+    source: Option<IpAddr>,
+}
+
+impl IpDialer {
+    /// Override automatic selection with an address on this interface.
+    pub fn with_source(mut self, address: IpAddr) -> io::Result<Self> {
+        if !self.sockets.ports()?.links[self.index]
+            .addresses
+            .contains(&address)
+        {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        self.source = Some(address);
+        Ok(self)
+    }
+
+    fn local(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+        if !valid_peer(peer) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let ports = self.sockets.ports()?;
+        let source = ports.links[self.index]
+            .addresses
+            .iter()
+            .copied()
+            .find(|addr| {
+                addr.is_ipv4() == peer.is_ipv4() && self.source.is_none_or(|ip| ip == *addr)
+            })
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        Ok(SocketAddr::new(source, 0))
+    }
+
+    /// Open a TCP stream through the selected interface.
+    pub async fn connect(&self, peer: SocketAddr) -> io::Result<BoxStream> {
+        let port = self.sockets.reserve_tcp(self.local(peer)?, None)?;
+        let flow = FlowKey {
+            source: peer,
+            destination: port.local,
+        };
+        let inbox = {
+            let ports = self.sockets.ports()?;
+            let link = &ports.links[self.index];
+            link.inboxes[link.owner(RouteKey::tcp(flow))].clone()
+        };
+        let (result, rx) = oneshot::channel();
+        inbox
+            .send(Forwarded::connect(Connect { flow, port, result }))
+            .await
+            .map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+}
+
+fn meta(addr: SocketAddr) -> ConnMeta {
+    ConnMeta {
+        resource_id: None,
+        target: Some(Endpoint::Ip(addr)),
+        remote_addr: Some(addr),
+    }
+}
+
+impl TcpDialer<SocketAddr> for IpDialer {
+    fn dial_tcp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+        let dialer = self.clone();
+        Box::pin(async move {
+            if let Some(cause) = ctx.cause() {
+                return Err(CoreError::Cancelled(cause));
+            }
+            Ok(TcpConn::lazy(meta(addr), move |dial, _| {
+                Box::pin(async move {
+                    let stream = dial
+                        .run(dialer.connect(addr))
+                        .await
+                        .map_err(CoreError::Cancelled)??;
+                    Ok((stream, Some(addr)))
+                })
+            }))
+        })
+    }
+}
+
+impl UdpDialer<SocketAddr> for IpDialer {
+    fn dial_udp<'a>(
+        &'a self,
+        ctx: &'a Context,
+        &addr: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+        let dialer = self.clone();
+        Box::pin(async move {
+            if let Some(cause) = ctx.cause() {
+                return Err(CoreError::Cancelled(cause));
+            }
+            Ok(UdpConn::lazy(meta(addr), move |_, conn| {
+                Box::pin(async move {
+                    let socket =
+                        dialer
+                            .sockets
+                            .udp(dialer.index, dialer.local(addr)?, Some(addr))?;
+                    let flow = UdpFlow::from_packet_io(&conn, Connected(socket, addr))?;
+                    Ok((flow, Some(addr)))
+                })
+            }))
+        })
+    }
+}
+
+impl AnyDialer for IpDialer {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+        Some(self)
+    }
+}

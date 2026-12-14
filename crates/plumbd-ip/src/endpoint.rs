@@ -3,7 +3,6 @@ use crate::{
     udp,
     worker::{self, Shared},
 };
-use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{CancelCause, Context as CoreContext, TcpCongestionControl, pool, queue};
 use std::{
@@ -270,7 +269,7 @@ pub(crate) async fn run_workers<R, W, Q>(
     mtu: usize,
     context: IpContext,
     dedicated: bool,
-    packets: Vec<queue::Receiver<Transmit>>,
+    inputs: Vec<crate::stack::Inputs>,
 ) -> io::Result<()>
 where
     R: PacketReceive + 'static,
@@ -286,17 +285,11 @@ where
     };
 
     let (stop_ctx, stop_cancel) = CoreContext::root();
-    let (inboxes, receivers): (Vec<_>, Vec<_>) = (0..queues.len())
-        .map(|_| queue::channel(crate::reassembly::DEFAULT_BYTES, worker::Forwarded::size))
-        .unzip();
     let (drained, mut drains) = mpsc::unbounded_channel();
     let reassembly = crate::packet::ReassemblyLimits::default();
     let shared = Arc::new(Shared {
         udp_scope: Default::default(),
         drained,
-        // Per-endpoint randomized hash resists flow-pinning HashDoS onto a single worker.
-        hash: RandomState::new(),
-        inboxes,
         fragments: crate::fragments::Routes::new(queues.len(), reassembly.clone()),
         reassembly,
         limits: worker::FlowLimits::for_workers(queues.len()),
@@ -307,7 +300,8 @@ where
     let mut runtimes = WorkerRuntimes::default();
     let count = queues.len();
 
-    for (id, ((open, inbox), packets)) in queues.into_iter().zip(receivers).zip(packets).enumerate()
+    for (id, (open, crate::stack::Inputs { inbox, packets })) in
+        queues.into_iter().zip(inputs).enumerate()
     {
         let output = local_context.ingress.output(id);
         let state = shared.clone();
@@ -480,7 +474,7 @@ async fn transmit<W: PacketSend>(
                 } => {
                     let udp_gso = device.udp_gso();
                     let udp_checksum = device.udp_checksum() || udp_gso;
-                    let max_total = if source.is_ipv4() { 65507 } else { 65527 };
+                    let max_total = udp::max_payload(source);
                     let mut pending = payload.into_iter().peekable();
                     let mut frames_since_yield = 0usize;
                     while let Some(payload) = pending.next() {

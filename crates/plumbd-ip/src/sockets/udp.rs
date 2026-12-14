@@ -1,0 +1,195 @@
+use super::{Datagram, IpSockets, closed};
+use crate::{
+    packet::{FlowKey, RouteKey},
+    transmit::Transmit,
+};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use plumbd_core::{BoxFuture, PacketIo, queue, server::DatagramSocket};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Weak,
+    task::{Context as TaskContext, Poll, ready},
+};
+use tokio::io::ReadBuf;
+
+pub(super) struct UdpBinding {
+    pub peer: Option<SocketAddr>,
+    pub incoming: queue::Sender<Datagram>,
+    writable: Mutex<Option<Writable>>,
+}
+
+struct Writable {
+    queue: usize,
+    size: usize,
+    ready: BoxFuture<'static, io::Result<()>>,
+    waker: std::task::Waker,
+}
+
+impl UdpBinding {
+    pub fn new(peer: Option<SocketAddr>, incoming: queue::Sender<Datagram>) -> Self {
+        Self {
+            peer,
+            incoming,
+            writable: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for UdpBinding {
+    fn drop(&mut self) {
+        self.incoming.close_handle().close();
+        if let Some(wait) = self.writable.get_mut().take() {
+            wait.waker.wake();
+        }
+    }
+}
+
+pub(super) struct UdpSocket {
+    pub binding: Weak<UdpBinding>,
+    pub sockets: IpSockets,
+    pub local: SocketAddr,
+    pub index: usize,
+    pub incoming: Mutex<queue::Receiver<Datagram>>,
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        if let Ok(ports) = self.sockets.ports()
+            && let Some(bindings) = ports.bindings.lock().as_mut()
+        {
+            bindings.udp.remove(&self.local);
+        }
+    }
+}
+
+impl UdpSocket {
+    fn send(
+        &self,
+        mut cx: Option<&mut TaskContext<'_>>,
+        len: usize,
+        payload: impl FnOnce() -> Bytes,
+        peer: SocketAddr,
+    ) -> Poll<io::Result<usize>> {
+        if peer.is_ipv4() != self.local.is_ipv4()
+            || !super::valid_peer(peer)
+            || len > crate::udp::max_payload(peer)
+        {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let ports = self.sockets.ports()?;
+        let link = &ports.links[self.index];
+        let flow = FlowKey {
+            source: peer,
+            destination: self.local,
+        };
+        let queue = link.owner(RouteKey::udp(flow));
+        let tx = &link.queues[queue];
+        let binding = self.binding.upgrade().ok_or_else(closed)?;
+        let size = Transmit::datagram_size(len);
+        loop {
+            match tx.try_reserve(size) {
+                Ok(permit) => {
+                    if cx.is_some() {
+                        *binding.writable.lock() = None;
+                    }
+                    permit.send(Transmit::Datagrams {
+                        source: self.local,
+                        destination: peer,
+                        payload: vec![payload()],
+                    });
+                    return Poll::Ready(Ok(len));
+                }
+                Err(queue::Error::Closed) => return Poll::Ready(Err(closed())),
+                Err(queue::Error::Full) => {
+                    let Some(cx) = cx.as_deref_mut() else {
+                        return Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
+                    };
+                    // Keep the waiter in the stack so an idle socket cannot keep
+                    // the transmit worker alive during shutdown.
+                    let mut writable = binding.writable.lock();
+                    if writable
+                        .as_ref()
+                        .is_some_and(|w| w.queue != queue || w.size != size)
+                    {
+                        *writable = None;
+                    }
+                    let wait = writable.get_or_insert_with(|| {
+                        let tx = tx.clone();
+                        Writable {
+                            queue,
+                            size,
+                            waker: cx.waker().clone(),
+                            ready: Box::pin(async move {
+                                tx.reserve(size).await.map_err(|_| closed())?;
+                                Ok(())
+                            }),
+                        }
+                    });
+                    wait.waker.clone_from(cx.waker());
+                    let result = ready!(wait.ready.as_mut().poll(cx));
+                    *writable = None;
+                    result?;
+                }
+            }
+        }
+    }
+}
+
+impl DatagramSocket for UdpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+    fn poll_recv_from(
+        &self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<SocketAddr>> {
+        let (bytes, peer) = ready!(self.incoming.lock().poll_recv(cx)).ok_or_else(closed)?;
+        buf.put_slice(&bytes[..bytes.len().min(buf.remaining())]);
+        Poll::Ready(Ok(peer))
+    }
+    fn try_send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        match self.send(None, data.len(), || Bytes::copy_from_slice(data), peer) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+    fn poll_send_to(
+        &self,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+        peer: SocketAddr,
+    ) -> Poll<io::Result<usize>> {
+        self.send(Some(cx), data.len(), || Bytes::copy_from_slice(data), peer)
+    }
+}
+
+pub(super) struct Connected(pub UdpSocket, pub SocketAddr);
+
+impl PacketIo for Connected {
+    fn poll_recv(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        out: &mut Vec<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        let Some((bytes, _)) = ready!(self.0.incoming.get_mut().poll_recv(cx)) else {
+            return Poll::Ready(Ok(0));
+        };
+        out.push(bytes);
+        Poll::Ready(Ok(1))
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        packets: &[Bytes],
+    ) -> Poll<io::Result<usize>> {
+        let Some(first) = packets.first() else {
+            return Poll::Ready(Ok(0));
+        };
+        ready!(self.0.send(Some(cx), first.len(), || first.clone(), self.1))?;
+        Poll::Ready(Ok(1))
+    }
+}

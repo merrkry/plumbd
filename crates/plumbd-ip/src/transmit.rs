@@ -24,6 +24,10 @@ pub(crate) enum Transmit {
 }
 
 impl Transmit {
+    pub fn datagram_size(len: usize) -> usize {
+        len + 48
+    }
+
     pub(crate) fn size(&self) -> usize {
         match self {
             Self::Packet(packet) => storage::charge(packet.len()),
@@ -36,7 +40,9 @@ impl Transmit {
                     + payload_len
                     + payload.len() * std::mem::size_of::<Bytes>()
             }
-            Self::Datagrams { payload, .. } => payload.iter().map(|p| p.len() + 48).sum(),
+            Self::Datagrams { payload, .. } => {
+                payload.iter().map(|p| Self::datagram_size(p.len())).sum()
+            }
         }
     }
 }

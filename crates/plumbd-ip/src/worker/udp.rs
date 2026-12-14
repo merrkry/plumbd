@@ -121,7 +121,7 @@ impl Worker {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
             return Ok(false);
         };
-        let owner = self.shared.owner(RouteKey::udp(flow));
+        let owner = self.context.ingress.link().owner(RouteKey::udp(flow));
         if owner != self.id {
             self.forward_packet(packet, owner);
             return Ok(false);
@@ -130,13 +130,31 @@ impl Worker {
             .owned_bytes()
             .or_else(|| frame.map(|frame| &frame.bytes));
 
+        let segment = frame
+            .and_then(|frame| frame.udp_segment_size)
+            .map(|size| usize::from(size.get()))
+            .unwrap_or(payload.len().max(1));
         if self.udp.get(&flow).is_some_and(|e| e.ctx.is_cancelled()) {
             self.remove_udp(&flow);
         }
 
         if !self.udp.contains_key(&flow) {
             let Some(handler) = handler else {
-                return Ok(false);
+                let Some(socket) = self.context.ingress.ports.udp(flow) else {
+                    return Ok(false);
+                };
+                for part in payload
+                    .chunks(segment)
+                    .chain(payload.is_empty().then_some(payload))
+                {
+                    let data = backing
+                        .and_then(|bytes| crate::storage::view(bytes, part))
+                        .unwrap_or_else(|| self.pool.copy(part));
+                    if socket.try_send((data, flow.source)).is_err() {
+                        self.stats.capacity_drops += 1;
+                    }
+                }
+                return Ok(true);
             };
             if self.udp.len() >= self.limits.max_udp_flows {
                 self.stats.capacity_drops += 1;
@@ -259,10 +277,6 @@ impl Worker {
             reason = "flow was found or inserted above and only dispatch mutates self.udp"
         )]
         let entry = self.udp.get_mut(&flow).expect("admitted UDP flow");
-        let segment = frame
-            .and_then(|frame| frame.udp_segment_size)
-            .map(|size| usize::from(size.get()))
-            .unwrap_or(payload.len().max(1));
         let mut parts = payload.chunks(segment).peekable();
         let mut first = true;
         let mut accepted_any = false;

@@ -1,33 +1,6 @@
 use super::*;
-use crate::{Action, Handler, IpCidr, IpMeta, Router, transmit::Transmit};
-use plumbd_core::{ShutdownOutcome, queue};
-use tokio::task::JoinHandle;
-
-struct Running {
-    router: Router,
-    scope: Graceful,
-    task: JoinHandle<std::io::Result<()>>,
-}
-
-impl Running {
-    fn start(stack: IpStack, rules: Vec<Route<Handler>>) -> Self {
-        let (root, _cancel) = Context::root();
-        let scope = Graceful::new(&root);
-        let router = stack.router();
-        router.replace(rules).unwrap();
-        let task = tokio::spawn(stack.run(scope.admission().clone(), scope.work().clone()));
-        Self {
-            router,
-            scope,
-            task,
-        }
-    }
-
-    async fn drain(self) {
-        assert_eq!(self.scope.drain(None).await, ShutdownOutcome::Drained);
-        self.task.await.unwrap().unwrap();
-    }
-}
+use crate::{Action, Handler, IpCidr, IpMeta, transmit::Transmit};
+use plumbd_core::queue;
 
 fn link(name: &str) -> (memory::Interface, IpInterface) {
     let (peer, device) = memory::pair(32);

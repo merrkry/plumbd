@@ -136,6 +136,13 @@ impl tcp::TcpContext for Host {
     }
 }
 
+pub(crate) enum Open {
+    Active,
+    Passive {
+        initial_sequence: Option<TcpSeqNumber>,
+    },
+}
+
 pub(crate) struct Connection {
     socket: tcp::Socket<Storage>,
     shared: Arc<Shared>,
@@ -161,8 +168,7 @@ pub(crate) enum Progress {
 
 pub(crate) struct Turn {
     pub progress: Progress,
-    /// Populated exactly once when the three-way handshake completes and the
-    /// worker should spawn the application handler task.
+    /// Delivered once to the listener, proxy handler or dialer after the handshake.
     pub accepted: Option<Stream>,
 }
 
@@ -173,6 +179,7 @@ impl Connection {
         ready: mpsc::UnboundedSender<FlowId>,
         generation: u64,
         pool: Pool,
+        open: Open,
     ) -> io::Result<Self> {
         let rx_counters = Counters::new(INITIAL);
         let tx_counters = Counters::new(INITIAL);
@@ -206,23 +213,31 @@ impl Connection {
         socket.set_keep_alive(Some(plumbd_netstack::time::Duration::from_secs(45)));
         socket.set_min_rto(plumbd_netstack::time::Duration::from_millis(200));
         socket.set_initial_rto(plumbd_netstack::time::Duration::from_millis(200));
-        socket
-            .listen(IpEndpoint::new(
-                flow.destination.ip().into(),
-                flow.destination.port(),
-            ))
-            .map_err(io::Error::other)?;
+        let mut host = Host {
+            now: plumbd_netstack::time::Instant::ZERO,
+            mtu: link.mtu,
+            gso: link.gso,
+            local: flow.destination.ip().into(),
+            initial_sequence: None,
+        };
+        let local = IpEndpoint::new(host.local, flow.destination.port());
+        match open {
+            Open::Active => {
+                let remote = IpEndpoint::new(flow.source.ip().into(), flow.source.port());
+                socket
+                    .connect(&mut host, remote, local)
+                    .map_err(io::Error::other)?;
+            }
+            Open::Passive { initial_sequence } => {
+                socket.listen(local).map_err(io::Error::other)?;
+                host.initial_sequence = initial_sequence;
+            }
+        }
         Ok(Self {
             socket,
             shared,
             admitted: false,
-            host: Host {
-                now: plumbd_netstack::time::Instant::ZERO,
-                mtu: link.mtu,
-                gso: link.gso,
-                local: flow.destination.ip().into(),
-                initial_sequence: None,
-            },
+            host,
             checksum_offload: link.checksum_offload,
             epoch: Instant::now(),
             started: false,
@@ -235,8 +250,16 @@ impl Connection {
         })
     }
 
+    pub fn waker(&self) -> std::task::Waker {
+        self.shared.clone().into()
+    }
+
     pub fn wake(&self) {
         self.shared.wake();
+    }
+
+    pub fn handshake_expired(&self, now: Instant) -> bool {
+        !self.admitted && now >= self.epoch + HANDSHAKE_TIMEOUT
     }
 
     pub fn is_time_wait(&self) -> bool {
@@ -291,12 +314,6 @@ impl Connection {
             return None;
         }
         self.socket.time_wait_reuse(ip, repr)
-    }
-
-    pub fn set_initial_sequence(&mut self, sequence: TcpSeqNumber) {
-        debug_assert_eq!(self.socket.state(), State::Listen);
-        debug_assert!(!self.started);
-        self.host.initial_sequence = Some(sequence);
     }
 
     pub fn begin_turn(&self) {
@@ -389,7 +406,8 @@ impl Connection {
     ) -> Turn {
         self.refresh(now);
         if self.shared.abort.load(Ordering::Acquire)
-            || (!self.admitted && (stopping || now >= self.epoch + HANDSHAKE_TIMEOUT))
+            || (!self.admitted && stopping)
+            || self.handshake_expired(now)
         {
             self.socket.abort();
         }
