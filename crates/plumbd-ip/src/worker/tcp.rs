@@ -7,8 +7,9 @@ use crate::{
     tcp,
     transmit::Transmit,
 };
+use bytes::Bytes;
 use plumbd_core::{BoxFuture, CancelCause, Endpoint, WorkGuard, queue};
-use plumbd_netstack::wire::TcpControl;
+use plumbd_netstack::wire::{IpRepr, TcpControl, TcpRepr};
 use std::io;
 use tokio::{sync::oneshot, time::Instant};
 
@@ -345,6 +346,28 @@ impl Worker {
             .owned_bytes()
             .or_else(|| frame.map(|frame| &frame.bytes));
 
+        // A pending burst already identifies the worker for this tuple.
+        // Its recipient still checks the connection before consuming it.
+        if local
+            && let Some((index, batch)) = &self.remote
+            && batch.flow == flow
+        {
+            self.queue_remote(*index, flow, packet.ip.clone(), repr, backing);
+            return Ok(false);
+        }
+
+        self.receive_segment(key, &packet.ip, repr, backing, handler, now)
+    }
+
+    fn receive_segment(
+        &mut self,
+        key: TcpKey,
+        ip: &IpRepr,
+        repr: TcpRepr<'_>,
+        backing: Option<&Bytes>,
+        handler: Option<crate::Handler>,
+        now: Instant,
+    ) -> io::Result<bool> {
         if !self.stopping
             && repr.control == TcpControl::Syn
             && repr.ack_number.is_none()
@@ -364,40 +387,21 @@ impl Worker {
             initial_sequence = self
                 .tcp
                 .get(&key)
-                .and_then(|entry| entry.connection.reuse_sequence(&packet.ip, &repr));
+                .and_then(|entry| entry.connection.reuse_sequence(ip, &repr));
             if initial_sequence.is_some() {
                 self.remove_tcp(&key);
             }
         }
 
-        if !self.tcp.contains_key(&key) {
+        let entry = if let Some(entry) = self.tcp.get_mut(&key) {
+            entry
+        } else {
             let ingress = &self.context.ingress;
-            let owner = if local {
+            let owner = if key.local {
                 match ingress.ports.claim_tcp(key.flow, ingress.index) {
                     Ok(owner) => Some(owner),
                     Err(index) => {
-                        let link = &ingress.ports.links[index];
-                        let queue = link.owner(RouteKey::tcp(key.flow));
-                        let inbox = &link.inboxes[queue];
-                        let size = frame
-                            .map_or_else(|| packet.storage_size(), |frame| frame.allocation_size);
-                        if let Ok(permit) = inbox.try_reserve(size) {
-                            let owned = match frame.and_then(|frame| {
-                                crate::storage::view(&frame.bytes, &packet.payload)
-                            }) {
-                                Some(bytes) => Packet {
-                                    ip: packet.ip,
-                                    payload: crate::packet::Payload::Owned(bytes),
-                                },
-                                None => packet.into_owned(),
-                            };
-                            permit.send(Forwarded {
-                                packet: ForwardedPacket::LocalTcp(owned),
-                            });
-                            self.stats.forwarded_packets += 1;
-                        } else {
-                            self.stats.forwarding_drops += 1;
-                        }
+                        self.queue_remote(index, key.flow, ip.clone(), repr, backing);
                         return Ok(false);
                     }
                 }
@@ -408,7 +412,7 @@ impl Worker {
             let Some(output) = path.output else {
                 return Ok(false);
             };
-            let pending = if local {
+            let pending = if key.local {
                 self.context
                     .ingress
                     .ports
@@ -420,7 +424,7 @@ impl Worker {
             let Some(pending) = pending.filter(|_| {
                 repr.control == TcpControl::Syn && repr.ack_number.is_none() && !self.stopping
             }) else {
-                let _ = tcp::reject(&mut self.arena, output, &packet.ip, &repr);
+                let _ = tcp::reject(&mut self.arena, output, ip, &repr);
                 return Ok(false);
             };
             let link = path.link;
@@ -439,20 +443,19 @@ impl Worker {
                 tcp::Open::Passive { initial_sequence },
             )?;
             self.insert_tcp(key, connection, generation, pending, None, owner);
-        }
-
-        #[expect(
-            clippy::expect_used,
-            reason = "flow was admitted above and only this worker mutates self.tcp"
-        )]
-        let entry = self.tcp.get_mut(&key).expect("admitted TCP flow missing");
+            #[expect(
+                clippy::expect_used,
+                reason = "only this worker mutates its TCP entries"
+            )]
+            self.tcp.get_mut(&key).expect("just inserted TCP entry")
+        };
         let path = self
             .context
             .ingress
             .tcp_path(self.id, key, entry.port.as_ref());
         entry.connection.set_link(path.link);
         entry.connection.input_owned(
-            &packet,
+            ip,
             &repr,
             backing.cloned(),
             now,
@@ -460,5 +463,166 @@ impl Worker {
             &mut self.arena,
         );
         Ok(true)
+    }
+}
+
+/// Keep the parsed header separate from its payload across the queue boundary.
+struct Segment {
+    ip: IpRepr,
+    header: TcpRepr<'static>,
+    payload: Bytes,
+}
+
+impl Segment {
+    fn repr(&self) -> TcpRepr<'_> {
+        TcpRepr {
+            payload: &self.payload,
+            ..self.header
+        }
+    }
+}
+
+/// Consecutive segments for one connection share a queue reservation and wakeup.
+pub(super) struct Batch {
+    flow: FlowKey,
+    segments: Vec<Segment>,
+    bytes: usize,
+}
+
+impl Batch {
+    pub(super) fn size(&self) -> usize {
+        self.bytes + self.segments.capacity() * size_of::<Segment>()
+    }
+
+    fn send(self, tx: &queue::Sender<Forwarded>) -> usize {
+        let count = self.segments.len();
+        if let Ok(permit) = tx.try_reserve(self.size()) {
+            permit.send(Forwarded {
+                packet: ForwardedPacket::LocalTcp(self),
+            });
+            return count;
+        }
+        // A partial burst may still fit in a congested inbox.
+        let mut sent = 0;
+        for segment in self.segments {
+            let bytes = segment.payload.len();
+            if let Ok(permit) = tx.try_reserve(bytes + size_of::<Segment>()) {
+                let single = Batch {
+                    flow: self.flow,
+                    segments: vec![segment],
+                    bytes,
+                };
+                permit.send(Forwarded {
+                    packet: ForwardedPacket::LocalTcp(single),
+                });
+                sent += 1;
+            }
+        }
+        sent
+    }
+}
+
+impl Worker {
+    fn queue_remote(
+        &mut self,
+        index: usize,
+        flow: FlowKey,
+        ip: IpRepr,
+        repr: TcpRepr<'_>,
+        backing: Option<&Bytes>,
+    ) {
+        if self.remote.as_ref().is_some_and(|(owner, batch)| {
+            *owner != index
+                || batch.flow != flow
+                || batch.segments.len() == 32
+                || batch.bytes + repr.payload.len() > 64 * 1024
+        }) {
+            self.flush_remote();
+        }
+        let (_, batch) = self.remote.get_or_insert_with(|| {
+            (
+                index,
+                Batch {
+                    flow,
+                    segments: Vec::new(),
+                    bytes: 0,
+                },
+            )
+        });
+        let payload = if repr.payload.is_empty() {
+            Bytes::new()
+        } else {
+            crate::storage::tcp_view(backing, repr.payload)
+                .unwrap_or_else(|| self.pool.copy(repr.payload))
+        };
+        batch.bytes += payload.len();
+        batch.segments.push(Segment {
+            ip,
+            header: TcpRepr {
+                payload: &[],
+                ..repr
+            },
+            payload,
+        });
+    }
+
+    pub(super) fn flush_remote(&mut self) {
+        let Some((index, batch)) = self.remote.take() else {
+            return;
+        };
+        let link = &self.context.ingress.ports.links[index];
+        let tx = &link.inboxes[link.owner(RouteKey::tcp(batch.flow))];
+        let total = batch.segments.len();
+        let sent = batch.send(tx);
+        self.stats.forwarded_packets += sent as u64;
+        self.stats.forwarding_drops += (total - sent) as u64;
+    }
+
+    pub(super) fn receive_local(&mut self, batch: Batch, now: Instant) -> io::Result<usize> {
+        let key = TcpKey {
+            flow: batch.flow,
+            local: true,
+        };
+        let count = batch.segments.len();
+        debug_assert!(count > 0);
+        // Keep SYN and TIME_WAIT transitions on the normal path.
+        // Other segments can share the socket and reply path for this burst.
+        if batch
+            .segments
+            .iter()
+            .all(|s| s.header.control != TcpControl::Syn)
+            && let Some(entry) = self.tcp.get_mut(&key)
+        {
+            let path = self
+                .context
+                .ingress
+                .tcp_path(self.id, key, entry.port.as_ref());
+            entry.connection.set_link(path.link);
+            for segment in batch.segments {
+                entry.connection.input_owned(
+                    &segment.ip,
+                    &segment.repr(),
+                    Some(segment.payload.clone()),
+                    now,
+                    path.output,
+                    &mut self.arena,
+                );
+            }
+            self.stats.processed_packets += count as u64;
+        } else {
+            for segment in batch.segments {
+                if self.receive_segment(
+                    key,
+                    &segment.ip,
+                    segment.repr(),
+                    Some(&segment.payload),
+                    None,
+                    now,
+                )? {
+                    self.stats.processed_packets += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 }

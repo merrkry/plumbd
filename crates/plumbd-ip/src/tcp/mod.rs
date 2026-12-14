@@ -393,7 +393,7 @@ impl Connection {
 
     pub fn input_owned(
         &mut self,
-        packet: &crate::packet::Packet<'_>,
+        ip: &IpRepr,
         repr: &TcpRepr<'_>,
         source: Option<Bytes>,
         now: Instant,
@@ -402,7 +402,7 @@ impl Connection {
     ) {
         self.socket
             .receive_context(|storage| storage.as_rx_mut().source = source);
-        self.input(&packet.ip, repr, now, output, arena);
+        self.input(ip, repr, now, output, arena);
         self.socket
             .receive_context(|storage| storage.as_rx_mut().source = None);
     }

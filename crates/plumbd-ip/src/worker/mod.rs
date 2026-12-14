@@ -68,9 +68,8 @@ impl Forwarded {
         match &self.packet {
             ForwardedPacket::Connect(_) => 0,
             ForwardedPacket::Frame(frame) => frame.allocation_size,
-            ForwardedPacket::LocalTcp(packet) | ForwardedPacket::Reassembled(packet) => {
-                packet.storage_size()
-            }
+            ForwardedPacket::LocalTcp(batch) => batch.size(),
+            ForwardedPacket::Reassembled(packet) => packet.storage_size(),
             ForwardedPacket::Fragments(delivery) => delivery.size(),
         }
     }
@@ -80,7 +79,7 @@ enum ForwardedPacket {
     Connect(crate::sockets::Connect),
     Frame(crate::Received),
     Reassembled(Packet<'static>),
-    LocalTcp(Packet<'static>),
+    LocalTcp(tcp::Batch),
     Fragments(crate::fragments::Delivery),
 }
 
@@ -171,6 +170,7 @@ struct Worker {
     shared: Arc<Shared>,
     limits: FlowLimits,
     tcp: HashMap<TcpKey, TcpEntry>,
+    remote: Option<(usize, tcp::Batch)>,
     half_open_tcp: usize,
     udp: HashMap<FlowKey, UdpEntry>,
     udp_transfers: mpsc::UnboundedSender<udp_direct::Transfer>,
@@ -257,19 +257,15 @@ impl Worker {
         forwarded: Forwarded,
         decoder: &mut Decoder,
         now: Instant,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<usize> {
         match forwarded.packet {
             ForwardedPacket::Connect(request) => self.open_tcp(request, now),
-            ForwardedPacket::LocalTcp(packet) => {
-                if self.handle_tcp(packet, None, true, None, true, now)? {
-                    self.stats.processed_packets += 1;
-                }
-            }
+            ForwardedPacket::LocalTcp(batch) => return self.receive_local(batch, now),
             ForwardedPacket::Frame(frame) => self.route(frame, decoder, now)?,
             ForwardedPacket::Reassembled(packet) => self.reassembled(packet, now)?,
             ForwardedPacket::Fragments(delivery) => self.fragments(delivery, decoder, now)?,
         }
-        Ok(())
+        Ok(1)
     }
 
     fn frame(
@@ -560,6 +556,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         shared: shared.clone(),
         limits,
         tcp: HashMap::new(),
+        remote: None,
         half_open_tcp: 0,
         udp: HashMap::new(),
         udp_transfers,
@@ -737,14 +734,12 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         let now = Instant::now();
         match event {
             Input::Forwarded(forwarded) => {
-                worker.forwarded(forwarded, &mut decoder, now)?;
-                for _ in 0..31 {
-                    let Ok(forwarded) = inbox.try_recv() else {
-                        break;
-                    };
-                    worker.forwarded(forwarded, &mut decoder, now)?;
-                    turns += 1;
+                let mut processed = worker.forwarded(forwarded, &mut decoder, now)?;
+                while processed < 32 {
+                    let Ok(next) = inbox.try_recv() else { break };
+                    processed += worker.forwarded(next, &mut decoder, now)?;
                 }
+                turns += processed - 1;
             }
             Input::Read(frame) => {
                 worker.frame(frame, &mut decoder, now)?;
@@ -762,5 +757,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
             }
         }
+        // Never wait for another read to deliver the last segment of a burst.
+        worker.flush_remote();
     }
 }

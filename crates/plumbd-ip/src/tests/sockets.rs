@@ -584,6 +584,25 @@ async fn local_tcp_reorders_across_interfaces_and_retransmits_on_the_new_route()
         }
         assert_eq!(data.len(), 1440);
         assert!(data.iter().all(|&b| b == 7));
+
+        // Cross two full read batches and leave one segment with no later wakeup.
+        let ack = Some(retry.seq_number.0.wrapping_add(4 + 1440));
+        let burst = std::array::from_fn::<_, 65, _>(|i| i as u8);
+        for &byte in &burst {
+            right[1]
+                .send(build_tcp_segment(
+                    reply,
+                    44 + i32::from(byte),
+                    ack,
+                    TcpControl::None,
+                    &[byte],
+                ))
+                .await
+                .unwrap();
+        }
+        let mut received = [0; 65];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, burst);
         running.scope.abort().await;
         running.task.await.unwrap().unwrap();
     }

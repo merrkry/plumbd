@@ -183,6 +183,9 @@ impl Egress {
 
     // Active opens and received segments must reach the same TCP state.
     pub fn owner(&self, key: crate::packet::RouteKey) -> usize {
+        if self.inboxes.len() == 1 {
+            return 0;
+        }
         debug_assert!(!self.inboxes.is_empty());
         (self.hash.hash_one(key) as usize) % self.inboxes.len()
     }
