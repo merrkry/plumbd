@@ -4,11 +4,11 @@ mod direct;
 mod dispatch;
 mod handler;
 mod inbound;
+mod ip;
 mod proto;
 mod resources;
 mod sessions;
 mod system;
-mod tun;
 #[cfg(target_os = "linux")]
 mod udp_batch;
 
@@ -16,6 +16,8 @@ pub use handler::{
     Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
 pub use inbound::Server;
+pub use plumbd_ip::{Action as IpAction, IpCidr, IpInterface};
+pub type IpRoute = plumbd_ip::Route<HandlerBinding>;
 #[cfg(feature = "anytls-outbound")]
 pub use plumbd_anytls::AnyTlsClientConfig;
 #[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
@@ -44,8 +46,8 @@ pub use plumbd_vless::server::{ServerTls as VlessServerTls, VlessServerConfig};
 pub use plumbd_vless::{XhttpConfig, XhttpMode};
 pub use resources::{
     DnsClientHandle, DnsClientId, DnsClientSpec, DnsHandler, DnsHandlerId, DnsTarget, Handle,
-    Handler, HandlerId, Inbound, InboundAddress, InboundId, Outbound, OutboundId, OutboundSpec,
-    Protocol, ResolverHandle, ResolverId, Transports, TunSource,
+    Handler, HandlerId, Inbound, InboundAddress, InboundId, IpSource, Outbound, OutboundId,
+    OutboundSpec, Protocol, ResolverHandle, ResolverId, Transports,
 };
 pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 

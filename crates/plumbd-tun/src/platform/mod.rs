@@ -1,5 +1,6 @@
-use crate::{IpContext, Result, TunError, validate_runtime_params};
-use plumbd_core::{BoxFuture, PlatformHost, TunConfig};
+use crate::{Result, TunError, validate_runtime_params};
+use plumbd_core::{PlatformHost, TunConfig};
+use plumbd_ip::{DEFAULT_UDP_IDLE_TIMEOUT, IpInterface};
 use std::{collections::HashSet, net::IpAddr};
 
 #[cfg(target_os = "linux")]
@@ -8,13 +9,12 @@ mod linux;
 #[cfg(unix)]
 mod unix_fd;
 
-pub struct BoundTun {
-    pub name: String,
-    pub run: BoxFuture<'static, std::io::Result<()>>,
-}
-
-pub(crate) fn validate_config(options: &TunConfig, context: &IpContext) -> Result<()> {
-    validate_runtime_params(usize::from(options.mtu), context.udp_idle_timeout, 1)?;
+pub(crate) fn validate_config(options: &TunConfig) -> Result<()> {
+    validate_runtime_params(
+        usize::from(options.mtu),
+        options.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT),
+        1,
+    )?;
     let mut addresses = HashSet::new();
     let mut ipv4 = false;
     for address in &options.addresses {
@@ -52,27 +52,33 @@ pub(crate) fn validate_config(options: &TunConfig, context: &IpContext) -> Resul
     Ok(())
 }
 
-pub fn bind(
-    options: TunConfig,
-    platform: &dyn PlatformHost,
-    context: IpContext,
-) -> Result<BoundTun> {
-    validate_config(&options, &context)?;
+pub fn bind(options: TunConfig, platform: &dyn PlatformHost) -> Result<IpInterface> {
+    validate_config(&options)?;
+    let mut link = open(&options, platform)?;
+    link.addresses = options
+        .addresses
+        .into_iter()
+        .map(|addr| addr.address)
+        .collect();
+    link.udp_idle_timeout = options.udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT);
+    link.congestion_control = options.congestion_control;
+    Ok(link)
+}
 
+fn open(options: &TunConfig, platform: &dyn PlatformHost) -> Result<IpInterface> {
     #[cfg(unix)]
-    if let Some(fd) = platform.external_tun_fd(&options)? {
-        return unix_fd::bind_external_fd(options.name, usize::from(options.mtu), fd, context);
+    if let Some(fd) = platform.external_tun_fd(options)? {
+        return unix_fd::bind_external_fd(options.name.clone(), options.mtu, fd);
     }
 
     #[cfg(target_os = "linux")]
     {
-        let _ = platform;
-        linux::bind(options, context)
+        linux::bind(options)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = platform;
+        let _ = (platform, options);
         Err(TunError::Unsupported(
             "creating a platform-managed TUN device is supported only on Linux; supply an external TUN fd on this platform",
         ))
@@ -82,24 +88,8 @@ pub fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::{Context, Endpoint, Graceful, InboundHandler, TunAddress, UdpFlow};
-    use std::{net::SocketAddr, sync::Arc, time::Duration};
-
-    struct NoopHandler;
-    impl InboundHandler for NoopHandler {
-        fn handle_tcp(&self, _: &Context, _: plumbd_core::IncomingTcp) -> BoxFuture<'static, ()> {
-            Box::pin(async {})
-        }
-        fn handle_udp(
-            &self,
-            _: &Context,
-            _: Option<SocketAddr>,
-            _: Endpoint,
-            _: UdpFlow,
-        ) -> BoxFuture<'static, ()> {
-            Box::pin(async {})
-        }
-    }
+    use plumbd_core::TunAddress;
+    use std::time::Duration;
 
     fn valid_config() -> TunConfig {
         TunConfig {
@@ -122,46 +112,37 @@ mod tests {
 
     #[test]
     fn portable_config_validation_rejects_invalid_mtu_timeout_and_addresses() {
-        let (root, _cancel) = Context::root();
-        let graceful = Graceful::new(&root);
-        let context = IpContext {
-            admission: graceful.admission().clone(),
-            work: graceful.work().clone(),
-            handler: Arc::new(NoopHandler),
-            udp_idle_timeout: Duration::from_secs(60),
-            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
-        };
-        assert!(validate_config(&valid_config(), &context).is_ok());
+        assert!(validate_config(&valid_config()).is_ok());
 
         let mut bad_mtu = valid_config();
         bad_mtu.mtu = 1279;
-        assert!(validate_config(&bad_mtu, &context).is_err());
+        assert!(validate_config(&bad_mtu).is_err());
 
-        let mut zero_timeout = context.clone();
-        zero_timeout.udp_idle_timeout = Duration::ZERO;
-        assert!(validate_config(&valid_config(), &zero_timeout).is_err());
+        let mut zero_timeout = valid_config();
+        zero_timeout.udp_idle_timeout = Some(Duration::ZERO);
+        assert!(validate_config(&zero_timeout).is_err());
 
         let mut multicast = valid_config();
         multicast.addresses[0].address = "224.0.0.1".parse().unwrap();
-        assert!(validate_config(&multicast, &context).is_err());
+        assert!(validate_config(&multicast).is_err());
 
         let mut bad_v4_prefix = valid_config();
         bad_v4_prefix.addresses[0].prefix = 33;
-        assert!(validate_config(&bad_v4_prefix, &context).is_err());
+        assert!(validate_config(&bad_v4_prefix).is_err());
 
         let mut bad_v6_prefix = valid_config();
         bad_v6_prefix.addresses[1].prefix = 129;
-        assert!(validate_config(&bad_v6_prefix, &context).is_err());
+        assert!(validate_config(&bad_v6_prefix).is_err());
 
         let mut dup_v4 = valid_config();
         dup_v4.addresses.push(TunAddress {
             address: "198.18.0.2".parse().unwrap(),
             prefix: 24,
         });
-        assert!(validate_config(&dup_v4, &context).is_err());
+        assert!(validate_config(&dup_v4).is_err());
 
         let mut dup_v6 = valid_config();
         dup_v6.addresses.push(dup_v6.addresses[1].clone());
-        assert!(validate_config(&dup_v6, &context).is_err());
+        assert!(validate_config(&dup_v6).is_err());
     }
 }

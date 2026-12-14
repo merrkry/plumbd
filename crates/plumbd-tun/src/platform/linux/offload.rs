@@ -21,6 +21,7 @@ const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 struct OffloadMetadata {
     checksum_verified: bool,
+    tcp_segment_size: Option<NonZeroU16>,
     udp_segment_size: Option<NonZeroU16>,
     ip: Option<IpMeta>,
 }
@@ -132,6 +133,7 @@ impl PacketReceive for Receiver {
                 allocation_size,
                 bytes,
                 checksum_verified: metadata.checksum_verified,
+                tcp_segment_size: metadata.tcp_segment_size,
                 udp_segment_size: metadata.udp_segment_size,
                 ip: metadata.ip,
             }));
@@ -313,6 +315,7 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
     if !gso && !verified {
         return Ok(OffloadMetadata {
             checksum_verified: false,
+            tcp_segment_size: None,
             udp_segment_size: None,
             ip: None,
         });
@@ -362,6 +365,7 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
             if !gso && !needs_csum {
                 return Ok(OffloadMetadata {
                     checksum_verified: false,
+                    tcp_segment_size: None,
                     udp_segment_size: None,
                     ip: None,
                 });
@@ -372,6 +376,7 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
             if !gso && !needs_csum {
                 return Ok(OffloadMetadata {
                     checksum_verified: false,
+                    tcp_segment_size: None,
                     udp_segment_size: None,
                     ip: Some(parsed),
                 });
@@ -382,6 +387,7 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
             if !gso && !needs_csum {
                 return Ok(OffloadMetadata {
                     checksum_verified: false,
+                    tcp_segment_size: None,
                     udp_segment_size: None,
                     ip: Some(parsed),
                 });
@@ -414,6 +420,7 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
         }
         return Ok(OffloadMetadata {
             checksum_verified: true,
+            tcp_segment_size: gso_size,
             udp_segment_size: None,
             ip: Some(meta),
         });
@@ -432,6 +439,7 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
     UdpPacket::new_checked(&packet[start..]).map_err(|_| invalid("short offload UDP header"))?;
     Ok(OffloadMetadata {
         checksum_verified: true,
+        tcp_segment_size: None,
         udp_segment_size: gso_size,
         ip: Some(meta),
     })

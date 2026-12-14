@@ -1,12 +1,13 @@
+mod routing;
 mod udp_lifecycle;
 
 use crate::{
-    IpContext, Received,
+    IpInterface, IpStack, Received, Route,
     fragments::Routes,
     memory,
     packet::{self, Decoder, FlowKey, RouteKey},
     reassembly::Limits,
-    run, udp,
+    udp,
 };
 use bytes::Bytes;
 use plumbd_core::{BoxFuture, BoxStream, CancelCause, Context, Endpoint, Graceful, UdpFlow};
@@ -117,6 +118,21 @@ fn parse_tcp_frame(raw: &[u8]) -> (FlowKey, TcpRepr<'static>) {
     (flow, owned)
 }
 
+struct Active(Arc<AtomicUsize>);
+
+impl Active {
+    fn enter(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct EchoHandler {
     tcp_active: Arc<AtomicUsize>,
     udp_active: Arc<AtomicUsize>,
@@ -141,7 +157,7 @@ impl plumbd_core::InboundHandler for EchoHandler {
         let ctx = ctx.clone();
         Box::pin(async move {
             let mut stream = request.into_datapath(&ctx).await.unwrap();
-            active.fetch_add(1, Ordering::SeqCst);
+            let _active = Active::enter(active);
             let _ = ctx
                 .run(async {
                     let mut buf = [0u8; 4096];
@@ -156,7 +172,6 @@ impl plumbd_core::InboundHandler for EchoHandler {
                     }
                 })
                 .await;
-            active.fetch_sub(1, Ordering::SeqCst);
         })
     }
 
@@ -170,7 +185,7 @@ impl plumbd_core::InboundHandler for EchoHandler {
         let active = self.udp_active.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
-            active.fetch_add(1, Ordering::SeqCst);
+            let _active = Active::enter(active);
             let _ = ctx
                 .run(async {
                     while let Some(payload) = flow.recv().await {
@@ -180,7 +195,6 @@ impl plumbd_core::InboundHandler for EchoHandler {
                     }
                 })
                 .await;
-            active.fetch_sub(1, Ordering::SeqCst);
         })
     }
 }
@@ -204,7 +218,7 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
         let runner = tokio::spawn(run(
             queues,
             1500,
-            IpContext {
+            EchoConfig {
                 admission: graceful.admission().clone(),
                 work: graceful.work().clone(),
                 handler: handler.clone(),
@@ -361,7 +375,7 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        IpContext {
+        EchoConfig {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(ImmediateCloseHandler),
@@ -456,7 +470,7 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
         let runner = tokio::spawn(run(
             queues,
             1280,
-            IpContext {
+            EchoConfig {
                 admission: graceful.admission().clone(),
                 work: graceful.work().clone(),
                 handler: handler.clone(),
@@ -523,7 +537,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
         let RouteKey::Fragment(key) = parsed.route().unwrap() else {
             panic!("expected fragment");
         };
-        let owner = parsed.first_route().map(|_| 0);
+        let owner = parsed.first_route().map(|flow| (0, flow));
         let len = raw.len();
         routes.route(
             0,
@@ -571,7 +585,7 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
     let runner = tokio::spawn(run(
         queues,
         1500,
-        IpContext {
+        EchoConfig {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: handler.clone(),
@@ -696,7 +710,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        IpContext {
+        EchoConfig {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(CaptureScopeHandler {
@@ -819,7 +833,7 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        IpContext {
+        EchoConfig {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(PrefixTakeOverHandler {
@@ -881,4 +895,24 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
         .drain_with(Some(Duration::from_secs(2)), true, |_| {})
         .await;
     runner.await.unwrap().unwrap();
+}
+
+struct EchoConfig {
+    admission: Context,
+    work: Context,
+    handler: crate::Handler,
+    udp_idle_timeout: Duration,
+    congestion_control: plumbd_core::TcpCongestionControl,
+}
+
+async fn run(queues: Vec<memory::Interface>, mtu: u16, context: EchoConfig) -> std::io::Result<()> {
+    let mut link = IpInterface::new("memory", mtu, queues);
+    link.udp_idle_timeout = context.udp_idle_timeout;
+    link.congestion_control = context.congestion_control;
+    let stack = IpStack::new(vec![link]).unwrap();
+    stack
+        .router()
+        .replace(vec![Route::all(crate::Action::Intercept(context.handler))])
+        .unwrap();
+    stack.run(context.admission, context.work).await
 }

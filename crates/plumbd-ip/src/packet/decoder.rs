@@ -99,19 +99,6 @@ impl Decoder {
         parse(data)?.decode(self, now)
     }
 
-    pub fn decode_received<'a>(
-        &mut self,
-        data: &'a [u8],
-        ip: Option<&IpMeta>,
-        now: Instant,
-    ) -> Option<Packet<'a>> {
-        let parsed = match ip {
-            Some(meta) => meta.bind(data),
-            None => parse(data)?,
-        };
-        parsed.decode(self, now)
-    }
-
     #[cfg(test)]
     pub fn decode_fragment<'a>(
         &mut self,

@@ -72,9 +72,11 @@ impl EngineLauncher for NativeTunLauncher {
                 None => system,
             };
 
-            let (inbound, address) = engine.open_tun(
-                plumbd_engine::TunSource::System(config),
-                Forward::new(outbound),
+            let (inbound, address) = engine.open_ip(
+                vec![plumbd_engine::IpSource::Tun(config)],
+                vec![plumbd_engine::IpRoute::intercept_all(Forward::new(
+                    outbound,
+                ))],
             )?;
             tracing::info!(event = "inbound_listening", ?address, "inbound listening");
             Ok(plumbd_host::hold_until_shutdown(inbound))

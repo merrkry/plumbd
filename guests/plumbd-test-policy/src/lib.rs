@@ -393,16 +393,16 @@ impl PolicyHandler for TestPolicy {
                 Some((addr, prefix)) => (addr.to_owned(), prefix.parse::<u8>().unwrap_or(255)),
                 None => (raw_addr, 24),
             };
-            let result = engine::bind_tun(&types::TunInboundConfig {
+            let result = engine::bind_ip(&[types::IpInterface::Tun(types::TunConfig {
                 name: tun_name.clone(),
                 mtu: 1500,
-                addresses: vec![types::TunAddress {
+                addresses: vec![types::IpPrefix {
                     address: addr,
                     prefix,
                 }],
                 udp_idle_timeout_ms: Some(30_000),
                 congestion_control: None,
-            });
+            })]);
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
                 match (expect_err.as_str(), result) {
                     (
@@ -424,10 +424,10 @@ impl PolicyHandler for TestPolicy {
             }
             let created = result?;
             match &created.address {
-                types::InboundAddress::Tun(name) if name == &tun_name => {}
+                types::InboundAddress::Ip(names) if names == std::slice::from_ref(&tun_name) => {}
                 other => {
                     return Err(types::EngineError::Other(format!(
-                        "expected InboundAddress::Tun({tun_name}), got {other:?}"
+                        "expected InboundAddress::Ip([{tun_name}]), got {other:?}"
                     )));
                 }
             }
@@ -498,7 +498,8 @@ impl PolicyHandler for TestPolicy {
         });
 
         let reported_address = match &created.address {
-            types::InboundAddress::Socket(addr) | types::InboundAddress::Tun(addr) => addr.clone(),
+            types::InboundAddress::Socket(addr) => addr.clone(),
+            types::InboundAddress::Ip(names) => names.join(","),
         };
         let tcp = cfg.clone();
         let udp = cfg.clone();
@@ -510,7 +511,7 @@ impl PolicyHandler for TestPolicy {
             let server = engine::create_server(&protocol, &route)?;
             engine::serve(&created.handle, &server)?;
         } else {
-            engine::serve_tun(&created.handle, &route)?;
+            engine::serve_ip(&created.handle, &[route.intercept_all()])?;
         }
         inbounds.push(created.handle);
 

@@ -1,0 +1,375 @@
+use super::*;
+use crate::{Action, Handler, IpCidr, IpMeta, Router, transmit::Transmit};
+use plumbd_core::{ShutdownOutcome, queue};
+use tokio::task::JoinHandle;
+
+struct Running {
+    router: Router,
+    scope: Graceful,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl Running {
+    fn start(stack: IpStack, rules: Vec<Route<Handler>>) -> Self {
+        let (root, _cancel) = Context::root();
+        let scope = Graceful::new(&root);
+        let router = stack.router();
+        router.replace(rules).unwrap();
+        let task = tokio::spawn(stack.run(scope.admission().clone(), scope.work().clone()));
+        Self {
+            router,
+            scope,
+            task,
+        }
+    }
+
+    async fn drain(self) {
+        assert_eq!(self.scope.drain(None).await, ShutdownOutcome::Drained);
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+fn link(name: &str) -> (memory::Interface, IpInterface) {
+    let (peer, device) = memory::pair(32);
+    (peer, IpInterface::new(name, 1280, vec![device]))
+}
+
+fn forward(input: &str, output: &str) -> Route<Handler> {
+    Route {
+        ingress: Some(input.into()),
+        destination: None,
+        action: Action::Forward(output.into()),
+    }
+}
+
+fn opaque(flow: FlowKey, hops: u8, size: usize) -> Bytes {
+    let ip = IpRepr::new(
+        flow.source.ip().into(),
+        flow.destination.ip().into(),
+        if flow.source.is_ipv6() {
+            IpProtocol::Icmpv6
+        } else {
+            IpProtocol::Icmp
+        },
+        size,
+        hops,
+    );
+    let mut packet = vec![0x42; ip.buffer_len()];
+    ip.emit(&mut packet, &ChecksumCapabilities::default());
+    packet.into()
+}
+
+#[tokio::test]
+async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
+    for ipv6 in [false, true] {
+        let ((mut replies, input), a) = link("a");
+        let ((mut first, reverse), b) = link("b");
+        let ((mut second, _other), c) = link("c");
+        let stack = IpStack::new(vec![a, b, c]).unwrap();
+        let running = Running::start(stack, vec![forward("a", "b"), forward("b", "a")]);
+        let flow = test_flow(ipv6, 1000, 2000);
+        // A failed update must not publish the valid first rule either.
+        assert!(
+            running
+                .router
+                .replace(vec![forward("a", "c"), forward("b", "missing")])
+                .is_err()
+        );
+        input.send(opaque(flow, 1, 16)).await.unwrap();
+        input.send(opaque(flow, 32, 1280)).await.unwrap();
+        input.send(opaque(flow, 32, 20)).await.unwrap();
+        assert_eq!(first.recv().await.unwrap(), opaque(flow, 31, 20));
+        let reply = FlowKey {
+            source: flow.destination,
+            destination: flow.source,
+        };
+        reverse.send(opaque(reply, 64, 16)).await.unwrap();
+        assert_eq!(replies.recv().await.unwrap(), opaque(reply, 63, 16));
+
+        running.router.replace(vec![forward("a", "c")]).unwrap();
+        input.send(opaque(flow, 32, 20)).await.unwrap();
+        assert_eq!(second.recv().await.unwrap(), opaque(flow, 31, 20));
+        let fragments = udp::Encoder::new(1280)
+            .encode(flow.source, flow.destination, &[7; 3000])
+            .unwrap();
+        let mut decoder = Decoder::default();
+        for fragment in fragments.iter().rev() {
+            input.send(fragment.clone()).await.unwrap();
+            let received = second.recv().await.unwrap();
+            let original = IpMeta::parse(fragment).unwrap();
+            let meta = IpMeta::parse(&received).unwrap();
+            assert!(meta.is_fragment());
+            assert_eq!(meta.ip.hop_limit() + 1, original.ip.hop_limit());
+            assert_eq!(
+                &received[meta.payload_offset()..],
+                &fragment[original.payload_offset()..]
+            );
+            let packet = decoder.decode(&received, Instant::now());
+            if fragment == &fragments[0] {
+                assert_eq!(packet.unwrap().udp().unwrap(), (flow, &[7; 3000][..]));
+            } else {
+                assert!(packet.is_none());
+            }
+        }
+        running.drain().await;
+    }
+}
+
+#[tokio::test]
+async fn local_delivery_uses_stack_addresses_and_isolates_overlapping_stacks() {
+    let flow = test_flow(false, 42000, 8080);
+    let mut stacks = Vec::new();
+    for _ in 0..2 {
+        let (peer, a) = link("a");
+        let (other, mut b) = link("b");
+        b.addresses.push(flow.destination.ip());
+        let mut stack = IpStack::new(vec![a, b]).unwrap();
+        let (tx, rx) = queue::channel(4096, |frame: &Received| frame.allocation_size);
+        stack.deliver_local_to(tx);
+        let rules = vec![
+            Route {
+                ingress: Some("b".into()),
+                destination: None,
+                action: Action::Drop,
+            },
+            Route::all(Action::Local),
+        ];
+        stacks.push((Running::start(stack, rules), peer, other, rx));
+    }
+    for (i, (_, (_, input), (_, other), _)) in stacks.iter().enumerate() {
+        let mut remote = flow;
+        remote.destination.set_ip("198.51.100.2".parse().unwrap());
+        other.send(opaque(flow, 30, 8)).await.unwrap();
+        input.send(opaque(remote, 31, 8)).await.unwrap();
+        input.send(opaque(flow, 32 + i as u8, 8)).await.unwrap();
+    }
+    for (i, (running, _peer, _other, mut local)) in stacks.into_iter().enumerate() {
+        assert_eq!(
+            local.recv().await.unwrap().bytes,
+            opaque(flow, 32 + i as u8, 8)
+        );
+        running.drain().await;
+        assert!(local.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn intercepted_tcp_keeps_its_handler_and_return_link_across_replacement() {
+    for ipv6 in [false, true] {
+        let ((mut replies, input), a) = link("a");
+        let ((mut transit, _other), b) = link("b");
+        let flow = test_flow(ipv6, 48000, 443);
+        let handler = EchoHandler::new();
+        let rule = Route {
+            ingress: Some("a".into()),
+            destination: Some(IpCidr::new(
+                flow.destination.ip().into(),
+                if ipv6 { 128 } else { 32 },
+            )),
+            action: Action::Intercept(handler.clone() as Handler),
+        };
+        let running = Running::start(IpStack::new(vec![a, b]).unwrap(), vec![rule]);
+        input
+            .send(build_tcp_segment(flow, 10, None, TcpControl::Syn, &[]))
+            .await
+            .unwrap();
+        let (_, synack) = recv_tcp(&mut replies).await;
+        assert_eq!(synack.control, TcpControl::Syn);
+        // Even a half-open connection has committed to interception.
+        running.router.replace(vec![forward("a", "b")]).unwrap();
+        let seq = synack.seq_number.0 + 1;
+        input
+            .send(build_tcp_segment(
+                flow,
+                11,
+                Some(seq),
+                TcpControl::None,
+                b"first",
+            ))
+            .await
+            .unwrap();
+        loop {
+            let (_, packet) = recv_tcp(&mut replies).await;
+            if !packet.payload.is_empty() {
+                assert_eq!(packet.payload, b"first");
+                break;
+            }
+        }
+        let next = test_flow(ipv6, 48001, 443);
+        input
+            .send(build_tcp_segment(next, 20, None, TcpControl::Syn, &[]))
+            .await
+            .unwrap();
+        assert_eq!(recv_tcp(&mut transit).await.0, next);
+        running.router.replace(vec![]).unwrap();
+        input
+            .send(build_tcp_segment(
+                flow,
+                16,
+                Some(seq + 5),
+                TcpControl::None,
+                b"next",
+            ))
+            .await
+            .unwrap();
+        loop {
+            let (_, packet) = recv_tcp(&mut replies).await;
+            if !packet.payload.is_empty() {
+                assert_eq!(packet.payload, b"next");
+                break;
+            }
+        }
+        assert_eq!(handler.tcp_active.load(Ordering::SeqCst), 1);
+        running.scope.abort().await;
+        running.task.await.unwrap().unwrap();
+        assert_eq!(handler.tcp_active.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn forwarding_restores_tcp_and_udp_segments_before_applying_the_mtu() {
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 1234, 5678);
+        for tcp in [true, false] {
+            let payload = vec![0x55; 2100];
+            let bytes = if tcp {
+                build_tcp_segment(flow, 123, Some(99), TcpControl::Psh, &payload)
+            } else {
+                udp::Encoder::new(4096)
+                    .encode(flow.source, flow.destination, &payload)
+                    .unwrap()
+                    .remove(0)
+            };
+            let mut frame = Received::new(bytes.clone(), bytes.len());
+            frame.ip = IpMeta::parse(&bytes);
+            frame.checksum_verified = true;
+            if tcp {
+                frame.tcp_segment_size = std::num::NonZeroU16::new(1000)
+            } else {
+                frame.udp_segment_size = std::num::NonZeroU16::new(1000)
+            }
+            let (tx, mut rx) = queue::channel(16384, Transmit::size);
+            assert!(crate::forward::send(frame, 1280, &tx));
+            for (index, chunk) in payload.chunks(1000).enumerate() {
+                let Transmit::Packet(bytes) = rx.try_recv().unwrap() else {
+                    panic!("expected IP packet")
+                };
+                let packet = Decoder::default().decode(&bytes, Instant::now()).unwrap();
+                if tcp {
+                    let (key, repr) = packet.tcp().unwrap();
+                    assert_eq!(key, flow);
+                    assert_eq!(repr.seq_number, TcpSeqNumber(123 + 1000 * index as i32));
+                    assert_eq!(repr.payload, chunk);
+                    assert_eq!(repr.control == TcpControl::Psh, index == 2);
+                } else {
+                    assert_eq!(packet.udp().unwrap(), (flow, chunk));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
+    for ipv6 in [false, true] {
+        let (inputs, mut replies, queues) = memory_queues(2);
+        let a = IpInterface::new("a", 1280, queues);
+        let ((mut transit, _other), b) = link("b");
+        let flow = test_flow(ipv6, 47000, 53);
+        let handler = EchoHandler::new();
+        let running = Running::start(
+            IpStack::new(vec![a, b]).unwrap(),
+            vec![Route::all(Action::Intercept(handler.clone()))],
+        );
+        let encoder = udp::Encoder::new(1280);
+        let first = encoder
+            .encode(flow.source, flow.destination, b"hello")
+            .unwrap()
+            .remove(0);
+        inputs[0].send(first).await.unwrap();
+        let response = replies.recv().await.unwrap();
+        assert_eq!(
+            Decoder::default()
+                .decode(&response, Instant::now())
+                .unwrap()
+                .udp()
+                .unwrap()
+                .1,
+            b"hello"
+        );
+        running.router.replace(vec![forward("a", "b")]).unwrap();
+
+        for (port, output) in [(47000, &mut replies), (47001, &mut transit)] {
+            let flow = test_flow(ipv6, port, 53);
+            let payload = vec![port as u8; 3000];
+            let fragments = encoder
+                .encode(flow.source, flow.destination, &payload)
+                .unwrap();
+            for (index, fragment) in fragments.into_iter().rev().enumerate() {
+                inputs[index % 2].send(fragment).await.unwrap();
+            }
+            let mut decoder = Decoder::default();
+            loop {
+                let raw = output.recv().await.unwrap();
+                if let Some(packet) = decoder.decode(&raw, Instant::now()) {
+                    let (key, data) = packet.udp().unwrap();
+                    assert_eq!(data, payload);
+                    if port == 47000 {
+                        assert_eq!(key.source, flow.destination);
+                        assert_eq!(key.destination, flow.source);
+                    } else {
+                        assert_eq!(key, flow);
+                    }
+                    break;
+                }
+            }
+        }
+        assert_eq!(handler.udp_active.load(Ordering::SeqCst), 1);
+        running.drain().await;
+    }
+}
+
+#[tokio::test]
+async fn local_tcp_rejects_closed_ports_only_for_owned_addresses() {
+    let ((mut replies, input), a) = link("a");
+    let (_other, mut b) = link("b");
+    let flow = test_flow(false, 44000, 80);
+    b.addresses.push(flow.destination.ip());
+    let running = Running::start(
+        IpStack::new(vec![a, b]).unwrap(),
+        vec![Route::all(Action::Local)],
+    );
+    let mut remote = flow;
+    remote.destination.set_ip("198.51.100.10".parse().unwrap());
+    for destination in [remote, flow] {
+        input
+            .send(build_tcp_segment(
+                destination,
+                20,
+                None,
+                TcpControl::Syn,
+                &[],
+            ))
+            .await
+            .unwrap();
+    }
+    let (key, packet) = recv_tcp(&mut replies).await;
+    assert_eq!(key.source, flow.destination);
+    assert_eq!(packet.control, TcpControl::Rst);
+    running.drain().await;
+}
+
+#[test]
+fn full_egress_drops_a_packet_and_recovers_when_capacity_returns() {
+    let bytes = opaque(test_flow(false, 1000, 2000), 2, 8);
+    let frame = || {
+        let mut frame = Received::new(bytes.clone(), bytes.len());
+        frame.ip = IpMeta::parse(&bytes);
+        frame
+    };
+    let (tx, mut rx) = queue::channel(1, Transmit::size);
+    assert!(crate::forward::send(frame(), 1280, &tx));
+    assert!(!crate::forward::send(frame(), 1280, &tx));
+    rx.try_recv().unwrap();
+    assert!(crate::forward::send(frame(), 1280, &tx));
+}

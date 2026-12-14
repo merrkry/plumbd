@@ -108,6 +108,15 @@ mod wire {
 }
 
 impl types::SessionHandler {
+    /// Intercept all TCP and UDP traffic reaching this rule.
+    pub fn intercept_all(&self) -> types::IpRoute<'_> {
+        types::IpRoute {
+            ingress: None,
+            destination: None,
+            action: types::IpAction::Intercept(self),
+        }
+    }
+
     /// Borrow an established input for one decision. On return or cancellation,
     /// the request still owns the input, including any bytes replayed by sniffing.
     pub async fn decide<C: Connection>(&self, request: &mut Request<C>) -> Result<Outcome<C>> {

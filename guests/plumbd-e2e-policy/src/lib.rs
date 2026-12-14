@@ -37,7 +37,7 @@ fn parse_credentials(user_key: &str, pass_key: &str) -> Option<types::Credential
     Some(credentials(user, pass))
 }
 
-fn parse_tun_addresses(raw: &str) -> Result<Vec<types::TunAddress>, types::EngineError> {
+fn parse_tun_addresses(raw: &str) -> Result<Vec<types::IpPrefix>, types::EngineError> {
     let mut out = Vec::new();
     for item in raw.split(',').filter(|s| !s.is_empty()) {
         let (addr, prefix_str) = item.split_once('/').ok_or_else(|| {
@@ -46,7 +46,7 @@ fn parse_tun_addresses(raw: &str) -> Result<Vec<types::TunAddress>, types::Engin
         let prefix: u8 = prefix_str.parse().map_err(|e| {
             types::EngineError::InvalidConfig(format!("invalid TUN prefix `{prefix_str}`: {e}"))
         })?;
-        out.push(types::TunAddress {
+        out.push(types::IpPrefix {
             address: addr.to_owned(),
             prefix,
         });
@@ -203,14 +203,14 @@ async fn setup_inbound(
                     )));
                 }
             };
-            let input = engine::bind_tun(&types::TunInboundConfig {
+            let input = engine::bind_ip(&[types::IpInterface::Tun(types::TunConfig {
                 name,
                 mtu,
                 addresses,
                 udp_idle_timeout_ms,
                 congestion_control,
-            })?;
-            engine::serve_tun(&input.handle, handler)?;
+            })])?;
+            engine::serve_ip(&input.handle, &[handler.intercept_all()])?;
             return Ok(input.handle);
         }
         "direct" => {

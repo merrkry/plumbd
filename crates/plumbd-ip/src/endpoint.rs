@@ -5,9 +5,7 @@ use crate::{
 };
 use ahash::RandomState;
 use bytes::Bytes;
-use plumbd_core::{
-    CancelCause, Context as CoreContext, InboundHandler, TcpCongestionControl, pool, queue,
-};
+use plumbd_core::{CancelCause, Context as CoreContext, TcpCongestionControl, pool, queue};
 use std::{
     future::poll_fn,
     io,
@@ -24,13 +22,13 @@ pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Execution context passed into an IP inbound runner.
 #[derive(Clone)]
-pub struct IpContext {
+pub(crate) struct IpContext {
     /// Cancels when graceful drain begins (stop admitting new flows, close UDP,
     /// drain active TCP).
     pub admission: CoreContext,
     /// Cancels on abort or drain timeout; tracks spawned session tasks.
     pub work: CoreContext,
-    pub handler: Arc<dyn InboundHandler>,
+    pub ingress: crate::stack::Ingress,
     pub udp_idle_timeout: Duration,
     pub congestion_control: TcpCongestionControl,
 }
@@ -112,12 +110,14 @@ impl ReceiveBuffer {
 }
 
 /// Offload assertions are accepted only from the device implementation. Ordinary
-/// packet readers leave both metadata fields unset and receive full validation.
+/// packet readers leave offload metadata unset and receive full validation.
 pub struct Received {
     pub bytes: Bytes,
     /// Retained backing allocation, including capacity outside this view.
     pub allocation_size: usize,
     pub checksum_verified: bool,
+    /// TCP payload size per segment before receive coalescing.
+    pub tcp_segment_size: Option<NonZeroU16>,
     /// UDP L4 segmentation, never IP fragmentation. Each slice is one datagram.
     pub udp_segment_size: Option<NonZeroU16>,
     /// If supplied, this must describe the IP header in `bytes`.
@@ -130,6 +130,7 @@ impl Received {
             bytes,
             allocation_size,
             checksum_verified: false,
+            tcp_segment_size: None,
             udp_segment_size: None,
             ip: None,
         }
@@ -264,60 +265,24 @@ pub fn validate_runtime_params(
     Ok(())
 }
 
-/// Own queue workers until TCP drains or cancellation stops device I/O.
-/// Queue membership stays fixed so established flow ownership cannot migrate.
-pub async fn run<R: PacketReceive + 'static, W: PacketSend + 'static>(
-    queues: Vec<(R, W)>,
-    mtu: usize,
-    context: IpContext,
-) -> io::Result<()> {
-    run_workers(
-        queues.into_iter().map(|queue| move || Ok(queue)).collect(),
-        mtu,
-        context,
-        false,
-    )
-    .await
-}
-
-/// Open each queue on a dedicated runtime so readiness and session work stay
-/// on the same thread. Use [`run`] for queues registered on the caller's runtime.
-pub async fn run_dedicated<R, W, Q>(
-    queues: Vec<Q>,
-    mtu: usize,
-    context: IpContext,
-) -> io::Result<()>
-where
-    R: PacketReceive + 'static,
-    W: PacketSend + 'static,
-    Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
-{
-    run_workers(queues, mtu, context, true).await
-}
-
-async fn run_workers<R, W, Q>(
+pub(crate) async fn run_workers<R, W, Q>(
     queues: Vec<Q>,
     mtu: usize,
     context: IpContext,
     dedicated: bool,
+    packets: Vec<queue::Receiver<Transmit>>,
 ) -> io::Result<()>
 where
     R: PacketReceive + 'static,
     W: PacketSend + 'static,
     Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
 {
-    validate_runtime_params(mtu, context.udp_idle_timeout, queues.len())
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-
     // Isolate local failures to this IP inbound's child context.
     let (local_work, local_cancel) = context.work.child();
     let _local_cancel_on_drop = local_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
     let local_context = IpContext {
-        admission: context.admission.clone(),
         work: local_work.clone(),
-        handler: context.handler.clone(),
-        udp_idle_timeout: context.udp_idle_timeout,
-        congestion_control: context.congestion_control,
+        ..context
     };
 
     let (stop_ctx, stop_cancel) = CoreContext::root();
@@ -342,8 +307,9 @@ where
     let mut runtimes = WorkerRuntimes::default();
     let count = queues.len();
 
-    for (id, (open, inbox)) in queues.into_iter().zip(receivers).enumerate() {
-        let (output, packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+    for (id, ((open, inbox), packets)) in queues.into_iter().zip(receivers).zip(packets).enumerate()
+    {
+        let output = local_context.ingress.output(id);
         let state = shared.clone();
         let worker_ctx = local_context.clone();
         let congestion_control = local_context.congestion_control;
@@ -375,6 +341,7 @@ where
         runtimes.spawn(&mut workers, id, dedicated, work)?;
     }
 
+    drop(local_context);
     let result = async {
         let mut remaining = count;
         while remaining > 0 {

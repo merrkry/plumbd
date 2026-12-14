@@ -2,8 +2,8 @@
 //! snapshot of the service, so replacement never changes a live handshake.
 use crate::{
     DatagramSocket, DnsTarget, Engine, EngineError, EnginePhase, HandlerBinding, Inbound,
-    InboundAddress, InboundId, Protocol, Result, StreamInput, Transports, TunSource, direct,
-    proto::EngineInboundHandler, resources::Call, tun,
+    InboundAddress, InboundId, IpRoute, IpSource, Protocol, Result, StreamInput, Transports,
+    direct, ip, proto::EngineInboundHandler, resources::Call,
 };
 use parking_lot::{Mutex, RwLock};
 #[cfg(any(
@@ -15,8 +15,7 @@ use parking_lot::{Mutex, RwLock};
 ))]
 use plumbd_core::server::StreamServer;
 use plumbd_core::{
-    BoxFuture, Context, CoreError, Endpoint, Graceful, InboundHandler, IncomingTcp, UdpFlow,
-    server::accept_tcp,
+    Context, CoreError, Endpoint, Graceful, InboundHandler, IncomingTcp, server::accept_tcp,
 };
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -361,9 +360,9 @@ enum State {
         udp: Option<DatagramInput>,
     },
     Serving(Selection),
-    Tun {
-        run: Option<tun::Run>,
-        handler: Arc<TunHandler>,
+    Ip {
+        stack: Option<plumbd_ip::IpStack>,
+        router: plumbd_ip::Router,
     },
     Closed,
 }
@@ -373,32 +372,6 @@ pub struct Listener {
     source: Source,
     transports: Option<Transports>,
     state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct TunHandler(RwLock<Option<Arc<EngineInboundHandler>>>);
-
-impl InboundHandler for TunHandler {
-    fn handle_tcp(&self, ctx: &Context, request: IncomingTcp) -> BoxFuture<'static, ()> {
-        let guard = self.0.read();
-        let Some(handler) = guard.as_ref() else {
-            unreachable!()
-        };
-        handler.handle_tcp(ctx, request)
-    }
-    fn handle_udp(
-        &self,
-        ctx: &Context,
-        source: Option<SocketAddr>,
-        destination: Endpoint,
-        flow: UdpFlow,
-    ) -> BoxFuture<'static, ()> {
-        let guard = self.0.read();
-        let Some(handler) = guard.as_ref() else {
-            unreachable!()
-        };
-        handler.handle_udp(ctx, source, destination, flow)
-    }
 }
 
 impl Inbound {
@@ -431,7 +404,7 @@ impl Inbound {
                 ..
             } if matches!(&*next, Service::Hysteria2(..)) => return Err(incompatible()),
             State::Bound { .. } => {}
-            State::Tun { .. } | State::Closed => return Err(incompatible()),
+            State::Ip { .. } | State::Closed => return Err(incompatible()),
         }
         let State::Bound { tcp, udp } = std::mem::replace(&mut *state, State::Closed) else {
             unreachable!()
@@ -452,34 +425,43 @@ impl Inbound {
         Ok(())
     }
 
-    /// Start the bound device or change the policy for newly emitted flows.
-    pub fn serve_tun(&self, handlers: impl Into<HandlerBinding>) -> Result<()> {
+    /// Start the bound stack or atomically replace its rules. Existing sessions
+    /// retain their handler, while transit traffic uses the next lookup.
+    pub fn serve_ip(&self, routes: Vec<IpRoute>) -> Result<()> {
         let _work = self
             .graceful()
             .work()
             .track()
             .map_err(|_| EngineError::Closed)?;
         let listener = self.get()?;
-        let handlers = handlers.into();
-        handlers.get()?.require(Transports::Both)?;
-        let next = listener.source.handler(handlers);
+        let routes = routes
+            .into_iter()
+            .map(|route| {
+                route.try_map_handler(|handlers| {
+                    handlers.get()?.require(Transports::Both)?;
+                    Ok(listener.source.handler(handlers) as plumbd_ip::Handler)
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut state = listener.state.lock();
-        let State::Tun { run, handler } = &mut *state else {
+        let State::Ip { stack, router } = &mut *state else {
             return Err(incompatible());
         };
-        let old = handler.0.write().replace(next);
-        if let Some(run) = run.take() {
+        router.replace(routes).map_err(EngineError::InvalidConfig)?;
+        if let Some(stack) = stack.take() {
+            let run = stack.run(
+                self.graceful().admission().clone(),
+                self.graceful().work().clone(),
+            );
             self.graceful()
                 .work()
                 .spawn_unaborted(async move {
                     if let Err(error) = run.await {
-                        tracing::warn!(%error,"TUN inbound stopped with error");
+                        tracing::warn!(%error,"IP stack stopped with error");
                     }
                 })
                 .map_err(|_| EngineError::Closed)?;
         }
-        drop(state);
-        drop(old);
         Ok(())
     }
 }
@@ -587,17 +569,15 @@ impl Engine {
         )
     }
 
-    pub fn bind_tun(&self, source: TunSource) -> Result<(Inbound, InboundAddress)> {
-        let graceful = Graceful::new(&self.inner.root);
-        let handler = Arc::new(TunHandler::default());
-        let (name, run) = tun::bind(source, &self.inner, &graceful, handler.clone())?;
+    pub fn bind_ip(&self, sources: Vec<IpSource>) -> Result<(Inbound, InboundAddress)> {
+        let (names, stack) = ip::bind(sources, &self.inner)?;
         self.register_input(
-            InboundAddress::Tun(name),
-            graceful,
+            InboundAddress::Ip(names),
+            Graceful::new(&self.inner.root),
             None,
-            State::Tun {
-                run: Some(run),
-                handler,
+            State::Ip {
+                router: stack.router(),
+                stack: Some(stack),
             },
         )
     }
@@ -632,15 +612,13 @@ impl Engine {
         Ok((handle, address))
     }
 
-    pub fn open_tun(
+    pub fn open_ip(
         &self,
-        source: TunSource,
-        handlers: impl Into<HandlerBinding>,
+        sources: Vec<IpSource>,
+        routes: Vec<IpRoute>,
     ) -> Result<(Inbound, InboundAddress)> {
-        let handlers = handlers.into();
-        handlers.get()?.require(Transports::Both)?;
-        let (handle, address) = self.bind_tun(source)?;
-        handle.serve_tun(handlers)?;
+        let (handle, address) = self.bind_ip(sources)?;
+        handle.serve_ip(routes)?;
         Ok((handle, address))
     }
 }

@@ -221,9 +221,11 @@ async fn ice_peers_resume_on_discovered_endpoints_after_session_closure() {
         })
         .unwrap();
     let ((output, input), device) = memory::pair(16);
-    let tun = CustomTun::new("ice0", 1500, None, vec![device]).unwrap();
-    let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
-    inbound.serve_tun(Forward::new(outbound)).unwrap();
+    let tun = IpInterface::new("ice0", 1500, vec![device]);
+    let (inbound, _) = engine.bind_ip(vec![IpSource::Custom(tun)]).unwrap();
+    inbound
+        .serve_ip(vec![IpRoute::intercept_all(Forward::new(outbound))])
+        .unwrap();
     tokio::time::timeout(limit, call(Network::Tun { input, output }, Some(&engine)))
         .await
         .unwrap();

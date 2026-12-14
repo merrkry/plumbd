@@ -140,7 +140,7 @@ interface types {
         udp-idle-timeout-ms: option<u64>,
     }
 
-    record tun-address {
+    record ip-prefix {
         address: string,
         prefix: u8,
     }
@@ -150,12 +150,31 @@ interface types {
         cubic,
     }
 
-    record tun-inbound-config {
+    record tun-config {
         name: string,
         mtu: u16,
-        addresses: list<tun-address>,
+        addresses: list<ip-prefix>,
         udp-idle-timeout-ms: option<u64>,
         congestion-control: option<tun-congestion-control>,
+    }
+
+    variant ip-interface {
+        tun(tun-config),
+    }
+
+    variant ip-action {
+        local,
+        intercept(borrow<session-handler>),
+        forward(string),
+        drop,
+    }
+
+    /// The first matching rule wins. Missing fields match any interface or
+    /// destination. Local delivery requires an address assigned to the stack.
+    record ip-route {
+        ingress: option<string>,
+        destination: option<ip-prefix>,
+        action: ip-action,
     }
 
     record http-inbound-config {
@@ -328,7 +347,7 @@ interface types {
 
     variant inbound-address {
         socket(string),
-        tun(string),
+        ip(list<string>),
     }
 
     /// IP addresses are unsigned integers in network order, high half first.
@@ -386,7 +405,7 @@ interface types {
 
 interface engine {
     use types.{
-        dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-inbound-config,
+        dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, ip-interface, ip-route,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, inbound-address, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
@@ -570,9 +589,11 @@ interface engine {
     /// Binding reserves the source. Serve starts processing or replaces the
     /// server for new traffic while existing sessions keep their service.
     bind-socket: async func(address: string, protocols: transports) -> result<binding, engine-error>;
-    bind-tun: func(config: tun-inbound-config) -> result<binding, engine-error>;
+    bind-ip: func(interfaces: list<ip-interface>) -> result<binding, engine-error>;
     serve: func(input: borrow<inbound>, service: borrow<server>) -> result<_, engine-error>;
-    serve-tun: func(input: borrow<inbound>, handler: borrow<session-handler>) -> result<_, engine-error>;
+    /// Start an IP stack or replace all routes atomically. Unmatched packets
+    /// are dropped. Existing proxy sessions keep their original handler.
+    serve-ip: func(input: borrow<inbound>, routes: list<ip-route>) -> result<_, engine-error>;
 
     tcp-pair: func() -> result<tuple<tcp-connection, tcp-connection>, engine-error>;
     udp-pair: func() -> result<tuple<udp-connection, udp-connection>, engine-error>;

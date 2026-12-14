@@ -13,6 +13,7 @@ bytes.workspace = true
 crossbeam-queue.workspace = true
 fearless_simd.workspace = true
 futures-util.workspace = true
+parking_lot.workspace = true
 plumbd-core.workspace = true
 plumbd-netstack.workspace = true
 rand.workspace = true
