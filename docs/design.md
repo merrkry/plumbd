@@ -24,9 +24,17 @@ Policy can pass a domain name to an outbound that supports it or use a **resolve
 
 With host permission, policy can use sockets and system DNS directly, bypassing Plumbd's outbounds and resolvers. Policy authors then take responsibility for routing, name resolution and avoiding routing loops.
 
+### IP interfaces and routing
+
+[ADR-0008](adr/0008-separate-ip-routing-from-session-handling.md) proposes a common model for TUN and WireGuard. An **IP interface** sends and receives IP packets. Policy can attach several interfaces to one **IP stack** to share local addresses, ports, and connections. Separate stacks can use overlapping addresses independently.
+
+Policy builds a **router** for the stack. The native datapath uses it to forward packets between interfaces, deliver them locally, intercept traffic for a proxy, or drop packets. For example, one WireGuard interface can carry traffic for a remote subnet while accepting connections to a local proxy and carrying replies to outbound requests.
+
+Policy can replace routes without restarting interfaces or closing sockets. Existing proxy sessions keep their handlers. Forwarded packets follow the new routes immediately.
+
 ### Sessions
 
-A **session** is the unit of routing for incoming client traffic. The inbound's handler makes an independent decision for each session. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
+A **session** represents an incoming TCP request or UDP flow that Plumbd handles as a proxy. The inbound's handler makes an independent decision for each session. Forwarding an IP packet creates no proxy session. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
 
 Inbound and outbound connections are independent. Policy controls how and when each side proceeds within the constraints of its protocol. When policy pairs them to form a relay, the datapath treats the two sides symmetrically, forwarding traffic in both directions.
 
