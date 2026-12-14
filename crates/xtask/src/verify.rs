@@ -247,8 +247,9 @@ pub fn deps(root: &Path, advisories: bool) -> Result<()> {
     Ok(())
 }
 
-const PULLEY: [&str; 2] = [
+const PULLEY: [&str; 3] = [
     "pulley",
+    "pulley,wireguard",
     "pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,vless-outbound,hysteria2-outbound",
 ];
 
@@ -356,7 +357,25 @@ fn minimal_tests(root: &Path) -> Result<()> {
             ],
         )?;
     }
-    Ok(())
+    // The same guest must still load and release its UDP socket without WireGuard.
+    exec(
+        root,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "plumbd-policy",
+            "--no-default-features",
+            "--features",
+            "cranelift,host",
+            "--test",
+            "policy",
+            "wasi_wireguard_disabled_releases_the_socket",
+            "--",
+            "--exact",
+        ],
+    )
 }
 
 fn cargo_tree_features(root: &Path, args: &[&str]) -> Result<String> {
