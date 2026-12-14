@@ -1,9 +1,9 @@
 //! An input owns the transport. Each accepted connection or flow takes a
 //! snapshot of the service, so replacement never changes a live handshake.
 use crate::{
-    DatagramSocket, DnsTarget, Engine, EngineError, EnginePhase, HandlerBinding, Inbound,
-    InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports, direct,
-    proto::EngineInboundHandler, resources::Call,
+    DatagramSocket, DnsTarget, Engine, EngineError, EngineInner, EnginePhase, HandlerBinding,
+    Inbound, InboundId, IpStack, Protocol, Result, SessionOrigin, StreamInput, System, Transports,
+    direct, proto::EngineInboundHandler, resources::Call,
 };
 use parking_lot::{Mutex, RwLock};
 #[cfg(any(
@@ -15,7 +15,8 @@ use parking_lot::{Mutex, RwLock};
 ))]
 use plumbd_core::server::StreamServer;
 use plumbd_core::{
-    Context, CoreError, Endpoint, Graceful, InboundHandler, IncomingTcp, server::accept_tcp,
+    Context, CoreError, Endpoint, Graceful, IncomingTcp,
+    server::{StreamListener, accept_tcp},
 };
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -62,9 +63,15 @@ enum Service {
         Arc<EngineInboundHandler>,
     ),
     #[cfg(feature = "vless-inbound")]
-    Vless(plumbd_vless::server::Server, Arc<dyn InboundHandler>),
+    Vless(
+        plumbd_vless::server::Server,
+        Arc<dyn plumbd_core::InboundHandler>,
+    ),
     #[cfg(feature = "anytls-inbound")]
-    AnyTls(Arc<plumbd_anytls::server::Server>, Arc<dyn InboundHandler>),
+    AnyTls(
+        Arc<plumbd_anytls::server::Server>,
+        Arc<dyn plumbd_core::InboundHandler>,
+    ),
     #[cfg(feature = "ss2022-inbound")]
     Shadowsocks2022(Arc<plumbd_ss2022::server::UdpService>),
     #[cfg(feature = "hysteria2-inbound")]
@@ -272,6 +279,23 @@ impl Service {
     }
 }
 
+enum TcpInput {
+    Native(TcpListener),
+    Stack(plumbd_ip::TcpListener),
+}
+
+impl StreamListener for TcpInput {
+    async fn accept_stream(&mut self) -> std::io::Result<Option<StreamInput>> {
+        match self {
+            Self::Native(socket) => socket.accept_stream().await,
+            Self::Stack(socket) => match socket.accept().await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(None),
+                result => result.map(Some),
+            },
+        }
+    }
+}
+
 enum DatagramInput {
     Native(UdpSocket),
     Supplied(Arc<dyn DatagramSocket>),
@@ -356,7 +380,7 @@ fn incompatible() -> EngineError {
 
 enum State {
     Bound {
-        tcp: Option<TcpListener>,
+        tcp: Option<TcpInput>,
         udp: Option<DatagramInput>,
     },
     Serving(Selection),
@@ -455,34 +479,39 @@ impl Engine {
             .map_err(CoreError::Cancelled)?;
         Ok(())
     }
+}
 
+impl EngineInner {
     fn register_input(
         &self,
         address: SocketAddr,
-        graceful: Graceful,
         transports: Transports,
-        state: State,
+        tcp: Option<TcpInput>,
+        udp: Option<DatagramInput>,
+        stack: Option<&Graceful>,
     ) -> Result<(Inbound, SocketAddr)> {
-        let id = self.inner.registry.alloc_inbound_id()?;
+        let id = self.registry.alloc_inbound_id()?;
+        let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
         let listener = Listener {
             address,
             source: Source {
-                sessions: self.inner.sessions.clone(),
+                sessions: self.sessions.clone(),
                 id: Some(id),
                 graceful: graceful.clone(),
             },
             transports,
-            state: Mutex::new(state),
+            state: Mutex::new(State::Bound { tcp, udp }),
         };
-        let handle = self.inner.registry.commit_inbound(id, graceful, listener)?;
+        let handle = self
+            .registry
+            .commit_inbound(id, graceful, listener, stack)?;
         Ok((handle, address))
     }
+}
 
-    /// Reserve a port. The OS may queue traffic, but Plumbd accepts nothing
-    /// until [Inbound::serve]. Drain closes admission and waits for accepted
-    /// work. TCP releases its listener when acceptance stops. Shared datagram
-    /// endpoints and devices can remain in use until their flows finish.
-    pub async fn bind_socket(
+impl System<'_> {
+    /// Reserve a host port. Plumbd accepts nothing until [Inbound::serve].
+    pub async fn bind(
         &self,
         mut listen: SocketAddr,
         transports: Transports,
@@ -492,33 +521,56 @@ impl Engine {
         if transports.tcp() {
             let socket = TcpListener::bind(listen).await.map_err(CoreError::Io)?;
             listen = socket.local_addr().map_err(CoreError::Io)?;
-            tcp = Some(socket);
+            tcp = Some(TcpInput::Native(socket));
         }
         if transports.udp() {
             let socket = UdpSocket::bind(listen).await.map_err(CoreError::Io)?;
             listen = socket.local_addr().map_err(CoreError::Io)?;
             udp = Some(DatagramInput::Native(socket));
         }
-        self.register_input(
-            listen,
-            Graceful::new(&self.inner.root),
-            transports,
-            State::Bound { tcp, udp },
-        )
+        self.0.register_input(listen, transports, tcp, udp, None)
     }
+}
 
+impl IpStack {
+    /// Reserve a port on an assigned address. With both transports, port zero
+    /// allocates a single port for TCP and UDP. The stack owns the address space.
+    #[expect(clippy::unused_async, reason = "match the host stack bind API")]
+    pub async fn bind(
+        &self,
+        mut listen: SocketAddr,
+        transports: Transports,
+    ) -> Result<(Inbound, SocketAddr)> {
+        let stack = self.get()?;
+        let mut tcp = None;
+        let mut udp = None;
+        if transports.tcp() {
+            let socket = stack.sockets.listen_tcp(listen).map_err(CoreError::Io)?;
+            listen = socket.local_addr();
+            tcp = Some(TcpInput::Stack(socket));
+        }
+        if transports.udp() {
+            let socket = stack.sockets.bind_udp(listen).map_err(CoreError::Io)?;
+            listen = socket.local_addr().map_err(CoreError::Io)?;
+            udp = Some(DatagramInput::Supplied(socket));
+        }
+        stack
+            .engine()?
+            .register_input(listen, transports, tcp, udp, Some(self.graceful()))
+    }
+}
+
+impl Engine {
     /// Supply an addressed datagram source for a UDP-only server. QUIC takes
     /// its own endpoint via plumbd_hysteria2 to preserve native batching.
     pub fn bind_datagrams(&self, socket: Arc<dyn DatagramSocket>) -> Result<(Inbound, SocketAddr)> {
         let address = socket.local_addr().map_err(CoreError::Io)?;
-        self.register_input(
+        self.inner.register_input(
             address,
-            Graceful::new(&self.inner.root),
             Transports::Udp,
-            State::Bound {
-                tcp: None,
-                udp: Some(DatagramInput::Supplied(socket)),
-            },
+            None,
+            Some(DatagramInput::Supplied(socket)),
+            None,
         )
     }
 
@@ -547,7 +599,7 @@ impl Engine {
         listen: SocketAddr,
         server: Server,
     ) -> Result<(Inbound, SocketAddr)> {
-        let (handle, address) = self.bind_socket(listen, server.transports).await?;
+        let (handle, address) = self.system().bind(listen, server.transports).await?;
         handle.serve(server)?;
         Ok((handle, address))
     }

@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
-use plumbd_engine::{Forward, OutboundSpec, Protocol, Transports};
+use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome};
+use plumbd_engine::{Forward, Protocol, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture};
 use plumbd_policy::{
     DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
@@ -130,9 +130,7 @@ impl EngineLauncher for DirectLauncher {
         let target = self.target;
         let transports = self.transports;
         Box::pin(async move {
-            let outbound = engine.create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })?;
+            let outbound = engine.system().outbound()?;
 
             let (inbound, address) = engine
                 .listen(

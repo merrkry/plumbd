@@ -12,8 +12,8 @@ use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
-    Engine, Forward, IpCidr, IpInterface, OutboundSpec, Route, RouteTable, Routing, Rule,
-    SessionOrigin, TableId,
+    Engine, EngineError, Forward, IpCidr, IpInterface, Route, RouteTable, Routing, Rule,
+    SessionOrigin, TableId, Transports,
 };
 #[cfg(unix)]
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
@@ -164,6 +164,236 @@ async fn spawn_udp_echo(prefix: &'static [u8]) -> (SocketAddr, tokio::task::Join
 }
 
 #[tokio::test]
+async fn attached_interface_only_dials_while_its_stack_is_running() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let mut builder = engine.ip_stack();
+    let (mut peer, device) = memory::pair(8);
+    let link = builder
+        .attach(IpInterface::new("uplink", 1500, vec![device]))
+        .unwrap();
+    assert!(matches!(link.outbound(), Err(EngineError::Closed)));
+
+    let mut invalid = engine.ip_stack();
+    let (mut other_peer, other_device) = memory::pair(8);
+    let other = invalid
+        .attach(IpInterface::new("uplink", 1500, vec![other_device]))
+        .unwrap();
+    let mut routing = Routing::default();
+    let address = IpCidr::new(IpAddress::Ipv4([192, 0, 2, 1].into()), 24);
+    routing.add_address(&link, address).unwrap();
+    assert!(matches!(
+        invalid.start(routing.clone()),
+        Err(EngineError::InvalidConfig(_))
+    ));
+    assert!(other_peer.0.recv().await.is_none());
+    assert!(matches!(other.outbound(), Err(EngineError::Closed)));
+
+    let stack = builder.start(routing).unwrap();
+    let routed = stack.outbound().unwrap();
+    let direct = link.outbound().unwrap();
+    let (listener, _) = stack
+        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+        .await
+        .unwrap();
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    let target: SocketAddr = "192.0.2.2:53".parse().unwrap();
+    let mut config = stack.routing().unwrap();
+    config.replace_rules([Rule::originated(), Rule::all().lookup(TableId::LOCAL)]);
+    stack.apply(config).unwrap();
+    let mut denied = routed.dial_udp(&ctx, &Endpoint::Ip(target)).await.unwrap();
+    assert!(matches!(denied.establish(&ctx).await,
+        Err(plumbd_core::CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NetworkUnreachable));
+    drop(denied);
+    let mut flow = direct
+        .dial_udp(&ctx, &Endpoint::Ip(target))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
+        .unwrap();
+    flow.send(Bytes::from_static(b"forced")).await.unwrap();
+    let (from, to, data) = decode_ipv4_udp(&peer.0.recv().await.unwrap());
+    assert_eq!(from.ip(), std::net::Ipv4Addr::new(192, 0, 2, 1));
+    assert_eq!(to, target);
+    assert_eq!(data, b"forced");
+    drop(flow);
+
+    // A handler stored in the stack can safely capture its own outbound.
+    stack
+        .apply(Routing::intercept_all(Forward::new(routed)))
+        .unwrap();
+    let last = stack.clone();
+    drop(stack);
+    assert!(direct.is_admitting());
+    drop(last);
+    assert!(!listener.is_admitting());
+    assert!(!direct.is_admitting());
+    assert!(matches!(
+        direct.dial_tcp(&ctx, &Endpoint::Ip(target)).await,
+        Err(EngineError::Closed)
+    ));
+    assert!(matches!(link.outbound(), Err(EngineError::Closed)));
+    assert!(peer.0.recv().await.is_none());
+    assert_eq!(engine.resource_count(), 0);
+}
+
+fn local_stack(
+    engine: &Engine,
+) -> (
+    plumbd_engine::IpStack,
+    plumbd_engine::Attached,
+    memory::Interface,
+) {
+    let mut builder = engine.ip_stack();
+    let (peer, device) = memory::pair(8);
+    let link = builder
+        .attach(IpInterface::new("link", 1500, vec![device]))
+        .unwrap();
+    let mut routing = Routing::default();
+    routing
+        .add_address(
+            &link,
+            IpCidr::new(IpAddress::Ipv4([192, 0, 2, 1].into()), 24),
+        )
+        .unwrap();
+    (builder.start(routing).unwrap(), link, peer)
+}
+
+#[tokio::test]
+async fn entry_point_drain_keeps_stack_services_available_to_the_shutdown_hook() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (stack, link, mut peer) = local_stack(&engine);
+    let routed = stack.outbound().unwrap();
+    let direct = link.outbound().unwrap();
+    let (listener, _) = stack
+        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+        .await
+        .unwrap();
+    assert!(engine.drain_entry_points(None).await);
+    assert!(!listener.is_admitting());
+    assert!(routed.is_admitting());
+    assert!(direct.is_admitting());
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    let target: SocketAddr = "192.0.2.2:53".parse().unwrap();
+    let mut flow = routed
+        .dial_udp(&ctx, &Endpoint::Ip(target))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
+        .unwrap();
+    flow.send(Bytes::from_static(b"shutdown")).await.unwrap();
+    assert_eq!(
+        decode_ipv4_udp(&peer.0.recv().await.unwrap()).2,
+        b"shutdown"
+    );
+    drop(flow);
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+    assert!(!direct.is_admitting());
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
+async fn engine_drain_allows_an_admitted_connection_to_use_the_stack() {
+    let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
+    let (stack, _, mut peer) = local_stack(&engine);
+    let out = stack.outbound().unwrap();
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    let target = Endpoint::Ip("192.0.2.2:53".parse().unwrap());
+    let conn = out.dial_udp(&ctx, &target).await.unwrap();
+    let draining = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.drain(None).await }
+    });
+    out.pool_invalidated().await;
+    assert!(matches!(
+        out.dial_udp(&ctx, &target).await,
+        Err(EngineError::Closed)
+    ));
+    let mut flow = conn.into_datapath(&ctx).await.unwrap();
+    flow.send(Bytes::from_static(b"admitted")).await.unwrap();
+    assert_eq!(
+        decode_ipv4_udp(&peer.0.recv().await.unwrap()).2,
+        b"admitted"
+    );
+    drop(flow);
+    assert_eq!(draining.await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
+async fn losing_the_interface_closes_stack_services() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (stack, link, peer) = local_stack(&engine);
+    let out = link.outbound().unwrap();
+    let (listener, _) = stack
+        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+        .await
+        .unwrap();
+    let closed = out.pool_invalidated();
+    drop(peer);
+    closed.await;
+    assert!(!listener.is_admitting());
+    assert!(matches!(stack.outbound(), Err(EngineError::Closed)));
+    assert!(matches!(link.outbound(), Err(EngineError::Closed)));
+    stack.drain(None).await;
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
+async fn partial_bind_failure_releases_only_the_new_reservation() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (stack, _, _peer) = local_stack(&engine);
+    let addr = "192.0.2.1:53".parse().unwrap();
+    let (udp, _) = stack.bind(addr, Transports::Udp).await.unwrap();
+    assert!(matches!(stack.bind(addr, Transports::Both).await,
+        Err(EngineError::Core(plumbd_core::CoreError::Io(error))) if error.kind() == std::io::ErrorKind::AddrInUse));
+    let (tcp, _) = stack.bind(addr, Transports::Tcp).await.unwrap();
+    assert!(stack.bind(addr, Transports::Udp).await.is_err());
+    tcp.drain(None).await;
+    assert!(udp.is_admitting());
+    udp.drain(None).await;
+    let (both, _) = stack.bind(addr, Transports::Both).await.unwrap();
+    stack.drain(None).await;
+    assert!(!both.is_admitting());
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
+async fn stack_abort_revokes_prepared_connections_and_serving_inputs() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (stack, link, _peer) = local_stack(&engine);
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    let out = stack.outbound().unwrap();
+    let target = Endpoint::Ip("192.0.2.2:80".parse().unwrap());
+    let mut conn = out.dial_udp(&ctx, &target).await.unwrap();
+    let (listener, _) = stack
+        .bind("192.0.2.1:0".parse().unwrap(), Transports::Both)
+        .await
+        .unwrap();
+    let server = plumbd_engine::Server::new(
+        plumbd_engine::Protocol::Direct {
+            destination: target,
+            transports: Transports::Both,
+            udp_idle_timeout: None,
+        },
+        Forward::new(out.clone()),
+    )
+    .unwrap();
+    listener.serve(server).unwrap();
+    stack.abort().await;
+    assert!(!out.is_admitting());
+    assert!(!listener.is_admitting());
+    assert!(matches!(stack.outbound(), Err(EngineError::Closed)));
+    assert!(matches!(link.outbound(), Err(EngineError::Closed)));
+    assert!(matches!(
+        conn.establish(&ctx).await,
+        Err(plumbd_core::CoreError::Cancelled(_))
+    ));
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
 async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let ((_left_rx, input), left) = memory::pair(8);
@@ -185,9 +415,9 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
     };
     let address = IpCidr::new(IpAddress::Ipv4([192, 0, 2, 1].into()), 24);
     let mut config = Routing::default();
-    config.add_address(left, address).unwrap();
-    config.replace_table(TableId::MAIN, table(right));
-    config.replace_rules([Rule::from(left).lookup(TableId::MAIN)]);
+    config.add_address(&left, address).unwrap();
+    config.replace_table(TableId::MAIN, table(&right));
+    config.replace_rules([Rule::from(&left).lookup(TableId::MAIN)]);
     let mut other = engine.ip_stack();
     let (_peer, device) = memory::pair(8);
     let foreign = other
@@ -195,21 +425,21 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
         .unwrap();
     let other = other.start(Routing::default()).unwrap();
     let mut overlapping = other.routing().unwrap();
-    overlapping.add_address(foreign, address).unwrap();
+    overlapping.add_address(&foreign, address).unwrap();
     other.apply(overlapping.clone()).unwrap();
     let stack = builder.start(config).unwrap();
     assert_ne!(stack.id(), other.id());
     assert!(stack.apply(overlapping).is_err());
     let mut invalid = stack.routing().unwrap();
-    invalid.remove_address(left, address);
-    invalid.replace_table(TableId::MAIN, table(foreign));
+    invalid.remove_address(&left, address);
+    invalid.replace_table(TableId::MAIN, table(&foreign));
     assert!(matches!(
         stack.apply(invalid),
         Err(plumbd_engine::EngineError::InvalidConfig(_))
     ));
     let mut invalid = stack.routing().unwrap();
-    assert_eq!(invalid.addresses(), &[(left, address)]);
-    invalid.replace_rules([Rule::from(foreign).lookup(TableId::MAIN)]);
+    assert_eq!(invalid.addresses(), &[(left.id(), address)]);
+    invalid.replace_rules([Rule::from(&foreign).lookup(TableId::MAIN)]);
     assert!(stack.apply(invalid).is_err());
     other.abort().await;
     assert!(matches!(
@@ -238,11 +468,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"tun:").await;
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let actual_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let actual_out = engine.system().outbound().unwrap();
     let forward = |addr| {
         Arc::new(Forward {
             outbound: actual_out.clone(),
@@ -320,7 +546,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
         snaps[0].origin,
         Some(SessionOrigin::Intercept {
             stack: stack.id(),
-            interface
+            interface: interface.id()
         })
     );
     assert_eq!(snaps[0].traffic.tx_bytes, 13);
@@ -400,13 +626,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
 #[tokio::test]
 async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let system = || {
-        engine
-            .create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })
-            .unwrap()
-    };
+    let system = || engine.system().outbound().unwrap();
     let ((mut output, input), device) = memory::pair(16);
     let tun = IpInterface::new("udp0", 1500, vec![device]);
     let mut builder = engine.ip_stack();
@@ -528,11 +748,7 @@ proptest::proptest! {
 // Each step selects a client, an original destination and a new policy target.
 async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let ((mut output, input), device) = memory::pair(16);
     let tun = IpInterface::new("udp0", 1500, vec![device]);
     let mut builder = engine.ip_stack();
@@ -636,9 +852,7 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
         fn setup(&self, _startup_ctx: plumbd_core::Context, engine: Arc<Engine>) -> SetupFuture {
             let target = self.target;
             Box::pin(async move {
-                let outbound = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                })?;
+                let outbound = engine.system().outbound()?;
                 let forward = Forward {
                     outbound,
                     destination: Some(Endpoint::Ip(target)),
@@ -655,11 +869,14 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                 })?;
                 assert_eq!(tun.name(), "android-tun0");
                 let mut builder = engine.ip_stack();
-                let id = builder.attach(tun)?;
+                let tun = builder.attach(tun)?;
                 // The host address is available for explicit assignment in the userspace stack.
                 let mut routing = Routing::intercept_all(forward);
                 routing
-                    .add_address(id, IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24))
+                    .add_address(
+                        &tun,
+                        IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24),
+                    )
                     .map_err(plumbd_engine::EngineError::InvalidConfig)?;
                 let stack = builder.start(routing)?;
                 Ok(plumbd_host::hold_until_shutdown(stack))
@@ -759,11 +976,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         });
 
         let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-        let outbound = engine
-            .create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })
-            .unwrap();
+        let outbound = engine.system().outbound().unwrap();
         let forward = Forward {
             outbound: outbound.clone(),
             destination: Some(Endpoint::Ip(target_addr)),

@@ -15,9 +15,7 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
-use plumbd_core::{
-    BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints,
-};
+use plumbd_core::{BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome};
 use plumbd_engine::{
     AnyTlsClientConfig, AnyTlsServerConfig, Engine, Forward, Handlers, Hysteria2ClientConfig,
     Hysteria2ServerConfig, OutboundSpec, Outcome, Protocol, Result, SniffConfig, SniffProtocol,
@@ -166,11 +164,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
 
     // Server engine hosts a SOCKS5 relay + a multi-user Shadowsocks 2022 inbound.
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let srv_sys = srv_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let srv_sys = srv_engine.system().outbound().unwrap();
 
     let (_socks_addr_inbound, socks_addr) = srv_engine
         .listen(
@@ -200,11 +194,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
 
     // Client engine chains Shadowsocks 2022 over SOCKS5 over System.
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let cli_sys = cli_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let cli_sys = cli_engine.system().outbound().unwrap();
     let cli_socks = cli_engine
         .create_outbound(OutboundSpec::Socks5 {
             server: Endpoint::Ip(socks_addr),
@@ -302,11 +292,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let (cert_pem, key_pem) = self_signed("anytls.local");
 
     let srv_engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let srv_sys = srv_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let srv_sys = srv_engine.system().outbound().unwrap();
     let srv_policy = Arc::new(Sniffing {
         forward: Forward::new(srv_sys.clone()),
         observed_sniff: Mutex::default(),
@@ -325,11 +311,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         .unwrap();
 
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let cli_sys = cli_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let cli_sys = cli_engine.system().outbound().unwrap();
     let mut cli_cfg = AnyTlsClientConfig::new(Endpoint::Ip(anytls_addr), "anytls-pass");
     cli_cfg.server_name = Some("anytls.local".into());
     cli_cfg.ca_pem = Some(cert_pem);
@@ -417,11 +399,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     let (cert_pem, key_pem) = self_signed("hy2.local");
 
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let srv_sys = srv_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let srv_sys = srv_engine.system().outbound().unwrap();
 
     let (_socks_addr_inbound, socks_addr) = srv_engine
         .listen(
@@ -450,11 +428,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
 
     // Chain Hysteria 2 (with Salamander) over SOCKS5 UDP over System.
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let cli_sys = cli_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let cli_sys = cli_engine.system().outbound().unwrap();
     let cli_socks = cli_engine
         .create_outbound(OutboundSpec::Socks5 {
             server: Endpoint::Ip(socks_addr),
@@ -559,11 +533,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     let (cert_pem, key_pem) = self_signed("hy2-drain.local");
 
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let srv_sys = srv_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let srv_sys = srv_engine.system().outbound().unwrap();
 
     let hy2_srv_cfg = Hysteria2ServerConfig::new("hy2-secret", cert_pem.clone(), key_pem);
     let (_hy2_addr_inbound, hy2_addr) = srv_engine
@@ -578,11 +548,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         .unwrap();
 
     let cli_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let cli_sys = cli_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let cli_sys = cli_engine.system().outbound().unwrap();
     let mut hy2_cli_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "hy2-secret");
     hy2_cli_cfg.server_name = Some("hy2-drain.local".into());
     hy2_cli_cfg.ca_pem = Some(cert_pem);

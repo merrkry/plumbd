@@ -291,16 +291,31 @@ impl PacketIo for NativeUdp {
     }
 }
 
+/// Host networking. Socket hints apply only to outbound sockets.
+pub struct System<'a>(pub(crate) &'a crate::EngineInner);
+
+impl System<'_> {
+    pub fn outbound(&self) -> crate::Result<crate::Outbound> {
+        self.outbound_with_hints(SocketHints::default())
+    }
+
+    pub fn outbound_with_hints(&self, hints: SocketHints) -> crate::Result<crate::Outbound> {
+        self.0.create_outbound(crate::OutboundSpec::Custom {
+            dialer: Arc::new(SystemOutbound::new(self.0.platform.clone(), hints)),
+        })
+    }
+}
+
 /// Direct IP-only host network outbound with cross-platform socket protection
 /// hooks and batched Linux UDP (`recvmmsg` / `sendmmsg` / GRO / GSO).
-pub(crate) struct SystemOutbound {
+struct SystemOutbound {
     platform: Arc<dyn PlatformHost>,
     hints: SocketHints,
     mappings: Arc<UdpMappings<SharedSocket>>,
 }
 
 impl SystemOutbound {
-    pub(crate) fn new(platform: Arc<dyn PlatformHost>, hints: SocketHints) -> Self {
+    fn new(platform: Arc<dyn PlatformHost>, hints: SocketHints) -> Self {
         Self {
             platform,
             hints,

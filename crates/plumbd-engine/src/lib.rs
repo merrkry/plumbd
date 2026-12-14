@@ -16,10 +16,11 @@ pub use handler::{
     Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
 pub use inbound::Server;
-pub use ip::{IpStack, IpStackBuilder};
+pub use ip::{Attached, IpStack, IpStackBuilder};
 pub use plumbd_ip::{
     InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
 };
+pub use system::System;
 pub type Rule = plumbd_ip::Rule<HandlerBinding>;
 pub type Routing = plumbd_ip::Routing<HandlerBinding>;
 pub type IpAction = plumbd_ip::Action<HandlerBinding>;
@@ -195,6 +196,11 @@ impl Engine {
 
     pub fn resource_count(&self) -> usize {
         self.inner.registry.resource_count()
+    }
+
+    /// Bind and dial through the host's network stack.
+    pub fn system(&self) -> System<'_> {
+        System(&self.inner)
     }
 
     pub fn create_outbound(&self, spec: OutboundSpec) -> Result<Outbound> {
@@ -591,12 +597,9 @@ impl Outbound {
 }
 
 impl EngineInner {
-    fn create_outbound(self: &Arc<Self>, spec: OutboundSpec) -> Result<Outbound> {
+    fn create_outbound(&self, spec: OutboundSpec) -> Result<Outbound> {
         let graceful = Graceful::new(&self.root);
         let dialer: Arc<dyn AnyDialer> = match spec {
-            OutboundSpec::System { hints } => {
-                Arc::new(system::SystemOutbound::new(self.platform.clone(), hints))
-            }
             OutboundSpec::Resolve { resolver, carrier } => {
                 if !resolver.is_admitting() {
                     return Err(EngineError::Closed);

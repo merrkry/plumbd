@@ -158,15 +158,33 @@ fn opener<T: 'static>(
     });
 }
 
-impl types::Outbound {
-    /// Create a system outbound with default socket hints. Use
-    /// [`Self::with_resolver`] to dial domain targets as well.
-    pub fn system() -> Result<Self> {
-        engine::create_outbound(&types::OutboundConfig::System(
-            crate::default_system_outbound(),
-        ))
+/// The host network stack.
+pub struct System;
+
+pub fn system() -> System {
+    System
+}
+
+impl System {
+    pub async fn bind(
+        &self,
+        address: String,
+        protocols: types::Transports,
+    ) -> Result<types::Binding> {
+        engine::bind_system(address, protocols).await
     }
 
+    /// Use [types::Outbound::with_resolver] to dial domain targets as well.
+    pub fn outbound(&self) -> Result<types::Outbound> {
+        self.outbound_with_hints(&crate::default_socket_hints())
+    }
+
+    pub fn outbound_with_hints(&self, hints: &types::SocketHints) -> Result<types::Outbound> {
+        engine::system_outbound(hints)
+    }
+}
+
+impl types::Outbound {
     /// Return a handle which may defer establishing the transport.
     pub async fn prepare_tcp(&self, destination: types::Endpoint) -> Result<TcpConnection> {
         engine::prepare_tcp(self, destination).await
@@ -260,8 +278,8 @@ impl engine::Server {
 }
 
 /// Reserve a port and start accepting with a prepared server.
-pub async fn listen(address: String, server: &engine::Server) -> Result<engine::Binding> {
-    let binding = engine::bind_socket(address, server.transports()).await?;
+pub async fn listen(address: String, server: &engine::Server) -> Result<types::Binding> {
+    let binding = system().bind(address, server.transports()).await?;
     engine::serve(&binding.handle, server)?;
     Ok(binding)
 }

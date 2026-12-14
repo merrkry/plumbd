@@ -38,15 +38,6 @@ pub fn default_socket_hints() -> types::SocketHints {
     }
 }
 
-/// Build a `types::SystemOutboundConfig` with default socket hints.
-/// System outbounds dial IP targets only; compose with [`types::Outbound::with_resolver`]
-/// when domain resolution is needed.
-pub fn default_system_outbound() -> types::SystemOutboundConfig {
-    types::SystemOutboundConfig {
-        hints: default_socket_hints(),
-    }
-}
-
 /// Build a `types::SniffConfig` enabling all sniffers with the default timeout.
 pub fn default_sniff_config() -> types::SniffConfig {
     types::SniffConfig {

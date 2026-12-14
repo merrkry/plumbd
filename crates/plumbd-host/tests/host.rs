@@ -6,7 +6,7 @@
 use plumbd_core::{
     CancelCause, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
 };
-use plumbd_engine::{EnginePhase, Forward, OutboundSpec, Protocol, Transports};
+use plumbd_engine::{EnginePhase, Forward, Protocol, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture, ShutdownHook};
 use std::{
     net::SocketAddr,
@@ -66,9 +66,7 @@ impl EngineLauncher for TestLauncher {
         let bound = self.bound.clone();
         let shutdown_count = self.shutdown_count.clone();
         Box::pin(async move {
-            let outbound = engine.create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })?;
+            let outbound = engine.system().outbound()?;
 
             let (inbound, addr) = engine
                 .listen(
@@ -293,9 +291,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
             let bound_tx = self.bound_tx.lock().unwrap().take();
             let stall = self.stall_after_bind;
             Box::pin(async move {
-                let system = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                })?;
+                let system = engine.system().outbound()?;
                 let (inbound, addr) = engine
                     .listen(
                         listen,

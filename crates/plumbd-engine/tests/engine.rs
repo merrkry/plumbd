@@ -6,7 +6,7 @@
 use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, BoxFuture, ConnState, Context, CoreError, DefaultPlatformHost, Endpoint, Resolver,
-    ShutdownOutcome, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    ShutdownOutcome, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_engine::{
     Engine, EngineError, EngineEvent, EnginePhase, Forward, Handlers, Outbound, OutboundSpec,
@@ -65,11 +65,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     let (echo_addr, echo_task) = spawn_tcp_echo().await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
 
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let forward = Forward {
         outbound: outbound.clone(),
         destination: None,
@@ -134,11 +130,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
 #[tokio::test]
 async fn inbound_requires_handlers_for_each_enabled_transport() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let forward = Arc::new(Forward::new(outbound));
     let direct = |transports| Protocol::Direct {
         destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
@@ -181,11 +173,7 @@ async fn udp_only_forward_supports_target_override_and_prompt_drain() {
     let override_addr = override_sock.local_addr().unwrap();
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let forward = Forward {
         outbound,
         destination: Some(Endpoint::Ip(override_addr)),
@@ -270,11 +258,7 @@ async fn make_before_break_replacement_drains_old_outbound_cleanly() {
     let (echo_addr, echo_task) = spawn_tcp_echo().await;
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
-    let base_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let base_out = engine.system().outbound().unwrap();
     let base_dialer = base_out.dialer().unwrap();
 
     let hits_a = Arc::new(AtomicUsize::new(0));
@@ -532,11 +516,7 @@ async fn carrier_udp_composition_no_leak_and_abort_with_held_rx() {
     }
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let sys_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_out = engine.system().outbound().unwrap();
     let carrier = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(OrderWrapper {
@@ -632,11 +612,7 @@ async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier(
     let _ = cell.set(engine.clone());
     let (hook_tx, hook_rx) = oneshot::channel();
 
-    let carrier = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let carrier = engine.system().outbound().unwrap();
     let dep = engine
         .create_outbound(OutboundSpec::Custom {
             dialer: Arc::new(HookDialer {
@@ -725,11 +701,7 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
     });
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let forward = Forward {
         outbound,
         destination: None,
@@ -781,11 +753,7 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"u:").await;
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let sys_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_out = engine.system().outbound().unwrap();
     let (ctx, _cancel) = Context::root();
 
     // 1. Lazy TCP handle: stays Lazy until explicit `establish`, populates remote_addr,
@@ -870,11 +838,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
 
     // 1. The lazy handle stays alive through abort.
-    let sys_lazy = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_lazy = engine.system().outbound().unwrap();
     let (caller, cancel) = Context::root();
     let lazy_conn = sys_lazy
         .dial_tcp(&caller, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
@@ -889,11 +853,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     let (caller, _c) = Context::root();
 
     // 2. The established I/O handle stays alive through abort.
-    let sys_io = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_io = engine.system().outbound().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut io = sys_io
@@ -910,11 +870,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     drop(io);
 
     // 3. Cancelled dial caller fails or never establishes even under a fresh context.
-    let sys_live = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_live = engine.system().outbound().unwrap();
     let (cancelled_caller, cancel_handle) = Context::root();
     cancel_handle.cancel();
     let (fresh_ctx, _fc) = Context::root();
@@ -1039,11 +995,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     // 7. Outbound abort ends a backpressured TCP relay even when the client has
     // half-closed its write side and stopped reading while reply bytes are buffered.
     let bp_engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let bp_sys = bp_engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let bp_sys = bp_engine.system().outbound().unwrap();
     let forward = Forward {
         outbound: bp_sys.clone(),
         destination: None,
@@ -1138,11 +1090,7 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let sys = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys = engine.system().outbound().unwrap();
     let handler = engine
         .create_handler(Handlers::Tcp(Arc::new(Pool {
             outbound: sys,
@@ -1209,11 +1157,7 @@ async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (ctx, _cancel) = Context::root();
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
-    let carrier = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let carrier = engine.system().outbound().unwrap();
     let outbound = engine
         .create_outbound(OutboundSpec::Resolve { resolver, carrier })
         .unwrap();
@@ -1241,11 +1185,7 @@ async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
     let (echo, task) = spawn_tcp_echo().await;
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let (ctx, _cancel) = Context::root();
-    let carrier = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let carrier = engine.system().outbound().unwrap();
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
     let outbound = engine
         .create_outbound(OutboundSpec::Resolve {
@@ -1330,24 +1270,32 @@ async fn engine_drain_releases_idle_carrier_leases_in_custom_pools() {
     }
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let carrier = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
+    let mut builder = engine.ip_stack();
+    let (_peer, device) = plumbd_ip::memory::pair(8);
+    builder
+        .attach(plumbd_engine::IpInterface::new("link", 1500, vec![device]))
         .unwrap();
+    let stack = builder.start(Default::default()).unwrap();
     let (ctx, _cancel) = Context::root();
-    let idle = carrier
-        .dial_tcp(&ctx, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
-        .await
-        .unwrap();
-    let idle = Arc::new(Mutex::new(Some(idle)));
-    let _outbound = engine
-        .create_outbound(OutboundSpec::Custom {
-            dialer: Arc::new(CachedDialer { idle: idle.clone() }),
-        })
-        .unwrap();
+    let mut pools = Vec::new();
+    for carrier in [
+        engine.system().outbound().unwrap(),
+        stack.outbound().unwrap(),
+    ] {
+        let idle = carrier
+            .dial_tcp(&ctx, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
+            .await
+            .unwrap();
+        let idle = Arc::new(Mutex::new(Some(idle)));
+        let outbound = engine
+            .create_outbound(OutboundSpec::Custom {
+                dialer: Arc::new(CachedDialer { idle: idle.clone() }),
+            })
+            .unwrap();
+        pools.push((outbound, idle));
+    }
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
-    assert!(idle.lock().is_none());
+    assert!(pools.iter().all(|(_, idle)| idle.lock().is_none()));
     assert_eq!(engine.resource_count(), 0);
 }
 
@@ -1356,11 +1304,7 @@ async fn udp_replacement_keeps_the_existing_peer_and_routes_a_new_one() {
     let (first, first_task) = spawn_udp_echo(b"first:").await;
     let (second, second_task) = spawn_udp_echo(b"second:").await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let outbound = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let outbound = engine.system().outbound().unwrap();
     let server = |destination| {
         plumbd_engine::Server::new(
             Protocol::Direct {
@@ -1373,7 +1317,8 @@ async fn udp_replacement_keeps_the_existing_peer_and_routes_a_new_one() {
         .unwrap()
     };
     let (inbound, addr) = engine
-        .bind_socket("127.0.0.1:0".parse().unwrap(), Transports::Udp)
+        .system()
+        .bind("127.0.0.1:0".parse().unwrap(), Transports::Udp)
         .await
         .unwrap();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();

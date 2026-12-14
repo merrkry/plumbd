@@ -14,9 +14,7 @@ use hickory_proto::{
     rr::{Name, RData, Record, RecordType, rdata::A},
     serialize::binary::{BinDecodable, BinEncodable},
 };
-use plumbd_core::{
-    BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints,
-};
+use plumbd_core::{BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome};
 use plumbd_dns::{DnsHandler, DnsHandlerResult};
 use plumbd_engine::{
     Credentials, DnsClientSpec, DnsConfig, DnsUpstream, Engine, EngineError, Forward, Handlers,
@@ -88,11 +86,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     let (udp_echo, udp_task) = spawn_udp_tagged_echo(b"UDP:").await;
 
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let backend_sys = backend
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let backend_sys = backend.system().outbound().unwrap();
 
     let http_creds = Credentials {
         username: "http-u".into(),
@@ -129,11 +123,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
     // - TCP traffic: Frontend SOCKS5 inbound -> SOCKS5 outbound -> HTTP outbound -> System -> backend HTTP -> backend SOCKS5 -> echo!
     // - UDP traffic: Frontend Direct UDP inbound -> SOCKS5 outbound -> System -> backend SOCKS5 -> echo!
     let front = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let front_sys = front
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let front_sys = front.system().outbound().unwrap();
     let http_out = front
         .create_outbound(OutboundSpec::Http {
             server: Endpoint::Ip(http_server_addr),
@@ -312,11 +302,7 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
         }
     }
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let sys_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_out = engine.system().outbound().unwrap();
 
     // Direct TCP+UDP inbound pointing to unreachable dummy port 9; only sniffed SNI routes cleanly!
     let (_inbound_addr_inbound, inbound_addr) = engine
@@ -422,11 +408,7 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
     // Share a TCP DNS client between the local DNS service and the domain dialer.
-    let bootstrap_sys = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let bootstrap_sys = engine.system().outbound().unwrap();
     let client = engine
         .create_dns_client(DnsClientSpec {
             config: DnsConfig::new(DnsUpstream::Tcp {
@@ -603,11 +585,7 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
         }
     }
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let sys_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_out = engine.system().outbound().unwrap();
 
     let (_inbound_addr_inbound, inbound_addr) = engine
         .listen(
@@ -656,11 +634,7 @@ async fn lazy_relay_reads_server_banner_without_client_payload() {
     });
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let sys_out = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys_out = engine.system().outbound().unwrap();
 
     let (_inbound_addr_inbound, inbound_addr) = engine
         .listen(
@@ -794,11 +768,7 @@ async fn established_peer_survives_handler_return_and_connect_read_ahead_is_repl
     }
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let sys = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let sys = engine.system().outbound().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let (_http_inbound, http) = engine
         .listen(

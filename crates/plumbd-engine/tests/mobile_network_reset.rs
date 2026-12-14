@@ -22,7 +22,7 @@ use hickory_proto::{
 use plumbd_anytls::{AnyTlsClientConfig, server::AnyTlsServerConfig};
 use plumbd_core::{
     AnyDialer, BoxFuture, BoxStream, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome,
-    SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
 use plumbd_engine::{
@@ -192,11 +192,7 @@ async fn close_stream_cleanly(mut stream: BoxStream) {
 async fn registering_only_the_resolver_resets_and_drains_its_dns_pool() {
     let (addr, accepts, queries, server) = spawn_counting_tcp_dns().await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let carrier = engine
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let carrier = engine.system().outbound().unwrap();
     let (ctx, _cancel) = Context::root();
     let client = DnsClient::new(
         DnsConfig::new(DnsUpstream::Tcp {
@@ -227,11 +223,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let (hy2_cert, hy2_key) = generate_self_signed("hy2.reset.test");
 
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let backend_sys = backend
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let backend_sys = backend.system().outbound().unwrap();
 
     let (_anytls_addr_inbound, anytls_addr) = backend
         .listen(
@@ -279,9 +271,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             let hy2_udp_dials = self.hy2_udp_dials.clone();
             let handles = self.handles.clone();
             Box::pin(async move {
-                let sys = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                })?;
+                let sys = engine.system().outbound()?;
                 let sys_dialer = sys.dialer()?;
 
                 let anytls_carrier = engine.create_outbound(OutboundSpec::Custom {
@@ -601,11 +591,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     let (hy2_cert, hy2_key) = generate_self_signed("hy2.inflight.test");
 
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let backend_sys = backend
-        .create_outbound(OutboundSpec::System {
-            hints: SocketHints::default(),
-        })
-        .unwrap();
+    let backend_sys = backend.system().outbound().unwrap();
 
     let (_hy2_addr_inbound, hy2_addr) = backend
         .listen(
@@ -664,9 +650,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
             let hy2_gate = self.hy2_gate.clone();
             let handles = self.handles.clone();
             Box::pin(async move {
-                let sys = engine.create_outbound(OutboundSpec::System {
-                    hints: SocketHints::default(),
-                })?;
+                let sys = engine.system().outbound()?;
                 let sys_dialer = sys.dialer()?;
 
                 let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
