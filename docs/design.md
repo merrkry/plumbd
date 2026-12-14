@@ -18,22 +18,22 @@ Each **engine** manages its own network resources and runs independently of othe
 
 ### Inbounds and outbounds
 
-An **inbound** accepts client traffic. Policy chooses an **outbound** for proxied traffic and for its own requests. An outbound can use the host network directly or another outbound as its carrier.
+An **inbound** accepts client traffic. Policy chooses an **outbound** for proxied traffic and for its own requests. Policy can listen and dial through the host network or a Plumbd IP stack. An outbound can also use another outbound as its carrier.
 
 Policy can pass a domain name to an outbound that supports it or use a **resolver** to obtain IP addresses.
 
 With host permission, policy can use sockets and system DNS directly, bypassing Plumbd's outbounds and resolvers. Policy authors then take responsibility for routing, name resolution and avoiding routing loops.
 
-### IP routing and proxy sessions
+### IP stacks and proxy sessions
 
-An **IP interface** sends and receives IP packets. Policy can attach interfaces to one **IP stack** to share local addresses and ports, or use separate stacks to isolate them. Policy sets routing rules that determine which packets Plumbd forwards between interfaces and which traffic it intercepts for proxying.
+An **IP stack** has its own addresses, ports, connections, and routes. Policy can attach multiple **IP interfaces** to a stack to connect it to several networks. Separate stacks can use overlapping address ranges independently.
 
-For traffic that Plumbd proxies, each incoming TCP request or UDP flow forms a **session**. The inbound's handler makes an independent routing decision for each session. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
+Policy controls which traffic a stack delivers locally, forwards between interfaces, or intercepts for proxying. Forwarding preserves the original transport endpoints and creates no proxy session.
 
-Inbound and outbound connections are independent. Policy controls how and when each side proceeds within the constraints of its protocol. When policy pairs them to form a relay, the datapath treats the two sides symmetrically, forwarding traffic in both directions.
+An inbound presents each incoming TCP request or UDP flow to policy as a **session**. Policy decides whether to relay each session and which outbound to use. A bidirectional relay joins two independent connections that can use different IP stacks.
+
+### Resource lifetimes
 
 Resource lifetimes follow ownership. Policy can retain the resources it acquires across handler calls or transfer ownership to the datapath.
-
-### Abort and drain
 
 Termination follows two distinct intents: **abort** stops immediately and discards pending work, while **drain** stops accepting new work and finishes already accepted work gracefully, falling back to abort if completion fails.
