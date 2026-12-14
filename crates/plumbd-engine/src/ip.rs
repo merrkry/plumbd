@@ -10,11 +10,11 @@ use plumbd_core::{
     BoxFuture, Context, CoreError, Endpoint, Graceful, InboundHandler, IncomingTcp, TunConfig,
     UdpFlow, WorkGuard,
 };
-use plumbd_ip::{IpSockets, Router};
+use plumbd_ip::{Attachable, IpSockets, Router};
 use plumbd_tun::TunError;
 use std::{
-    marker::PhantomData,
     net::SocketAddr,
+    ops::Deref,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -49,14 +49,29 @@ pub struct Stack {
 pub type IpStack = Handle<IpStackId, Stack>;
 
 /// A control handle for an interface whose packet I/O belongs to one stack.
-/// Keeping this handle does not keep the stack running.
-pub struct Attached<I = IpInterface> {
+/// Device-specific methods are available through dereferencing. Use `as_ref`
+/// to share just the device control without access to the stack's dialer.
+/// Keeping either handle does not keep the stack running.
+pub struct Attached<I: Attachable = IpInterface> {
     id: InterfaceId,
     owner: Arc<OnceLock<WeakHandle<IpStackId, Stack>>>,
-    kind: PhantomData<fn() -> I>,
+    control: I::Control,
 }
 
-impl<I> Attached<I> {
+impl<I: Attachable> Clone for Attached<I>
+where
+    I::Control: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            owner: self.owner.clone(),
+            control: self.control.clone(),
+        }
+    }
+}
+
+impl<I: Attachable> Attached<I> {
     pub fn id(&self) -> InterfaceId {
         self.id
     }
@@ -74,7 +89,21 @@ impl<I> Attached<I> {
     }
 }
 
-impl<I> From<&Attached<I>> for InterfaceId {
+impl<I: Attachable> AsRef<I::Control> for Attached<I> {
+    fn as_ref(&self) -> &I::Control {
+        &self.control
+    }
+}
+
+impl<I: Attachable> Deref for Attached<I> {
+    type Target = I::Control;
+
+    fn deref(&self) -> &Self::Target {
+        &self.control
+    }
+}
+
+impl<I: Attachable> From<&Attached<I>> for InterfaceId {
     fn from(link: &Attached<I>) -> Self {
         link.id()
     }
@@ -115,8 +144,8 @@ impl IpStackBuilder {
     /// second.attach(link).unwrap();
     /// # }
     /// ```
-    pub fn attach<I: Into<IpInterface>>(&mut self, interface: I) -> Result<Attached<I>> {
-        let interface = interface.into();
+    pub fn attach<I: Attachable>(&mut self, interface: I) -> Result<Attached<I>> {
+        let (interface, control) = interface.into_parts();
         let id = interface.id();
         if self.interfaces.iter().any(|i| i.name() == interface.name()) {
             return Err(EngineError::InvalidConfig(
@@ -127,7 +156,7 @@ impl IpStackBuilder {
         Ok(Attached {
             id,
             owner: self.owner.clone(),
-            kind: PhantomData,
+            control,
         })
     }
 
@@ -160,7 +189,9 @@ impl IpStackBuilder {
         let stack_drain = graceful
             .admission()
             .after_cancel(move |_| intercept.begin_drain());
-        let run = stack.run(graceful.admission().clone(), graceful.work().clone());
+        let run = stack
+            .start(graceful.admission().clone(), graceful.work().clone())
+            .map_err(CoreError::Io)?;
         let stopped = handle.downgrade();
         graceful
             .work()

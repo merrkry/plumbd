@@ -34,7 +34,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let peer = IpStack::new(vec![link]).unwrap();
     peer.router().apply(&routing).unwrap();
     let local = peer.sockets();
-    let client_task = tokio::spawn(peer.run(ctx.clone(), ctx.clone()));
+    let client_task = tokio::spawn(peer.start(ctx.clone(), ctx.clone()).unwrap());
 
     let mut builder = engine.ip_stack();
     let link = builder

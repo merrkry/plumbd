@@ -43,7 +43,11 @@ impl Running {
         let scope = Graceful::new(&root);
         let router = stack.router();
 
-        let task = tokio::spawn(stack.run(scope.admission().clone(), scope.work().clone()));
+        let task = tokio::spawn(
+            stack
+                .start(scope.admission().clone(), scope.work().clone())
+                .unwrap(),
+        );
         Self {
             router,
             scope,
@@ -971,7 +975,7 @@ async fn run(queues: Vec<memory::Interface>, mtu: u16, context: EchoConfig) -> s
         .router()
         .apply(&Routing::intercept_all(context.handler))
         .unwrap();
-    stack.run(context.admission, context.work).await
+    stack.start(context.admission, context.work)?.await
 }
 
 fn host_address(ip: std::net::IpAddr) -> crate::IpCidr {
