@@ -9,6 +9,9 @@ use plumbd_engine::{Engine, Forward, OutboundSpec};
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
+#[cfg(target_os = "linux")]
+mod wireguard;
+
 #[derive(Debug, Args)]
 pub struct TunFixtureArgs {
     /// TUN interface name.
@@ -58,6 +61,12 @@ impl EngineLauncher for NativeTunLauncher {
         let config = self.config.clone();
         let via_socks5 = self.via_socks5;
         Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            if let Ok(path) = std::env::var("PLUMBD_TEST_WG_PATH") {
+                return wireguard::start(&engine, config, &path)
+                    .await
+                    .map_err(|error| plumbd_host::HostError::Startup(error.to_string()));
+            }
             let system = engine.system().outbound()?;
             let outbound = match via_socks5 {
                 Some(server) => engine.create_outbound(OutboundSpec::Socks5 {

@@ -6,6 +6,8 @@ use plumbd_policy_sdk::{
 };
 use std::env;
 
+mod wireguard;
+
 struct E2ePolicy;
 
 fn env_var(key: &str) -> Option<String> {
@@ -37,14 +39,14 @@ fn parse_credentials(user_key: &str, pass_key: &str) -> Option<types::Credential
     Some(credentials(user, pass))
 }
 
-fn parse_tun_addresses(raw: &str) -> Result<Vec<types::IpPrefix>, types::EngineError> {
+fn parse_ip_prefixes(raw: &str) -> Result<Vec<types::IpPrefix>, types::EngineError> {
     let mut out = Vec::new();
     for item in raw.split(',').filter(|s| !s.is_empty()) {
         let (addr, prefix_str) = item.split_once('/').ok_or_else(|| {
-            types::EngineError::InvalidConfig(format!("invalid TUN address `{item}`"))
+            types::EngineError::InvalidConfig(format!("invalid IP prefix `{item}`"))
         })?;
         let prefix: u8 = prefix_str.parse().map_err(|e| {
-            types::EngineError::InvalidConfig(format!("invalid TUN prefix `{prefix_str}`: {e}"))
+            types::EngineError::InvalidConfig(format!("invalid prefix length `{prefix_str}`: {e}"))
         })?;
         out.push(types::IpPrefix {
             address: addr.to_owned(),
@@ -53,7 +55,7 @@ fn parse_tun_addresses(raw: &str) -> Result<Vec<types::IpPrefix>, types::EngineE
     }
     if out.is_empty() {
         return Err(types::EngineError::InvalidConfig(
-            "TUN_ADDRESSES must contain at least one IP/PREFIX entry".into(),
+            "expected at least one IP/PREFIX entry".into(),
         ));
     }
     Ok(out)
@@ -179,35 +181,38 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
     }
 }
 
+fn tun_config() -> Result<types::TunConfig, types::EngineError> {
+    let name = env_var("TUN_NAME").unwrap_or_else(|| "ptest0".to_owned());
+    let mtu: u16 = env_var("TUN_MTU")
+        .unwrap_or_else(|| "1500".to_owned())
+        .parse()
+        .map_err(|e| types::EngineError::InvalidConfig(format!("invalid TUN_MTU: {e}")))?;
+    let addresses = parse_ip_prefixes(&require_env("TUN_ADDRESSES")?)?;
+    let udp_idle_timeout_ms = env_var("TUN_UDP_IDLE_TIMEOUT_MS").and_then(|v| v.parse().ok());
+    let congestion_control = match env_var("TUN_CONGESTION_CONTROL").as_deref() {
+        None => None,
+        Some("none") => Some(types::TunCongestionControl::None),
+        Some("cubic") => Some(types::TunCongestionControl::Cubic),
+        Some(other) => {
+            return Err(types::EngineError::InvalidConfig(format!(
+                "unsupported TUN_CONGESTION_CONTROL `{other}`"
+            )));
+        }
+    };
+    Ok(types::TunConfig {
+        name,
+        mtu,
+        addresses,
+        udp_idle_timeout_ms,
+        congestion_control,
+    })
+}
+
 async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError> {
     let kind = require_env("INBOUND_KIND")?;
     let cfg = match kind.as_str() {
         "tun" => {
-            let name = env_var("TUN_NAME").unwrap_or_else(|| "ptest0".to_owned());
-            let mtu: u16 = env_var("TUN_MTU")
-                .unwrap_or_else(|| "1500".to_owned())
-                .parse()
-                .map_err(|e| types::EngineError::InvalidConfig(format!("invalid TUN_MTU: {e}")))?;
-            let addresses = parse_tun_addresses(&require_env("TUN_ADDRESSES")?)?;
-            let udp_idle_timeout_ms =
-                env_var("TUN_UDP_IDLE_TIMEOUT_MS").and_then(|v| v.parse().ok());
-            let congestion_control = match env_var("TUN_CONGESTION_CONTROL").as_deref() {
-                None => None,
-                Some("none") => Some(types::TunCongestionControl::None),
-                Some("cubic") => Some(types::TunCongestionControl::Cubic),
-                Some(other) => {
-                    return Err(types::EngineError::InvalidConfig(format!(
-                        "unsupported TUN_CONGESTION_CONTROL `{other}`"
-                    )));
-                }
-            };
-            let link = engine::create_tun(&types::TunConfig {
-                name,
-                mtu,
-                addresses,
-                udp_idle_timeout_ms,
-                congestion_control,
-            })?;
+            let link = engine::create_tun(&tun_config()?)?;
             let builder = engine::new_ip_stack()?;
             builder.attach(link)?;
             let stack = builder.start(handler.intercept_all()?)?;
@@ -295,6 +300,9 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
 
 impl PolicyHandler for E2ePolicy {
     async fn run() -> Result<(), types::EngineError> {
+        if let Some(path) = env_var("PLUMBD_TEST_WG_PATH") {
+            return wireguard::run(tun_config()?, &path).await;
+        }
         let outbound = setup_outbound()?;
         let route = forwarder(outbound)?;
         serve(&route).await

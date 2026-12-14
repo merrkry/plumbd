@@ -4,9 +4,10 @@
 #![cfg(target_os = "linux")]
 
 use crate::{
+    interop::wireguard::paths::{self, Mode, Network},
     netns::{
         CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME,
-        TunArtifacts, available_cpus, build_e2e_artifacts, command_with_cpu_pin,
+        TunArtifacts, TunPath, available_cpus, build_e2e_artifacts, command_with_cpu_pin,
         configure_isolated_network, configure_tun_routes, in_isolated_netns,
         reexec_in_isolated_netns, resolve_cpu_partitions, thread_siblings, wait_tun_removed,
         wait_tun_up,
@@ -48,6 +49,9 @@ pub struct BenchArgs {
     /// Runner mode for the Plumbd candidate (`wasi` default, or `native` fixture).
     #[arg(long, value_enum, default_value_t = RunnerMode::Wasi)]
     pub runner: RunnerMode,
+    /// Exercise a WireGuard path with Linux kernel peers (requires wg or WG_BIN).
+    #[arg(long, value_enum, conflicts_with_all = ["sing_box", "udp_churn_check"])]
+    pub wireguard: Option<Mode>,
     /// Run the dedicated 64-port ephemeral UDP churn regression check instead of standard benchmarks.
     #[arg(long, default_value_t = false)]
     pub udp_churn_check: bool,
@@ -286,7 +290,16 @@ impl Drop for SingBoxDaemon {
     }
 }
 
-fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usize) {
+fn cases_for(
+    profile: BenchProfile,
+    wireguard: Option<Mode>,
+) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usize) {
+    // The injector tests a TUN proxy's transport validation. L3 forwarding
+    // preserves transport headers, and the two-tunnel path has no TUN.
+    let (mixed, malformed) = match wireguard {
+        None => ("mixed-malformed", true),
+        Some(_) => ("mixed", false),
+    };
     match profile {
         BenchProfile::Smoke => (
             vec![1500],
@@ -326,7 +339,7 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                 // `udp_lost` in results rather than aborting; strict zero-loss verification of
                 // unpaced `udp-boundaries` + malformed traffic lives in `xtask tun-test`).
                 BenchCase {
-                    name: "mixed-malformed",
+                    name: mixed,
                     family: "ipv4",
                     src: CLIENT_V4,
                     dst: REMOTE_V4,
@@ -338,7 +351,7 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                     datagram_bytes: 1200,
                     rate: 1000,
                     allow_loss: true,
-                    malformed: true,
+                    malformed,
                 },
             ],
             0,
@@ -424,7 +437,7 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                     malformed: false,
                 },
                 BenchCase {
-                    name: "mixed-malformed",
+                    name: mixed,
                     family: "ipv4",
                     src: CLIENT_V4,
                     dst: REMOTE_V4,
@@ -436,7 +449,7 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
                     datagram_bytes: 1200,
                     rate: 10_000,
                     allow_loss: true,
-                    malformed: true,
+                    malformed,
                 },
             ],
             1000,
@@ -444,7 +457,7 @@ fn cases_for(profile: BenchProfile) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usiz
             5,
         ),
         BenchProfile::Full => {
-            let (_, mut cases, warmup, dur, reps) = cases_for(BenchProfile::Quick);
+            let (_, mut cases, warmup, dur, reps) = cases_for(BenchProfile::Quick, wireguard);
             cases.extend([
                 BenchCase {
                     name: "mixed-clean",
@@ -557,6 +570,16 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
     }
 
     configure_isolated_network(EPHEMERAL_PORT_RANGE)?;
+    let wg = if args.wireguard.is_some() {
+        paths::configure_routes()?;
+        Some(crate::interop::find_wg(None).context("WireGuard benchmarks require wg or WG_BIN")?)
+    } else {
+        None
+    };
+    let candidate = match args.wireguard {
+        Some(mode) => format!("{}-wg-{}", args.runner.label(), mode.label()),
+        None => args.runner.label().to_owned(),
+    };
 
     let (daemon_cpus, generator_cpus) = resolve_cpu_partitions(
         &available_cpus(),
@@ -565,7 +588,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         thread_siblings,
     );
 
-    let (mtus, cases, def_warmup, def_dur, def_reps) = cases_for(args.profile);
+    let (mtus, cases, def_warmup, def_dur, def_reps) = cases_for(args.profile, args.wireguard);
     let warmup_ms = args.warmup_ms.unwrap_or(def_warmup);
     let duration_ms = args.duration_ms.unwrap_or(def_dur);
     let repetitions = args.repetitions.unwrap_or(def_reps);
@@ -573,7 +596,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
     eprintln!(
         "bench config: profile={:?}, runner={}, release={use_release}, daemon_cpus={}, generator_cpus={}, warmup_ms={warmup_ms}, duration_ms={duration_ms}, reps={repetitions}, seed={}",
         args.profile,
-        args.runner.label(),
+        candidate,
         daemon_cpus.as_deref().unwrap_or("all"),
         generator_cpus.as_deref().unwrap_or("all"),
         args.seed,
@@ -596,7 +619,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
     for mtu in mtus {
         for case in &cases {
             for rep in 0..repetitions {
-                let mut order: Vec<&str> = vec![args.runner.label()];
+                let mut order: Vec<&str> = vec![&candidate];
                 if args.sing_box.is_some() && !case.malformed {
                     order.push("sing-box");
                     if rep % 2 == 1 {
@@ -626,6 +649,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
                     let sample_res = run_single_sample(
                         &artifacts,
                         &args,
+                        wg.as_deref(),
                         impl_name,
                         mtu,
                         case,
@@ -681,13 +705,13 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
 
     let summaries = summarize_samples(&samples);
     let comparisons = if use_release {
-        compute_comparisons(&samples, args.runner.label())
+        compute_comparisons(&samples, &candidate)
     } else {
         Vec::new()
     };
     let report = json!({
         "schema_version": 3,
-        "runner": args.runner.label(),
+        "runner": candidate,
         "release": use_release,
         "daemon_cpus": daemon_cpus,
         "generator_cpus": generator_cpus,
@@ -726,6 +750,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
 fn run_single_sample(
     artifacts: &TunArtifacts,
     args: &BenchArgs,
+    wg: Option<&Path>,
     impl_name: &str,
     mtu: u16,
     case: &BenchCase,
@@ -751,6 +776,7 @@ fn run_single_sample(
         let res = measure_sample(
             &artifacts.traffic_bin,
             sb.pid(),
+            None,
             TUN_NAME,
             mtu,
             case,
@@ -767,22 +793,36 @@ fn run_single_sample(
         wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
         res?
     } else {
-        let mut daemon = PlumbdDaemon::spawn_tun(
-            artifacts,
-            args.runner,
-            TUN_NAME,
-            mtu,
-            None,
-            10,
-            "warn,plumbd=info,xtask=info",
-            daemon_cpus,
-        )?;
-        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-        wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-        configure_tun_routes(TUN_NAME)?;
+        let (network, mut daemon) = if let Some(mode) = args.wireguard {
+            let (network, daemon) = Network::start(
+                wg.context("missing wg executable")?,
+                mode,
+                artifacts,
+                args.runner,
+                mtu,
+                daemon_cpus,
+            )?;
+            (Some(network), daemon)
+        } else {
+            let mut daemon = PlumbdDaemon::spawn_tun(
+                artifacts,
+                args.runner,
+                TUN_NAME,
+                mtu,
+                TunPath::System,
+                10,
+                "warn,plumbd=info,xtask=info",
+                daemon_cpus,
+            )?;
+            daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
+            wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
+            configure_tun_routes(TUN_NAME)?;
+            (None, daemon)
+        };
         let res = measure_sample(
             &artifacts.traffic_bin,
             daemon.pid(),
+            network.as_ref(),
             TUN_NAME,
             mtu,
             case,
@@ -829,7 +869,7 @@ fn run_udp_churn_regression(artifacts: &TunArtifacts, runner: RunnerMode) -> Res
         runner,
         TUN_NAME,
         1500,
-        None,
+        TunPath::System,
         10,
         "warn,plumbd=info,xtask=info",
         None,
@@ -916,6 +956,7 @@ fn run_udp_churn_regression(artifacts: &TunArtifacts, runner: RunnerMode) -> Res
 fn measure_sample(
     traffic_bin: &Path,
     daemon_pid: u32,
+    network: Option<&Network<'_>>,
     dev: &str,
     mtu: u16,
     case: &BenchCase,
@@ -943,6 +984,7 @@ fn measure_sample(
             generator_cpus,
         )?;
     }
+    let before = network.map(Network::transfers).transpose()?;
     let (complete, wall_seconds, daemon_res, gen_res) = run_controlled_traffic(
         traffic_bin,
         daemon_pid,
@@ -956,6 +998,9 @@ fn measure_sample(
         generator_cpus,
     )?;
     let metrics = compute_metrics(&complete, wall_seconds)?;
+    if let (Some(network), Some(before)) = (network, before) {
+        network.check_transfers(&before, metrics.confirmed_bytes)?;
+    }
     Ok(SampleRecord {
         case: case.name.to_owned(),
         mtu,
@@ -1429,7 +1474,7 @@ mod tests {
     #[test]
     fn mixed_malformed_cases_are_paced_with_loss_allowed() {
         for profile in [BenchProfile::Smoke, BenchProfile::Quick, BenchProfile::Full] {
-            let (_, cases, _, _, reps) = cases_for(profile);
+            let (_, cases, _, _, reps) = cases_for(profile, None);
             if profile != BenchProfile::Smoke {
                 assert_eq!(reps, 5);
             }
@@ -1439,6 +1484,14 @@ mod tests {
                 .expect("mixed-malformed case");
             assert!(mixed.rate > 0, "mixed-malformed must pace UDP flows");
             assert!(mixed.allow_loss, "mixed-malformed must tolerate UDP loss");
+            assert!(mixed.malformed);
+            for mode in [Mode::Forward, Mode::Proxy, Mode::Between] {
+                let (_, wg_cases, _, _, _) = cases_for(profile, Some(mode));
+                assert!(wg_cases.iter().all(|case| !case.malformed));
+                let wg_mixed = wg_cases.iter().find(|case| case.name == "mixed").unwrap();
+                assert_eq!(wg_mixed.workload, mixed.workload);
+                assert_eq!(wg_mixed.rate, mixed.rate);
+            }
         }
     }
 }
