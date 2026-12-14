@@ -24,11 +24,11 @@ Policy can pass a domain name to an outbound that supports it or use a **resolve
 
 With host permission, policy can use sockets and system DNS directly, bypassing Plumbd's outbounds and resolvers. Policy authors then take responsibility for routing, name resolution and avoiding routing loops.
 
-### Sessions
+### IP routing and proxy sessions
 
-A **session** is the unit of routing for incoming client traffic. The inbound's handler makes an independent decision for each session. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
+In the [proposed IP routing model](adr/0008-separate-ip-routing-from-session-handling.md), an **IP interface** carries traffic in both directions. Policy can attach interfaces to a shared **IP stack** or keep them on separate stacks. Routing rules determine which packets the datapath forwards between interfaces and which traffic Plumbd intercepts for proxying.
 
-Under the [proposed IP routing model](adr/0008-separate-ip-routing-from-session-handling.md), policy can use the same **IP interface** for inbound and outbound traffic. Policy chooses which traffic to handle as proxy sessions and which packets to forward directly between interfaces.
+For traffic that Plumbd proxies, each incoming TCP request or UDP flow forms a **session**. The inbound's handler makes an independent routing decision for each session. Shared UDP ingress may drop datagrams under load so one stalled session cannot block others.
 
 Inbound and outbound connections are independent. Policy controls how and when each side proceeds within the constraints of its protocol. When policy pairs them to form a relay, the datapath treats the two sides symmetrically, forwarding traffic in both directions.
 
