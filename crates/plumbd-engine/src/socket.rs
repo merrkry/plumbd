@@ -77,6 +77,16 @@ pub(crate) enum DatagramInput {
 }
 
 impl DatagramInput {
+    fn configure(&self, engine: &Weak<EngineInner>) -> plumbd_core::Result<()> {
+        if let Self::Native(socket) = self {
+            let engine = engine.upgrade().ok_or(CoreError::Closed)?;
+            engine
+                .platform
+                .configure_socket(&socket2::SockRef::from(socket), &Default::default())?;
+        }
+        Ok(())
+    }
+
     fn as_socket(&self) -> &dyn DatagramSocket {
         match self {
             Self::Native(socket) => socket,
@@ -286,13 +296,7 @@ impl UdpSocket {
         self.socket
             .io(&self.writer, |socket, configured, cx| {
                 if !*configured {
-                    if let DatagramInput::Native(udp) = socket {
-                        let engine = self.socket.engine.upgrade().ok_or(CoreError::Closed)?;
-                        engine.platform.configure_socket(
-                            &socket2::SockRef::from(&*udp),
-                            &Default::default(),
-                        )?;
-                    }
+                    socket.configure(&self.socket.engine)?;
                     *configured = true;
                 }
                 socket
@@ -452,3 +456,9 @@ impl IpStack {
 
     socket_helpers!();
 }
+
+#[cfg(feature = "wireguard")]
+mod transport;
+
+#[cfg(all(test, feature = "wireguard"))]
+mod tests;

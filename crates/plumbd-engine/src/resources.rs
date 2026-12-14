@@ -764,8 +764,16 @@ impl Registry {
     pub(crate) async fn drain_tier(&self, tier: Tier) {
         let mut tasks = JoinSet::new();
         for control in self.controls(tier) {
-            control.graceful.begin_drain();
+            if tier != Tier::Network {
+                control.graceful.begin_drain();
+            }
             tasks.spawn(async move {
+                if tier == Tier::Network {
+                    // A tunnel starts after the network that supplies its UDP
+                    // socket. Wait for those consumers independently so stacks
+                    // with no dependents can finish in parallel.
+                    control.graceful.admission().wait().await;
+                }
                 control.close(None, false).await;
             });
         }

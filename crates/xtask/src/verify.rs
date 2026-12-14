@@ -260,6 +260,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         "plumbd-netstack",
         "plumbd-ip",
         "plumbd-tun",
+        "plumbd-wireguard",
         "plumbd-proto",
         "plumbd-dns",
         "plumbd-ss2022",
@@ -300,7 +301,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         ("plumbd-vless", &["", "inbound", "outbound"]),
         ("plumbd-anytls", &["", "inbound", "outbound"]),
         ("plumbd-hysteria2", &["", "inbound", "outbound"]),
-        ("plumbd-engine", &[""]),
+        ("plumbd-engine", &["", "wireguard"]),
         ("plumbd-policy", &PULLEY),
     ] {
         if !packages.includes(name) {

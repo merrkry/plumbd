@@ -2349,6 +2349,7 @@ dependencies = [
  "plumbd-ss2022",
  "plumbd-tun",
  "plumbd-vless",
+ "plumbd-wireguard",
  "proptest",
  "quinn",
  "rcgen",
@@ -2358,6 +2359,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "x25519-dalek",
 ]
 
 [[package]]
