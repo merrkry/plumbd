@@ -142,7 +142,8 @@ impl<H> Rule<H> {
 }
 
 /// A complete configuration. An unsuccessful lookup continues to the next
-/// matching rule. Exhausting the rules drops the packet.
+/// matching rule. Unmatched traffic is dropped except for existing interceptions.
+/// Explicit drops and reverse path checks also apply to existing interceptions.
 #[derive(Clone)]
 pub struct Routing<H> {
     filters: HashMap<InterfaceId, RpFilter>,

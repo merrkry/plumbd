@@ -218,7 +218,9 @@ interface types {
         remove-address: func(link: interface-id, address: ip-prefix) -> result<_, engine-error>;
         /// Longest prefix wins. Explicit routes precede equally specific connected routes.
         replace-table: func(id: table-id, routes: list<ip-route>) -> result<_, engine-error>;
-        /// A missed lookup continues with the next rule. Unmatched packets are dropped.
+        /// A missed lookup continues with the next rule. Unmatched traffic
+        /// is dropped except for existing interceptions. Explicit drops
+        /// and reverse path checks also apply to existing interceptions.
         replace-rules: func(rules: list<ip-rule>) -> result<_, engine-error>;
     }
 
