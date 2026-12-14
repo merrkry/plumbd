@@ -1,0 +1,351 @@
+use super::*;
+use crate::{Action, IpSockets};
+use plumbd_core::UdpDialer;
+use std::io::ErrorKind;
+
+fn stack(local: SocketAddr, queues: Vec<memory::Interface>) -> IpStack {
+    let mut link = IpInterface::new("link", 1280, queues);
+    link.addresses.push(local.ip());
+    IpStack::new(vec![link]).unwrap()
+}
+
+fn run(stack: IpStack) -> (IpSockets, Running) {
+    (
+        stack.sockets(),
+        Running::start(stack, vec![Route::all(Action::Local)]),
+    )
+}
+
+#[test]
+fn ports_are_scoped_by_stack_address_and_transport() {
+    let flow = test_flow(false, 8080, 0);
+    let (_peer, a) = memory::pair(1);
+    let (_peer, b) = memory::pair(1);
+    let first = stack(flow.destination, vec![a]);
+    let second = stack(flow.destination, vec![b]);
+    let sockets = first.sockets();
+    let tcp = sockets.listen_tcp(flow.destination).unwrap();
+    let addr = tcp.local_addr();
+    assert!(addr.port() >= 49152);
+    assert_eq!(
+        sockets.listen_tcp(addr).err().unwrap().kind(),
+        ErrorKind::AddrInUse
+    );
+    let udp = sockets.bind_udp(addr).unwrap();
+    assert_eq!(
+        sockets.bind_udp(addr).err().unwrap().kind(),
+        ErrorKind::AddrInUse
+    );
+    let _other = second.sockets().listen_tcp(addr).unwrap();
+    assert_eq!(
+        sockets.bind_udp(flow.source).err().unwrap().kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    assert!(sockets.dialer("unknown").is_err());
+    assert!(
+        sockets
+            .dialer("link")
+            .unwrap()
+            .with_source(flow.source.ip())
+            .is_err()
+    );
+    drop((udp, tcp));
+    let _udp = sockets.bind_udp(addr).unwrap();
+    let _tcp = sockets.listen_tcp(addr).unwrap();
+    drop(first);
+    assert!(sockets.listen_tcp(flow.destination).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_open_selects_source_and_dispatches_replies_across_queues() {
+    let (inputs, mut wire, queues) = memory_queues(3);
+    let mut link = IpInterface::new("uplink", 1280, queues);
+    let peer = test_flow(false, 443, 0).source;
+    let source = test_flow(false, 443, 0).destination.ip();
+    link.addresses = vec![
+        "2001:db8::1".parse().unwrap(),
+        "192.0.2.9".parse().unwrap(),
+        source,
+    ];
+    let (sockets, running) = run(IpStack::new(vec![link]).unwrap());
+    let dialer = sockets
+        .dialer("uplink")
+        .unwrap()
+        .with_source(source)
+        .unwrap();
+    let open = tokio::spawn(async move { dialer.connect(peer).await });
+    let (syn, repr) = parse_tcp_frame(&wire.recv().await.unwrap());
+    assert_eq!(syn.destination, peer);
+    assert_eq!(syn.source.ip(), source);
+    assert!(syn.source.port() >= 49152);
+    assert_eq!(repr.control, TcpControl::Syn);
+    assert!(sockets.listen_tcp(syn.source).is_err());
+    let reply = FlowKey {
+        source: peer,
+        destination: syn.source,
+    };
+    inputs[0]
+        .send(build_tcp_segment(
+            reply,
+            9,
+            Some(repr.seq_number.0.wrapping_add(1)),
+            TcpControl::Rst,
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        open.await.unwrap().err().unwrap().kind(),
+        ErrorKind::ConnectionRefused
+    );
+    let _rebound = sockets.listen_tcp(syn.source).unwrap();
+    running.drain().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_or_timing_out_a_syn_releases_the_port() {
+    let flow = test_flow(true, 443, 0);
+    let ((mut wire, _input), queue) = memory::pair(128);
+    let (sockets, running) = run(stack(flow.destination, vec![queue]));
+    let dialer = sockets.dialer("link").unwrap();
+    let attempt = dialer.clone();
+    let open = tokio::spawn(async move { attempt.connect(flow.source).await });
+    let (syn, _) = parse_tcp_frame(&wire.recv().await.unwrap());
+    open.abort();
+    assert!(open.await.is_err());
+    let (_, reset) = parse_tcp_frame(&wire.recv().await.unwrap());
+    assert_eq!(reset.control, TcpControl::Rst);
+    let _rebound = sockets.listen_tcp(syn.source).unwrap();
+    let open = tokio::spawn(async move { dialer.connect(flow.source).await });
+    let (syn, _) = parse_tcp_frame(&wire.recv().await.unwrap());
+    assert_eq!(
+        open.await.unwrap().err().unwrap().kind(),
+        ErrorKind::TimedOut
+    );
+    let _rebound = sockets.listen_tcp(syn.source).unwrap();
+    running.drain().await;
+}
+
+#[tokio::test]
+async fn addressed_udp_keeps_one_local_port_across_peers() {
+    let flow = test_flow(false, 53, 0);
+    let ((mut wire, input), queue) = memory::pair(8);
+    let (sockets, running) = run(stack(flow.destination, vec![queue]));
+    let socket = sockets.bind_udp(flow.destination).unwrap();
+    let local = socket.local_addr().unwrap();
+    let peers = [flow.source, "192.0.2.3:5353".parse().unwrap()];
+    let mut decoder = Decoder::default();
+    for peer in peers {
+        socket.send_to(b"request", peer).await.unwrap();
+        let frame = wire.recv().await.unwrap();
+        let packet = decoder.decode(&frame, Instant::now()).unwrap();
+        let (sent, data) = packet.udp().unwrap();
+        assert_eq!(sent.source, local);
+        assert_eq!(sent.destination, peer);
+        assert_eq!(data, b"request");
+    }
+
+    let encoder = udp::Encoder::new(1280);
+    for peer in peers.into_iter().rev() {
+        for frame in encoder.encode(peer, local, b"reply").unwrap() {
+            input.send(frame).await.unwrap();
+        }
+        let mut buf = [0; 8];
+        let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+        assert_eq!(from, peer);
+        assert_eq!(&buf[..n], b"reply");
+    }
+    running.drain().await;
+}
+
+#[tokio::test]
+async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
+    let flow = test_flow(false, 53, 0);
+    let ((mut wire, input), queue) = memory::pair(8);
+    let (sockets, running) = run(stack(flow.destination, vec![queue]));
+    let (ctx, _) = Context::root();
+    let mut socket = sockets
+        .dialer("link")
+        .unwrap()
+        .dial_udp(&ctx, &flow.source)
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
+        .unwrap();
+    socket.send(Bytes::new()).await.unwrap();
+    let raw = wire.recv().await.unwrap();
+    let mut decoder = Decoder::default();
+    let packet = decoder.decode(&raw, Instant::now()).unwrap();
+    let (sent, payload) = packet.udp().unwrap();
+    assert!(payload.is_empty());
+    assert_eq!(sent.source.ip(), flow.destination.ip());
+    assert_eq!(sent.destination, flow.source);
+    let encoder = udp::Encoder::new(1280);
+    for (port, data) in [(54, &b"wrong"[..]), (53, &b""[..]), (53, &b"ok"[..])] {
+        let peer = SocketAddr::new(flow.source.ip(), port);
+        for packet in encoder.encode(peer, sent.source, data).unwrap() {
+            input.send(packet).await.unwrap();
+        }
+    }
+    assert_eq!(socket.recv().await.unwrap(), Bytes::new());
+    assert_eq!(socket.recv().await.unwrap(), b"ok"[..]);
+    running.drain().await;
+    assert!(socket.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn drain_closes_listeners_and_udp_without_waiting_for_socket_handles() {
+    let flow = test_flow(false, 443, 0);
+    let (_peer, queue) = memory::pair(8);
+    let (sockets, running) = run(stack(flow.destination, vec![queue]));
+    let mut listener = sockets.listen_tcp(flow.destination).unwrap();
+    let udp = sockets.bind_udp(flow.destination).unwrap();
+    running.drain().await;
+    assert!(listener.accept().await.is_err());
+    assert!(udp.recv_from(&mut [0; 16]).await.is_err());
+    assert!(udp.send_to(b"late", flow.source).await.is_err());
+    assert!(sockets.bind_udp(flow.destination).is_err());
+}
+
+#[tokio::test]
+async fn udp_backpressure_recovers_and_shutdown_wakes_the_sender() {
+    let flow = test_flow(false, 53, 5300);
+    for abort in [false, true] {
+        let ((mut wire, _input), queue) = memory::pair(1);
+        let stack = stack(flow.destination, vec![queue]);
+        let socket = stack.sockets().bind_udp(flow.destination).unwrap();
+        let data = [1; 1200];
+        let mut queued = 0;
+        // Fill a stopped stack's output before a transmitter can consume it.
+        loop {
+            match socket.try_send_to(&data, flow.source) {
+                Ok(n) => {
+                    assert_eq!(n, data.len());
+                    queued += 1;
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        let send = socket.send_to(&data, flow.source);
+        tokio::pin!(send);
+        assert!(
+            send.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        if abort {
+            drop(stack);
+            assert!(send.await.is_err());
+        } else {
+            let (_, running) = run(stack);
+            let consume = async {
+                for _ in 0..=queued {
+                    let bytes = wire.recv().await.unwrap();
+                    let mut decoder = Decoder::default();
+                    let packet = decoder.decode(&bytes, Instant::now()).unwrap();
+                    assert_eq!(packet.udp().unwrap().1, data);
+                }
+            };
+            let (result, _) = tokio::join!(send, consume);
+            assert_eq!(result.unwrap(), data.len());
+            running.drain().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn draining_discards_established_connections_waiting_in_the_accept_queue() {
+    let flow = test_flow(false, 1234, 1080);
+    let ((mut wire, input), queue) = memory::pair(16);
+    let (sockets, running) = run(stack(flow.destination, vec![queue]));
+    let mut listener = sockets.listen_tcp(flow.destination).unwrap();
+    input
+        .send(build_tcp_segment(flow, 10, None, TcpControl::Syn, &[]))
+        .await
+        .unwrap();
+    let (_, synack) = parse_tcp_frame(&wire.recv().await.unwrap());
+    assert_eq!(synack.control, TcpControl::Syn);
+    let ack = Some(synack.seq_number.0.wrapping_add(1));
+    input
+        .send(build_tcp_segment(
+            flow,
+            11,
+            ack,
+            TcpControl::None,
+            b"queued",
+        ))
+        .await
+        .unwrap();
+    let (_, reply) = parse_tcp_frame(&wire.recv().await.unwrap());
+    assert_eq!(reply.ack_number, Some(TcpSeqNumber(17)));
+    running.drain().await;
+    assert!(listener.accept().await.is_err());
+}
+
+#[tokio::test]
+async fn abort_wakes_an_active_open_and_an_idle_listener() {
+    let flow = test_flow(false, 443, 9000);
+    let ((mut wire, _input), queue) = memory::pair(16);
+    let (sockets, running) = run(stack(flow.destination, vec![queue]));
+    let mut listener = sockets.listen_tcp(flow.destination).unwrap();
+    let dialer = sockets.dialer("link").unwrap();
+    let open = tokio::spawn(async move { dialer.connect(flow.source).await });
+    let (_, syn) = parse_tcp_frame(&wire.recv().await.unwrap());
+    assert_eq!(syn.control, TcpControl::Syn);
+    running.scope.abort().await;
+    running.task.await.unwrap().unwrap();
+    assert!(open.await.unwrap().is_err());
+    assert!(listener.accept().await.is_err());
+}
+
+#[tokio::test]
+async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
+    let flow = test_flow(true, 53, 5300);
+    let ((_wire, input), left) = memory::pair(8);
+    let ((mut output, _sender), right) = memory::pair(8);
+    let mut left = IpInterface::new("left", 1280, vec![left]);
+    left.addresses.push("192.0.2.1".parse().unwrap());
+    let mut right = IpInterface::new("right", 1280, vec![right]);
+    right.addresses = vec!["192.0.2.2".parse().unwrap(), flow.destination.ip()];
+    let (sockets, running) = run(IpStack::new(vec![left, right]).unwrap());
+    let socket = sockets.bind_udp(flow.destination).unwrap();
+    let encoder = udp::Encoder::new(1280);
+    for packet in encoder
+        .encode(flow.source, flow.destination, b"left")
+        .unwrap()
+    {
+        input.send(packet).await.unwrap();
+    }
+    let mut data = [0; 16];
+    let (n, from) = socket.recv_from(&mut data).await.unwrap();
+    assert_eq!(&data[..n], b"left");
+    assert_eq!(from, flow.source);
+    let left = sockets.dialer("left").unwrap();
+    assert_eq!(
+        left.connect(from).await.err().unwrap().kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    let (ctx, _) = Context::root();
+    let mut outbound = sockets
+        .dialer("right")
+        .unwrap()
+        .dial_udp(&ctx, &from)
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
+        .unwrap();
+    outbound.send(Bytes::from_static(b"right")).await.unwrap();
+    let packet = output.recv().await.unwrap();
+    let mut decoder = Decoder::default();
+    let packet = decoder.decode(&packet, Instant::now()).unwrap();
+    let (sent, payload) = packet.udp().unwrap();
+    assert_eq!(sent.source.ip(), flow.destination.ip());
+    assert_eq!(sent.destination, from);
+    assert_eq!(payload, b"right");
+    running.drain().await;
+}

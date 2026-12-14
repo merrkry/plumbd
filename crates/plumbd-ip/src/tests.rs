@@ -1,4 +1,5 @@
 mod routing;
+mod sockets;
 mod udp_lifecycle;
 
 use crate::{
@@ -29,6 +30,35 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::Instant,
 };
+
+struct Running {
+    router: crate::Router,
+    scope: Graceful,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Running {
+    fn start(stack: IpStack, rules: Vec<Route<crate::Handler>>) -> Self {
+        let (root, _cancel) = Context::root();
+        let scope = Graceful::new(&root);
+        let router = stack.router();
+        router.replace(rules).unwrap();
+        let task = tokio::spawn(stack.run(scope.admission().clone(), scope.work().clone()));
+        Self {
+            router,
+            scope,
+            task,
+        }
+    }
+
+    async fn drain(self) {
+        assert_eq!(
+            self.scope.drain(None).await,
+            plumbd_core::ShutdownOutcome::Drained
+        );
+        self.task.await.unwrap().unwrap();
+    }
+}
 
 // Feed individual receive queues while observing all replies on one link.
 fn memory_queues(

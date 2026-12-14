@@ -10,6 +10,10 @@ use std::{
     },
 };
 
+pub(crate) fn max_payload(addr: SocketAddr) -> usize {
+    if addr.is_ipv4() { 65507 } else { 65527 }
+}
+
 struct Identifiers {
     ipv4: AtomicU16,
     ipv6: AtomicU32,
@@ -180,9 +184,7 @@ impl Encoder {
         total: usize,
     ) -> Option<FrameHeader> {
         let ip_len = if source.is_ipv4() { 20 } else { 40 };
-        if !self.can_offload(source, destination, size)
-            || total > if source.is_ipv4() { 65507 } else { 65527 }
-        {
+        if !self.can_offload(source, destination, size) || total > max_payload(source) {
             return None;
         }
         let ip = IpRepr::new(
@@ -218,7 +220,7 @@ impl Encoder {
     ) -> Option<Frames<'a>> {
         if source.is_ipv4() != destination.is_ipv4()
             || source.port() == 0
-            || payload.len() > if source.is_ipv4() { 65507 } else { 65527 }
+            || payload.len() > max_payload(source)
         {
             return None;
         }

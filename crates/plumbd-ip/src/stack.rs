@@ -4,8 +4,10 @@
 use crate::{
     DEFAULT_UDP_IDLE_TIMEOUT, IpContext, PacketReceive, PacketSend, Received,
     endpoint::{run_workers, validate_runtime_params},
+    sockets::{IpSockets, Ports},
     transmit::Transmit,
     unicast,
+    worker::Forwarded,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::RwLock;
@@ -59,10 +61,12 @@ impl<H> Route<H> {
     }
 }
 
-type Runner = Box<
-    dyn FnOnce(IpContext, Vec<queue::Receiver<Transmit>>) -> BoxFuture<'static, io::Result<()>>
-        + Send,
->;
+pub(crate) struct Inputs {
+    pub packets: queue::Receiver<Transmit>,
+    pub inbox: queue::Receiver<Forwarded>,
+}
+
+type Runner = Box<dyn FnOnce(IpContext, Vec<Inputs>) -> BoxFuture<'static, io::Result<()>> + Send>;
 
 pub struct IpInterface {
     name: String,
@@ -203,20 +207,60 @@ impl Router {
 
 pub struct IpStack {
     interfaces: Vec<IpInterface>,
+    inputs: Vec<Vec<Inputs>>,
+    ports: Arc<Ports>,
     router: Router,
     local: Option<queue::Sender<Received>>,
 }
 
-struct Egress {
+pub(crate) struct Egress {
+    pub name: String,
+    pub addresses: Vec<IpAddr>,
+    hash: ahash::RandomState,
+    pub inboxes: Vec<queue::Sender<Forwarded>>,
     mtu: usize,
-    queues: Vec<queue::Sender<Transmit>>,
+    pub queues: Vec<queue::Sender<Transmit>>,
+}
+
+impl Egress {
+    fn new(link: &IpInterface) -> (Self, Vec<Inputs>) {
+        let mut queues = Vec::new();
+        let mut inboxes = Vec::new();
+        let inputs = (0..link.queues)
+            .map(|_| {
+                let (output, packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+                let (sender, inbox) =
+                    queue::channel(crate::reassembly::DEFAULT_BYTES, Forwarded::size);
+                queues.push(output);
+                inboxes.push(sender);
+                Inputs { packets, inbox }
+            })
+            .collect();
+        (
+            Self {
+                name: link.name.clone(),
+                addresses: link.addresses.clone(),
+                hash: ahash::RandomState::new(),
+                inboxes,
+                mtu: link.mtu,
+                queues,
+            },
+            inputs,
+        )
+    }
+
+    // Active opens and received segments must reach the same TCP state.
+    pub fn owner(&self, key: crate::packet::RouteKey) -> usize {
+        debug_assert!(!self.inboxes.is_empty());
+        (self.hash.hash_one(key) as usize) % self.inboxes.len()
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct Ingress {
     index: usize,
     router: Router,
-    outputs: Arc<[Egress]>,
+    pub ports: Arc<Ports>,
     pub local: Option<queue::Sender<Received>>,
 }
 
@@ -225,12 +269,16 @@ impl Ingress {
         self.router.lookup(self.index, destination)
     }
 
+    pub fn link(&self) -> &Egress {
+        &self.ports.links[self.index]
+    }
+
     pub fn output(&self, id: usize) -> queue::Sender<Transmit> {
-        self.outputs[self.index].queues[id].clone()
+        self.link().queues[id].clone()
     }
 
     pub fn forward(&self, index: usize, id: usize, frame: Received) -> bool {
-        let target = &self.outputs[index];
+        let target = &self.ports.links[index];
         crate::forward::send(frame, target.mtu, &target.queues[id % target.queues.len()])
     }
 }
@@ -255,7 +303,10 @@ impl IpStack {
                 addresses.push(IpAddress::from(address));
             }
         }
+        let (links, inputs) = interfaces.iter().map(Egress::new).unzip();
         Ok(Self {
+            inputs,
+            ports: Arc::new(Ports::new(links)),
             interfaces,
             router: Router {
                 names: names.into(),
@@ -270,37 +321,25 @@ impl IpStack {
         self.router.clone()
     }
 
-    /// Supply a native IP consumer for local addresses. Without a consumer the
-    /// stack has no open ports and rejects TCP connections.
+    /// Bind ports before or after starting the stack. Handles do not keep it alive.
+    pub fn sockets(&self) -> IpSockets {
+        IpSockets::new(&self.ports)
+    }
+
+    /// Deliver Local packets to a raw consumer instead of local TCP and UDP sockets.
     pub fn deliver_local_to(&mut self, receiver: queue::Sender<Received>) {
         self.local = Some(receiver);
     }
 
     pub async fn run(self, admission: Context, work: Context) -> io::Result<()> {
         let (work, cancel) = work.child();
-        let (outputs, inputs): (Vec<_>, Vec<_>) = self
-            .interfaces
-            .iter()
-            .map(|link| {
-                let (queues, inputs) = (0..link.queues)
-                    .map(|_| queue::channel(queue::INITIAL_BYTES, Transmit::size))
-                    .unzip();
-                (
-                    Egress {
-                        mtu: link.mtu,
-                        queues,
-                    },
-                    inputs,
-                )
-            })
-            .unzip();
-        let outputs: Arc<[Egress]> = outputs.into();
         let mut tasks = FuturesUnordered::new();
-        for (index, (interface, inputs)) in self.interfaces.into_iter().zip(inputs).enumerate() {
+        for (index, (interface, inputs)) in self.interfaces.into_iter().zip(self.inputs).enumerate()
+        {
             let ingress = Ingress {
                 index,
                 router: self.router.clone(),
-                outputs: outputs.clone(),
+                ports: self.ports.clone(),
                 local: self.local.clone(),
             };
             let context = IpContext {
@@ -313,7 +352,7 @@ impl IpStack {
             tasks.push((interface.run)(context, inputs));
         }
         // Only receive workers retain senders, so transmitters drain on shutdown.
-        drop(outputs);
+        drop(self.ports);
         let mut result = Ok(());
         while let Some(done) = tasks.next().await {
             if done.is_err() && result.is_ok() {

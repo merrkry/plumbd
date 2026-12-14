@@ -12,7 +12,7 @@ use crate::{
     tcp::Link,
     transmit::Transmit,
 };
-use ahash::{AHashMap as HashMap, RandomState};
+use ahash::AHashMap as HashMap;
 use plumbd_core::{Context as CoreContext, pool::Pool, queue};
 use std::{collections::BTreeMap, future::poll_fn, sync::Arc};
 use tcp::TcpEntry;
@@ -46,19 +46,10 @@ impl FlowLimits {
 pub(crate) struct Shared {
     pub udp_scope: plumbd_core::udp_mapping::UdpScope,
     pub drained: mpsc::UnboundedSender<usize>,
-    pub hash: RandomState,
-    pub inboxes: Vec<queue::Sender<Forwarded>>,
     pub reassembly: ReassemblyLimits,
     pub fragments: crate::fragments::Routes,
     pub limits: FlowLimits,
     pub stop: CoreContext,
-}
-
-impl Shared {
-    pub fn owner(&self, key: RouteKey) -> usize {
-        debug_assert!(!self.inboxes.is_empty());
-        (self.hash.hash_one(key) as usize) % self.inboxes.len()
-    }
 }
 
 pub(crate) struct Forwarded {
@@ -66,8 +57,15 @@ pub(crate) struct Forwarded {
 }
 
 impl Forwarded {
+    pub fn connect(request: crate::sockets::Connect) -> Self {
+        Self {
+            packet: ForwardedPacket::Connect(request),
+        }
+    }
+
     pub(crate) fn size(&self) -> usize {
         match &self.packet {
+            ForwardedPacket::Connect(_) => 0,
             ForwardedPacket::Frame(frame) => frame.allocation_size,
             ForwardedPacket::Reassembled(packet) => packet.storage_size(),
             ForwardedPacket::Fragments(delivery) => delivery.size(),
@@ -76,6 +74,7 @@ impl Forwarded {
 }
 
 enum ForwardedPacket {
+    Connect(crate::sockets::Connect),
     Frame(crate::Received),
     Reassembled(Packet<'static>),
     Fragments(crate::fragments::Delivery),
@@ -231,6 +230,7 @@ impl Worker {
 
     fn begin_stopping(&mut self) {
         self.stopping = true;
+        self.context.ingress.ports.stop();
         // Connectionless UDP flows close promptly on graceful drain.
         self.clear_udp();
         for entry in self.tcp.values() {
@@ -267,6 +267,7 @@ impl Worker {
         now: Instant,
     ) -> std::io::Result<()> {
         match forwarded.packet {
+            ForwardedPacket::Connect(request) => self.open_tcp(request, now),
             ForwardedPacket::Frame(frame) => self.route(frame, decoder, now)?,
             ForwardedPacket::Reassembled(packet) => self.reassembled(packet, now)?,
             ForwardedPacket::Fragments(delivery) => self.fragments(delivery, decoder, now)?,
@@ -304,7 +305,7 @@ impl Worker {
         let key = parsed.route();
         // A TCP handshake commits to the selected handler at SYN time.
         if let Some(key @ RouteKey::Flow(..)) = key {
-            let owner = self.shared.owner(key);
+            let owner = self.context.ingress.link().owner(key);
             if owner != self.id {
                 self.forward_raw(frame, owner);
                 return Ok(());
@@ -323,10 +324,10 @@ impl Worker {
                 self.raw(frame, &decision);
                 return Ok(());
             }
-            let owner = self.shared.owner(RouteKey::Fragment(key));
+            let owner = self.context.ingress.link().owner(RouteKey::Fragment(key));
             let first_owner = parsed
                 .first_route()
-                .map(|flow| (self.shared.owner(flow), flow));
+                .map(|flow| (self.context.ingress.link().owner(flow), flow));
             let admit_new = parsed.is_supported_transport();
             if let Some(delivery) =
                 self.shared
@@ -336,8 +337,8 @@ impl Worker {
                 if delivery.owner == self.id {
                     self.fragments(delivery, decoder, now)?;
                 } else {
-                    let Ok(entry) =
-                        self.shared.inboxes[delivery.owner].try_reserve(delivery.size())
+                    let Ok(entry) = self.context.ingress.link().inboxes[delivery.owner]
+                        .try_reserve(delivery.size())
                     else {
                         self.stats.forwarding_drops += 1;
                         return Ok(());
@@ -456,9 +457,11 @@ impl Worker {
     }
 
     fn forward_raw(&mut self, frame: crate::Received, owner: usize) {
-        debug_assert!(owner < self.shared.inboxes.len());
+        debug_assert!(owner < self.context.ingress.link().inboxes.len());
         debug_assert!(frame.bytes.len() <= 65575);
-        let Ok(entry) = self.shared.inboxes[owner].try_reserve(frame.allocation_size) else {
+        let Ok(entry) =
+            self.context.ingress.link().inboxes[owner].try_reserve(frame.allocation_size)
+        else {
             self.stats.forwarding_drops += 1;
             return;
         };
@@ -469,9 +472,11 @@ impl Worker {
     }
 
     fn forward_packet(&mut self, packet: Packet<'_>, owner: usize) {
-        debug_assert!(owner < self.shared.inboxes.len());
+        debug_assert!(owner < self.context.ingress.link().inboxes.len());
         debug_assert!(packet.ip.buffer_len() <= 65575);
-        let Ok(entry) = self.shared.inboxes[owner].try_reserve(packet.storage_size()) else {
+        let Ok(entry) =
+            self.context.ingress.link().inboxes[owner].try_reserve(packet.storage_size())
+        else {
             self.stats.forwarding_drops += 1;
             return;
         };
