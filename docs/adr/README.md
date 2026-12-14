@@ -16,4 +16,5 @@ This directory records architectural decisions that are hard to reverse, surpris
 - [0004: Manage resource lifetimes through ownership](0004-manage-resource-lifetimes-through-ownership.md) (`accepted`)
 - [0005: Separate external I/O from protocol serving and session handling](0005-separate-external-io-from-protocol-serving.md) (`accepted`)
 - [0006: Run policy as a long-lived program](0006-run-policy-as-a-long-lived-program.md) (`accepted`)
+- [0007: Provide persistence as a policy capability](0007-provide-persistence-as-a-policy-capability.md) (`accepted`)
 - [0008: Separate IP routing from session handling](0008-separate-ip-routing-from-session-handling.md) (`proposed`)

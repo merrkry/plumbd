@@ -110,6 +110,8 @@ mod generated {
             "plumbd:policy/engine.[method]tcp-io.write": store,
             "plumbd:policy/engine.[method]tcp-io.shutdown": store,
             "plumbd:policy/process.spawn": store,
+            "plumbd:policy/storage.[method]bucket.scan": store,
+            "plumbd:policy/storage.[method]bucket.commit": store,
             "plumbd:policy/rules.load-geosite": store,
             "plumbd:policy/rules.load-geoip": store,
             "plumbd:policy/rules.load-domains": store,
@@ -148,6 +150,7 @@ mod generated {
             "plumbd:policy/engine.tcp-io": crate::io::HostTcpIo,
             "plumbd:policy/engine.udp-io": crate::io::HostUdpIo,
             "plumbd:policy/process.child": crate::host_process::HostChild,
+            "plumbd:policy/storage.bucket": crate::host_storage::Bucket,
             "plumbd:policy/rules.geosite": plumbd_rules::GeoSite,
             "plumbd:policy/rules.geoip": plumbd_rules::GeoIp,
             "plumbd:policy/rules.domain-set": plumbd_rules::DomainSet,
@@ -158,7 +161,7 @@ mod generated {
 
 pub(crate) use generated::Policy as PolicyBindings;
 pub(crate) use generated::plumbd::policy::{
-    engine as wit_engine, process as wit_process, rules, types,
+    engine as wit_engine, process as wit_process, rules, storage, types,
 };
 
 fn nonzero_id(raw: u64, kind: &str) -> Result<NonZeroU64, types::EngineError> {

@@ -1736,3 +1736,25 @@ async fn http_client_reuses_only_idle_connections_on_the_same_outbound() {
     .unwrap();
     assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
 }
+
+#[tokio::test]
+async fn persistent_map_restores_only_committed_changes_across_policy_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    for phase in ["denied", "write", "update", "check"] {
+        let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+        let launcher = runtime.launcher(
+            PolicySource::Precompiled(component.clone()),
+            PolicyInstanceConfig {
+                env: vec![("PLUMBD_PERSISTENT_MAP".into(), phase.into())],
+                storage: (phase != "denied").then(|| path.clone()),
+                inherit_stdio: true,
+                ..Default::default()
+            },
+        );
+        let instance = host.start(launcher).await.unwrap();
+        assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
+    }
+}

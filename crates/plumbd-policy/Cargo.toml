@@ -52,6 +52,7 @@ plumbd-engine = { workspace = true, default-features = false }
 plumbd-host = { workspace = true, optional = true }
 plumbd-proto = { workspace = true, default-features = false }
 plumbd-rules.workspace = true
+redb.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
@@ -63,6 +64,7 @@ wasmtime-wasi-http.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [lints]

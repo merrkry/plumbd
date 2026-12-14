@@ -4,6 +4,7 @@ mod dns;
 mod host_engine;
 mod host_process;
 mod host_rules;
+mod host_storage;
 mod http_transport;
 mod io;
 mod network;
@@ -167,6 +168,9 @@ pub struct PolicyInstanceConfig {
     pub args: Vec<String>,
     pub inherit_stdio: bool,
     pub preopened_dirs: Vec<PreopenedDir>,
+    /// Optional database file for this policy's persistent state. Its parent
+    /// directory must exist. The policy chooses names within the database.
+    pub storage: Option<PathBuf>,
     /// Override runtime-level subprocess allowance when `Some`.
     pub allow_subprocess: Option<bool>,
     /// Override direct host networking for this instance.
@@ -190,6 +194,7 @@ impl Default for PolicyInstanceConfig {
             args: Vec::new(),
             inherit_stdio: false,
             preopened_dirs: Vec::new(),
+            storage: None,
             allow_subprocess: None,
             allow_direct_network: None,
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
@@ -574,6 +579,8 @@ impl PreparedPolicy {
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
+        bindings::storage::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+            .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::rules::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
@@ -629,7 +636,12 @@ impl PreparedPolicy {
 
         let (shutdown_requested, shutdown) = Context::root();
         let (abort_ctx, abort) = Context::root();
+        let storage = match instance.storage {
+            Some(path) => Some(host_storage::Storage::open(path, &startup_ctx).await?),
+            None => None,
+        };
         let state = PolicyState {
+            storage,
             shutdown_requested,
             wasi: wasi_builder.build(),
             http_ctx: WasiHttpCtx::new(),
@@ -700,9 +712,14 @@ impl PreparedPolicy {
                     }
                 }
             };
+            let storage = store.data_mut().storage.take();
             drop(store);
             driver_cancel.cancel_with(CancelCause::Aborted);
-            tokio::join!(engine.abort(), driver_ctx.wait());
+            tokio::join!(engine.abort(), driver_ctx.wait(), async {
+                if let Some(storage) = storage {
+                    storage.close().await;
+                }
+            });
             finish.send_replace(Some(outcome));
         });
 
@@ -755,6 +772,7 @@ impl EngineLauncher for WasiPolicyLauncher {
 }
 
 pub(crate) struct PolicyState {
+    storage: Option<host_storage::Storage>,
     shutdown_requested: Context,
     pub(crate) wasi: WasiCtx,
     pub(crate) http_ctx: WasiHttpCtx,
