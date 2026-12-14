@@ -3,6 +3,7 @@
 mod lifecycle;
 mod network;
 mod rules;
+mod storage;
 
 use plumbd_policy_sdk::{
     Connection, HttpRequest, IncomingRequest, Outcome, PolicyHandler, SessionInfo,
@@ -41,6 +42,11 @@ impl PolicyHandler for TestPolicy {
             }
         }
 
+        if let Some(phase) = env_var("PLUMBD_PERSISTENT_MAP") {
+            return storage::exercise(&phase)
+                .await
+                .map_err(|error| types::EngineError::Other(error.to_string()));
+        }
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }

@@ -687,6 +687,7 @@ world policy {
     import engine;
     import process;
     import rules;
+    import storage;
     import wasi:clocks/monotonic-clock@0.3.0;
     import wasi:sockets/types@0.3.0;
     import wasi:sockets/ip-name-lookup@0.3.0;

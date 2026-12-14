@@ -276,15 +276,20 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
     ));
 
     let (bound_tx, bound_rx) = oneshot::channel();
+    struct Bound {
+        addr: SocketAddr,
+        pending: plumbd_core::WorkGuard,
+        phase: tokio::sync::watch::Receiver<EnginePhase>,
+    }
     struct PartialLauncher {
         listen: SocketAddr,
-        bound_tx: std::sync::Mutex<Option<oneshot::Sender<SocketAddr>>>,
+        bound_tx: std::sync::Mutex<Option<oneshot::Sender<Bound>>>,
         stall_after_bind: bool,
     }
     impl EngineLauncher for PartialLauncher {
         fn setup(
             &self,
-            _ctx: plumbd_core::Context,
+            ctx: plumbd_core::Context,
             engine: Arc<plumbd_engine::Engine>,
         ) -> SetupFuture {
             let listen = self.listen;
@@ -309,7 +314,11 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                     panic!("expected socket inbound address");
                 };
                 if let Some(tx) = bound_tx {
-                    let _ = tx.send(addr);
+                    let _ = tx.send(Bound {
+                        addr,
+                        pending: ctx.track().unwrap(),
+                        phase: engine.phase_subscribe(),
+                    });
                 }
                 if stall {
                     std::future::pending::<()>().await;
@@ -328,11 +337,25 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
         let host = host.clone();
         async move { host.start(partial).await }
     });
-    let bound_addr = bound_rx.await.unwrap();
+    // Model a blocking operation that outlives the aborted setup task.
+    let Bound {
+        addr: bound_addr,
+        pending,
+        mut phase,
+    } = bound_rx.await.unwrap();
     start_task.abort();
     let _ = start_task.await;
 
-    // Wait for cancelled startup cleanup to finish, then rebind the EXACT same address.
+    phase
+        .wait_for(|p| *p == EnginePhase::Stopped)
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        () = host.wait_idle() => panic!("host became idle with startup work outstanding"),
+        () = std::future::ready(()) => {}
+    }
+    drop(pending);
     host.wait_idle().await;
     let replacement = Arc::new(PartialLauncher {
         listen: bound_addr,

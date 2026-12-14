@@ -17,6 +17,8 @@ mod http;
 pub use dns::{dns_handler, resolver};
 pub use http::HttpRequest;
 pub mod rules;
+pub mod storage;
+pub use storage::PersistentMap;
 pub mod time;
 pub use bindings::plumbd::policy::{engine, process, types};
 pub use bindings::wasi::filesystem::{preopens, types as filesystem};

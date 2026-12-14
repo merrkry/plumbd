@@ -67,6 +67,8 @@ impl From<EngineError> for HostError {
 /// setup begins and aborts partially created resources on failure or panic.
 pub trait EngineLauncher: Send + Sync + 'static {
     /// Dropping `start()` before startup commits cancels `startup_ctx`.
+    /// Track blocking startup work with [`Context::track`] so cancellation
+    /// waits for it even if the setup future is aborted after the timeout.
     /// Resources on the engine or the returned [`Lifetime`] own any
     /// background tasks that must stop on shutdown or restart.
     fn setup(&self, startup_ctx: Context, engine: Arc<Engine>) -> SetupFuture;
@@ -188,6 +190,9 @@ impl HostRuntime {
                 Ok(lifetime) => lifetime,
                 Err(err) => {
                     engine.abort().await;
+                    if startup.is_cancelled() {
+                        startup.wait().await;
+                    }
                     *state.lock() = HostState::Idle;
                     started.send_replace(Some(Err(err)));
                     return;

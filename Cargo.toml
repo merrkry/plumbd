@@ -84,6 +84,7 @@ quinn = { version = "0.11.12", default-features = false, features = [
 ] }
 rand = "0.10.5"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+redb = "5.0.1"
 regex = "1.13.2"
 ring = "0.17.14"
 rustix = "1.1.6"
@@ -97,6 +98,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 subtle = "2.6.1"
 tc_blake = { version = "0.1.0", features = ["blake3"] }
 tc_digest = "0.1.0"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

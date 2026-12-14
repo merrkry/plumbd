@@ -10,6 +10,9 @@ publish = false
 [workspace.dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 plumbd-policy-sdk = { path = "plumbd-policy-sdk" }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+serde = "1.0.230"
+thiserror = "2.0.21"
 wit-bindgen = { version = "0.64.1", features = ["async-spawn"] }
 
 [workspace.lints.clippy]

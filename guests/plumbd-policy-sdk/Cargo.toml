@@ -7,6 +7,9 @@ publish.workspace = true
 [dependencies]
 futures-util = { workspace = true, features = ["io"] }
 plumbd-address = { path = "../../crates/plumbd-address" }
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 wit-bindgen.workspace = true
 
 [lints]
