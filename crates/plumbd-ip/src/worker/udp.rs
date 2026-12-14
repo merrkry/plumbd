@@ -1,6 +1,5 @@
 use super::{BlockedToken, Worker, udp_direct};
 use crate::{
-    Result,
     packet::{FlowId, FlowKey, Packet, RouteKey},
     transmit::Transmit,
     udp,
@@ -116,7 +115,7 @@ impl Worker {
         frame: Option<&crate::Received>,
         verified: bool,
         now: Instant,
-    ) -> Result<bool> {
+    ) -> std::io::Result<bool> {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
             return Ok(false);
         };

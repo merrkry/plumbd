@@ -1,29 +1,11 @@
-//! Cross-platform TUN packet processing, fragment reassembly, and worker-owned
-//! TCP/UDP session termination built on `plumbd-netstack` and `plumbd-core`.
+//! Bind system or embedded TUN queues to the IP datapath.
 
-mod checksum;
-mod endpoint;
-mod fragments;
-mod packet;
 mod platform;
-mod reassembly;
-mod storage;
-mod tcp;
-mod transmit;
-mod udp;
-mod worker;
 
-pub use endpoint::{
-    CustomTun, DEFAULT_UDP_IDLE_TIMEOUT, PacketReceive, PacketSend, ReceiveBuffer, Received,
-    TcpOffload, TunContext, run,
-};
-pub(crate) use platform::validate_runtime_params;
 pub use platform::{BoundTun, bind};
-
-#[cfg(test)]
-mod tests;
-
-use std::io;
+use plumbd_core::BoxFuture;
+use plumbd_ip::{DEFAULT_UDP_IDLE_TIMEOUT, IpContext, PacketReceive, PacketSend};
+use std::{io, time::Duration};
 
 pub type Result<T> = std::result::Result<T, TunError>;
 
@@ -37,6 +19,67 @@ pub enum TunError {
     Platform(#[from] plumbd_core::CoreError),
     #[error("TUN I/O error: {0}")]
     Io(#[from] io::Error),
-    #[error("TUN runtime error: {0}")]
-    Runtime(String),
+}
+
+fn validate_runtime_params(mtu: usize, timeout: Duration, queues: usize) -> Result<()> {
+    plumbd_ip::validate_runtime_params(mtu, timeout, queues)
+        .map_err(|message| TunError::InvalidConfig(message.into()))
+}
+
+/// Monomorphized custom TUN queue runner for embedded harnesses and rootless tests.
+pub struct CustomTun {
+    name: String,
+    udp_idle_timeout: Option<Duration>,
+    congestion_control: plumbd_core::TcpCongestionControl,
+    runner: Box<dyn FnOnce(IpContext) -> BoxFuture<'static, io::Result<()>> + Send>,
+}
+
+impl CustomTun {
+    pub fn new<R, W>(
+        name: impl Into<String>,
+        mtu: u16,
+        udp_idle_timeout: Option<Duration>,
+        queues: Vec<(R, W)>,
+    ) -> Result<Self>
+    where
+        R: PacketReceive + 'static,
+        W: PacketSend + 'static,
+    {
+        let mtu_usize = usize::from(mtu);
+        crate::validate_runtime_params(
+            mtu_usize,
+            udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT),
+            queues.len(),
+        )?;
+        Ok(Self {
+            name: name.into(),
+            udp_idle_timeout,
+            congestion_control: plumbd_core::TcpCongestionControl::default(),
+            runner: Box::new(move |context| Box::pin(plumbd_ip::run(queues, mtu_usize, context))),
+        })
+    }
+
+    pub fn with_congestion_control(
+        mut self,
+        congestion_control: plumbd_core::TcpCongestionControl,
+    ) -> Self {
+        self.congestion_control = congestion_control;
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn udp_idle_timeout(&self) -> Option<Duration> {
+        self.udp_idle_timeout
+    }
+
+    pub fn congestion_control(&self) -> plumbd_core::TcpCongestionControl {
+        self.congestion_control
+    }
+
+    pub fn into_future(self, context: IpContext) -> BoxFuture<'static, io::Result<()>> {
+        (self.runner)(context)
+    }
 }

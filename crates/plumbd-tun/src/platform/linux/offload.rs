@@ -1,10 +1,9 @@
 //! Normalize Linux virtio frames before the common IP validation path.
 
-use crate::{
-    PacketReceive, PacketSend, ReceiveBuffer, Received, TcpOffload,
-    packet::{self, IpMeta, TransportProtocol},
-};
 use bytes::Bytes;
+use plumbd_ip::{
+    IpMeta, PacketReceive, PacketSend, ReceiveBuffer, Received, TcpOffload, TransportProtocol,
+};
 use plumbd_netstack::wire::{Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::{
     io::{self, IoSlice},
@@ -20,10 +19,10 @@ use tun_rs::{
 const MAX_IP_PACKET: usize = 65575;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
-pub(crate) struct OffloadMetadata {
-    pub checksum_verified: bool,
-    pub udp_segment_size: Option<NonZeroU16>,
-    pub ip: Option<IpMeta>,
+struct OffloadMetadata {
+    checksum_verified: bool,
+    udp_segment_size: Option<NonZeroU16>,
+    ip: Option<IpMeta>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,11 +118,9 @@ impl PacketReceive for Receiver {
     ) -> Poll<io::Result<Received>> {
         let length = MAX_IP_PACKET + VIRTIO_NET_HDR_LEN;
         loop {
-            let lease = buffer
-                .lease
-                .get_or_insert_with(|| buffer.pool.acquire(length));
-            let len = ready!(self.device.poll_recv(cx, lease.as_mut()))?;
-            let metadata = match normalize(&mut lease.as_mut()[..len]) {
+            let bytes = buffer.prepare(length);
+            let len = ready!(self.device.poll_recv(cx, bytes))?;
+            let metadata = match normalize(&mut bytes[..len]) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     tracing::debug!(%error, "dropped unsupported offloaded TUN frame");
@@ -307,7 +304,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
+fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
     let header = VirtioNetHdr::decode(frame)?;
     let packet = &mut frame[VIRTIO_NET_HDR_LEN..];
     let gso = header.gso_type != 0;
@@ -361,7 +358,7 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
         }
     }
     let (protocol, meta) = {
-        let Some(parsed) = packet::parse(packet) else {
+        let Some(parsed) = IpMeta::parse(packet) else {
             if !gso && !needs_csum {
                 return Ok(OffloadMetadata {
                     checksum_verified: false,
@@ -376,7 +373,7 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
                 return Ok(OffloadMetadata {
                     checksum_verified: false,
                     udp_segment_size: None,
-                    ip: Some(parsed.meta(packet)),
+                    ip: Some(parsed),
                 });
             }
             return Err(invalid("fragmented offload frame"));
@@ -386,12 +383,12 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
                 return Ok(OffloadMetadata {
                     checksum_verified: false,
                     udp_segment_size: None,
-                    ip: Some(parsed.meta(packet)),
+                    ip: Some(parsed),
                 });
             }
             return Err(invalid("unsupported offload transport"));
         };
-        (protocol, parsed.meta(packet))
+        (protocol, parsed)
     };
     let start = meta.payload_offset();
     if (gso || needs_csum)
@@ -438,4 +435,97 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
         udp_segment_size: gso_size,
         ip: Some(meta),
     })
+}
+
+#[test]
+fn normalizes_tcp_and_udp_gso_and_rejects_malformed_frames() {
+    use plumbd_netstack::{
+        phy::ChecksumCapabilities,
+        wire::{IpProtocol, Ipv4Address, Ipv4Repr},
+    };
+
+    // Valid IPv4 TCP GSO frame with zeroed IP total_len (kernel sets 0 for GSO > 64K or partial).
+    let mut tcp_seg = vec![0u8; 40 + 3000];
+    Ipv4Repr {
+        src_addr: Ipv4Address::new(192, 0, 2, 2),
+        dst_addr: Ipv4Address::new(198, 51, 100, 1),
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_seg.len() - 20,
+        hop_limit: 64,
+    }
+    .emit(
+        &mut Ipv4Packet::new_unchecked(&mut tcp_seg[..20]),
+        &ChecksumCapabilities::default(),
+    );
+    TcpPacket::new_unchecked(&mut tcp_seg[20..]).set_header_len(20);
+    let mut frame = vec![0u8; VIRTIO_NET_HDR_LEN + tcp_seg.len()];
+    VirtioNetHdr {
+        flags: 1,
+        gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+        hdr_len: 40,
+        gso_size: 1460,
+        csum_start: 20,
+        csum_offset: 16,
+    }
+    .encode(&mut frame[..VIRTIO_NET_HDR_LEN])
+    .unwrap();
+    frame[VIRTIO_NET_HDR_LEN..].copy_from_slice(&tcp_seg);
+    Ipv4Packet::new_unchecked(&mut frame[VIRTIO_NET_HDR_LEN..]).set_total_len(0);
+
+    let meta = normalize(&mut frame).unwrap();
+    assert!(meta.checksum_verified);
+    assert!(meta.udp_segment_size.is_none());
+    assert_eq!(meta.ip.unwrap().transport(), Some(TransportProtocol::Tcp));
+    let ip = Ipv4Packet::new_checked(&frame[VIRTIO_NET_HDR_LEN..]).unwrap();
+    assert_eq!(usize::from(ip.total_len()), tcp_seg.len());
+
+    // Valid IPv4 UDP L4 GSO frame.
+    let udp_payload = vec![0x77; 2000];
+    let mut udp_pkt = vec![0u8; 28 + udp_payload.len()];
+    let ip_repr = Ipv4Repr {
+        src_addr: Ipv4Address::new(192, 0, 2, 2),
+        dst_addr: Ipv4Address::new(198, 51, 100, 1),
+        next_header: IpProtocol::Udp,
+        payload_len: 8 + udp_payload.len(),
+        hop_limit: 64,
+    };
+    ip_repr.emit(
+        &mut Ipv4Packet::new_unchecked(&mut udp_pkt[..20]),
+        &ChecksumCapabilities::default(),
+    );
+    let mut udp_hdr = UdpPacket::new_unchecked(&mut udp_pkt[20..]);
+    udp_hdr.set_src_port(12345);
+    udp_hdr.set_dst_port(53);
+    udp_hdr.set_len(0);
+    udp_pkt[28..].copy_from_slice(&udp_payload);
+
+    let mut udp_frame = vec![0u8; VIRTIO_NET_HDR_LEN + udp_pkt.len()];
+    VirtioNetHdr {
+        flags: 1,
+        gso_type: VIRTIO_NET_HDR_GSO_UDP_L4,
+        hdr_len: 28,
+        gso_size: 1000,
+        csum_start: 20,
+        csum_offset: 6,
+    }
+    .encode(&mut udp_frame[..VIRTIO_NET_HDR_LEN])
+    .unwrap();
+    udp_frame[VIRTIO_NET_HDR_LEN..].copy_from_slice(&udp_pkt);
+    let meta = normalize(&mut udp_frame).unwrap();
+    assert!(meta.checksum_verified);
+    assert_eq!(meta.udp_segment_size.unwrap().get(), 1000);
+    assert_eq!(meta.ip.unwrap().transport(), Some(TransportProtocol::Udp));
+
+    // Mismatched GSO type (TCP GSO on UDP packet) must be rejected.
+    VirtioNetHdr {
+        flags: 1,
+        gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+        hdr_len: 28,
+        gso_size: 1000,
+        csum_start: 20,
+        csum_offset: 6,
+    }
+    .encode(&mut udp_frame[..VIRTIO_NET_HDR_LEN])
+    .unwrap();
+    assert!(normalize(&mut udp_frame).is_err());
 }

@@ -2218,6 +2218,7 @@ dependencies = [
  "plumbd-dns",
  "plumbd-host",
  "plumbd-hysteria2",
+ "plumbd-ip",
  "plumbd-netstack",
  "plumbd-proto",
  "plumbd-ss2022",
@@ -2266,6 +2267,24 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "plumbd-ip"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "bytes",
+ "crossbeam-queue",
+ "fearless_simd",
+ "futures-util",
+ "plumbd-core",
+ "plumbd-netstack",
+ "proptest",
+ "rand",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2373,15 +2392,10 @@ dependencies = [
 name = "plumbd-tun"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "bytes",
- "crossbeam-queue",
- "fearless_simd",
- "futures-util",
  "plumbd-core",
+ "plumbd-ip",
  "plumbd-netstack",
- "proptest",
- "rand",
  "rustix",
  "thiserror",
  "tokio",

@@ -10,8 +10,8 @@ use std::time::Instant;
 enum Network {
     Direct([UdpSocket; 2]),
     Tun {
-        input: mpsc::Sender<Bytes>,
-        output: mpsc::UnboundedReceiver<Bytes>,
+        input: memory::Sender,
+        output: memory::Receiver,
     },
 }
 
@@ -220,9 +220,8 @@ async fn ice_peers_resume_on_discovered_endpoints_after_session_closure() {
             hints: SocketHints::default(),
         })
         .unwrap();
-    let (input, rx) = mpsc::channel(16);
-    let (tx, output) = mpsc::unbounded_channel();
-    let tun = CustomTun::new("ice0", 1500, None, vec![(MemRx(rx), MemTx(tx))]).unwrap();
+    let ((output, input), device) = memory::pair(16);
+    let tun = CustomTun::new("ice0", 1500, None, vec![device]).unwrap();
     let (inbound, _) = engine.bind_tun(TunSource::Custom(tun)).unwrap();
     inbound.serve_tun(Forward::new(outbound)).unwrap();
     tokio::time::timeout(limit, call(Network::Tun { input, output }, Some(&engine)))

@@ -3,12 +3,12 @@ mod udp;
 mod udp_direct;
 
 use crate::{
-    PacketReceive, Result,
-    endpoint::TunContext,
+    PacketReceive,
+    endpoint::IpContext,
     packet::{
-        self, Decoder, FlowId, FlowKey, Packet, ReassemblyLimits, RouteKey, TransportProtocol,
+        Decoder, FlowId, FlowKey, IpMeta, Packet, ReassemblyLimits, RouteKey, TransportProtocol,
     },
-    tcp as tun_tcp,
+    tcp::Link,
     transmit::Transmit,
 };
 use ahash::{AHashMap as HashMap, RandomState};
@@ -100,7 +100,7 @@ impl Drop for Statistics {
             processed_packets = self.processed_packets,
             capacity_drops = self.capacity_drops,
             forwarding_drops = self.forwarding_drops,
-            "TUN receive worker stopped"
+            "IP receive worker stopped"
         );
     }
 }
@@ -163,8 +163,8 @@ impl BlockedQueue {
 
 struct Worker {
     id: usize,
-    link: tun_tcp::Link,
-    context: TunContext,
+    link: Link,
+    context: IpContext,
     shared: Arc<Shared>,
     limits: FlowLimits,
     tcp: HashMap<FlowKey, TcpEntry>,
@@ -188,7 +188,7 @@ impl Worker {
         debug_assert_ne!(
             self.generation,
             u64::MAX,
-            "TUN connection generation exhausted"
+            "IP connection generation exhausted"
         );
         #[expect(
             clippy::expect_used,
@@ -198,7 +198,7 @@ impl Worker {
             self.generation = self
                 .generation
                 .checked_add(1)
-                .expect("TUN connection generation exhausted");
+                .expect("IP connection generation exhausted");
         }
         self.generation
     }
@@ -264,7 +264,7 @@ impl Worker {
         forwarded: Forwarded,
         decoder: &mut Decoder,
         now: Instant,
-    ) -> Result<()> {
+    ) -> std::io::Result<()> {
         match forwarded.packet {
             ForwardedPacket::Frame(frame) => {
                 if let Some(packet) = decoder.decode_received(&frame.bytes, frame.ip.as_ref(), now)
@@ -283,16 +283,16 @@ impl Worker {
         mut frame: crate::Received,
         decoder: &mut Decoder,
         now: Instant,
-    ) -> Result<()> {
+    ) -> std::io::Result<()> {
         self.stats.received_packets += 1;
         self.stats.received_bytes += frame.bytes.len() as u64;
         let meta = match frame.ip.as_ref() {
             Some(meta) => meta,
             None => {
-                let Some(parsed) = packet::parse(&frame.bytes) else {
+                let Some(meta) = IpMeta::parse(&frame.bytes) else {
                     return Ok(());
                 };
-                frame.ip.insert(parsed.meta(&frame.bytes))
+                frame.ip.insert(meta)
             }
         };
         let parsed = meta.bind(&frame.bytes);
@@ -342,7 +342,7 @@ impl Worker {
         mut delivery: crate::fragments::Delivery,
         decoder: &mut Decoder,
         now: Instant,
-    ) -> Result<()> {
+    ) -> std::io::Result<()> {
         debug_assert_eq!(delivery.owner, self.id);
         if let Some(pending) = &mut delivery.pending {
             for frame in pending.frames.drain(..) {
@@ -359,7 +359,7 @@ impl Worker {
         binding: &Arc<crate::fragments::Binding>,
         decoder: &mut Decoder,
         now: Instant,
-    ) -> Result<()> {
+    ) -> std::io::Result<()> {
         let packet =
             decoder.decode_fragment_with_meta(&frame.bytes, frame.ip.as_ref(), now, binding);
         self.shared.fragments.settle(binding, decoder, now);
@@ -401,7 +401,7 @@ impl Worker {
         packet: Packet<'_>,
         frame: Option<&crate::Received>,
         now: Instant,
-    ) -> Result<()> {
+    ) -> std::io::Result<()> {
         let verified =
             frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
         let processed = match packet.transport() {
@@ -428,10 +428,10 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     mut device: R,
     mut inbox: queue::Receiver<Forwarded>,
     shared: Arc<Shared>,
-    link: tun_tcp::Link,
-    context: TunContext,
+    link: Link,
+    context: IpContext,
     output: queue::Sender<Transmit>,
-) -> Result<()> {
+) -> std::io::Result<()> {
     let (done, mut completed) = mpsc::unbounded_channel();
     let (udp_transfers, mut transfer_events) = mpsc::unbounded_channel();
     let mut pressure = shared.reassembly.pressure();
@@ -468,11 +468,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         },
     };
     let mut decoder = Decoder::new(shared.reassembly.clone());
-    let mut buffer = crate::ReceiveBuffer {
-        #[cfg(any(unix, test))]
-        pool: worker.pool.clone(),
-        lease: None,
-    };
+    let mut buffer = crate::ReceiveBuffer::new(worker.pool.clone());
     let mut turns = 0;
     let mut reported_drained = false;
 
@@ -594,7 +590,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 continue;
             },
             permit = writable.reserve(blocked.unwrap_or(0)), if blocked.is_some() => {
-                drop(permit.map_err(|e| crate::TunError::Io(e.into()))?);
+                drop(permit?);
                 let now = Instant::now();
                 if let Some(id) = worker.pop_blocked() {
                     worker.drive(id, now, false);

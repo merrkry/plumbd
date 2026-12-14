@@ -1,8 +1,9 @@
 mod udp_lifecycle;
 
 use crate::{
-    PacketReceive, PacketSend, ReceiveBuffer, Received, TunContext,
+    IpContext, Received,
     fragments::Routes,
+    memory,
     packet::{self, Decoder, FlowKey, RouteKey},
     reassembly::Limits,
     run, udp,
@@ -16,63 +17,34 @@ use plumbd_netstack::{
     },
 };
 use std::{
-    io,
     net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::mpsc,
     time::Instant,
 };
 
-struct ChannelRx(mpsc::Receiver<Bytes>);
-impl PacketReceive for ChannelRx {
-    fn poll_frame(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        _: &mut ReceiveBuffer,
-    ) -> Poll<io::Result<Received>> {
-        match self.0.poll_recv(cx) {
-            Poll::Ready(Some(bytes)) => {
-                let len = bytes.len();
-                Poll::Ready(Ok(Received::new(bytes, len)))
-            }
-            Poll::Ready(None) => Poll::Pending,
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-struct ChannelTx(mpsc::UnboundedSender<Bytes>);
-impl PacketSend for ChannelTx {
-    fn poll_send(&mut self, _: &mut TaskContext<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let _ = self.0.send(Bytes::copy_from_slice(bytes));
-        Poll::Ready(Ok(bytes.len()))
-    }
-}
-
-type MemoryQueues = (
-    Vec<mpsc::Sender<Bytes>>,
-    mpsc::UnboundedReceiver<Bytes>,
-    Vec<(ChannelRx, ChannelTx)>,
-);
-
-fn memory_queues(count: usize) -> MemoryQueues {
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let mut in_txs = Vec::with_capacity(count);
-    let mut queues = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (in_tx, in_rx) = mpsc::channel(256);
-        in_txs.push(in_tx);
-        queues.push((ChannelRx(in_rx), ChannelTx(out_tx.clone())));
-    }
-    (in_txs, out_rx, queues)
+// Feed individual receive queues while observing all replies on one link.
+fn memory_queues(
+    count: usize,
+) -> (
+    Vec<memory::Sender>,
+    memory::Receiver,
+    Vec<memory::Interface>,
+) {
+    let (out_tx, out_rx) = memory::channel(256);
+    let (inputs, queues) = (0..count)
+        .map(|_| {
+            let (tx, rx) = memory::channel(256);
+            (tx, (rx, out_tx.clone()))
+        })
+        .unzip();
+    (inputs, out_rx, queues)
 }
 
 fn test_flow(ipv6: bool, src_port: u16, dst_port: u16) -> FlowKey {
@@ -213,11 +185,11 @@ impl plumbd_core::InboundHandler for EchoHandler {
     }
 }
 
-async fn recv_tcp(rx: &mut mpsc::UnboundedReceiver<Bytes>) -> (FlowKey, TcpRepr<'static>) {
+async fn recv_tcp(rx: &mut memory::Receiver) -> (FlowKey, TcpRepr<'static>) {
     let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("timed out waiting for TCP packet")
-        .expect("TUN output channel closed");
+        .expect("IP output channel closed");
     parse_tcp_frame(&raw)
 }
 
@@ -232,12 +204,12 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
         let runner = tokio::spawn(run(
             queues,
             1500,
-            TunContext {
+            IpContext {
                 admission: graceful.admission().clone(),
                 work: graceful.work().clone(),
                 handler: handler.clone(),
                 udp_idle_timeout: Duration::from_secs(30),
-                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
             },
         ));
 
@@ -270,27 +242,28 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
         client_seq += 1;
 
         // Send ACK on the other queue to exercise cross-queue forwarding.
+        let payload = b"hello-ip";
         in_txs[1]
             .send(build_tcp_segment(
                 flow,
                 client_seq,
                 Some(server_seq),
                 TcpControl::None,
-                b"hello-tun",
+                payload,
             ))
             .await
             .unwrap();
 
         let mut echoed = Vec::new();
-        while echoed.len() < 9 {
+        while echoed.len() < payload.len() {
             let (_, seg) = recv_tcp(&mut out_rx).await;
             if !seg.payload.is_empty() {
                 echoed.extend_from_slice(seg.payload);
                 server_seq = seg.seq_number.0 + seg.payload.len() as i32;
             }
         }
-        assert_eq!(&echoed, b"hello-tun");
-        client_seq += 9;
+        assert_eq!(&echoed, payload);
+        client_seq += payload.len() as i32;
 
         // Client sends FIN; echo handler sees EOF and shuts down -> server sends FIN.
         in_txs[0]
@@ -388,12 +361,12 @@ async fn tcp_active_close_enters_time_wait_and_allows_new_syn_reuse() {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        TunContext {
+        IpContext {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(ImmediateCloseHandler),
             udp_idle_timeout: Duration::from_secs(30),
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
         },
     ));
 
@@ -483,12 +456,12 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
         let runner = tokio::spawn(run(
             queues,
             1280,
-            TunContext {
+            IpContext {
                 admission: graceful.admission().clone(),
                 work: graceful.work().clone(),
                 handler: handler.clone(),
                 udp_idle_timeout: Duration::from_secs(60),
-                congestion_control: plumbd_core::TunCongestionControl::Cubic,
+                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
             },
         ));
 
@@ -510,7 +483,7 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
             let raw = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
                 .await
                 .expect("timed out waiting for UDP reply")
-                .expect("TUN output channel closed");
+                .expect("IP output channel closed");
             if let Some(pkt) = decoder.decode(&raw, Instant::now()) {
                 let (reply_flow, data) = pkt.udp().unwrap();
                 assert_eq!(reply_flow.source, flow.destination);
@@ -588,88 +561,6 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_virtio_offload_normalizes_tcp_and_udp_gso_and_rejects_malformed() {
-    use crate::platform::offload;
-    use plumbd_netstack::wire::{Ipv4Packet, Ipv4Repr, UdpPacket};
-    use tun_rs::{
-        VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_UDP_L4, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
-    };
-
-    // Valid IPv4 TCP GSO frame with zeroed IP total_len (kernel sets 0 for GSO > 64K or partial).
-    let flow = test_flow(false, 12345, 443);
-    let tcp_seg = build_tcp_segment(flow, 1, Some(1), TcpControl::None, &[0x42; 3000]);
-    let mut frame = vec![0u8; VIRTIO_NET_HDR_LEN + tcp_seg.len()];
-    VirtioNetHdr {
-        flags: 1,
-        gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
-        hdr_len: 40,
-        gso_size: 1460,
-        csum_start: 20,
-        csum_offset: 16,
-    }
-    .encode(&mut frame[..VIRTIO_NET_HDR_LEN])
-    .unwrap();
-    frame[VIRTIO_NET_HDR_LEN..].copy_from_slice(&tcp_seg);
-    Ipv4Packet::new_unchecked(&mut frame[VIRTIO_NET_HDR_LEN..]).set_total_len(0);
-
-    let meta = offload::normalize(&mut frame).unwrap();
-    assert!(meta.checksum_verified);
-    assert!(meta.udp_segment_size.is_none());
-    let ip = Ipv4Packet::new_checked(&frame[VIRTIO_NET_HDR_LEN..]).unwrap();
-    assert_eq!(usize::from(ip.total_len()), tcp_seg.len());
-
-    // Valid IPv4 UDP L4 GSO frame.
-    let udp_payload = vec![0x77; 2000];
-    let mut udp_pkt = vec![0u8; 28 + udp_payload.len()];
-    let ip_repr = Ipv4Repr {
-        src_addr: Ipv4Address::new(192, 0, 2, 2),
-        dst_addr: Ipv4Address::new(198, 51, 100, 1),
-        next_header: IpProtocol::Udp,
-        payload_len: 8 + udp_payload.len(),
-        hop_limit: 64,
-    };
-    ip_repr.emit(
-        &mut Ipv4Packet::new_unchecked(&mut udp_pkt[..20]),
-        &ChecksumCapabilities::default(),
-    );
-    let mut udp_hdr = UdpPacket::new_unchecked(&mut udp_pkt[20..]);
-    udp_hdr.set_src_port(12345);
-    udp_hdr.set_dst_port(53);
-    udp_hdr.set_len(0);
-    udp_pkt[28..].copy_from_slice(&udp_payload);
-
-    let mut udp_frame = vec![0u8; VIRTIO_NET_HDR_LEN + udp_pkt.len()];
-    VirtioNetHdr {
-        flags: 1,
-        gso_type: VIRTIO_NET_HDR_GSO_UDP_L4,
-        hdr_len: 28,
-        gso_size: 1000,
-        csum_start: 20,
-        csum_offset: 6,
-    }
-    .encode(&mut udp_frame[..VIRTIO_NET_HDR_LEN])
-    .unwrap();
-    udp_frame[VIRTIO_NET_HDR_LEN..].copy_from_slice(&udp_pkt);
-    let meta = offload::normalize(&mut udp_frame).unwrap();
-    assert!(meta.checksum_verified);
-    assert_eq!(meta.udp_segment_size.unwrap().get(), 1000);
-
-    // Mismatched GSO type (TCP GSO on UDP packet) must be rejected.
-    VirtioNetHdr {
-        flags: 1,
-        gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
-        hdr_len: 28,
-        gso_size: 1000,
-        csum_start: 20,
-        csum_offset: 6,
-    }
-    .encode(&mut udp_frame[..VIRTIO_NET_HDR_LEN])
-    .unwrap();
-    assert!(offload::normalize(&mut udp_frame).is_err());
-}
-
 #[tokio::test]
 async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retransmit() {
     let (root, _root_cancel) = Context::root();
@@ -680,12 +571,12 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
     let runner = tokio::spawn(run(
         queues,
         1500,
-        TunContext {
+        IpContext {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: handler.clone(),
             udp_idle_timeout: Duration::from_secs(30),
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
         },
     ));
 
@@ -805,14 +696,14 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        TunContext {
+        IpContext {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(CaptureScopeHandler {
                 captured: tokio::sync::Mutex::new(Some(tx)),
             }),
             udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
         },
     ));
 
@@ -858,7 +749,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
 }
 
 #[tokio::test]
-async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
+async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
     use plumbd_core::{TrafficCounters, prefix_stream};
     use std::sync::atomic::AtomicBool;
     use tokio::net::{TcpListener, TcpStream};
@@ -904,7 +795,7 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
                     .take_over(&mut prefix, &mut peer, &counters);
                 assert!(
                     fut.is_some(),
-                    "PrefixStream wrapping TUN Stream must accept direct take_over"
+                    "PrefixStream wrapping IP Stream must accept direct take_over"
                 );
                 took_over.store(true, Ordering::SeqCst);
                 let _ = ctx.run(fut.unwrap()).await;
@@ -928,7 +819,7 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        TunContext {
+        IpContext {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(PrefixTakeOverHandler {
@@ -936,7 +827,7 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
                 took_over: took_over.clone(),
             }),
             udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
-            congestion_control: plumbd_core::TunCongestionControl::None,
+            congestion_control: plumbd_core::TcpCongestionControl::None,
         },
     ));
 
@@ -975,7 +866,7 @@ async fn prefix_stream_over_tun_tcp_preserves_direct_take_over() {
     assert_eq!(&received, b"PREFIX_AND_TAIL!");
     assert!(took_over.load(Ordering::SeqCst));
 
-    // Read echoed bytes back from TUN to ensure bidirectional direct relay works.
+    // Read echoed bytes back from IP to ensure bidirectional direct relay works.
     let mut echoed = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while echoed.len() < 16 {

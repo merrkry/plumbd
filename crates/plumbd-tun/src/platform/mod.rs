@@ -1,50 +1,24 @@
-use crate::{Result, TunContext, TunError};
+use crate::{IpContext, Result, TunError, validate_runtime_params};
 use plumbd_core::{BoxFuture, PlatformHost, TunConfig};
-use std::{collections::HashSet, net::IpAddr, time::Duration};
+use std::{collections::HashSet, net::IpAddr};
 
 #[cfg(target_os = "linux")]
 mod linux;
-
-#[cfg(all(target_os = "linux", test))]
-pub(crate) use linux::offload;
 
 #[cfg(unix)]
 mod unix_fd;
 
 pub struct BoundTun {
     pub name: String,
-    pub run: BoxFuture<'static, Result<()>>,
+    pub run: BoxFuture<'static, std::io::Result<()>>,
 }
 
-pub(crate) fn validate_runtime_params(
-    mtu: usize,
-    udp_idle_timeout: Duration,
-    queue_count: usize,
-) -> Result<()> {
-    if !(1280..=65535).contains(&mtu) {
-        return Err(TunError::InvalidConfig(
-            "TUN MTU must be between 1280 and 65535".into(),
-        ));
-    }
-    if udp_idle_timeout.is_zero() {
-        return Err(TunError::InvalidConfig(
-            "UDP idle timeout must be positive".into(),
-        ));
-    }
-    if queue_count == 0 {
-        return Err(TunError::InvalidConfig(
-            "TUN needs at least one queue".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_config(options: &TunConfig, context: &TunContext) -> Result<()> {
+pub(crate) fn validate_config(options: &TunConfig, context: &IpContext) -> Result<()> {
     validate_runtime_params(usize::from(options.mtu), context.udp_idle_timeout, 1)?;
     let mut addresses = HashSet::new();
     let mut ipv4 = false;
     for address in &options.addresses {
-        if !crate::packet::unicast(address.address.into()) {
+        if !plumbd_ip::unicast(address.address.into()) {
             return Err(TunError::InvalidConfig(
                 "TUN address must be unicast".into(),
             ));
@@ -81,7 +55,7 @@ pub(crate) fn validate_config(options: &TunConfig, context: &TunContext) -> Resu
 pub fn bind(
     options: TunConfig,
     platform: &dyn PlatformHost,
-    context: TunContext,
+    context: IpContext,
 ) -> Result<BoundTun> {
     validate_config(&options, &context)?;
 
@@ -142,7 +116,7 @@ mod tests {
                 },
             ],
             udp_idle_timeout: None,
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
         }
     }
 
@@ -150,12 +124,12 @@ mod tests {
     fn portable_config_validation_rejects_invalid_mtu_timeout_and_addresses() {
         let (root, _cancel) = Context::root();
         let graceful = Graceful::new(&root);
-        let context = TunContext {
+        let context = IpContext {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(NoopHandler),
             udp_idle_timeout: Duration::from_secs(60),
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
         };
         assert!(validate_config(&valid_config(), &context).is_ok());
 

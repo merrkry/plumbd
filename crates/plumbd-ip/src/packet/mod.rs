@@ -12,13 +12,13 @@ use std::{net::SocketAddr, ops::Deref, sync::Arc};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum TransportProtocol {
+pub enum TransportProtocol {
     Tcp,
     Udp,
 }
 
 impl TransportProtocol {
-    pub fn from_ip(protocol: IpProtocol) -> Option<Self> {
+    fn from_ip(protocol: IpProtocol) -> Option<Self> {
         match protocol {
             IpProtocol::Tcp => Some(Self::Tcp),
             IpProtocol::Udp => Some(Self::Udp),
@@ -26,7 +26,6 @@ impl TransportProtocol {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub fn checksum_offset(self) -> u16 {
         match self {
             Self::Tcp => 16,
@@ -208,19 +207,31 @@ pub(super) struct Fragment {
 /// repeat full IP parsing across offload normalization, worker routing, and
 /// cross-queue forwarding.
 #[derive(Clone)]
-pub(crate) struct IpMeta {
+pub struct IpMeta {
     ip: IpRepr,
     payload_offset: u16,
     fragment: Option<Fragment>,
 }
 
 impl IpMeta {
-    #[cfg(target_os = "linux")]
+    /// Parse once during device offload validation and reuse the result at ingress.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        Some(parse(data)?.meta(data))
+    }
+
+    pub fn is_fragment(&self) -> bool {
+        self.fragment.is_some()
+    }
+
+    pub fn transport(&self) -> Option<TransportProtocol> {
+        TransportProtocol::from_ip(self.ip.next_header())
+    }
+
     pub fn payload_offset(&self) -> usize {
         usize::from(self.payload_offset)
     }
 
-    pub fn bind<'a>(&self, data: &'a [u8]) -> Parsed<'a> {
+    pub(crate) fn bind<'a>(&self, data: &'a [u8]) -> Parsed<'a> {
         let start = usize::from(self.payload_offset);
         let end = start + self.ip.payload_len();
         debug_assert!(end <= data.len());
@@ -263,12 +274,7 @@ impl<'a> Parsed<'a> {
         self.transport().is_some()
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn is_fragment(&self) -> bool {
-        self.fragment.is_some()
-    }
-
-    pub fn meta(&self, data: &[u8]) -> IpMeta {
+    fn meta(&self, data: &[u8]) -> IpMeta {
         let offset = self.payload.as_ptr() as usize - data.as_ptr() as usize;
         debug_assert!(offset <= usize::from(u16::MAX));
         IpMeta {
@@ -412,7 +418,7 @@ pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
     })
 }
 
-pub(crate) fn unicast(address: IpAddress) -> bool {
+pub fn unicast(address: IpAddress) -> bool {
     match address {
         IpAddress::Ipv4(ip) => {
             !ip.is_unspecified()

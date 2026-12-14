@@ -1,7 +1,7 @@
-pub(crate) mod offload;
+mod offload;
 
 use super::BoundTun;
-use crate::{Result, TunContext, TunError};
+use crate::{IpContext, Result, TunError};
 use plumbd_core::TunConfig;
 use rustix::{
     io::Errno,
@@ -9,7 +9,7 @@ use rustix::{
 };
 use std::{io, net::IpAddr};
 
-pub(super) fn bind(options: TunConfig, context: TunContext) -> Result<BoundTun> {
+pub(super) fn bind(options: TunConfig, context: IpContext) -> Result<BoundTun> {
     if options.name.is_empty()
         || options.name.len() >= 16
         || options.name == "."
@@ -62,11 +62,10 @@ pub(super) fn bind(options: TunConfig, context: TunContext) -> Result<BoundTun> 
     let name = device.name()?;
     Ok(BoundTun {
         name,
-        run: Box::pin(crate::endpoint::run_workers(
+        run: Box::pin(plumbd_ip::run_dedicated(
             offload::queues(device)?,
             usize::from(options.mtu),
             context,
-            true,
         )),
     })
 }

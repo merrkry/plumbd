@@ -11,7 +11,7 @@ The retained modules include all applicable upstream fixes through [`7de3776`](h
 
 ## Local Modifications Beyond Upstream
 
-1. **Pluggable storage and standalone TCP context** (`src/socket/tcp/storage.rs`): `TcpContext` supplies time, PRNG, IP MTU, segmentation offload caps, and source address selection without an `iface::Interface`. `Buffer` allows `plumbd-tun` to supply scattered zero-copy receive/transmit storage and emit segments via `dispatch_scattered` without gathering payloads first.
+1. **Pluggable storage and standalone TCP context** (`src/socket/tcp/storage.rs`): `TcpContext` supplies time, PRNG, IP MTU, segmentation offload caps, and source address selection without an `iface::Interface`. `Buffer` allows `plumbd-ip` to supply scattered zero-copy receive/transmit storage and emit segments via `dispatch_scattered` without gathering payloads first.
 2. **Dynamic receive target**: TCP sockets adjust their receive target independently of backing buffer capacity, honoring already-advertised receive windows and deferring window growth until handshake completion.
 3. **`TIME-WAIT` 4-tuple reuse**: `time_wait_reuse` checks whether a fresh bare SYN can safely reuse a `TIME-WAIT` tuple with no unread payload and computes a fresh initial sequence number.
 4. **Zero-window probe termination**: stops the zero-window probe timer once the transmit buffer drains (`fb6e96b`).
@@ -21,6 +21,6 @@ The retained modules include all applicable upstream fixes through [`7de3776`](h
 
 `plumbd-netstack` provides the IPv4, IPv6, TCP, and UDP wire codecs in `src/wire/`, including IPv6 extension and fragment headers. The TCP state machine in `src/socket/tcp.rs` uses `src/socket/tcp/congestion/` for congestion control and `src/storage/assembler.rs` to track gaps in received data.
 
-`plumbd-tun` handles packet I/O, IP fragment reassembly, scheduling, buffer pools, and TCP and UDP flow tables.
+`plumbd-ip` handles packet I/O, IP fragment reassembly, scheduling, buffer pools, and TCP and UDP flow tables.
 
 `plumbd-netstack` excludes smoltcp's `iface`, `SocketSet`, `PacketBuffer`, Ethernet/ARP, ICMP/ICMPv6, DHCP, DNS, 6LoWPAN, IEEE 802.15.4, and Cargo feature matrix.

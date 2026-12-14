@@ -576,7 +576,7 @@ enum UdpFlowInner {
 }
 
 /// Single-target UDP flow backed either by byte-weighted queues or by a lazy
-/// [`PacketIo`] handle that hands off directly to TUN workers when paired with
+/// [`PacketIo`] handle that hands off directly to IP workers when paired with
 /// a [`UdpDirectHandoff`] inbound.
 pub struct UdpFlow {
     origin: Option<crate::udp_mapping::UdpOrigin>,

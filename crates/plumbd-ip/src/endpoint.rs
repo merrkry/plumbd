@@ -1,5 +1,4 @@
 use crate::{
-    Result, TunError,
     transmit::Transmit,
     udp,
     worker::{self, Shared},
@@ -7,8 +6,7 @@ use crate::{
 use ahash::RandomState;
 use bytes::Bytes;
 use plumbd_core::{
-    BoxFuture, CancelCause, Context as CoreContext, InboundHandler, TunCongestionControl, pool,
-    queue,
+    CancelCause, Context as CoreContext, InboundHandler, TcpCongestionControl, pool, queue,
 };
 use std::{
     future::poll_fn,
@@ -21,12 +19,12 @@ use std::{
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::Instrument;
 
-/// Default idle lifetime for TUN UDP flows when unspecified.
+/// Default idle lifetime for IP UDP flows when unspecified.
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Execution context passed into a TUN inbound runner.
+/// Execution context passed into an IP inbound runner.
 #[derive(Clone)]
-pub struct TunContext {
+pub struct IpContext {
     /// Cancels when graceful drain begins (stop admitting new flows, close UDP,
     /// drain active TCP).
     pub admission: CoreContext,
@@ -34,7 +32,7 @@ pub struct TunContext {
     pub work: CoreContext,
     pub handler: Arc<dyn InboundHandler>,
     pub udp_idle_timeout: Duration,
-    pub congestion_control: TunCongestionControl,
+    pub congestion_control: TcpCongestionControl,
 }
 
 /// A queue has one receive owner. Implementations preserve packet boundaries
@@ -50,18 +48,34 @@ pub trait PacketReceive: Send {
 
 #[derive(Default)]
 pub struct ReceiveBuffer {
-    #[cfg(any(unix, test))]
-    pub(crate) pool: pool::Pool,
-    pub(crate) lease: Option<pool::Lease>,
+    pool: pool::Pool,
+    lease: Option<pool::Lease>,
 }
 
 impl ReceiveBuffer {
+    pub(crate) fn new(pool: pool::Pool) -> Self {
+        Self { pool, lease: None }
+    }
+
+    /// Reuse the current allocation across reads, including readiness retries.
+    pub fn prepare(&mut self, length: usize) -> &mut [u8] {
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.as_ref().len() < length)
+        {
+            self.lease = None;
+        }
+        let lease = self.lease.get_or_insert_with(|| self.pool.acquire(length));
+        &mut lease.as_mut()[..length]
+    }
+
     pub(crate) fn clear(&mut self) {
         self.lease = None;
     }
 
-    #[cfg(any(unix, test))]
-    pub(crate) fn publish_range(&mut self, range: std::ops::Range<usize>) -> (Bytes, usize) {
+    /// Publish the initialized part of the last prepared buffer and its retained size.
+    pub fn publish_range(&mut self, range: std::ops::Range<usize>) -> (Bytes, usize) {
         #[expect(
             clippy::expect_used,
             reason = "receive paths install lease before publishing a completed receive"
@@ -106,7 +120,8 @@ pub struct Received {
     pub checksum_verified: bool,
     /// UDP L4 segmentation, never IP fragmentation. Each slice is one datagram.
     pub udp_segment_size: Option<NonZeroU16>,
-    pub(crate) ip: Option<crate::packet::IpMeta>,
+    /// If supplied, this must describe the IP header in `bytes`.
+    pub ip: Option<crate::packet::IpMeta>,
 }
 
 impl Received {
@@ -121,8 +136,7 @@ impl Received {
     }
 }
 
-/// Precomputed header geometry for TCP checksum and GSO offload so the Linux
-/// transmitter does not re-parse emitted IP/TCP headers per frame.
+/// Header lengths and segmentation size for TCP transmit offload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TcpOffload {
     pub ip_header_len: u8,
@@ -187,107 +201,44 @@ pub trait PacketSend: Send {
             }
             let len = poll_fn(|cx| self.poll_send(cx, &packet)).await?;
             if len != packet.len() {
-                return Err(io::Error::other("partial TUN packet write"));
+                return Err(io::Error::other("partial IP packet write"));
             }
             Ok(())
         }
     }
 }
 
-/// Monomorphized custom TUN queue runner for embedded harnesses and rootless tests.
-pub struct CustomTun {
-    name: String,
-    udp_idle_timeout: Option<Duration>,
-    congestion_control: plumbd_core::TunCongestionControl,
-    runner: Box<dyn FnOnce(TunContext) -> BoxFuture<'static, Result<()>> + Send>,
-}
-
-impl CustomTun {
-    pub fn new<R, W>(
-        name: impl Into<String>,
-        mtu: u16,
-        udp_idle_timeout: Option<Duration>,
-        queues: Vec<(R, W)>,
-    ) -> Result<Self>
-    where
-        R: PacketReceive + 'static,
-        W: PacketSend + 'static,
-    {
-        let mtu_usize = usize::from(mtu);
-        crate::validate_runtime_params(
-            mtu_usize,
-            udp_idle_timeout.unwrap_or(DEFAULT_UDP_IDLE_TIMEOUT),
-            queues.len(),
-        )?;
-        Ok(Self {
-            name: name.into(),
-            udp_idle_timeout,
-            congestion_control: plumbd_core::TunCongestionControl::default(),
-            runner: Box::new(move |context| Box::pin(run(queues, mtu_usize, context))),
-        })
-    }
-
-    pub fn with_congestion_control(
-        mut self,
-        congestion_control: plumbd_core::TunCongestionControl,
-    ) -> Self {
-        self.congestion_control = congestion_control;
-        self
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn udp_idle_timeout(&self) -> Option<Duration> {
-        self.udp_idle_timeout
-    }
-
-    pub fn congestion_control(&self) -> plumbd_core::TunCongestionControl {
-        self.congestion_control
-    }
-
-    pub fn into_future(self, context: TunContext) -> BoxFuture<'static, Result<()>> {
-        (self.runner)(context)
-    }
-}
-
 #[derive(Default)]
 struct WorkerRuntimes {
-    #[cfg(target_os = "linux")]
     runtimes: Vec<tokio::runtime::Runtime>,
 }
 
 impl WorkerRuntimes {
     fn spawn<F>(
         &mut self,
-        workers: &mut JoinSet<Result<()>>,
+        workers: &mut JoinSet<io::Result<()>>,
         id: usize,
         dedicated: bool,
         work: F,
-    ) -> Result<()>
+    ) -> io::Result<()>
     where
-        F: Future<Output = Result<()>> + Send + 'static,
+        F: Future<Output = io::Result<()>> + Send + 'static,
     {
-        #[cfg(target_os = "linux")]
         if dedicated {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
-                .thread_name(format!("tun-queue-{id}"))
+                .thread_name(format!("ip-queue-{id}"))
                 .enable_all()
                 .build()?;
             workers.spawn_on(work, runtime.handle());
             self.runtimes.push(runtime);
             return Ok(());
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (id, dedicated);
         workers.spawn(work);
         Ok(())
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for WorkerRuntimes {
     fn drop(&mut self) {
         for runtime in self.runtimes.drain(..) {
@@ -296,13 +247,30 @@ impl Drop for WorkerRuntimes {
     }
 }
 
+pub fn validate_runtime_params(
+    mtu: usize,
+    udp_idle_timeout: Duration,
+    queue_count: usize,
+) -> Result<(), &'static str> {
+    if !(1280..=65535).contains(&mtu) {
+        return Err("IP MTU must be between 1280 and 65535");
+    }
+    if udp_idle_timeout.is_zero() {
+        return Err("UDP idle timeout must be positive");
+    }
+    if queue_count == 0 {
+        return Err("An IP interface needs at least one queue");
+    }
+    Ok(())
+}
+
 /// Own queue workers until TCP drains or cancellation stops device I/O.
 /// Queue membership stays fixed so established flow ownership cannot migrate.
 pub async fn run<R: PacketReceive + 'static, W: PacketSend + 'static>(
     queues: Vec<(R, W)>,
     mtu: usize,
-    context: TunContext,
-) -> Result<()> {
+    context: IpContext,
+) -> io::Result<()> {
     run_workers(
         queues.into_iter().map(|queue| move || Ok(queue)).collect(),
         mtu,
@@ -312,25 +280,39 @@ pub async fn run<R: PacketReceive + 'static, W: PacketSend + 'static>(
     .await
 }
 
-/// Open each queue inside its owning runtime so its readiness driver and native
-/// connections stay on that worker. Portable callers can use the current runtime.
-pub(crate) async fn run_workers<R, W, Q>(
+/// Open each queue on a dedicated runtime so readiness and session work stay
+/// on the same thread. Use [`run`] for queues registered on the caller's runtime.
+pub async fn run_dedicated<R, W, Q>(
     queues: Vec<Q>,
     mtu: usize,
-    context: TunContext,
-    dedicated: bool,
-) -> Result<()>
+    context: IpContext,
+) -> io::Result<()>
 where
     R: PacketReceive + 'static,
     W: PacketSend + 'static,
     Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
 {
-    crate::validate_runtime_params(mtu, context.udp_idle_timeout, queues.len())?;
+    run_workers(queues, mtu, context, true).await
+}
 
-    // Isolate local failures to this TUN inbound's child context.
+async fn run_workers<R, W, Q>(
+    queues: Vec<Q>,
+    mtu: usize,
+    context: IpContext,
+    dedicated: bool,
+) -> io::Result<()>
+where
+    R: PacketReceive + 'static,
+    W: PacketSend + 'static,
+    Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
+{
+    validate_runtime_params(mtu, context.udp_idle_timeout, queues.len())
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+
+    // Isolate local failures to this IP inbound's child context.
     let (local_work, local_cancel) = context.work.child();
     let _local_cancel_on_drop = local_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-    let local_context = TunContext {
+    let local_context = IpContext {
         admission: context.admission.clone(),
         work: local_work.clone(),
         handler: context.handler.clone(),
@@ -356,7 +338,7 @@ where
         stop: stop_ctx,
     });
     let encoder = udp::Encoder::new(mtu);
-    let mut workers: JoinSet<Result<()>> = JoinSet::new();
+    let mut workers: JoinSet<io::Result<()>> = JoinSet::new();
     let mut runtimes = WorkerRuntimes::default();
     let count = queues.len();
 
@@ -367,7 +349,7 @@ where
         let congestion_control = local_context.congestion_control;
         let encoder = encoder.clone();
         let work = async move {
-            let (read, write) = open().map_err(TunError::Io)?;
+            let (read, write) = open()?;
             let gso = write.tcp_gso();
             let checksum_offload = write.tcp_checksum() || gso;
             tokio::try_join!(
@@ -404,13 +386,13 @@ where
                 result = workers.join_next() => {
                     match result {
                         Some(Ok(Ok(()))) => {
-                            return Err(TunError::Runtime("TUN worker stopped before shutdown".into()));
+                            return Err(io::Error::other("IP worker stopped before shutdown"));
                         }
                         Some(Ok(Err(error))) => return Err(error),
                         Some(Err(join_err)) => {
-                            return Err(TunError::Runtime(format!("TUN worker panicked: {join_err}")));
+                            return Err(io::Error::other(format!("IP worker panicked: {join_err}")));
                         }
-                        None => return Err(TunError::Runtime("TUN has no workers".into())),
+                        None => return Err(io::Error::other("IP has no workers")),
                     }
                 }
             }
@@ -426,7 +408,7 @@ where
             match result {
                 Some(Ok(res)) => res?,
                 Some(Err(join_err)) => {
-                    return Err(TunError::Runtime(format!("TUN worker panicked: {join_err}")));
+                    return Err(io::Error::other(format!("IP worker panicked: {join_err}")));
                 }
                 None => break,
             }
@@ -465,7 +447,7 @@ async fn flush_packets<W: PacketSend>(
     for (index, packet) in packets.iter().enumerate() {
         let len = poll_fn(|cx| device.poll_send(cx, packet)).await?;
         if len != packet.len() {
-            return Err(io::Error::other("partial TUN packet write"));
+            return Err(io::Error::other("partial IP packet write"));
         }
         if (index + 1).is_multiple_of(64) {
             tokio::task::yield_now().await;
@@ -482,7 +464,7 @@ async fn transmit<W: PacketSend>(
     mut device: W,
     mut input: queue::Receiver<Transmit>,
     encoder: udp::Encoder,
-) -> Result<()> {
+) -> io::Result<()> {
     let mut items = Vec::with_capacity(64);
     let mut packets = Vec::with_capacity(64);
     let mut parts = Vec::with_capacity(64);
@@ -626,7 +608,7 @@ async fn transmit<W: PacketSend>(
         queue = id,
         sent_packets,
         sent_bytes,
-        "TUN transmit worker stopped"
+        "IP transmit worker stopped"
     );
     Ok(())
 }
@@ -707,16 +689,20 @@ mod tests {
     #[test]
     fn receive_buffer_publish_range_reports_virtio_class_and_compacts_payload_only() {
         let mut buffer = ReceiveBuffer::default();
-        let lease = buffer.pool.acquire(65585);
-        assert_eq!(lease.capacity(), 65600);
-        buffer.lease = Some(lease);
+        buffer.prepare(1500).fill(1);
+        let frame = buffer.prepare(65585);
+        frame[..10].fill(2);
+        frame[10..1034].fill(3);
         let (compact, size) = buffer.publish_range(10..1034);
-        assert_eq!(compact.len(), 1024);
+        assert_eq!(compact.as_ref(), &[3; 1024]);
         assert_eq!(size, 1024);
         assert!(buffer.lease.is_some());
 
+        buffer.prepare(65585)[10..30010].fill(4);
         let (frozen, size) = buffer.publish_range(10..30010);
         assert_eq!(frozen.len(), 30000);
+        assert!(frozen.iter().all(|&b| b == 4));
+        assert_eq!(compact.as_ref(), &[3; 1024]);
         assert_eq!(size, 65600);
         assert!(buffer.lease.is_none());
     }

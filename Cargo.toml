@@ -2,6 +2,7 @@
 members = [
   "crates/plumbd-core",
   "crates/plumbd-netstack",
+  "crates/plumbd-ip",
   "crates/plumbd-tun",
   "crates/plumbd-proto",
   "crates/plumbd-rules",
@@ -69,6 +70,7 @@ plumbd-address = { path = "crates/plumbd-address" }
 plumbd-engine = { path = "crates/plumbd-engine" }
 plumbd-host = { path = "crates/plumbd-host" }
 plumbd-hysteria2 = { path = "crates/plumbd-hysteria2" }
+plumbd-ip = { path = "crates/plumbd-ip" }
 plumbd-netstack = { path = "crates/plumbd-netstack" }
 plumbd-policy = { path = "crates/plumbd-policy" }
 plumbd-proto = { path = "crates/plumbd-proto" }

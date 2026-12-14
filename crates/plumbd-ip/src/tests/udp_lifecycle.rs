@@ -1,4 +1,4 @@
-//! Exercise the same TUN traffic with worker handoff and queued relay.
+//! Exercise the same IP traffic with worker handoff and queued relay.
 //! The peer can withhold replies, send independently or disconnect.
 
 use super::*;
@@ -7,6 +7,11 @@ use plumbd_core::{
     queue, relay_udp_flow,
 };
 use proptest::prelude::*;
+use std::{
+    io,
+    task::{Context as TaskContext, Poll},
+};
+use tokio::sync::mpsc;
 
 struct PeerIo(UdpFlowSender, UdpFlowReceiver);
 
@@ -69,6 +74,54 @@ impl InboundHandler for Handler {
     }
 }
 
+#[tokio::test]
+async fn paired_interfaces_reassemble_both_ways_and_report_peer_shutdown() {
+    let (root, _cancel) = Context::root();
+    let local = Graceful::new(&root);
+    let remote = Graceful::new(&root);
+    let context = |scope: &Graceful, handler: Arc<dyn InboundHandler>| IpContext {
+        admission: scope.admission().clone(),
+        work: scope.work().clone(),
+        handler,
+        udp_idle_timeout: crate::DEFAULT_UDP_IDLE_TIMEOUT,
+        congestion_control: Default::default(),
+    };
+    let (client, server) = memory::pair(1);
+    let key = test_flow(true, 42000, 3478);
+    // Both workers accept incoming traffic. Seed the first datagram before
+    // giving the transmit queue to the client worker.
+    let seed = udp::Encoder::new(1280)
+        .encode(key.source, key.destination, b"start")
+        .unwrap();
+    client.1.send(seed[0].clone()).await.unwrap();
+
+    let (opened, mut sessions) = mpsc::unbounded_channel();
+    let handler = Arc::new(Handler {
+        direct: true,
+        opened,
+    });
+    let client_task = tokio::spawn(run(vec![client], 1280, context(&local, handler)));
+    let server_task = tokio::spawn(run(
+        vec![server],
+        1280,
+        context(&remote, EchoHandler::new()),
+    ));
+    let (reply, _, mut peer) = sessions.recv().await.unwrap();
+    assert_eq!(reply.source, key.destination);
+    assert_eq!(reply.destination, key.source);
+    assert_eq!(peer.recv().await.unwrap(), b"start"[..]);
+
+    // A one-packet queue forces both transmitters to wait for the other worker.
+    let payload = Bytes::from(vec![0xa5; 3000]);
+    peer.send(payload.clone()).await.unwrap();
+    assert_eq!(peer.recv().await, Some(payload));
+    assert_eq!(local.drain(None).await, ShutdownOutcome::Drained);
+    client_task.await.unwrap().unwrap();
+    let error = server_task.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(!root.is_cancelled());
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Send(usize),
@@ -91,12 +144,12 @@ async fn replay(actions: &[Action], ipv6: bool, direct: bool, idle: Duration) {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        TunContext {
+        IpContext {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(Handler { direct, opened }),
             udp_idle_timeout: idle,
-            congestion_control: plumbd_core::TunCongestionControl::Cubic,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
         },
     ));
     let keys = [
@@ -181,7 +234,7 @@ async fn replay(actions: &[Action], ipv6: bool, direct: bool, idle: Duration) {
 #[tokio::test(start_paused = true)]
 async fn outbound_and_inbound_activity_refresh_only_the_active_flow() {
     use Action::*;
-    // RFC 4787 REQ-6 requires outbound refresh for NATs. TUN also refreshes
+    // RFC 4787 REQ-6 requires outbound refresh for NATs. The IP worker also refreshes
     // on delivered replies. Cross the original deadline after each refresh.
     let idle = crate::DEFAULT_UDP_IDLE_TIMEOUT;
     let seconds = idle.as_secs();

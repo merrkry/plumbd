@@ -442,9 +442,9 @@ pub(crate) fn tun_from_wit(
         addresses,
         udp_idle_timeout: tun.udp_idle_timeout_ms.map(Duration::from_millis),
         congestion_control: match tun.congestion_control {
-            Some(types::TunCongestionControl::None) => plumbd_core::TunCongestionControl::None,
+            Some(types::TunCongestionControl::None) => plumbd_core::TcpCongestionControl::None,
             None | Some(types::TunCongestionControl::Cubic) => {
-                plumbd_core::TunCongestionControl::Cubic
+                plumbd_core::TcpCongestionControl::Cubic
             }
         },
     })
@@ -773,7 +773,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             config.congestion_control,
-            plumbd_core::TunCongestionControl::Cubic
+            plumbd_core::TcpCongestionControl::Cubic
         );
 
         let config = tun_from_wit(types::TunInboundConfig {
@@ -789,7 +789,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             config.congestion_control,
-            plumbd_core::TunCongestionControl::None
+            plumbd_core::TcpCongestionControl::None
         );
         assert_eq!(config.udp_idle_timeout, Some(Duration::from_secs(15)));
     }
