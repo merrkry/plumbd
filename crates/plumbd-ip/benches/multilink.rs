@@ -128,7 +128,8 @@ async fn main() -> io::Result<()> {
     let dialer = a.sockets().routed_dialer();
     let mut listener = b
         .sockets()
-        .listen_tcp(SocketAddr::new(server.into(), 8080))?;
+        .bind_tcp(SocketAddr::new(server.into(), 8080))?
+        .listen()?;
     let (ctx, cancel) = Context::root();
     let left = tokio::spawn(a.run(ctx.clone(), ctx.clone()));
     let right = tokio::spawn(b.run(ctx.clone(), ctx));

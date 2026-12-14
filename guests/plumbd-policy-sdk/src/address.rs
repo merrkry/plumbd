@@ -6,6 +6,12 @@ use std::{
     str::FromStr,
 };
 
+impl From<std::net::AddrParseError> for EngineError {
+    fn from(error: std::net::AddrParseError) -> Self {
+        Self::InvalidConfig(error.to_string())
+    }
+}
+
 impl From<IpAddr> for types::IpAddress {
     fn from(ip: IpAddr) -> Self {
         match ip {

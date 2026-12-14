@@ -49,7 +49,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     // Put both echo services on the client stack. The proxy must dial back
     // across the same link, with no system socket or resolver available.
     let target = SocketAddr::new(client, 5555);
-    let mut echo = local.listen_tcp(target).unwrap();
+    let mut echo = local.bind_tcp(target).unwrap().listen().unwrap();
     let udp = local.bind_udp(target).unwrap();
     let direct = Server::new(
         Protocol::Direct {
@@ -60,12 +60,12 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         Forward::new(outbound.clone()),
     )
     .unwrap();
-    let (other, other_addr) = stack
-        .bind(SocketAddr::new(proxy, 0), direct.transports())
+    let other = stack
+        .listen(SocketAddr::new(proxy, 0), direct)
         .await
         .unwrap();
+    let other_addr = other.local_addr().unwrap();
     assert_ne!(other_addr.port(), 0);
-    other.serve(direct).unwrap();
     let server = Server::new(
         Protocol::Socks5 {
             credentials: None,
@@ -74,11 +74,11 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         Forward::new(outbound),
     )
     .unwrap();
-    let (listener, addr) = stack
-        .bind(SocketAddr::new(proxy, 1080), server.transports())
+    let listener = stack
+        .listen(SocketAddr::new(proxy, 1080), server)
         .await
         .unwrap();
-    listener.serve(server).unwrap();
+    let addr = listener.local_addr().unwrap();
     let carrier = local.routed_dialer();
     let connector = Socks5Connector::new(addr, None, carrier.clone(), carrier.clone());
     let echo = async {

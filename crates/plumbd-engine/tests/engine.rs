@@ -10,7 +10,7 @@ use plumbd_core::{
 };
 use plumbd_engine::{
     Engine, EngineError, EngineEvent, EnginePhase, Forward, Handlers, Outbound, OutboundSpec,
-    Protocol, Transports,
+    Protocol, Server, Transports,
 };
 use std::{
     net::SocketAddr,
@@ -71,18 +71,21 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
         destination: None,
     };
 
-    let (inbound, listen_addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(echo_addr),
-                transports: Transports::Tcp,
-                udp_idle_timeout: None,
-            },
-            forward,
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(echo_addr),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        forward,
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let listen_addr = inbound.local_addr().unwrap();
 
     let mut events = engine.subscribe_events();
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
@@ -128,7 +131,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
 }
 
 #[tokio::test]
-async fn inbound_requires_handlers_for_each_enabled_transport() {
+async fn server_requires_handlers_for_each_enabled_transport() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let outbound = engine.system().outbound().unwrap();
     let forward = Arc::new(Forward::new(outbound));
@@ -145,22 +148,14 @@ async fn inbound_requires_handlers_for_each_enabled_transport() {
         (Transports::Both, tcp.clone()),
         (Transports::Both, udp),
     ] {
-        let result = engine
-            .listen("127.0.0.1:0".parse().unwrap(), direct(transports), handlers)
-            .await;
+        let result = Server::new(direct(transports), handlers);
         assert!(matches!(result, Err(EngineError::InvalidConfig(_))));
     }
 
     let handler = engine.create_handler(tcp).unwrap();
     handler.abort().await;
     assert!(matches!(
-        engine
-            .listen(
-                "127.0.0.1:0".parse().unwrap(),
-                direct(Transports::Tcp),
-                handler
-            )
-            .await,
+        Server::new(direct(Transports::Tcp), handler),
         Err(EngineError::Closed)
     ));
     engine.abort().await;
@@ -179,22 +174,25 @@ async fn udp_only_forward_supports_target_override_and_prompt_drain() {
         destination: Some(Endpoint::Ip(override_addr)),
     };
 
-    let (_inbound, listen_addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(default_addr),
-                transports: Transports::Udp,
-                // Use default 60s idle timeout: connectionless UDP drain must close
-                // active peer associations promptly instead of waiting out the timer.
-                udp_idle_timeout: None,
-            },
-            engine
-                .create_handler(Handlers::Udp(Arc::new(forward)))
-                .unwrap(),
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(default_addr),
+            transports: Transports::Udp,
+            // Use default 60s idle timeout: connectionless UDP drain must close
+            // active peer associations promptly instead of waiting out the timer.
+            udp_idle_timeout: None,
+        },
+        engine
+            .create_handler(Handlers::Udp(Arc::new(forward)))
+            .unwrap(),
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let listen_addr = inbound.local_addr().unwrap();
 
     // Forward multiple pipelined requests and verify replies arrive from the
     // rewritten destination.
@@ -290,18 +288,21 @@ async fn make_before_break_replacement_drains_old_outbound_cleanly() {
     let current = Arc::new(Select(Mutex::new(out_a)));
     let forward = Handlers::Tcp(current.clone());
 
-    let (_inbound, listen_addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(echo_addr),
-                transports: Transports::Tcp,
-                udp_idle_timeout: None,
-            },
-            forward,
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(echo_addr),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        forward,
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let listen_addr = inbound.local_addr().unwrap();
 
     let mut s1 = TcpStream::connect(listen_addr).await.unwrap();
     s1.write_all(b"one").await.unwrap();
@@ -376,18 +377,21 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
     });
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
-    let (_inbound, listen_addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                transports: Transports::Tcp,
-                udp_idle_timeout: None,
-            },
-            Handlers::Tcp(policy),
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        Handlers::Tcp(policy),
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let listen_addr = inbound.local_addr().unwrap();
 
     let _client = TcpStream::connect(listen_addr).await.unwrap();
     entered_rx.await.unwrap();
@@ -662,18 +666,21 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     });
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
-    let (_inbound, listen_addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                transports: Transports::Tcp,
-                udp_idle_timeout: None,
-            },
-            Handlers::Tcp(policy),
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        Handlers::Tcp(policy),
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let listen_addr = inbound.local_addr().unwrap();
 
     let _client = TcpStream::connect(listen_addr).await.unwrap();
     entered_rx.await.unwrap();
@@ -707,32 +714,31 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
         destination: None,
     };
 
-    let zero_err = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(echo_addr),
-                transports: Transports::Both,
-                udp_idle_timeout: Some(Duration::ZERO),
-            },
-            forward.clone(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(zero_err, EngineError::InvalidConfig(_)));
+    let zero = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(echo_addr),
+            transports: Transports::Both,
+            udp_idle_timeout: Some(Duration::ZERO),
+        },
+        forward.clone(),
+    );
+    assert!(matches!(zero, Err(EngineError::InvalidConfig(_))));
 
-    let (_inbound, listen_addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(echo_addr),
-                transports: Transports::Both,
-                udp_idle_timeout: Some(Duration::MAX),
-            },
-            forward,
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(echo_addr),
+            transports: Transports::Both,
+            udp_idle_timeout: Some(Duration::MAX),
+        },
+        forward,
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let listen_addr = inbound.local_addr().unwrap();
 
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client.send_to(b"ping", listen_addr).await.unwrap();
@@ -1018,18 +1024,21 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
             let _ = peer.read(&mut [0u8; 1]).await;
         }
     });
-    let (_in_addr_inbound, in_addr) = bp_engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(burst_addr),
-                transports: Transports::Tcp,
-                udp_idle_timeout: None,
-            },
-            forward,
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(burst_addr),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        forward,
+    )
+    .unwrap();
+    let in_inbound = bp_engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let in_addr = in_inbound.local_addr().unwrap();
     let mut events = bp_engine.subscribe_events();
     let mut client = TcpStream::connect(in_addr).await.unwrap();
     // Half-close client write side and stop reading to park the relay under backpressure.
@@ -1097,18 +1106,21 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
             saved: Mutex::default(),
         })))
         .unwrap();
-    let (_addr_inbound, addr) = engine
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Direct {
-                destination: Endpoint::Ip(listener.local_addr().unwrap()),
-                transports: Transports::Tcp,
-                udp_idle_timeout: None,
-            },
-            handler.clone(),
-        )
+    let server = Server::new(
+        Protocol::Direct {
+            destination: Endpoint::Ip(listener.local_addr().unwrap()),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        handler.clone(),
+    )
+    .unwrap();
+    let inbound = engine
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let addr = inbound.local_addr().unwrap();
     let mut first = TcpStream::connect(addr).await.unwrap();
     let (mut saved, _) = listener.accept().await.unwrap();
     assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
@@ -1306,7 +1318,7 @@ async fn udp_replacement_keeps_the_existing_peer_and_routes_a_new_one() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let outbound = engine.system().outbound().unwrap();
     let server = |destination| {
-        plumbd_engine::Server::new(
+        Server::new(
             Protocol::Direct {
                 destination: Endpoint::Ip(destination),
                 transports: Transports::Udp,
@@ -1316,11 +1328,13 @@ async fn udp_replacement_keeps_the_existing_peer_and_routes_a_new_one() {
         )
         .unwrap()
     };
-    let (inbound, addr) = engine
+    let udp = engine
         .system()
-        .bind("127.0.0.1:0".parse().unwrap(), Transports::Udp)
+        .bind_udp("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
+    let addr = udp.local_addr();
+    let inbound = udp.into_inbound().unwrap();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     async fn exchange(socket: &UdpSocket, addr: SocketAddr, expected: &[u8]) {

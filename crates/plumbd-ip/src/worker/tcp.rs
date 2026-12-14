@@ -2,7 +2,7 @@ use super::{BlockedToken, Forwarded, ForwardedPacket, Worker};
 use crate::{
     endpoint::IpContext,
     packet::{FlowId, FlowKey, Packet, RouteKey, TcpKey},
-    sockets::{Connect, Listener, TcpOwner, TcpPort},
+    sockets::{Connect, Listener, TcpOwner, TcpSocket},
     stack::Ingress,
     tcp,
     transmit::Transmit,
@@ -28,7 +28,7 @@ pub(super) struct TcpEntry {
     pub deadline: Option<Instant>,
     pub blocked: Option<BlockedToken>,
     pending: Option<Pending>,
-    port: Option<TcpPort>,
+    port: Option<TcpSocket>,
     pub _tracking: Option<WorkGuard>,
 }
 
@@ -67,7 +67,7 @@ struct TcpPath<'a> {
 }
 
 impl Ingress {
-    fn tcp_path(&self, id: usize, key: TcpKey, port: Option<&TcpPort>) -> TcpPath<'_> {
+    fn tcp_path(&self, id: usize, key: TcpKey, port: Option<&TcpSocket>) -> TcpPath<'_> {
         let index = if key.local {
             port.and_then(|p| p.bound)
                 .or_else(|| self.ports.router.egress(key.flow.source.ip()).ok())
@@ -250,7 +250,7 @@ impl Worker {
         connection: tcp::Connection,
         generation: u64,
         pending: Pending,
-        port: Option<TcpPort>,
+        port: Option<TcpSocket>,
         owner: Option<TcpOwner>,
     ) {
         debug_assert_eq!(key.local, owner.is_some());

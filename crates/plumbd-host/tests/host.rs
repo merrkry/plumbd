@@ -6,7 +6,7 @@
 use plumbd_core::{
     CancelCause, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
 };
-use plumbd_engine::{EnginePhase, Forward, Protocol, Transports};
+use plumbd_engine::{EnginePhase, Forward, Protocol, Server, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture, ShutdownHook};
 use std::{
     net::SocketAddr,
@@ -40,6 +40,43 @@ impl PlatformHost for TrackingPlatformHost {
     }
 }
 
+#[tokio::test]
+async fn bound_sockets_request_protection_only_on_first_outbound_use() {
+    let platform = Arc::new(TrackingPlatformHost {
+        inner: DefaultPlatformHost,
+        protected_sockets: AtomicUsize::new(0),
+    });
+    let engine = plumbd_engine::Engine::new(platform.clone());
+    let system = engine.system();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let listener = system.bind_tcp(local).await.unwrap().listen().unwrap();
+    let mut conn = system
+        .bind_tcp(local)
+        .await
+        .unwrap()
+        .prepare_connect(listener.local_addr())
+        .unwrap();
+    let udp = system.bind_udp(local).await.unwrap();
+    let receiver = system.bind_udp(local).await.unwrap();
+    assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 0);
+
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    conn.establish(&ctx).await.unwrap();
+    let _accepted = listener.accept().await.unwrap();
+    assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 1);
+    for i in [1, 2] {
+        udp.send_to(&[i], receiver.local_addr()).await.unwrap();
+        let mut buf = [0];
+        assert_eq!(
+            receiver.recv_from(&mut buf).await.unwrap(),
+            (1, udp.local_addr())
+        );
+        assert_eq!(buf, [i]);
+        assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 2);
+    }
+    engine.abort().await;
+}
+
 struct TestLauncher {
     target: SocketAddr,
     bound: Arc<OnceLock<SocketAddr>>,
@@ -68,17 +105,19 @@ impl EngineLauncher for TestLauncher {
         Box::pin(async move {
             let outbound = engine.system().outbound()?;
 
-            let (inbound, addr) = engine
-                .listen(
-                    "127.0.0.1:0".parse().unwrap(),
-                    Protocol::Direct {
-                        destination: Endpoint::Ip(target),
-                        transports: Transports::Tcp,
-                        udp_idle_timeout: None,
-                    },
-                    Forward::new(outbound),
-                )
+            let server = Server::new(
+                Protocol::Direct {
+                    destination: Endpoint::Ip(target),
+                    transports: Transports::Tcp,
+                    udp_idle_timeout: None,
+                },
+                Forward::new(outbound),
+            )?;
+            let inbound = engine
+                .system()
+                .listen("127.0.0.1:0".parse().unwrap(), server)
                 .await?;
+            let addr = inbound.local_addr()?;
             let _ = bound.set(addr);
 
             let hook: ShutdownHook = Box::new(move |_hook_ctx| {
@@ -292,17 +331,16 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
             let stall = self.stall_after_bind;
             Box::pin(async move {
                 let system = engine.system().outbound()?;
-                let (inbound, addr) = engine
-                    .listen(
-                        listen,
-                        Protocol::Direct {
-                            destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
-                            transports: Transports::Tcp,
-                            udp_idle_timeout: None,
-                        },
-                        Forward::new(system),
-                    )
-                    .await?;
+                let server = Server::new(
+                    Protocol::Direct {
+                        destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
+                        transports: Transports::Tcp,
+                        udp_idle_timeout: None,
+                    },
+                    Forward::new(system),
+                )?;
+                let inbound = engine.system().listen(listen, server).await?;
+                let addr = inbound.local_addr()?;
                 if let Some(tx) = bound_tx {
                     let _ = tx.send(Bound {
                         addr,

@@ -452,14 +452,14 @@ mod tests {
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
         let system = engine.system().outbound().unwrap();
         let (handlers, Requests(mut routes)) = channel(types::Transports::Tcp);
-        let (_inbound, addr) = engine
-            .listen(
-                "127.0.0.1:0".parse().unwrap(),
-                Protocol::Http { credentials: None },
-                handlers,
-            )
+        let server =
+            plumbd_engine::Server::new(Protocol::Http { credentials: None }, handlers).unwrap();
+        let inbound = engine
+            .system()
+            .listen("127.0.0.1:0".parse().unwrap(), server)
             .await
             .unwrap();
+        let addr = inbound.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();

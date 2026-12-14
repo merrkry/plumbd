@@ -29,10 +29,11 @@ pub(super) async fn get(outbound: &types::Outbound, authority: &str, path: &str)
 }
 
 pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
-    let inbound = plumbd_policy_sdk::system()
-        .bind("127.0.0.1:0".into(), types::Transports::Tcp)
+    let tcp = plumbd_policy_sdk::system()
+        .bind_tcp("127.0.0.1:0".parse()?)
         .await?;
-    let address = inbound.address;
+    let address = tcp.local_addr().to_string();
+    let inbound = tcp.into_inbound()?;
     let nested = address.clone();
     let carrier = outbound.clone();
     let outer = Cell::new(true);
@@ -50,11 +51,11 @@ pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
         }),
         &route,
     )?;
-    engine::serve(&inbound.handle, &server)?;
+    inbound.serve(&server)?;
     get(&outbound, &address, "/setup").await?;
     engine::shutdown_requested().await;
     get(&outbound, &address, "/shutdown").await?;
-    inbound.handle.drain(None).await;
+    inbound.drain(None).await;
     Ok(())
 }
 

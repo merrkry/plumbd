@@ -26,7 +26,7 @@ use plumbd_core::{
 };
 use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
 use plumbd_engine::{
-    DnsClientSpec, Engine, Forward, Outbound, OutboundSpec, Protocol, ResolverHandle,
+    DnsClientSpec, Engine, Forward, Outbound, OutboundSpec, Protocol, ResolverHandle, Server,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_hysteria2::{Hysteria2ClientConfig, server::Hysteria2ServerConfig};
@@ -225,26 +225,32 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let backend_sys = backend.system().outbound().unwrap();
 
-    let (_anytls_addr_inbound, anytls_addr) = backend
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::AnyTls {
-                config: AnyTlsServerConfig::new("reset-pass", anytls_cert.clone(), anytls_key),
-            },
-            Forward::new(backend_sys.clone()),
-        )
+    let server = Server::new(
+        Protocol::AnyTls {
+            config: AnyTlsServerConfig::new("reset-pass", anytls_cert.clone(), anytls_key),
+        },
+        Forward::new(backend_sys.clone()),
+    )
+    .unwrap();
+    let anytls_inbound = backend
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
-    let (_hy2_addr_inbound, hy2_addr) = backend
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Hysteria2 {
-                config: Hysteria2ServerConfig::new("reset-pass", hy2_cert.clone(), hy2_key),
-            },
-            Forward::new(backend_sys),
-        )
+    let anytls_addr = anytls_inbound.local_addr().unwrap();
+    let server = Server::new(
+        Protocol::Hysteria2 {
+            config: Hysteria2ServerConfig::new("reset-pass", hy2_cert.clone(), hy2_key),
+        },
+        Forward::new(backend_sys),
+    )
+    .unwrap();
+    let hy2_inbound = backend
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let hy2_addr = hy2_inbound.local_addr().unwrap();
 
     let anytls_tcp_dials = Arc::new(AtomicUsize::new(0));
     let hy2_udp_dials = Arc::new(AtomicUsize::new(0));
@@ -593,16 +599,19 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let backend_sys = backend.system().outbound().unwrap();
 
-    let (_hy2_addr_inbound, hy2_addr) = backend
-        .listen(
-            "127.0.0.1:0".parse().unwrap(),
-            Protocol::Hysteria2 {
-                config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
-            },
-            Forward::new(backend_sys),
-        )
+    let server = Server::new(
+        Protocol::Hysteria2 {
+            config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
+        },
+        Forward::new(backend_sys),
+    )
+    .unwrap();
+    let hy2_inbound = backend
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), server)
         .await
         .unwrap();
+    let hy2_addr = hy2_inbound.local_addr().unwrap();
 
     let dns_dials = Arc::new(AtomicUsize::new(0));
     let dns_entered = Arc::new(Notify::new());

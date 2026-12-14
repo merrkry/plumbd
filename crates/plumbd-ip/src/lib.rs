@@ -23,7 +23,7 @@ pub use endpoint::{
 pub use packet::{IpMeta, TransportProtocol, unicast};
 pub use plumbd_netstack::wire::IpCidr;
 pub use routing::{Action, Origin, Route, RouteTable, Router, Routing, RpFilter, Rule, TableId};
-pub use sockets::{IpDialer, IpSockets, TcpListener};
+pub use sockets::{IpDialer, IpSockets, TcpListener, TcpSocket};
 pub use stack::{Handler, InterfaceId, IpInterface, IpStack};
 
 #[cfg(any(test, feature = "test-util"))]

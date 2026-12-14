@@ -8,6 +8,7 @@ mod ip;
 mod proto;
 mod resources;
 mod sessions;
+mod socket;
 mod system;
 #[cfg(target_os = "linux")]
 mod udp_batch;
@@ -20,6 +21,7 @@ pub use ip::{Attached, IpStack, IpStackBuilder};
 pub use plumbd_ip::{
     InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
 };
+pub use socket::{TcpListener, TcpSocket, TcpUdpSockets, UdpSocket};
 pub use system::System;
 pub type Rule = plumbd_ip::Rule<HandlerBinding>;
 pub type Routing = plumbd_ip::Routing<HandlerBinding>;

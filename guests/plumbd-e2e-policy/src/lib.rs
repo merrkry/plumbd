@@ -2,7 +2,7 @@
 //! interoperability suites via `plumbd run --policy`.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, credentials, engine, export_policy, forwarder, listen, types,
+    PolicyHandler, credentials, engine, export_policy, forwarder, system, types,
 };
 use std::env;
 
@@ -285,9 +285,11 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
         }
     };
     let server = engine::create_server(&cfg, handler)?;
-    let inbound = listen(require_env("INBOUND_LISTEN")?, &server).await?;
+    let inbound = system()
+        .listen(require_env("INBOUND_LISTEN")?.parse()?, &server)
+        .await?;
     engine::shutdown_requested().await;
-    inbound.handle.drain(None).await;
+    inbound.drain(None).await;
     Ok(())
 }
 

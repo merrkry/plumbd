@@ -292,7 +292,7 @@ impl PacketIo for NativeUdp {
 }
 
 /// Host networking. Socket hints apply only to outbound sockets.
-pub struct System<'a>(pub(crate) &'a crate::EngineInner);
+pub struct System<'a>(pub(crate) &'a Arc<crate::EngineInner>);
 
 impl System<'_> {
     pub fn outbound(&self) -> crate::Result<crate::Outbound> {

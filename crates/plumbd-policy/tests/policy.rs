@@ -1575,6 +1575,11 @@ async fn typed_guest_dns_interception_and_standalone_share_policy() {
 }
 
 #[tokio::test]
+async fn guest_uses_bound_sockets_before_transferring_ownership() {
+    run_network_example("PLUMBD_SOCKET_IO").await;
+}
+
+#[tokio::test]
 async fn typed_handler_retains_sniffed_input_across_cancellation_and_error() {
     run_network_example("PLUMBD_BORROW_INPUT").await;
 }
