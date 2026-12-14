@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 
 fn stack(local: SocketAddr, queues: Vec<memory::Interface>) -> IpStack {
     let mut link = IpInterface::new("link", 1280, queues);
-    link.addresses.push(local.ip());
+    link.add_address(host_address(local.ip())).unwrap();
     IpStack::new(vec![link]).unwrap()
 }
 
@@ -41,10 +41,14 @@ fn ports_are_scoped_by_stack_address_and_transport() {
         sockets.bind_udp(flow.source).err().unwrap().kind(),
         ErrorKind::AddrNotAvailable
     );
-    assert!(sockets.dialer("unknown").is_err());
     assert!(
         sockets
-            .dialer("link")
+            .dialer(second.router().interfaces().next().unwrap())
+            .is_err()
+    );
+    assert!(
+        sockets
+            .dialer(first.router().interfaces().next().unwrap())
             .unwrap()
             .with_source(flow.source.ip())
             .is_err()
@@ -56,23 +60,54 @@ fn ports_are_scoped_by_stack_address_and_transport() {
     assert!(sockets.listen_tcp(flow.destination).is_err());
 }
 
+#[tokio::test]
+async fn assigning_an_address_enables_local_delivery_and_socket_binding() {
+    let flow = test_flow(false, 443, 8080);
+    let ((_wire, input), queue) = memory::pair(8);
+    let link = IpInterface::new("unnumbered", 1280, vec![queue]);
+    let id = link.id();
+    let (sockets, running) = run(IpStack::new(vec![link]).unwrap());
+    let dialer = sockets.dialer(id).unwrap();
+    let local = flow.destination;
+    assert_eq!(
+        sockets.listen_tcp(local).err().unwrap().kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    assert!(dialer.clone().with_source(local.ip()).is_err());
+    let address = crate::IpCidr::new(local.ip().into(), 24);
+    running.router.add_address(id, address).unwrap();
+    assert!(running.router.add_address(id, address).is_err());
+    dialer.with_source(local.ip()).unwrap();
+    let _listener = sockets.listen_tcp(local).unwrap();
+    let udp = sockets.bind_udp(local).unwrap();
+    for frame in udp::Encoder::new(1280)
+        .encode(flow.source, local, b"local")
+        .unwrap()
+    {
+        input.send(frame).await.unwrap();
+    }
+    let mut buf = [0; 5];
+    assert_eq!(udp.recv_from(&mut buf).await.unwrap(), (5, flow.source));
+    assert_eq!(&buf, b"local");
+    running.drain().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn active_open_selects_source_and_dispatches_replies_across_queues() {
     let (inputs, mut wire, queues) = memory_queues(3);
     let mut link = IpInterface::new("uplink", 1280, queues);
     let peer = test_flow(false, 443, 0).source;
     let source = test_flow(false, 443, 0).destination.ip();
-    link.addresses = vec![
+    let id = link.id();
+    for ip in [
         "2001:db8::1".parse().unwrap(),
         "192.0.2.9".parse().unwrap(),
         source,
-    ];
+    ] {
+        link.add_address(host_address(ip)).unwrap();
+    }
     let (sockets, running) = run(IpStack::new(vec![link]).unwrap());
-    let dialer = sockets
-        .dialer("uplink")
-        .unwrap()
-        .with_source(source)
-        .unwrap();
+    let dialer = sockets.dialer(id).unwrap().with_source(source).unwrap();
     let open = tokio::spawn(async move { dialer.connect(peer).await });
     let (syn, repr) = parse_tcp_frame(&wire.recv().await.unwrap());
     assert_eq!(syn.destination, peer);
@@ -107,7 +142,9 @@ async fn cancelling_or_timing_out_a_syn_releases_the_port() {
     let flow = test_flow(true, 443, 0);
     let ((mut wire, _input), queue) = memory::pair(128);
     let (sockets, running) = run(stack(flow.destination, vec![queue]));
-    let dialer = sockets.dialer("link").unwrap();
+    let dialer = sockets
+        .dialer(running.router.interfaces().next().unwrap())
+        .unwrap();
     let attempt = dialer.clone();
     let open = tokio::spawn(async move { attempt.connect(flow.source).await });
     let (syn, _) = parse_tcp_frame(&wire.recv().await.unwrap());
@@ -165,7 +202,7 @@ async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
     let (sockets, running) = run(stack(flow.destination, vec![queue]));
     let (ctx, _) = Context::root();
     let mut socket = sockets
-        .dialer("link")
+        .dialer(running.router.interfaces().next().unwrap())
         .unwrap()
         .dial_udp(&ctx, &flow.source)
         .await
@@ -292,7 +329,9 @@ async fn abort_wakes_an_active_open_and_an_idle_listener() {
     let ((mut wire, _input), queue) = memory::pair(16);
     let (sockets, running) = run(stack(flow.destination, vec![queue]));
     let mut listener = sockets.listen_tcp(flow.destination).unwrap();
-    let dialer = sockets.dialer("link").unwrap();
+    let dialer = sockets
+        .dialer(running.router.interfaces().next().unwrap())
+        .unwrap();
     let open = tokio::spawn(async move { dialer.connect(flow.source).await });
     let (_, syn) = parse_tcp_frame(&wire.recv().await.unwrap());
     assert_eq!(syn.control, TcpControl::Syn);
@@ -308,9 +347,13 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
     let ((_wire, input), left) = memory::pair(8);
     let ((mut output, _sender), right) = memory::pair(8);
     let mut left = IpInterface::new("left", 1280, vec![left]);
-    left.addresses.push("192.0.2.1".parse().unwrap());
+    left.add_address(host_address("192.0.2.1".parse().unwrap()))
+        .unwrap();
     let mut right = IpInterface::new("right", 1280, vec![right]);
-    right.addresses = vec!["192.0.2.2".parse().unwrap(), flow.destination.ip()];
+    for ip in ["192.0.2.2".parse().unwrap(), flow.destination.ip()] {
+        right.add_address(host_address(ip)).unwrap();
+    }
+    let (left_id, right_id) = (left.id(), right.id());
     let (sockets, running) = run(IpStack::new(vec![left, right]).unwrap());
     let socket = sockets.bind_udp(flow.destination).unwrap();
     let encoder = udp::Encoder::new(1280);
@@ -324,14 +367,14 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
     let (n, from) = socket.recv_from(&mut data).await.unwrap();
     assert_eq!(&data[..n], b"left");
     assert_eq!(from, flow.source);
-    let left = sockets.dialer("left").unwrap();
+    let left = sockets.dialer(left_id).unwrap();
     assert_eq!(
         left.connect(from).await.err().unwrap().kind(),
         ErrorKind::AddrNotAvailable
     );
     let (ctx, _) = Context::root();
     let mut outbound = sockets
-        .dialer("right")
+        .dialer(right_id)
         .unwrap()
         .dial_udp(&ctx, &from)
         .await

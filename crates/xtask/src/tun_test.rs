@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use plumbd_core::{BoxFuture, DefaultPlatformHost, SocketHints};
 use plumbd_engine::{
-    Engine, Forward, Handlers, InboundAddress, OutboundSpec, Outcome, Protocol, TcpHandler,
-    TcpSession, UdpHandler, UdpSession,
+    Engine, Forward, Handlers, OutboundSpec, Outcome, Protocol, TcpHandler, TcpSession, UdpHandler,
+    UdpSession,
 };
 use serde_json::Value;
 use std::{
@@ -489,9 +489,7 @@ pub(crate) async fn start_in_process_socks5(
             Handlers::shared(policy.clone()),
         )
         .await?;
-    let InboundAddress::Socket(bound) = addr else {
-        bail!("unexpected non-socket SOCKS5 inbound address");
-    };
+    let bound = addr;
     Ok((engine, inbound, bound, policy))
 }
 

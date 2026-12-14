@@ -2,8 +2,8 @@
 //! snapshot of the service, so replacement never changes a live handshake.
 use crate::{
     DatagramSocket, DnsTarget, Engine, EngineError, EnginePhase, HandlerBinding, Inbound,
-    InboundAddress, InboundId, IpRoute, IpSource, Protocol, Result, StreamInput, Transports,
-    direct, ip, proto::EngineInboundHandler, resources::Call,
+    InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports, direct,
+    proto::EngineInboundHandler, resources::Call,
 };
 use parking_lot::{Mutex, RwLock};
 #[cfg(any(
@@ -41,7 +41,7 @@ impl Source {
     fn handler(&self, handlers: HandlerBinding) -> Arc<EngineInboundHandler> {
         Arc::new(EngineInboundHandler {
             sessions: self.sessions.clone(),
-            inbound_id: self.id,
+            origin: self.id.map(SessionOrigin::Inbound),
             handlers,
             graceful: self.graceful.clone(),
         })
@@ -360,17 +360,13 @@ enum State {
         udp: Option<DatagramInput>,
     },
     Serving(Selection),
-    Ip {
-        stack: Option<plumbd_ip::IpStack>,
-        router: plumbd_ip::Router,
-    },
     Closed,
 }
 
 pub struct Listener {
-    pub(crate) address: InboundAddress,
+    pub(crate) address: SocketAddr,
     source: Source,
-    transports: Option<Transports>,
+    transports: Transports,
     state: Mutex<State>,
 }
 
@@ -383,7 +379,7 @@ impl Inbound {
         let graceful = self.graceful();
         let _work = graceful.work().track().map_err(|_| EngineError::Closed)?;
         let listener = self.get()?;
-        if listener.transports != Some(server.transports) {
+        if listener.transports != server.transports {
             return Err(incompatible());
         }
         let next = Arc::new((server.attach)(&listener.source)?);
@@ -404,7 +400,7 @@ impl Inbound {
                 ..
             } if matches!(&*next, Service::Hysteria2(..)) => return Err(incompatible()),
             State::Bound { .. } => {}
-            State::Ip { .. } | State::Closed => return Err(incompatible()),
+            State::Closed => return Err(incompatible()),
         }
         let State::Bound { tcp, udp } = std::mem::replace(&mut *state, State::Closed) else {
             unreachable!()
@@ -422,46 +418,6 @@ impl Inbound {
             .map_err(|_| EngineError::Closed)?;
         }
         *state = State::Serving(selection);
-        Ok(())
-    }
-
-    /// Start the bound stack or atomically replace its rules. Existing sessions
-    /// retain their handler, while transit traffic uses the next lookup.
-    pub fn serve_ip(&self, routes: Vec<IpRoute>) -> Result<()> {
-        let _work = self
-            .graceful()
-            .work()
-            .track()
-            .map_err(|_| EngineError::Closed)?;
-        let listener = self.get()?;
-        let routes = routes
-            .into_iter()
-            .map(|route| {
-                route.try_map_handler(|handlers| {
-                    handlers.get()?.require(Transports::Both)?;
-                    Ok(listener.source.handler(handlers) as plumbd_ip::Handler)
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut state = listener.state.lock();
-        let State::Ip { stack, router } = &mut *state else {
-            return Err(incompatible());
-        };
-        router.replace(routes).map_err(EngineError::InvalidConfig)?;
-        if let Some(stack) = stack.take() {
-            let run = stack.run(
-                self.graceful().admission().clone(),
-                self.graceful().work().clone(),
-            );
-            self.graceful()
-                .work()
-                .spawn_unaborted(async move {
-                    if let Err(error) = run.await {
-                        tracing::warn!(%error,"IP stack stopped with error");
-                    }
-                })
-                .map_err(|_| EngineError::Closed)?;
-        }
         Ok(())
     }
 }
@@ -502,14 +458,14 @@ impl Engine {
 
     fn register_input(
         &self,
-        address: InboundAddress,
+        address: SocketAddr,
         graceful: Graceful,
-        transports: Option<Transports>,
+        transports: Transports,
         state: State,
-    ) -> Result<(Inbound, InboundAddress)> {
+    ) -> Result<(Inbound, SocketAddr)> {
         let id = self.inner.registry.alloc_inbound_id()?;
         let listener = Listener {
-            address: address.clone(),
+            address,
             source: Source {
                 sessions: self.inner.sessions.clone(),
                 id: Some(id),
@@ -530,7 +486,7 @@ impl Engine {
         &self,
         mut listen: SocketAddr,
         transports: Transports,
-    ) -> Result<(Inbound, InboundAddress)> {
+    ) -> Result<(Inbound, SocketAddr)> {
         let mut tcp = None;
         let mut udp = None;
         if transports.tcp() {
@@ -544,40 +500,24 @@ impl Engine {
             udp = Some(DatagramInput::Native(socket));
         }
         self.register_input(
-            InboundAddress::Socket(listen),
+            listen,
             Graceful::new(&self.inner.root),
-            Some(transports),
+            transports,
             State::Bound { tcp, udp },
         )
     }
 
     /// Supply an addressed datagram source for a UDP-only server. QUIC takes
     /// its own endpoint via plumbd_hysteria2 to preserve native batching.
-    pub fn bind_datagrams(
-        &self,
-        socket: Arc<dyn DatagramSocket>,
-    ) -> Result<(Inbound, InboundAddress)> {
+    pub fn bind_datagrams(&self, socket: Arc<dyn DatagramSocket>) -> Result<(Inbound, SocketAddr)> {
         let address = socket.local_addr().map_err(CoreError::Io)?;
         self.register_input(
-            InboundAddress::Socket(address),
+            address,
             Graceful::new(&self.inner.root),
-            Some(Transports::Udp),
+            Transports::Udp,
             State::Bound {
                 tcp: None,
                 udp: Some(DatagramInput::Supplied(socket)),
-            },
-        )
-    }
-
-    pub fn bind_ip(&self, sources: Vec<IpSource>) -> Result<(Inbound, InboundAddress)> {
-        let (names, stack) = ip::bind(sources, &self.inner)?;
-        self.register_input(
-            InboundAddress::Ip(names),
-            Graceful::new(&self.inner.root),
-            None,
-            State::Ip {
-                router: stack.router(),
-                stack: Some(stack),
             },
         )
     }
@@ -587,7 +527,7 @@ impl Engine {
         listen: SocketAddr,
         protocol: Protocol,
         handlers: impl Into<HandlerBinding>,
-    ) -> Result<(Inbound, InboundAddress)> {
+    ) -> Result<(Inbound, SocketAddr)> {
         self.listen_with(listen, Server::new(protocol, handlers)?)
             .await
     }
@@ -597,7 +537,7 @@ impl Engine {
         listen: SocketAddr,
         transports: Transports,
         target: DnsTarget,
-    ) -> Result<(Inbound, InboundAddress)> {
+    ) -> Result<(Inbound, SocketAddr)> {
         self.listen_with(listen, Server::dns(transports, target)?)
             .await
     }
@@ -606,19 +546,9 @@ impl Engine {
         &self,
         listen: SocketAddr,
         server: Server,
-    ) -> Result<(Inbound, InboundAddress)> {
+    ) -> Result<(Inbound, SocketAddr)> {
         let (handle, address) = self.bind_socket(listen, server.transports).await?;
         handle.serve(server)?;
-        Ok((handle, address))
-    }
-
-    pub fn open_ip(
-        &self,
-        sources: Vec<IpSource>,
-        routes: Vec<IpRoute>,
-    ) -> Result<(Inbound, InboundAddress)> {
-        let (handle, address) = self.bind_ip(sources)?;
-        handle.serve_ip(routes)?;
         Ok((handle, address))
     }
 }

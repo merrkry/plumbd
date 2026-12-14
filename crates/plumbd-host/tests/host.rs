@@ -6,7 +6,7 @@
 use plumbd_core::{
     CancelCause, DefaultPlatformHost, Endpoint, PlatformHost, ShutdownOutcome, SocketHints,
 };
-use plumbd_engine::{EnginePhase, Forward, InboundAddress, OutboundSpec, Protocol, Transports};
+use plumbd_engine::{EnginePhase, Forward, OutboundSpec, Protocol, Transports};
 use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture, ShutdownHook};
 use std::{
     net::SocketAddr,
@@ -70,7 +70,7 @@ impl EngineLauncher for TestLauncher {
                 hints: SocketHints::default(),
             })?;
 
-            let (inbound, InboundAddress::Socket(addr)) = engine
+            let (inbound, addr) = engine
                 .listen(
                     "127.0.0.1:0".parse().unwrap(),
                     Protocol::Direct {
@@ -80,10 +80,7 @@ impl EngineLauncher for TestLauncher {
                     },
                     Forward::new(outbound),
                 )
-                .await?
-            else {
-                panic!("expected socket inbound address");
-            };
+                .await?;
             let _ = bound.set(addr);
 
             let hook: ShutdownHook = Box::new(move |_hook_ctx| {
@@ -299,7 +296,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                 let system = engine.create_outbound(OutboundSpec::System {
                     hints: SocketHints::default(),
                 })?;
-                let (inbound, InboundAddress::Socket(addr)) = engine
+                let (inbound, addr) = engine
                     .listen(
                         listen,
                         Protocol::Direct {
@@ -309,10 +306,7 @@ async fn cancelled_start_releases_bound_listener_before_returning_to_idle() {
                         },
                         Forward::new(system),
                     )
-                    .await?
-                else {
-                    panic!("expected socket inbound address");
-                };
+                    .await?;
                 if let Some(tx) = bound_tx {
                     let _ = tx.send(Bound {
                         addr,

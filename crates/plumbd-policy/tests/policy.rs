@@ -756,14 +756,14 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
+async fn wasi_policy_attaches_tun_to_ip_stack_and_maps_platform_and_config_errors() {
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
     use tokio::net::UdpSocket;
     use tun_support::{ExternalTunPlatform, build_ipv4_udp};
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let wasm = test_policy_wasm();
 
-    // 1. Happy path: Wasm policy creates TUN inbound backed by an external fd and forwards UDP.
+    // 1. Happy path: Wasm policy attaches an external TUN fd to a stack and intercepts UDP.
     let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_echo_addr = udp_echo.local_addr().unwrap();
     let udp_echo_task = tokio::spawn(async move {
@@ -794,18 +794,18 @@ async fn wasi_policy_creates_tun_inbound_and_maps_platform_and_config_errors() {
             ..Default::default()
         },
     );
-    let _instance = host.start(launcher).await.unwrap();
+    let instance = host.start(launcher).await.unwrap();
 
     let pkt = build_ipv4_udp([198, 18, 0, 2], 45001, [203, 0, 113, 9], 5353, b"hello");
-    peer_sock.send(&pkt).unwrap();
-    let reply = tokio::task::spawn_blocking(move || {
-        let mut buf = vec![0u8; 2048];
-        let n = peer_sock.recv(&mut buf).unwrap();
-        buf.truncate(n);
-        buf
-    })
-    .await
-    .unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let peer = tokio::net::UnixDatagram::from_std(peer_sock).unwrap();
+    peer.send(&pkt).await.unwrap();
+    let mut buf = [0; 2048];
+    let len = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut buf)) => result.unwrap().unwrap(),
+        status = instance.wait() => panic!("guest exited before the TUN reply {status:?}"),
+    };
+    let reply = &buf[..len];
     assert_eq!(&reply[12..16], &[203, 0, 113, 9]);
     assert_eq!(&reply[16..20], &[198, 18, 0, 2]);
     assert_eq!(&reply[28..], b"wasm-tun:hello");

@@ -56,7 +56,7 @@ impl EngineInboundHandler {
         let (ctx, cancel) = parent.child();
         let info = SessionInfo {
             id: self.sessions.next_id(),
-            inbound: self.inbound_id,
+            origin: self.origin,
             source,
             destination,
             protocol,
@@ -95,7 +95,7 @@ impl EngineInboundHandler {
         let source = incoming.source();
         let destination = incoming.destination().clone();
         let session = self.begin(parent, source, destination, TransportProtocol::Tcp);
-        let span = tracing::debug_span!("session", session_id = session.info.id.get(), inbound_id = self.inbound_id.map(crate::InboundId::get), protocol = "tcp", ?source, destination = %session.info.destination);
+        let span = tracing::debug_span!("session", session_id = session.info.id.get(), origin = ?self.origin, protocol = "tcp", ?source, destination = %session.info.destination);
         async {
             if let Err(error) = self.tcp(&session, incoming).await {
                 tracing::debug!(%error, "TCP session ended");
@@ -166,7 +166,7 @@ impl EngineInboundHandler {
         flow: UdpFlow,
     ) {
         let session = self.begin(parent, source, destination, TransportProtocol::Udp);
-        let span = tracing::debug_span!("session", session_id = session.info.id.get(), inbound_id = self.inbound_id.map(crate::InboundId::get), protocol = "udp", ?source, destination = %session.info.destination);
+        let span = tracing::debug_span!("session", session_id = session.info.id.get(), origin = ?self.origin, protocol = "udp", ?source, destination = %session.info.destination);
         async {
             if let Err(error) = self.udp(&session, flow).await {
                 tracing::debug!(%error, "UDP session ended");
@@ -271,7 +271,7 @@ impl crate::Engine {
     fn internal_handler(&self, handlers: crate::HandlerBinding) -> EngineInboundHandler {
         EngineInboundHandler {
             sessions: self.inner.sessions.clone(),
-            inbound_id: None,
+            origin: None,
             handlers,
             graceful: self.inner.internal.clone(),
         }

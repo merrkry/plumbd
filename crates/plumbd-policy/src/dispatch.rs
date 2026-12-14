@@ -443,7 +443,7 @@ mod tests {
     #[tokio::test]
     async fn route_reply_cancels_pending_guest_sniff_before_relay() {
         use plumbd_core::SocketHints;
-        use plumbd_engine::{InboundAddress, OutboundSpec, Protocol};
+        use plumbd_engine::{OutboundSpec, Protocol};
         use std::time::Duration;
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -457,17 +457,14 @@ mod tests {
             })
             .unwrap();
         let (handlers, Requests(mut routes)) = channel(types::Transports::Tcp);
-        let (_inbound, InboundAddress::Socket(addr)) = engine
+        let (_inbound, addr) = engine
             .listen(
                 "127.0.0.1:0".parse().unwrap(),
                 Protocol::Http { credentials: None },
                 handlers,
             )
             .await
-            .unwrap()
-        else {
-            panic!("expected HTTP socket")
-        };
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).await.unwrap();

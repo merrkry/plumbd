@@ -26,8 +26,7 @@ use plumbd_core::{
 };
 use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
 use plumbd_engine::{
-    DnsClientSpec, Engine, Forward, InboundAddress, Outbound, OutboundSpec, Protocol,
-    ResolverHandle,
+    DnsClientSpec, Engine, Forward, Outbound, OutboundSpec, Protocol, ResolverHandle,
 };
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_hysteria2::{Hysteria2ClientConfig, server::Hysteria2ServerConfig};
@@ -234,7 +233,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         })
         .unwrap();
 
-    let (_anytls_addr_inbound, InboundAddress::Socket(anytls_addr)) = backend
+    let (_anytls_addr_inbound, anytls_addr) = backend
         .listen(
             "127.0.0.1:0".parse().unwrap(),
             Protocol::AnyTls {
@@ -243,11 +242,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             Forward::new(backend_sys.clone()),
         )
         .await
-        .unwrap()
-    else {
-        panic!("expected socket address for AnyTLS inbound");
-    };
-    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = backend
+        .unwrap();
+    let (_hy2_addr_inbound, hy2_addr) = backend
         .listen(
             "127.0.0.1:0".parse().unwrap(),
             Protocol::Hysteria2 {
@@ -256,10 +252,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
             Forward::new(backend_sys),
         )
         .await
-        .unwrap()
-    else {
-        panic!("expected socket address for Hysteria 2 inbound");
-    };
+        .unwrap();
 
     let anytls_tcp_dials = Arc::new(AtomicUsize::new(0));
     let hy2_udp_dials = Arc::new(AtomicUsize::new(0));
@@ -614,7 +607,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         })
         .unwrap();
 
-    let (_hy2_addr_inbound, InboundAddress::Socket(hy2_addr)) = backend
+    let (_hy2_addr_inbound, hy2_addr) = backend
         .listen(
             "127.0.0.1:0".parse().unwrap(),
             Protocol::Hysteria2 {
@@ -623,10 +616,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
             Forward::new(backend_sys),
         )
         .await
-        .unwrap()
-    else {
-        panic!("expected socket address for Hysteria 2 inbound");
-    };
+        .unwrap();
 
     let dns_dials = Arc::new(AtomicUsize::new(0));
     let dns_entered = Arc::new(Notify::new());

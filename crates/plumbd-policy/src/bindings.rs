@@ -88,6 +88,11 @@ mod generated {
             "plumbd:policy/types.[method]inbound.duplicate": trappable,
             "plumbd:policy/types.[method]inbound.drain": store | trappable,
             "plumbd:policy/types.[method]inbound.abort": store | trappable,
+            "plumbd:policy/types.[method]ip-stack.id": trappable,
+            "plumbd:policy/types.[method]ip-stack.duplicate": trappable,
+            "plumbd:policy/types.[method]ip-stack.drain": store | trappable,
+            "plumbd:policy/types.[method]ip-stack.abort": store | trappable,
+            "plumbd:policy/types.[method]ip-interface.name": trappable,
             "plumbd:policy/types.[method]dns-client.duplicate": trappable,
             "plumbd:policy/types.[method]dns-client.drain": store | trappable,
             "plumbd:policy/types.[method]dns-client.abort": store | trappable,
@@ -142,6 +147,9 @@ mod generated {
             "plumbd:policy/engine.dns-response": crate::dns::Response,
             "plumbd:policy/types.outbound": plumbd_engine::Outbound,
             "plumbd:policy/types.inbound": plumbd_engine::Inbound,
+            "plumbd:policy/types.ip-interface": plumbd_engine::IpInterface,
+            "plumbd:policy/types.ip-stack-builder": plumbd_engine::IpStackBuilder,
+            "plumbd:policy/types.ip-stack": plumbd_engine::IpStack,
             "plumbd:policy/types.dns-client": plumbd_engine::DnsClientHandle,
             "plumbd:policy/types.resolver": plumbd_engine::ResolverHandle,
             "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,
@@ -171,6 +179,34 @@ fn nonzero_id(raw: u64, kind: &str) -> Result<NonZeroU64, types::EngineError> {
 
 pub(crate) fn inbound_id_to_wit(id: InboundId) -> types::InboundId {
     types::InboundId { raw: id.get() }
+}
+
+pub(crate) fn stack_id_to_wit(id: plumbd_engine::IpStackId) -> types::IpStackId {
+    types::IpStackId { raw: id.get() }
+}
+
+pub(crate) fn interface_id_from_wit(
+    id: types::InterfaceId,
+) -> Result<plumbd_engine::InterfaceId, types::EngineError> {
+    Ok(plumbd_engine::InterfaceId::from_raw(nonzero_id(
+        id.raw,
+        "interface",
+    )?))
+}
+
+fn origin_to_wit(origin: plumbd_engine::SessionOrigin) -> types::SessionOrigin {
+    use plumbd_engine::SessionOrigin;
+    match origin {
+        SessionOrigin::Inbound(id) => types::SessionOrigin::Inbound(inbound_id_to_wit(id)),
+        SessionOrigin::Intercept { stack, interface } => {
+            types::SessionOrigin::Intercept(types::InterceptOrigin {
+                stack: stack_id_to_wit(stack),
+                link: types::InterfaceId {
+                    raw: interface.get(),
+                },
+            })
+        }
+    }
 }
 
 pub(crate) fn outbound_id_to_wit(id: OutboundId) -> types::OutboundId {
@@ -427,12 +463,12 @@ pub(crate) fn prefix_from_wit(
         .address
         .parse::<std::net::IpAddr>()
         .map_err(|error| {
-            types::EngineError::InvalidConfig(format!("invalid route address: {error}"))
+            types::EngineError::InvalidConfig(format!("invalid IP address: {error}"))
         })?;
     let bits = if address.is_ipv4() { 32 } else { 128 };
     if prefix.prefix > bits {
         return Err(types::EngineError::InvalidConfig(format!(
-            "route prefix length {} exceeds {bits} for {address}",
+            "IP prefix length {} exceeds {bits} for {address}",
             prefix.prefix
         )));
     }
@@ -721,7 +757,7 @@ pub(crate) fn dns_client_config_from_wit(
 pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
     types::SessionInfo {
         id: session_id_to_wit(info.id),
-        inbound_id: info.inbound.map(inbound_id_to_wit),
+        origin: info.origin.map(origin_to_wit),
         protocol: protocol_to_wit(info.protocol),
     }
 }
@@ -729,7 +765,7 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
 pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::SessionSnapshot {
     types::SessionSnapshot {
         id: session_id_to_wit(snapshot.id),
-        inbound_id: snapshot.inbound.map(inbound_id_to_wit),
+        origin: snapshot.origin.map(origin_to_wit),
         outbound_id: snapshot.outbound.map(outbound_id_to_wit),
         protocol: protocol_to_wit(snapshot.protocol),
         source: snapshot.source.map(Into::into),

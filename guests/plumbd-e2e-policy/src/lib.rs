@@ -179,9 +179,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
     }
 }
 
-async fn setup_inbound(
-    handler: &types::SessionHandler,
-) -> Result<types::Inbound, types::EngineError> {
+async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError> {
     let kind = require_env("INBOUND_KIND")?;
     let cfg = match kind.as_str() {
         "tun" => {
@@ -203,15 +201,19 @@ async fn setup_inbound(
                     )));
                 }
             };
-            let input = engine::bind_ip(&[types::IpInterface::Tun(types::TunConfig {
+            let link = engine::create_tun(&types::TunConfig {
                 name,
                 mtu,
                 addresses,
                 udp_idle_timeout_ms,
                 congestion_control,
-            })])?;
-            engine::serve_ip(&input.handle, &[handler.intercept_all()])?;
-            return Ok(input.handle);
+            })?;
+            let builder = engine::new_ip_stack()?;
+            builder.attach(link)?;
+            let stack = builder.start(&[handler.intercept_all()])?;
+            engine::shutdown_requested().await;
+            stack.drain(None).await;
+            return Ok(());
         }
         "direct" => {
             let destination = require_env("INBOUND_TARGET")?.parse()?;
@@ -283,19 +285,17 @@ async fn setup_inbound(
         }
     };
     let server = engine::create_server(&cfg, handler)?;
-    Ok(listen(require_env("INBOUND_LISTEN")?, &server)
-        .await?
-        .handle)
+    let inbound = listen(require_env("INBOUND_LISTEN")?, &server).await?;
+    engine::shutdown_requested().await;
+    inbound.handle.drain(None).await;
+    Ok(())
 }
 
 impl PolicyHandler for E2ePolicy {
     async fn run() -> Result<(), types::EngineError> {
         let outbound = setup_outbound()?;
         let route = forwarder(outbound)?;
-        let inbound = setup_inbound(&route).await?;
-        engine::shutdown_requested().await;
-        inbound.drain(None).await;
-        Ok(())
+        serve(&route).await
     }
 }
 

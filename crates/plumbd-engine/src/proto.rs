@@ -1,4 +1,4 @@
-use crate::{DnsTarget, InboundId, sessions::SessionRegistry};
+use crate::{DnsTarget, SessionOrigin, sessions::SessionRegistry};
 use plumbd_core::{BoxFuture, Context, CoreError, Endpoint, Graceful, InboundHandler, UdpFlow};
 use plumbd_dns::{DnsError, DnsHandler, DnsHandlerResult};
 use std::{net::SocketAddr, sync::Arc};
@@ -7,7 +7,7 @@ use std::{net::SocketAddr, sync::Arc};
 #[derive(Clone)]
 pub(crate) struct EngineInboundHandler {
     pub(crate) sessions: Arc<SessionRegistry>,
-    pub(crate) inbound_id: Option<InboundId>,
+    pub(crate) origin: Option<SessionOrigin>,
     pub(crate) handlers: crate::HandlerBinding,
     pub(crate) graceful: Graceful,
 }

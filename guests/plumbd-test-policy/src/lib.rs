@@ -15,7 +15,13 @@ use std::{
     rc::Rc,
 };
 
+enum Input {
+    Socket(engine::Binding, types::ProtocolConfig),
+    Tun(types::IpStackBuilder, types::InterfaceId, String),
+}
+
 struct PolicyConfig {
+    origin: Cell<Option<types::SessionOrigin>>,
     outbound: RefCell<types::Outbound>,
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
@@ -387,13 +393,13 @@ impl PolicyHandler for TestPolicy {
             ),
             None => None,
         };
-        let (created, protocol) = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
+        let input = if let Some(tun_name) = env_var("PLUMBD_TUN_NAME") {
             let raw_addr = env_var("PLUMBD_TUN_ADDR").unwrap_or_else(|| "198.18.0.1/24".to_owned());
             let (addr, prefix) = match raw_addr.split_once('/') {
                 Some((addr, prefix)) => (addr.to_owned(), prefix.parse::<u8>().unwrap_or(255)),
                 None => (raw_addr, 24),
             };
-            let result = engine::bind_ip(&[types::IpInterface::Tun(types::TunConfig {
+            let result = engine::create_tun(&types::TunConfig {
                 name: tun_name.clone(),
                 mtu: 1500,
                 addresses: vec![types::IpPrefix {
@@ -402,7 +408,7 @@ impl PolicyHandler for TestPolicy {
                 }],
                 udp_idle_timeout_ms: Some(30_000),
                 congestion_control: None,
-            })]);
+            });
             if let Some(expect_err) = env_var("PLUMBD_TUN_EXPECT_ERROR") {
                 match (expect_err.as_str(), result) {
                     (
@@ -422,23 +428,18 @@ impl PolicyHandler for TestPolicy {
                     }
                 }
             }
-            let created = result?;
-            match &created.address {
-                types::InboundAddress::Ip(names) if names == std::slice::from_ref(&tun_name) => {}
-                other => {
-                    return Err(types::EngineError::Other(format!(
-                        "expected InboundAddress::Ip([{tun_name}]), got {other:?}"
-                    )));
-                }
-            }
+            let tun = result?;
+            assert_eq!(tun.name(), tun_name);
+            let builder = engine::new_ip_stack()?;
+            let link = builder.attach(tun)?;
             if let Some(port) = env_var("PLUMBD_AFFINITY_SPLIT_PORT") {
                 let port = port
                     .parse()
                     .map_err(|_| types::EngineError::Other("bad split port".into()))?;
-                return network::affinity(created.handle, outbound, port).await;
+                return network::affinity(builder, outbound, port).await;
             }
             default_destination = Some(target);
-            (created, None)
+            Input::Tun(builder, link, tun_name)
         } else {
             let binding = engine::bind_socket(listen, types::Transports::Tcp).await?;
             let protocol = if env_var("PLUMBD_INBOUND_KIND").as_deref() == Some("http") {
@@ -451,7 +452,7 @@ impl PolicyHandler for TestPolicy {
                     udp_idle_timeout_ms: None,
                 })
             };
-            (binding, Some(protocol))
+            Input::Socket(binding, protocol)
         };
 
         let mut outbound = outbound;
@@ -468,9 +469,7 @@ impl PolicyHandler for TestPolicy {
                 &route,
             )?;
             let ss_in = plumbd_policy_sdk::listen("127.0.0.1:0".into(), &server).await?;
-            let types::InboundAddress::Socket(addr) = ss_in.address else {
-                unreachable!()
-            };
+            let addr = ss_in.address;
             outbound = engine::create_outbound(&types::OutboundConfig::Ss2022(
                 types::Ss2022OutboundConfig {
                     server: addr.parse::<types::Endpoint>()?,
@@ -487,6 +486,7 @@ impl PolicyHandler for TestPolicy {
         let panic_in_route = env_var("PLUMBD_PANIC_IN_ROUTE").as_deref() == Some("1");
 
         let cfg = Rc::new(PolicyConfig {
+            origin: Cell::new(None),
             outbound: RefCell::new(outbound),
             default_destination,
             target_2,
@@ -497,23 +497,38 @@ impl PolicyHandler for TestPolicy {
             route_count: Cell::new(0),
         });
 
-        let reported_address = match &created.address {
-            types::InboundAddress::Socket(addr) => addr.clone(),
-            types::InboundAddress::Ip(names) => names.join(","),
-        };
         let tcp = cfg.clone();
         let udp = cfg.clone();
         let route = handler(
             async move |info, request| tcp.route(info, request).await,
             async move |info, request| udp.route(info, request).await,
         )?;
-        if let Some(protocol) = protocol {
-            let server = engine::create_server(&protocol, &route)?;
-            engine::serve(&created.handle, &server)?;
-        } else {
-            engine::serve_ip(&created.handle, &[route.intercept_all()])?;
-        }
-        inbounds.push(created.handle);
+        let (reported_address, stack) = match input {
+            Input::Socket(created, protocol) => {
+                let server = engine::create_server(&protocol, &route)?;
+                cfg.origin
+                    .set(Some(types::SessionOrigin::Inbound(created.handle.id())));
+                engine::serve(&created.handle, &server)?;
+                inbounds.push(created.handle);
+                (created.address, None)
+            }
+            Input::Tun(builder, link, name) => {
+                let stack = builder.start(&[route.intercept_all()])?;
+                cfg.origin.set(Some(types::SessionOrigin::Intercept(
+                    types::InterceptOrigin {
+                        stack: stack.id(),
+                        link,
+                    },
+                )));
+                let mut invalid = route.intercept_all();
+                invalid.ingress = Some(types::InterfaceId { raw: u64::MAX });
+                assert!(matches!(
+                    stack.replace_routes(&[invalid]),
+                    Err(types::EngineError::InvalidConfig(_))
+                ));
+                (name, Some(stack))
+            }
+        };
 
         // Optionally watch session events in a background guest task and report
         // each event to the test server.
@@ -568,6 +583,9 @@ impl PolicyHandler for TestPolicy {
             let outbound = cfg.outbound.borrow().clone();
             lifecycle::get(&outbound, &authority, "/shutdown").await?;
         }
+        if let Some(stack) = stack {
+            stack.drain(None).await;
+        }
         for inbound in inbounds.into_iter().rev() {
             inbound.drain(None).await;
         }
@@ -581,6 +599,17 @@ impl PolicyConfig {
         info: SessionInfo,
         mut request: IncomingRequest<'_>,
     ) -> Result<Outcome<C>, types::EngineError> {
+        use types::SessionOrigin::{Inbound, Intercept};
+        match (self.origin.get(), info.origin) {
+            (Some(Inbound(expected)), Some(Inbound(actual))) => {
+                assert_eq!(expected.raw, actual.raw)
+            }
+            (Some(Intercept(expected)), Some(Intercept(actual))) => {
+                assert_eq!(expected.stack.raw, actual.stack.raw);
+                assert_eq!(expected.link.raw, actual.link.raw);
+            }
+            other => panic!("unexpected session origin: {other:?}"),
+        }
         if self.panic_in_route {
             panic!("intentional guest trap in route");
         }

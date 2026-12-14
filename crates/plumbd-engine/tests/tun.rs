@@ -12,7 +12,7 @@ use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
-    Engine, Forward, InboundAddress, IpAction, IpCidr, IpInterface, IpRoute, IpSource, OutboundSpec,
+    Engine, Forward, IpAction, IpCidr, IpInterface, IpRoute, OutboundSpec, SessionOrigin,
 };
 #[cfg(unix)]
 use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
@@ -163,29 +163,51 @@ async fn spawn_udp_echo(prefix: &'static [u8]) -> (SocketAddr, tokio::task::Join
 }
 
 #[tokio::test]
-async fn forwarding_only_stack_needs_no_proxy_handler_or_session() {
+async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let ((_left_rx, input), left) = memory::pair(8);
     let ((mut output, _right_tx), right) = memory::pair(8);
-    let (inbound, address) = engine
-        .bind_ip(vec![
-            IpSource::Custom(IpInterface::new("left", 1500, vec![left])),
-            IpSource::Custom(IpInterface::new("right", 1500, vec![right])),
-        ])
+    let mut builder = engine.ip_stack();
+    let left = builder
+        .attach(IpInterface::new("left", 1500, vec![left]))
         .unwrap();
-    assert_eq!(
-        address,
-        InboundAddress::Ip(vec!["left".into(), "right".into()])
-    );
-    let rule = |name: &str| IpRoute {
-        ingress: Some("left".into()),
+    let right = builder
+        .attach(IpInterface::new("right", 1500, vec![right]))
+        .unwrap();
+    let rule = |output| IpRoute {
+        ingress: Some(left),
         destination: Some(IpCidr::new(IpAddress::Ipv4([203, 0, 113, 0].into()), 24)),
-        action: IpAction::Forward(name.into()),
+        action: IpAction::Forward(output),
     };
-    inbound.serve_ip(vec![rule("right")]).unwrap();
+    let address = IpCidr::new(IpAddress::Ipv4([192, 0, 2, 1].into()), 24);
+    builder.add_address(left, address).unwrap();
+    let mut other = engine.ip_stack();
+    let (_peer, device) = memory::pair(8);
+    let foreign = other
+        .attach(IpInterface::new("left", 1500, vec![device]))
+        .unwrap();
+    assert!(other.add_address(left, address).is_err());
+    let other = other.start(vec![]).unwrap();
+    other.add_address(foreign, address).unwrap();
+    let stack = builder.start(vec![rule(right)]).unwrap();
+    assert_ne!(stack.id(), other.id());
+    assert!(stack.add_address(foreign, address).is_err());
     assert!(matches!(
-        inbound.serve_ip(vec![rule("missing")]),
+        stack.replace_routes(vec![rule(foreign)]),
         Err(plumbd_engine::EngineError::InvalidConfig(_))
+    ));
+    assert!(
+        stack
+            .replace_routes(vec![IpRoute {
+                ingress: Some(foreign),
+                ..rule(right)
+            }])
+            .is_err()
+    );
+    other.abort().await;
+    assert!(matches!(
+        other.replace_routes(vec![]),
+        Err(plumbd_engine::EngineError::Closed)
     ));
     let src = "192.0.2.1:5000".parse().unwrap();
     let dst = "203.0.113.1:53".parse().unwrap();
@@ -204,7 +226,7 @@ async fn forwarding_only_stack_needs_no_proxy_handler_or_session() {
 }
 
 #[tokio::test]
-async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_and_udp() {
+async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_changes() {
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo().await;
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"tun:").await;
 
@@ -225,16 +247,16 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
         udp: forward(udp_echo_addr),
     };
     let ((mut out_rx, in_tx), device) = memory::pair(256);
-    let (inbound, addr) = engine
-        .bind_ip(vec![IpSource::Custom({
-            let mut link = IpInterface::new("memtun0", 1500, vec![device]);
-            link.udp_idle_timeout = Duration::from_secs(30);
-            link
-        })])
+    let mut builder = engine.ip_stack();
+    let ((_unused_rx, _unused_tx), other) = memory::pair(8);
+    builder
+        .attach(IpInterface::new("other", 1500, vec![other]))
         .unwrap();
-    assert_eq!(addr, InboundAddress::Ip(vec!["memtun0".into()]));
-    inbound
-        .serve_ip(vec![IpRoute::intercept_all(Forward {
+    let mut link = IpInterface::new("memtun0", 1500, vec![device]);
+    link.udp_idle_timeout = Duration::from_secs(30);
+    let interface = builder.attach(link).unwrap();
+    let stack = builder
+        .start(vec![IpRoute::intercept_all(Forward {
             outbound: actual_out.clone(),
             destination: Some(Endpoint::Ip(tcp_echo_addr)),
         })])
@@ -287,12 +309,19 @@ async fn engine_tun_inbound_relays_tcp_via_direct_takeover_with_live_counters_an
     // Live TrafficCounters must reflect the zero-hop take_over transfer.
     let snaps = engine.sessions();
     assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        snaps[0].origin,
+        Some(SessionOrigin::Intercept {
+            stack: stack.id(),
+            interface
+        })
+    );
     assert_eq!(snaps[0].traffic.tx_bytes, 13);
     assert_eq!(snaps[0].traffic.rx_bytes, 13);
 
     // Change the destination for new UDP flows while the TCP relay is active.
-    inbound
-        .serve_ip(vec![IpRoute::intercept_all(handlers)])
+    stack
+        .replace_routes(vec![IpRoute::intercept_all(handlers)])
         .unwrap();
     assert_eq!(engine.sessions()[0].id, snaps[0].id);
     let client_udp: SocketAddr = "198.18.0.2:42000".parse().unwrap();
@@ -375,10 +404,11 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     };
     let ((mut output, input), device) = memory::pair(16);
     let tun = IpInterface::new("udp0", 1500, vec![device]);
-    let (inbound, _) = engine.bind_ip(vec![IpSource::Custom(tun)]).unwrap();
+    let mut builder = engine.ip_stack();
+    builder.attach(tun).unwrap();
     let original = system();
-    inbound
-        .serve_ip(vec![IpRoute::intercept_all(Forward::new(original.clone()))])
+    let stack = builder
+        .start(vec![IpRoute::intercept_all(Forward::new(original.clone()))])
         .unwrap();
     let client = "192.0.2.1:43000".parse().unwrap();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -412,8 +442,8 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
         );
     }
     // A replacement System outbound has its own routing and socket hints.
-    inbound
-        .serve_ip(vec![IpRoute::intercept_all(Forward::new(system()))])
+    stack
+        .replace_routes(vec![IpRoute::intercept_all(Forward::new(system()))])
         .unwrap();
     assert_ne!(send(&c).await, mapped);
     let session = engine
@@ -500,7 +530,9 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
         .unwrap();
     let ((mut output, input), device) = memory::pair(16);
     let tun = IpInterface::new("udp0", 1500, vec![device]);
-    let (inbound, _) = engine.bind_ip(vec![IpSource::Custom(tun)]).unwrap();
+    let mut builder = engine.ip_stack();
+    builder.attach(tun).unwrap();
+    let stack = builder.start(vec![]).unwrap();
     let peers = [
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         UdpSocket::bind("127.0.0.1:0").await.unwrap(),
@@ -516,8 +548,8 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
         let destination = targets[target];
         // New policy applies to new flows. Live flows keep their first route.
         let expected = *active[client][target].get_or_insert(&peers[selected]);
-        inbound
-            .serve_ip(vec![IpRoute::intercept_all(Forward {
+        stack
+            .replace_routes(vec![IpRoute::intercept_all(Forward {
                 outbound: outbound.clone(),
                 destination: Some(Endpoint::Ip(peers[selected].local_addr().unwrap())),
             })])
@@ -606,21 +638,24 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
                     outbound,
                     destination: Some(Endpoint::Ip(target)),
                 };
-                let (inbound, addr) = engine.open_ip(
-                    vec![IpSource::Tun(TunConfig {
-                        name: "android-tun0".into(),
-                        mtu: 1500,
-                        addresses: vec![TunAddress {
-                            address: "198.18.0.1".parse().unwrap(),
-                            prefix: 24,
-                        }],
-                        udp_idle_timeout: Some(Duration::from_secs(30)),
-                        congestion_control: plumbd_core::TcpCongestionControl::Cubic,
-                    })],
-                    vec![IpRoute::intercept_all(forward)],
-                )?;
-                assert_eq!(addr, InboundAddress::Ip(vec!["android-tun0".into()]));
-                Ok(plumbd_host::hold_until_shutdown(inbound))
+                let tun = engine.create_tun(TunConfig {
+                    name: "android-tun0".into(),
+                    mtu: 1500,
+                    addresses: vec![TunAddress {
+                        address: "198.18.0.1".parse().unwrap(),
+                        prefix: 24,
+                    }],
+                    udp_idle_timeout: Some(Duration::from_secs(30)),
+                    congestion_control: plumbd_core::TcpCongestionControl::Cubic,
+                })?;
+                assert_eq!(tun.name(), "android-tun0");
+                let mut builder = engine.ip_stack();
+                let id = builder.attach(tun)?;
+                // The host address is available for explicit assignment in the userspace stack.
+                builder
+                    .add_address(id, IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24))?;
+                let stack = builder.start(vec![IpRoute::intercept_all(forward)])?;
+                Ok(plumbd_host::hold_until_shutdown(stack))
             })
         }
     }
@@ -728,15 +763,12 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         };
 
         let ((mut out_rx, in_tx), device) = memory::pair(64);
-        let (_inbound, _) = engine
-            .open_ip(
-                vec![IpSource::Custom({
-                    let mut link = IpInterface::new("abort-tun", 1500, vec![device]);
-                    link.udp_idle_timeout = Duration::from_secs(30);
-                    link
-                })],
-                vec![IpRoute::intercept_all(forward)],
-            )
+        let mut builder = engine.ip_stack();
+        let mut link = IpInterface::new("abort-tun", 1500, vec![device]);
+        link.udp_idle_timeout = Duration::from_secs(30);
+        builder.attach(link).unwrap();
+        let _stack = builder
+            .start(vec![IpRoute::intercept_all(forward)])
             .unwrap();
 
         let client: SocketAddr = "198.18.0.2:44000".parse().unwrap();
@@ -856,28 +888,19 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
     }
 
     let engine = Engine::new(Arc::new(DeniedTunPlatform));
-    let handler = Forward::new(
-        engine
-            .create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })
-            .unwrap(),
-    );
     let err = engine
-        .open_ip(
-            vec![IpSource::Tun(TunConfig {
-                name: "denied-tun".into(),
-                mtu: 1500,
-                addresses: vec![TunAddress {
-                    address: "198.18.0.1".parse().unwrap(),
-                    prefix: 24,
-                }],
-                udp_idle_timeout: None,
-                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
-            })],
-            vec![IpRoute::intercept_all(handler)],
-        )
-        .unwrap_err();
+        .create_tun(TunConfig {
+            name: "denied-tun".into(),
+            mtu: 1500,
+            addresses: vec![TunAddress {
+                address: "198.18.0.1".parse().unwrap(),
+                prefix: 24,
+            }],
+            udp_idle_timeout: None,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
+        })
+        .err()
+        .unwrap();
     assert!(
         matches!(err, EngineError::Core(CoreError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied),
         "expected CoreError::Io(PermissionDenied), got {err:?}"
@@ -912,28 +935,19 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
     }
 
     let engine = Engine::new(Arc::new(UnpollableFdPlatform));
-    let handler = Forward::new(
-        engine
-            .create_outbound(OutboundSpec::System {
-                hints: SocketHints::default(),
-            })
-            .unwrap(),
-    );
     let err = engine
-        .open_ip(
-            vec![IpSource::Tun(TunConfig {
-                name: "bad-fd-tun".into(),
-                mtu: 1500,
-                addresses: vec![TunAddress {
-                    address: "198.18.0.1".parse().unwrap(),
-                    prefix: 24,
-                }],
-                udp_idle_timeout: None,
-                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
-            })],
-            vec![IpRoute::intercept_all(handler)],
-        )
-        .unwrap_err();
+        .create_tun(TunConfig {
+            name: "bad-fd-tun".into(),
+            mtu: 1500,
+            addresses: vec![TunAddress {
+                address: "198.18.0.1".parse().unwrap(),
+                prefix: 24,
+            }],
+            udp_idle_timeout: None,
+            congestion_control: plumbd_core::TcpCongestionControl::Cubic,
+        })
+        .err()
+        .unwrap();
     assert!(
         matches!(err, EngineError::Core(CoreError::Io(_))),
         "expected CoreError::Io from eager AsyncFd registration, got {err:?}"
