@@ -89,6 +89,10 @@ pub(crate) struct Packet<'a> {
 }
 
 impl Packet<'_> {
+    pub fn route(&self) -> Option<RouteKey> {
+        flow_route(&self.ip, &self.payload)
+    }
+
     pub fn into_owned(self) -> Packet<'static> {
         let payload = match self.payload {
             Payload::Borrowed(bytes) => Payload::Owned(Bytes::copy_from_slice(bytes)),
@@ -208,9 +212,9 @@ pub(super) struct Fragment {
 /// cross-queue forwarding.
 #[derive(Clone)]
 pub struct IpMeta {
-    ip: IpRepr,
+    pub(crate) ip: IpRepr,
     payload_offset: u16,
-    fragment: Option<Fragment>,
+    pub(crate) fragment: Option<Fragment>,
 }
 
 impl IpMeta {
@@ -308,20 +312,7 @@ impl<'a> Parsed<'a> {
         if self.fragment.is_some_and(|fragment| fragment.offset != 0) {
             return None;
         }
-        let protocol = self.transport()?;
-        let ports = self.payload.get(..4)?;
-        debug_assert!(ports.len() == 4);
-        let source = u16::from_be_bytes([ports[0], ports[1]]);
-        let destination = u16::from_be_bytes([ports[2], ports[3]]);
-        (destination != 0).then(|| {
-            RouteKey::Flow(
-                protocol,
-                FlowKey {
-                    source: SocketAddr::new(self.ip.src_addr().into(), source),
-                    destination: SocketAddr::new(self.ip.dst_addr().into(), destination),
-                },
-            )
-        })
+        flow_route(&self.ip, self.payload)
     }
 
     pub fn decode(self, decoder: &mut Decoder, now: Instant) -> Option<Packet<'a>> {
@@ -352,6 +343,23 @@ impl<'a> Parsed<'a> {
         ip.set_payload_len(payload.len());
         Some(Packet { ip, payload })
     }
+}
+
+fn flow_route(ip: &IpRepr, payload: &[u8]) -> Option<RouteKey> {
+    let protocol = TransportProtocol::from_ip(ip.next_header())?;
+    let ports = payload.get(..4)?;
+    debug_assert!(ports.len() == 4);
+    let source = u16::from_be_bytes([ports[0], ports[1]]);
+    let destination = u16::from_be_bytes([ports[2], ports[3]]);
+    (destination != 0).then(|| {
+        RouteKey::Flow(
+            protocol,
+            FlowKey {
+                source: SocketAddr::new(ip.src_addr().into(), source),
+                destination: SocketAddr::new(ip.dst_addr().into(), destination),
+            },
+        )
+    })
 }
 
 pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
@@ -485,12 +493,6 @@ fn ipv6_extensions(
                 let fragment = Ipv6FragmentHeader::new_checked(&header[2..]).ok()?;
                 let fragment = Ipv6FragmentRepr::parse(&fragment).ok()?;
                 protocol = IpProtocol::from(header[0]);
-                if !matches!(
-                    protocol,
-                    IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmpv6
-                ) {
-                    return None;
-                }
                 let offset = fragment.frag_offset * 8;
                 let more = fragment.more_frags;
                 let id = fragment.ident;
@@ -511,10 +513,8 @@ fn ipv6_extensions(
                 }
                 return Some((protocol, data, fragment));
             }
-            IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmpv6 => {
-                return Some((protocol, payload, None));
-            }
-            _ => return None,
+            IpProtocol::Ipv6Route => return None,
+            _ => return Some((protocol, payload, None)),
         }
     }
     None

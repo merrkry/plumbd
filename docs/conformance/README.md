@@ -1,6 +1,8 @@
 # Network Conformance Notes
 
-This directory records deliberate deviations, omissions, and interoperability choices relative to external network and protocol specifications across all layers. Standard-compliant behavior is omitted; add a file lazily when a layer or protocol has non-standard behavior to record.
+Add a note only when a protocol has a deliberate deviation, omission, or interoperability choice worth recording. Omit standard behavior.
+
+Describe only protocol behavior that a peer can observe. Leave out internal crate names, packet processing paths, and other implementation details so that refactoring alone requires no changes to these notes.
 
 ## Notes
 

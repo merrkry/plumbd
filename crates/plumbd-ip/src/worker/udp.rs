@@ -18,6 +18,7 @@ pub(super) enum UdpState {
 }
 
 pub(super) struct UdpEntry {
+    _session: crate::fragments::Session,
     pub state: UdpState,
     pub blocked: Option<BlockedToken>,
     pub activity: Activity,
@@ -114,6 +115,7 @@ impl Worker {
         packet: Packet<'_>,
         frame: Option<&crate::Received>,
         verified: bool,
+        handler: Option<crate::Handler>,
         now: Instant,
     ) -> std::io::Result<bool> {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
@@ -133,6 +135,9 @@ impl Worker {
         }
 
         if !self.udp.contains_key(&flow) {
+            let Some(handler) = handler else {
+                return Ok(false);
+            };
             if self.udp.len() >= self.limits.max_udp_flows {
                 self.stats.capacity_drops += 1;
                 return Ok(false);
@@ -173,7 +178,6 @@ impl Worker {
                     handed_off: handed_off.clone(),
                 }));
 
-            let handler = self.context.handler.clone();
             let output = self.output.clone();
             let idle_timeout = self.context.udp_idle_timeout;
             let admission = self.context.admission.clone();
@@ -235,6 +239,10 @@ impl Worker {
             self.udp.insert(
                 flow,
                 UdpEntry {
+                    _session: self
+                        .shared
+                        .fragments
+                        .register(crate::TransportProtocol::Udp, flow),
                     state: UdpState::Pending(in_tx),
                     blocked: None,
                     activity,

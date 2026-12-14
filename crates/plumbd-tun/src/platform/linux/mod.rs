@@ -1,15 +1,15 @@
 mod offload;
 
-use super::BoundTun;
-use crate::{IpContext, Result, TunError};
+use crate::{Result, TunError};
 use plumbd_core::TunConfig;
+use plumbd_ip::IpInterface;
 use rustix::{
     io::Errno,
     net::{self, AddressFamily, SocketFlags, SocketType, netdevice::name_to_index},
 };
 use std::{io, net::IpAddr};
 
-pub(super) fn bind(options: TunConfig, context: IpContext) -> Result<BoundTun> {
+pub(super) fn bind(options: &TunConfig) -> Result<IpInterface> {
     if options.name.is_empty()
         || options.name.len() >= 16
         || options.name == "."
@@ -47,7 +47,7 @@ pub(super) fn bind(options: TunConfig, context: IpContext) -> Result<BoundTun> {
         .multi_queue(true)
         .packet_information(false);
 
-    for address in options.addresses {
+    for address in &options.addresses {
         match address.address {
             IpAddr::V4(ip) => {
                 builder = builder.ipv4(ip, address.prefix, None);
@@ -60,12 +60,9 @@ pub(super) fn bind(options: TunConfig, context: IpContext) -> Result<BoundTun> {
 
     let device = builder.enable(true).build_sync()?;
     let name = device.name()?;
-    Ok(BoundTun {
+    Ok(IpInterface::dedicated(
         name,
-        run: Box::pin(plumbd_ip::run_dedicated(
-            offload::queues(device)?,
-            usize::from(options.mtu),
-            context,
-        )),
-    })
+        options.mtu,
+        offload::queues(device)?,
+    ))
 }

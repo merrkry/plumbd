@@ -797,7 +797,7 @@ pub async fn affinity(
             forward(&chosen.outbound, request).await
         },
     )?;
-    engine::serve_tun(&inbound, &route)?;
+    engine::serve_ip(&inbound, &[route.intercept_all()])?;
     engine::shutdown_requested().await;
     inbound.drain(None).await;
     // The map stays live. Only affinity expiry can release its choice.

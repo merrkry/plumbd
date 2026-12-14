@@ -8,6 +8,7 @@ use crate::{
     packet::{
         Decoder, FlowId, FlowKey, IpMeta, Packet, ReassemblyLimits, RouteKey, TransportProtocol,
     },
+    stack::{Decision, Handler},
     tcp::Link,
     transmit::Transmit,
 };
@@ -266,13 +267,8 @@ impl Worker {
         now: Instant,
     ) -> std::io::Result<()> {
         match forwarded.packet {
-            ForwardedPacket::Frame(frame) => {
-                if let Some(packet) = decoder.decode_received(&frame.bytes, frame.ip.as_ref(), now)
-                {
-                    self.packet(packet, Some(&frame), now)?;
-                }
-            }
-            ForwardedPacket::Reassembled(packet) => self.packet(packet, None, now)?,
+            ForwardedPacket::Frame(frame) => self.route(frame, decoder, now)?,
+            ForwardedPacket::Reassembled(packet) => self.reassembled(packet, now)?,
             ForwardedPacket::Fragments(delivery) => self.fragments(delivery, decoder, now)?,
         }
         Ok(())
@@ -280,12 +276,21 @@ impl Worker {
 
     fn frame(
         &mut self,
-        mut frame: crate::Received,
+        frame: crate::Received,
         decoder: &mut Decoder,
         now: Instant,
     ) -> std::io::Result<()> {
         self.stats.received_packets += 1;
         self.stats.received_bytes += frame.bytes.len() as u64;
+        self.route(frame, decoder, now)
+    }
+
+    fn route(
+        &mut self,
+        mut frame: crate::Received,
+        decoder: &mut Decoder,
+        now: Instant,
+    ) -> std::io::Result<()> {
         let meta = match frame.ip.as_ref() {
             Some(meta) => meta,
             None => {
@@ -296,12 +301,32 @@ impl Worker {
             }
         };
         let parsed = meta.bind(&frame.bytes);
-        let Some(key) = parsed.route() else {
-            return Ok(());
-        };
-        let owner = self.shared.owner(key);
-        if let RouteKey::Fragment(key) = key {
-            let first_owner = parsed.first_route().map(|key| self.shared.owner(key));
+        let key = parsed.route();
+        // A TCP handshake commits to the selected handler at SYN time.
+        if let Some(key @ RouteKey::Flow(..)) = key {
+            let owner = self.shared.owner(key);
+            if owner != self.id {
+                self.forward_raw(frame, owner);
+                return Ok(());
+            }
+            if self.active(key) {
+                if let Some(packet) = parsed.decode(decoder, now) {
+                    self.packet(packet, Some(&frame), None, now)?;
+                }
+                return Ok(());
+            }
+        }
+
+        let decision = self.context.ingress.lookup(meta.ip.dst_addr());
+        if let Some(RouteKey::Fragment(key)) = key {
+            if !self.needs_transport(&decision) && !self.shared.fragments.may_own(meta) {
+                self.raw(frame, &decision);
+                return Ok(());
+            }
+            let owner = self.shared.owner(RouteKey::Fragment(key));
+            let first_owner = parsed
+                .first_route()
+                .map(|flow| (self.shared.owner(flow), flow));
             let admit_new = parsed.is_supported_transport();
             if let Some(delivery) =
                 self.shared
@@ -329,12 +354,58 @@ impl Worker {
             return Ok(());
         }
 
-        if owner != self.id {
-            self.forward_raw(frame, owner);
-        } else if let Some(packet) = parsed.decode(decoder, now) {
-            self.packet(packet, Some(&frame), now)?;
+        if !self.needs_transport(&decision) {
+            self.raw(frame, &decision);
+        } else if key.is_some()
+            && let Some(packet) = parsed.decode(decoder, now)
+        {
+            self.packet(packet, Some(&frame), decision.handler(), now)?;
         }
         Ok(())
+    }
+
+    fn active(&self, key: RouteKey) -> bool {
+        match key {
+            RouteKey::Flow(TransportProtocol::Tcp, flow) => {
+                self.tcp.get(&flow).is_some_and(|entry| {
+                    !entry.connection.is_closed() && !entry.connection.is_time_wait()
+                })
+            }
+            RouteKey::Flow(TransportProtocol::Udp, flow) => self
+                .udp
+                .get(&flow)
+                .is_some_and(|entry| !entry.ctx.is_cancelled()),
+            RouteKey::Fragment(_) => false,
+        }
+    }
+
+    fn needs_transport(&self, decision: &Decision) -> bool {
+        matches!(decision, Decision::Intercept(_))
+            || (matches!(decision, Decision::Local) && self.context.ingress.local.is_none())
+    }
+
+    fn raw(&mut self, frame: crate::Received, decision: &Decision) {
+        if self.stopping {
+            return;
+        }
+        match decision {
+            Decision::Forward(index) => {
+                if self.context.ingress.forward(*index, self.id, frame) {
+                    self.stats.forwarded_packets += 1;
+                } else {
+                    self.stats.forwarding_drops += 1;
+                }
+            }
+            Decision::Local => {
+                if let Some(local) = &self.context.ingress.local
+                    && local.try_send(frame).is_err()
+                {
+                    self.stats.capacity_drops += 1;
+                }
+            }
+            Decision::Drop => {}
+            Decision::Intercept(_) => unreachable!(),
+        }
     }
 
     fn fragments(
@@ -344,6 +415,21 @@ impl Worker {
         now: Instant,
     ) -> std::io::Result<()> {
         debug_assert_eq!(delivery.owner, self.id);
+        if !self.active(delivery.flow)
+            && let Some(meta) = &delivery.frame.ip
+        {
+            let decision = self.context.ingress.lookup(meta.ip.dst_addr());
+            if !self.needs_transport(&decision) {
+                self.shared.fragments.settle_transit(&delivery);
+                if let Some(pending) = &mut delivery.pending {
+                    for frame in pending.frames.drain(..) {
+                        self.raw(frame, &decision);
+                    }
+                }
+                self.raw(delivery.frame, &decision);
+                return Ok(());
+            }
+        }
         if let Some(pending) = &mut delivery.pending {
             for frame in pending.frames.drain(..) {
                 self.fragment(frame, &delivery.binding, decoder, now)?;
@@ -364,7 +450,7 @@ impl Worker {
             decoder.decode_fragment_with_meta(&frame.bytes, frame.ip.as_ref(), now, binding);
         self.shared.fragments.settle(binding, decoder, now);
         if let Some(packet) = packet {
-            self.packet(packet, None, now)?;
+            self.reassembled(packet, now)?;
         }
         Ok(())
     }
@@ -396,18 +482,31 @@ impl Worker {
         self.stats.forwarded_packets += 1;
     }
 
+    fn reassembled(&mut self, packet: Packet<'_>, now: Instant) -> std::io::Result<()> {
+        let decision = self.context.ingress.lookup(packet.ip.dst_addr());
+        // A table swap cannot turn an already reassembled packet back into
+        // transit traffic. Only an existing session can consume it in that case.
+        if !self.needs_transport(&decision) && !packet.route().is_some_and(|key| self.active(key)) {
+            return Ok(());
+        }
+        self.packet(packet, None, decision.handler(), now)
+    }
+
     fn packet(
         &mut self,
         packet: Packet<'_>,
         frame: Option<&crate::Received>,
+        handler: Option<Handler>,
         now: Instant,
     ) -> std::io::Result<()> {
         let verified =
             frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
         let processed = match packet.transport() {
-            Some(TransportProtocol::Tcp) => self.handle_tcp(packet, frame, verified, now)?,
+            Some(TransportProtocol::Tcp) => {
+                self.handle_tcp(packet, frame, verified, handler, now)?
+            }
             Some(TransportProtocol::Udp) if !self.stopping => {
-                self.handle_udp(packet, frame, verified, now)?
+                self.handle_udp(packet, frame, verified, handler, now)?
             }
             _ => true,
         };

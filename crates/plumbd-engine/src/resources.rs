@@ -79,7 +79,7 @@ pub(crate) enum Tier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundAddress {
     Socket(SocketAddr),
-    Tun(String),
+    Ip(Vec<String>),
 }
 
 /// Session transports an inbound delivers to its handlers.
@@ -100,9 +100,9 @@ impl Transports {
     }
 }
 
-pub enum TunSource {
-    System(plumbd_core::TunConfig),
-    Custom(plumbd_tun::CustomTun),
+pub enum IpSource {
+    Tun(plumbd_core::TunConfig),
+    Custom(plumbd_ip::IpInterface),
 }
 
 pub enum Protocol {

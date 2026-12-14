@@ -420,8 +420,27 @@ fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
     }
 }
 
+pub(crate) fn prefix_from_wit(
+    prefix: types::IpPrefix,
+) -> Result<plumbd_engine::IpCidr, types::EngineError> {
+    let address = prefix
+        .address
+        .parse::<std::net::IpAddr>()
+        .map_err(|error| {
+            types::EngineError::InvalidConfig(format!("invalid route address: {error}"))
+        })?;
+    let bits = if address.is_ipv4() { 32 } else { 128 };
+    if prefix.prefix > bits {
+        return Err(types::EngineError::InvalidConfig(format!(
+            "route prefix length {} exceeds {bits} for {address}",
+            prefix.prefix
+        )));
+    }
+    Ok(plumbd_engine::IpCidr::new(address.into(), prefix.prefix))
+}
+
 pub(crate) fn tun_from_wit(
-    tun: types::TunInboundConfig,
+    tun: types::TunConfig,
 ) -> Result<plumbd_core::TunConfig, types::EngineError> {
     let mut addresses = Vec::with_capacity(tun.addresses.len());
     for addr in tun.addresses {
@@ -759,11 +778,29 @@ mod tests {
     }
 
     #[test]
-    fn tun_inbound_config_defaults_to_cubic_and_accepts_none() {
-        let config = tun_from_wit(types::TunInboundConfig {
+    fn route_prefixes_are_validated_before_building_the_table() {
+        for (address, bits) in [("192.0.2.1", 32), ("2001:db8::1", 128)] {
+            let parse = |prefix| {
+                prefix_from_wit(types::IpPrefix {
+                    address: address.into(),
+                    prefix,
+                })
+            };
+            assert_eq!(parse(0).unwrap().prefix_len(), 0);
+            assert_eq!(parse(bits).unwrap().prefix_len(), bits);
+            assert!(matches!(
+                parse(bits + 1),
+                Err(types::EngineError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn tun_config_defaults_to_cubic_and_accepts_none() {
+        let config = tun_from_wit(types::TunConfig {
             name: "tun0".into(),
             mtu: 1500,
-            addresses: vec![types::TunAddress {
+            addresses: vec![types::IpPrefix {
                 address: "198.18.0.1".into(),
                 prefix: 24,
             }],
@@ -776,10 +813,10 @@ mod tests {
             plumbd_core::TcpCongestionControl::Cubic
         );
 
-        let config = tun_from_wit(types::TunInboundConfig {
+        let config = tun_from_wit(types::TunConfig {
             name: "tun1".into(),
             mtu: 1500,
-            addresses: vec![types::TunAddress {
+            addresses: vec![types::IpPrefix {
                 address: "198.18.0.1".into(),
                 prefix: 24,
             }],

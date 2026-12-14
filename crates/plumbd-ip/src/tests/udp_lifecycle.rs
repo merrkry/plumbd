@@ -79,7 +79,7 @@ async fn paired_interfaces_reassemble_both_ways_and_report_peer_shutdown() {
     let (root, _cancel) = Context::root();
     let local = Graceful::new(&root);
     let remote = Graceful::new(&root);
-    let context = |scope: &Graceful, handler: Arc<dyn InboundHandler>| IpContext {
+    let context = |scope: &Graceful, handler: Arc<dyn InboundHandler>| EchoConfig {
         admission: scope.admission().clone(),
         work: scope.work().clone(),
         handler,
@@ -144,7 +144,7 @@ async fn replay(actions: &[Action], ipv6: bool, direct: bool, idle: Duration) {
     let runner = tokio::spawn(run(
         queues,
         1500,
-        IpContext {
+        EchoConfig {
             admission: graceful.admission().clone(),
             work: graceful.work().clone(),
             handler: Arc::new(Handler { direct, opened }),

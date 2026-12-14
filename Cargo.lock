@@ -2278,6 +2278,7 @@ dependencies = [
  "crossbeam-queue",
  "fearless_simd",
  "futures-util",
+ "parking_lot 0.13.0",
  "plumbd-core",
  "plumbd-netstack",
  "proptest",

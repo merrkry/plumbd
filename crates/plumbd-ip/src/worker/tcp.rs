@@ -9,18 +9,23 @@ use plumbd_netstack::wire::TcpControl;
 use tokio::time::Instant;
 
 pub(super) struct TcpEntry {
+    _session: crate::fragments::Session,
     pub connection: tcp::Connection,
     pub generation: u64,
     pub deadline: Option<Instant>,
     pub blocked: Option<BlockedToken>,
-    pub half_open: bool,
+    pub handler: Option<crate::Handler>,
     pub _tracking: Option<WorkGuard>,
 }
 
-fn spawn_tcp_handler(context: &IpContext, flow: FlowKey, stream: tcp::Stream) -> Option<WorkGuard> {
+fn spawn_tcp_handler(
+    context: &IpContext,
+    handler: crate::Handler,
+    flow: FlowKey,
+    stream: tcp::Stream,
+) -> Option<WorkGuard> {
     let (session_ctx, session_cancel) = context.work.child();
     let tracking = session_ctx.track().ok()?;
-    let handler = context.handler.clone();
     let fut = handler.handle_tcp(
         &session_ctx,
         plumbd_core::IncomingTcp::accepted(
@@ -44,7 +49,7 @@ fn spawn_tcp_handler(context: &IpContext, flow: FlowKey, stream: tcp::Stream) ->
 impl Worker {
     pub(super) fn remove_tcp(&mut self, flow: &FlowKey) -> Option<TcpEntry> {
         let entry = self.tcp.remove(flow)?;
-        if entry.half_open {
+        if entry.handler.is_some() {
             debug_assert!(self.half_open_tcp > 0);
             self.half_open_tcp -= 1;
         }
@@ -74,12 +79,13 @@ impl Worker {
             .poll(now, self.stopping, &self.output, &mut self.arena);
 
         if let Some(stream) = turn.accepted {
-            debug_assert!(entry.half_open);
+            debug_assert!(entry.handler.is_some());
             debug_assert!(self.half_open_tcp > 0);
-            entry.half_open = false;
+            let handler = entry.handler.take();
             self.half_open_tcp -= 1;
             if !matches!(turn.progress, tcp::Progress::Closed)
-                && let Some(tracking) = spawn_tcp_handler(&self.context, flow, stream)
+                && let Some(handler) = handler
+                && let Some(tracking) = spawn_tcp_handler(&self.context, handler, flow, stream)
             {
                 entry._tracking = Some(tracking);
             }
@@ -107,6 +113,7 @@ impl Worker {
         packet: Packet<'_>,
         frame: Option<&crate::Received>,
         verified: bool,
+        handler: Option<crate::Handler>,
         now: Instant,
     ) -> std::io::Result<bool> {
         let Some((flow, repr)) = packet.tcp_with_checksum(verified) else {
@@ -150,7 +157,11 @@ impl Worker {
         }
 
         if !self.tcp.contains_key(&flow) {
-            if repr.control != TcpControl::Syn || repr.ack_number.is_some() || self.stopping {
+            if repr.control != TcpControl::Syn
+                || repr.ack_number.is_some()
+                || self.stopping
+                || handler.is_none()
+            {
                 let _ = tcp::reject(&mut self.arena, &self.output, &packet.ip, &repr);
                 return Ok(false);
             }
@@ -176,11 +187,15 @@ impl Worker {
             self.tcp.insert(
                 flow,
                 TcpEntry {
+                    _session: self
+                        .shared
+                        .fragments
+                        .register(crate::TransportProtocol::Tcp, flow),
                     connection,
                     generation,
                     deadline: None,
                     blocked: None,
-                    half_open: true,
+                    handler,
                     _tracking: None,
                 },
             );

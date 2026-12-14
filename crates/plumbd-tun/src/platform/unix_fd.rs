@@ -5,7 +5,8 @@
 //! descriptor remains open and reusable across engine restarts after `AsyncFd`
 //! deregisters on shutdown.
 
-use crate::{BoundTun, IpContext, Result};
+use crate::Result;
+use plumbd_ip::IpInterface;
 use plumbd_ip::{PacketReceive, PacketSend, ReceiveBuffer, Received};
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
@@ -132,13 +133,7 @@ impl PacketSend for ExternalSender {
 
 /// Bind a single-queue TUN runner to an externally owned Unix file descriptor.
 /// Runs on the caller's Tokio runtime and never closes `fd` when stopped.
-pub fn bind_external_fd(
-    name: String,
-    mtu: usize,
-    fd: Arc<OwnedFd>,
-    context: IpContext,
-) -> Result<BoundTun> {
-    crate::validate_runtime_params(mtu, context.udp_idle_timeout, 1)?;
+pub fn bind_external_fd(name: String, mtu: u16, fd: Arc<OwnedFd>) -> Result<IpInterface> {
     let flags = fcntl_getfl(&*fd).map_err(io::Error::from)?;
     if !flags.contains(OFlags::NONBLOCK) {
         fcntl_setfl(&*fd, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
@@ -160,8 +155,5 @@ pub fn bind_external_fd(
         },
         ExternalSender { fd: async_fd },
     );
-    Ok(BoundTun {
-        name,
-        run: Box::pin(plumbd_ip::run(vec![queue], mtu, context)),
-    })
+    Ok(IpInterface::new(name, mtu, vec![queue]))
 }

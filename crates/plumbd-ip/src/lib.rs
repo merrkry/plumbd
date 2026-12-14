@@ -2,20 +2,25 @@
 
 mod checksum;
 mod endpoint;
+mod forward;
 mod fragments;
 mod packet;
 mod reassembly;
+mod stack;
 mod storage;
 mod tcp;
 mod transmit;
 mod udp;
 mod worker;
 
+use endpoint::IpContext;
 pub use endpoint::{
-    DEFAULT_UDP_IDLE_TIMEOUT, IpContext, PacketReceive, PacketSend, ReceiveBuffer, Received,
-    TcpOffload, run, run_dedicated, validate_runtime_params,
+    DEFAULT_UDP_IDLE_TIMEOUT, PacketReceive, PacketSend, ReceiveBuffer, Received, TcpOffload,
+    validate_runtime_params,
 };
 pub use packet::{IpMeta, TransportProtocol, unicast};
+pub use plumbd_netstack::wire::IpCidr;
+pub use stack::{Action, Handler, IpInterface, IpStack, Route, Router};
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod memory;

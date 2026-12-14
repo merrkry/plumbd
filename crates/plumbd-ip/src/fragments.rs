@@ -3,7 +3,7 @@
 
 use crate::{
     Received,
-    packet::{FragmentKey, REASSEMBLY_LIFETIME},
+    packet::{FlowKey, FragmentKey, REASSEMBLY_LIFETIME, RouteKey, TransportProtocol},
     reassembly::{Lease, Limits},
 };
 use ahash::AHashMap as HashMap;
@@ -19,6 +19,29 @@ use tokio::{sync::Notify, time::Instant};
 const MAX_PENDING_FRAGMENTS: usize = 128;
 const MAX_ENTRIES_PER_SHARD: usize = 1024;
 const MAX_IPV6_IDENTITIES_PER_SHARD: usize = 1024;
+
+// Noninitial fragments lack ports. Only defer a transit packet until offset
+// zero if a live session between these addresses might own the datagram.
+type Pair = (TransportProtocol, std::net::IpAddr, std::net::IpAddr);
+type Counts = Arc<parking_lot::Mutex<HashMap<Pair, usize>>>;
+
+pub(crate) struct Session {
+    counts: Counts,
+    pair: Pair,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock();
+        if let Some(count) = counts.get_mut(&self.pair) {
+            debug_assert!(*count > 0);
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.pair);
+            }
+        }
+    }
+}
 
 pub(crate) struct Binding {
     pub key: FragmentKey,
@@ -104,6 +127,7 @@ impl Pending {
 
 pub(crate) struct Delivery {
     pub owner: usize,
+    pub flow: RouteKey,
     pub binding: Arc<Binding>,
     pub frame: Received,
     pub pending: Option<Pending>,
@@ -117,7 +141,9 @@ impl Delivery {
 
 struct Entry {
     binding: Arc<Binding>,
-    owner: Option<usize>,
+    owner: Option<(usize, RouteKey)>,
+    transit_ranges: plumbd_netstack::storage::Assembler,
+    transit_len: Option<usize>,
     pending: Option<Pending>,
 }
 
@@ -224,6 +250,7 @@ impl Shard {
 }
 
 pub(crate) struct Routes {
+    sessions: Counts,
     shards: Vec<Mutex<Shard>>,
     limits: Limits,
     max_entries: usize,
@@ -249,12 +276,32 @@ impl Routes {
     ) -> Self {
         debug_assert!(count > 0);
         Self {
+            sessions: Default::default(),
             shards: (0..count).map(|_| Mutex::new(Shard::default())).collect(),
             limits,
             max_entries,
             max_ipv6_identities,
             changed: Notify::new(),
         }
+    }
+
+    pub fn register(&self, protocol: TransportProtocol, flow: FlowKey) -> Session {
+        let pair = (protocol, flow.source.ip(), flow.destination.ip());
+        *self.sessions.lock().entry(pair).or_default() += 1;
+        Session {
+            counts: self.sessions.clone(),
+            pair,
+        }
+    }
+
+    pub fn may_own(&self, meta: &crate::IpMeta) -> bool {
+        meta.transport().is_some_and(|protocol| {
+            self.sessions.lock().contains_key(&(
+                protocol,
+                meta.ip.src_addr().into(),
+                meta.ip.dst_addr().into(),
+            ))
+        })
     }
 
     fn lock(&self, shard: usize) -> MutexGuard<'_, Shard> {
@@ -272,7 +319,7 @@ impl Routes {
         &self,
         shard: usize,
         key: FragmentKey,
-        first_owner: Option<usize>,
+        first_owner: Option<(usize, RouteKey)>,
         admit_new: bool,
         frame: Received,
         now: Instant,
@@ -306,6 +353,8 @@ impl Routes {
                         _lease: lease,
                     }),
                     owner: None,
+                    transit_ranges: plumbd_netstack::storage::Assembler::new(),
+                    transit_len: None,
                     pending: None,
                 },
             );
@@ -330,8 +379,9 @@ impl Routes {
             return newly_rejected
                 .then_some(entry.owner)
                 .flatten()
-                .map(|owner| Delivery {
+                .map(|(owner, flow)| Delivery {
                     owner,
+                    flow,
                     binding: entry.binding.clone(),
                     frame: Received::new(bytes::Bytes::new(), 0),
                     pending: None,
@@ -369,9 +419,10 @@ impl Routes {
         if entry.owner.is_none() {
             entry.owner = first_owner;
         }
-        if let Some(owner) = entry.owner {
+        if let Some((owner, flow)) = entry.owner {
             return Some(Delivery {
                 owner,
+                flow,
                 binding: entry.binding.clone(),
                 frame,
                 pending: entry.pending.take(),
@@ -390,6 +441,42 @@ impl Routes {
             state.remove_entry(&key);
         }
         None
+    }
+
+    // When the ports select transit, keep only the ranges until the last
+    // missing piece arrives. Release the ID without waiting for expiry.
+    pub fn settle_transit(&self, delivery: &Delivery) {
+        let binding = &delivery.binding;
+        let mut state = self.lock(binding.shard);
+        let Some(entry) = state
+            .entries
+            .get_mut(&binding.key)
+            .filter(|entry| Arc::ptr_eq(&entry.binding, binding))
+        else {
+            return;
+        };
+        let pending = delivery
+            .pending
+            .iter()
+            .flat_map(|pending| pending.frames.iter());
+        for frame in pending.chain(std::iter::once(&delivery.frame)) {
+            let Some(meta) = &frame.ip else { continue };
+            let Some(fragment) = meta.fragment else {
+                continue;
+            };
+            let offset = usize::from(fragment.offset);
+            let len = meta.ip.payload_len();
+            if !fragment.more {
+                entry.transit_len = Some(offset + len);
+            }
+            if entry.transit_ranges.add(offset, len).is_err() {
+                // Leave unusually sparse datagrams to the bounded expiry table.
+                return;
+            }
+        }
+        if Some(entry.transit_ranges.peek_front()) == entry.transit_len {
+            state.remove_entry(&binding.key);
+        }
     }
 
     pub fn settle(&self, binding: &Arc<Binding>, decoder: &crate::packet::Decoder, now: Instant) {

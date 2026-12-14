@@ -2,9 +2,9 @@ use crate::{
     PolicyState,
     bindings::{
         borrow_handle, dns_client_config_from_wit, endpoint_from_wit, inbound_id_to_wit,
-        map_engine_error, outbound_config_from_wit, outbound_id_to_wit, protocol_from_wit,
-        session_event_to_wit, session_id_from_wit, session_snapshot_to_wit, tun_from_wit, types,
-        wit_engine,
+        map_engine_error, outbound_config_from_wit, outbound_id_to_wit, prefix_from_wit,
+        protocol_from_wit, session_event_to_wit, session_id_from_wit, session_snapshot_to_wit,
+        tun_from_wit, types, wit_engine,
     },
     dispatch::{self, Request},
     dns::{DnsRequest, Query, Response},
@@ -234,7 +234,7 @@ impl PolicyState {
     ) -> Result<wit_engine::Binding, types::EngineError> {
         let address = match addr {
             InboundAddress::Socket(a) => types::InboundAddress::Socket(a.to_string()),
-            InboundAddress::Tun(n) => types::InboundAddress::Tun(n),
+            InboundAddress::Ip(n) => types::InboundAddress::Ip(n),
         };
         Ok(wit_engine::Binding {
             handle: self.push(inbound)?,
@@ -348,14 +348,19 @@ impl wit_engine::Host for PolicyState {
         self.push(Server::dns(network::transports(protocols), target).map_err(map_engine_error)?)
     }
 
-    fn bind_tun(
+    fn bind_ip(
         &mut self,
-        config: types::TunInboundConfig,
+        interfaces: Vec<types::IpInterface>,
     ) -> Result<wit_engine::Binding, types::EngineError> {
-        let bound = self
-            .engine
-            .bind_tun(plumbd_engine::TunSource::System(tun_from_wit(config)?))
-            .map_err(map_engine_error)?;
+        let sources = interfaces
+            .into_iter()
+            .map(|link| match link {
+                types::IpInterface::Tun(config) => {
+                    tun_from_wit(config).map(plumbd_engine::IpSource::Tun)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bound = self.engine.bind_ip(sources).map_err(map_engine_error)?;
         self.binding(bound)
     }
 
@@ -372,15 +377,31 @@ impl wit_engine::Host for PolicyState {
         Ok(())
     }
 
-    fn serve_tun(
+    fn serve_ip(
         &mut self,
         input: Resource<Inbound>,
-        handler: Resource<Handler>,
+        routes: Vec<types::IpRoute>,
     ) -> Result<(), types::EngineError> {
+        use plumbd_engine::{IpAction, IpRoute};
         let input = borrow_handle(&self.table, &input)?;
-        input
-            .serve_tun(borrow_handle(&self.table, &handler)?)
-            .map_err(map_engine_error)?;
+        let mut rules = Vec::with_capacity(routes.len());
+        for route in routes {
+            let destination = route.destination.map(prefix_from_wit).transpose()?;
+            let action = match route.action {
+                types::IpAction::Local => IpAction::Local,
+                types::IpAction::Intercept(handler) => {
+                    IpAction::Intercept(borrow_handle(&self.table, &handler)?.into())
+                }
+                types::IpAction::Forward(name) => IpAction::Forward(name),
+                types::IpAction::Drop => IpAction::Drop,
+            };
+            rules.push(IpRoute {
+                ingress: route.ingress,
+                destination,
+                action,
+            });
+        }
+        input.serve_ip(rules).map_err(map_engine_error)?;
         self.listening(&input);
         Ok(())
     }
