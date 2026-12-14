@@ -1,0 +1,22 @@
+[package]
+name = "plumbd-wireguard"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+gotatun-noise.workspace = true
+gotatun-packet.workspace = true
+ip_network.workspace = true
+ip_network_table.workspace = true
+plumbd-core.workspace = true
+plumbd-ip.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "test-util"] }
+
+[lints]
+workspace = true
