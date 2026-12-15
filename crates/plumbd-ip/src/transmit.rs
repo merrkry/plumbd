@@ -7,6 +7,11 @@ use std::net::SocketAddr;
 #[derive(Debug)]
 pub(crate) enum Transmit {
     Packet(Bytes),
+    /// Forwarded packets retain individual buffers outside the TCP packet arena.
+    Forwarded {
+        packet: Bytes,
+        allocation_size: usize,
+    },
     PacketVectors {
         packet: Bytes,
         payload: Vec<Bytes>,
@@ -31,6 +36,13 @@ impl Transmit {
     pub(crate) fn size(&self) -> usize {
         match self {
             Self::Packet(packet) => storage::charge(packet.len()),
+            Self::Forwarded {
+                packet,
+                allocation_size,
+            } => {
+                debug_assert!(packet.len() <= *allocation_size);
+                *allocation_size
+            }
             Self::PacketVectors { packet, payload }
             | Self::TcpOffload {
                 packet, payload, ..

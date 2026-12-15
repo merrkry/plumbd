@@ -21,9 +21,12 @@ pub(crate) fn send(frame: Received, mtu: usize, output: &queue::Sender<Transmit>
         if bytes.len() > mtu {
             return false;
         }
-        let mut bytes = bytes
-            .try_into_mut()
-            .unwrap_or_else(|bytes| BytesMut::from(&bytes[..]));
+        // A unique slice can retain storage before its start. A copy releases
+        // the input allocation and only needs its own capacity on the queue.
+        let (mut bytes, retained) = match bytes.try_into_mut() {
+            Ok(bytes) => (bytes, frame.allocation_size),
+            Err(bytes) => (BytesMut::from(&bytes[..]), 0),
+        };
         prepare(
             &mut bytes,
             ip,
@@ -31,7 +34,7 @@ pub(crate) fn send(frame: Received, mtu: usize, output: &queue::Sender<Transmit>
             frame.checksum_verified && !meta.is_fragment(),
             0,
         );
-        return output.try_send(Transmit::Packet(bytes.freeze())).is_ok();
+        return enqueue(output, bytes, retained);
     };
 
     let size = usize::from(size.get());
@@ -66,11 +69,20 @@ pub(crate) fn send(frame: Received, mtu: usize, output: &queue::Sender<Transmit>
             UdpPacket::new_unchecked(&mut packet[start..]).set_len((chunk.len() + 8) as u16);
         }
         prepare(&mut packet, ip, start, true, index as u16);
-        if output.try_send(Transmit::Packet(packet.freeze())).is_err() {
+        if !enqueue(output, packet, 0) {
             return false;
         }
     }
     true
+}
+
+fn enqueue(output: &queue::Sender<Transmit>, packet: BytesMut, retained: usize) -> bool {
+    output
+        .try_send(Transmit::Forwarded {
+            allocation_size: retained.max(packet.capacity()),
+            packet: packet.freeze(),
+        })
+        .is_ok()
 }
 
 fn prepare(bytes: &mut [u8], ip: &IpRepr, start: usize, checksum: bool, index: u16) {

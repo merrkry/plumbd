@@ -400,10 +400,11 @@ fn forwarding_restores_tcp_and_udp_segments_before_applying_the_mtu() {
             } else {
                 frame.udp_segment_size = std::num::NonZeroU16::new(1000)
             }
-            let (tx, mut rx) = queue::channel(16384, Transmit::size);
+            // Three independently allocated segments fit in this queue together.
+            let (tx, mut rx) = queue::channel(4096, Transmit::size);
             assert!(crate::forward::send(frame, 1280, &tx));
             for (index, chunk) in payload.chunks(1000).enumerate() {
-                let Transmit::Packet(bytes) = rx.try_recv().unwrap() else {
+                let Transmit::Forwarded { packet: bytes, .. } = rx.try_recv().unwrap() else {
                     panic!("expected IP packet")
                 };
                 let packet = Decoder::default().decode(&bytes, Instant::now()).unwrap();
@@ -517,17 +518,37 @@ async fn local_tcp_rejects_closed_ports_only_for_owned_addresses() {
 
 #[test]
 fn full_egress_drops_a_packet_and_recovers_when_capacity_returns() {
-    let bytes = opaque(test_flow(false, 1000, 2000), 2, 8);
+    let mut buffer = Vec::with_capacity(8192);
+    buffer.extend_from_slice(&opaque(test_flow(false, 1000, 2000), 2, 1180));
+    let allocation_size = buffer.capacity();
+    let bytes = Bytes::from(buffer);
     let frame = || {
-        let mut frame = Received::new(bytes.clone(), bytes.len());
+        // The shared input must be copied to update the IP header.
+        let mut frame = Received::new(bytes.clone(), allocation_size);
         frame.ip = IpMeta::parse(&bytes);
         frame
     };
-    let (tx, mut rx) = queue::channel(1, Transmit::size);
-    assert!(crate::forward::send(frame(), 1280, &tx));
+    let (tx, mut rx) = queue::channel(4096, Transmit::size);
+    for _ in 0..3 {
+        assert!(crate::forward::send(frame(), 1280, &tx));
+    }
     assert!(!crate::forward::send(frame(), 1280, &tx));
-    rx.try_recv().unwrap();
+    assert_eq!(rx.try_recv().unwrap().size(), bytes.len());
     assert!(crate::forward::send(frame(), 1280, &tx));
+}
+
+#[test]
+fn forwarding_a_unique_slice_accounts_for_its_backing_buffer() {
+    let mut buffer = vec![0; 4096];
+    let packet = opaque(test_flow(false, 1000, 2000), 2, 1180);
+    let offset = buffer.len() - packet.len();
+    buffer[offset..].copy_from_slice(&packet);
+    let bytes = Bytes::from(buffer).slice(offset..);
+    let mut frame = Received::new(bytes, 4096);
+    frame.ip = IpMeta::parse(&frame.bytes);
+    let (tx, mut rx) = queue::channel(4096, Transmit::size);
+    assert!(crate::forward::send(frame, 1280, &tx));
+    assert_eq!(rx.try_recv().unwrap().size(), 4096);
 }
 
 #[test]
