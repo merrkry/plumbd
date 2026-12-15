@@ -12,3 +12,4 @@ Describe only protocol behavior that a peer can observe. Leave out internal crat
 - [Hysteria 2](hysteria2.md)
 - [SOCKS5](socks5.md)
 - [TUN](tun.md)
+- [WireGuard](wireguard.md)

@@ -259,6 +259,30 @@ fn shared_socket_uses_the_most_specific_prefix_in_both_directions() {
 }
 
 #[test]
+fn endpoint_updates_preserve_the_session_and_allow_further_roaming() {
+    let mut hub = device(1, vec![peer(2, &["10.0.0.2/32"])]);
+    let mut remote = peer(1, &["10.0.0.1/32"]);
+    remote.endpoint = None;
+    let key = remote.public_key;
+    let mut client = device(2, vec![remote]);
+
+    client.send(&ipv4(2, 1)).assert_empty();
+    client.update_endpoint(key, endpoint(1)).unwrap();
+    // The handshake delivers only the packet that triggered it.
+    handshake(&mut client, 2, &mut hub);
+
+    client.update_endpoint(key, endpoint(3)).unwrap();
+    let request = ipv4(2, 1);
+    let data = client.send(&request).single(endpoint(3));
+    assert_eq!(hub.recv(endpoint(2), &data).local, [request]);
+
+    let reply = ipv4(1, 2);
+    let data = hub.send(&reply).single(endpoint(2));
+    assert_eq!(client.recv(endpoint(1), &data).local, [reply]);
+    client.send(&ipv4(2, 1)).single(endpoint(1));
+}
+
+#[test]
 fn only_fresh_authenticated_packets_can_move_the_endpoint() {
     let mut hub = device(1, vec![peer(2, &["10.0.0.2/32"])]);
     let mut a = device(2, vec![peer(1, &["10.0.0.1/32"])]);
