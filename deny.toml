@@ -5,6 +5,10 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+  # Remove this exception and the matching bans when crypto_box uses a patched version (see #103).
+  { id = "RUSTSEC-2026-0620", reason = "The AVX-512 backend in curve25519-dalek 4.1.3 requires nightly Rust. Plumbd builds with stable Rust." },
+]
 
 [licenses]
 version = 2
@@ -35,6 +39,11 @@ exceptions = [
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+  { crate = "curve25519-dalek:>=1.1.0, <4.1.3" },
+  { crate = "curve25519-dalek@4.1.3", wrappers = ["crypto_box"] },
+  { crate = "curve25519-dalek:>4.1.3, <5.1.0" },
+]
 
 [sources]
 unknown-registry = "deny"
