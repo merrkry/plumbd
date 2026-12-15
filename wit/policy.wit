@@ -597,8 +597,9 @@ interface engine {
     resolve: func(source: borrow<resolver>, host: string) -> result<resolution, engine-error>;
 
     record question { name: string, record-type: u16, dns-class: u16 }
-    resource dns-query {
-        question: func() -> question;
+    /// Deliver the question with the handle. The complete message stays on the host.
+    record dns-query { handle: dns-query-handle, question: question }
+    resource dns-query-handle {
         addresses: func(ips: list<ip-address>, ttl: u32) -> result<dns-response, engine-error>;
         cname: func(name: string, ttl: u32) -> result<dns-response, engine-error>;
         reply: func(code: u16) -> result<dns-response, engine-error>;
@@ -628,8 +629,8 @@ interface engine {
         records: func(section: dns-section) -> result<list<dns-record>, engine-error>;
     }
     new-query: func(name: string, record-type: u16) -> result<dns-query, engine-error>;
-    exchange-dns: async func(client: borrow<dns-client>, query: borrow<dns-query>) -> result<dns-response, engine-error>;
-    handle-dns: async func(handler: borrow<dns-handler>, query: borrow<dns-query>) -> result<option<dns-response>, engine-error>;
+    exchange-dns: async func(client: borrow<dns-client>, query: borrow<dns-query-handle>) -> result<dns-response, engine-error>;
+    handle-dns: async func(handler: borrow<dns-handler>, query: borrow<dns-query-handle>) -> result<option<dns-response>, engine-error>;
     resource dns-request { cancelled: async func(); }
     record dns-call { query: dns-query, request: dns-request }
     record dns-registration { handle: dns-handler, requests: stream<dns-call> }

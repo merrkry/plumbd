@@ -527,8 +527,9 @@ impl wit_engine::Host for PolicyState {
         &mut self,
         name: String,
         kind: u16,
-    ) -> Result<Resource<Query>, types::EngineError> {
-        self.push(Query::new(name, kind)?)
+    ) -> Result<wit_engine::DnsQuery, types::EngineError> {
+        self.push_query(Query::new(name, kind)?)
+            .map_err(|err| types::EngineError::Other(err.to_string()))
     }
 
     fn resolve(

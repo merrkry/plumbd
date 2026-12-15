@@ -1,6 +1,6 @@
 use super::types;
 use plumbd_policy_sdk::{
-    Connection, HttpRequest, IncomingRequest, Outcome, dns::record_type, engine, forward,
+    Connection, DnsQuery, HttpRequest, IncomingRequest, Outcome, dns::record_type, engine, forward,
     http_types, spawn_local, tcp_handler,
 };
 use std::cell::Cell;
@@ -103,7 +103,7 @@ pub async fn pending<C: Connection>(
                 let resolver = client.resolver()?;
                 resolver.resolve("pending.test").await?;
             } else {
-                let query = engine::new_query("pending.test", record_type::A)?;
+                let query = DnsQuery::new("pending.test", record_type::A)?;
                 client.exchange(&query).await?;
             }
         }

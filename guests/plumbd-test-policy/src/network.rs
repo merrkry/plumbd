@@ -1,7 +1,7 @@
 use super::lifecycle::get;
 use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt, future::select_ok};
 use plumbd_policy_sdk::{
-    Dialer, Outcome, Request, TcpConnection, TcpSocket, UdpConnection, UdpSocket,
+    Dialer, DnsQuery, Outcome, Request, TcpConnection, TcpSocket, UdpConnection, UdpSocket,
     dns::{class, rcode, record_type},
     dns_handler, domain_endpoint,
     engine::{self, ConnectionState, DnsData, DnsSection, DnsTarget},
@@ -147,7 +147,7 @@ async fn cancellation() -> Result<()> {
 }
 
 pub async fn inspect_dns(client: &types::DnsClient) -> Result<()> {
-    let query = engine::new_query("wasm.local", record_type::TXT)?;
+    let query = DnsQuery::new("wasm.local", record_type::TXT)?;
     let response = client.exchange(&query).await?;
     let answers = response.records(DnsSection::Answer)?;
     assert!(
@@ -197,9 +197,12 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
         })
     })?;
     let server = engine::create_dns_server(Transports::Both, DnsTarget::Handler(dns.clone()))?;
-    let silent = engine::new_query("drop.test", record_type::A)?;
+    let silent = DnsQuery::new("drop.test", record_type::A)?;
     assert!(engine::handle_dns(&dns, &silent).await?.is_none());
-    let local = engine::new_query("local.test", record_type::A)?;
+    let local = DnsQuery::new("local.test", record_type::A)?;
+    assert_eq!(local.question().name, "local.test.");
+    assert_eq!(local.question().record_type, record_type::A);
+    assert_eq!(local.question().dns_class, class::IN);
     let response = engine::handle_dns(&dns, &local)
         .await?
         .ok_or_else(|| types::EngineError::Other("missing local DNS response".into()))?;
@@ -207,7 +210,7 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
     assert!(
         matches!(answers[0].data, DnsData::Address(ip) if IpAddr::from(ip) == IpAddr::from([192, 0, 2, 3]))
     );
-    let absent = engine::new_query("absent.test", record_type::A)?;
+    let absent = DnsQuery::new("absent.test", record_type::A)?;
     let negative = engine::handle_dns(&dns, &absent)
         .await?
         .ok_or_else(|| types::EngineError::Other("missing absent DNS response".into()))?;
@@ -263,7 +266,7 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
 }
 
 /// Serve DNS over a supplied flow before opening either external listener.
-async fn internal_udp(dns: &types::DnsHandler, query: &engine::DnsQuery) -> Result<()> {
+async fn internal_udp(dns: &types::DnsHandler, query: &DnsQuery) -> Result<()> {
     let (client, input) = engine::udp_pair()?;
     let binding = engine::bind_datagrams(
         input,

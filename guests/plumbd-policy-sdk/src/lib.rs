@@ -14,7 +14,7 @@ pub use bindings::export as export_policy;
 pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
 pub mod dns;
 mod http;
-pub use dns::{dns_handler, resolver};
+pub use dns::{DnsQuery, dns_handler, resolver};
 pub use http::HttpRequest;
 pub mod rules;
 pub mod storage;

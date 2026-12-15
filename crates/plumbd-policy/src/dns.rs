@@ -46,6 +46,20 @@ fn parse_name(input: &str) -> Result<Name> {
 }
 
 impl PolicyState {
+    pub(crate) fn push_query(&mut self, query: Query) -> wasmtime::Result<wit::DnsQuery> {
+        debug_assert_eq!(query.0.queries.len(), 1);
+        let q = &query.0.queries[0];
+        let question = wit::Question {
+            name: q.name().to_ascii(),
+            record_type: q.query_type().into(),
+            dns_class: q.query_class().into(),
+        };
+        Ok(wit::DnsQuery {
+            handle: self.table.push(query)?,
+            question,
+        })
+    }
+
     fn dns_reply(&self, query: &Resource<Query>, code: u16) -> Result<Message> {
         let query = self
             .table
@@ -55,19 +69,10 @@ impl PolicyState {
     }
 }
 
-impl wit::HostDnsQuery for PolicyState {
+impl wit::HostDnsQueryHandle for PolicyState {
     fn drop(&mut self, r: Resource<Query>) -> wasmtime::Result<()> {
         self.table.delete(r)?;
         Ok(())
-    }
-
-    fn question(&mut self, r: Resource<Query>) -> wasmtime::Result<wit::Question> {
-        let q = &self.table.get(&r)?.0.queries[0];
-        Ok(wit::Question {
-            name: q.name().to_ascii(),
-            record_type: q.query_type().into(),
-            dns_class: q.query_class().into(),
-        })
     }
 
     fn addresses(
@@ -193,7 +198,7 @@ impl Delivery for Call {
             return Ok(None);
         }
         Ok(Some(wit::DnsCall {
-            query: state.table.push(self.query)?,
+            query: state.push_query(self.query)?,
             request: state.table.push(self.request)?,
         }))
     }
