@@ -1,9 +1,8 @@
 package plumbd:policy@0.1.0;
 
-/// Loaders consume the stream. Check the producer's completion future before
-/// using the result, since a closed stream can also indicate a read error.
 interface rules {
     use types.{ip-address};
+    use storage.{blob};
 
     enum format { mrs, srs }
 
@@ -39,8 +38,9 @@ interface rules {
         union: static async func(sets: list<borrow<ip-set>>) -> result<ip-set, load-error>;
     }
 
-    load-geosite: async func(data: stream<u8>) -> result<geosite, load-error>;
-    load-geoip: async func(data: stream<u8>) -> result<geoip, load-error>;
-    load-domains: async func(encoding: format, data: stream<u8>) -> result<domain-set, load-error>;
-    load-ips: async func(encoding: format, data: stream<u8>) -> result<ip-set, load-error>;
+    input-limit: func() -> u64;
+    load-geosite: async func(data: borrow<blob>) -> result<geosite, load-error>;
+    load-geoip: async func(data: borrow<blob>) -> result<geoip, load-error>;
+    load-domains: async func(encoding: format, data: borrow<blob>) -> result<domain-set, load-error>;
+    load-ips: async func(encoding: format, data: borrow<blob>) -> result<ip-set, load-error>;
 }

@@ -2,16 +2,9 @@ use crate::{
     PolicyState,
     bindings::rules::{self, LoadError},
 };
+use bytes::Bytes;
 use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, MAX_INPUT, Selector};
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-};
-use tokio::sync::oneshot;
-use wasmtime::{
-    StoreContextMut,
-    component::{Accessor, HasSelf, Resource, Source, StreamConsumer, StreamReader, StreamResult},
-};
+use wasmtime::component::{Accessor, HasSelf, Resource};
 
 type Store = Accessor<PolicyState, HasSelf<PolicyState>>;
 type Result<T> = std::result::Result<T, LoadError>;
@@ -40,58 +33,10 @@ fn io(err: impl std::fmt::Display) -> LoadError {
     LoadError::Io(err.to_string())
 }
 
-struct Input {
-    data: Vec<u8>,
-    done: Option<oneshot::Sender<Result<Vec<u8>>>>,
-}
-
-impl StreamConsumer<PolicyState> for Input {
-    type Item = u8;
-    fn poll_consume<'a>(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        store: StoreContextMut<'a, PolicyState>,
-        source: Source<'a, u8>,
-        _: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        let mut src = source.as_direct(store);
-        let chunk = src.remaining()?;
-        if chunk.len() > MAX_INPUT - self.data.len() {
-            if let Some(tx) = self.done.take() {
-                let _ = tx.send(Err(LoadError::LimitExceeded("input".into())));
-            }
-            return Poll::Ready(Ok(StreamResult::Dropped));
-        }
-        let n = chunk.len();
-        self.data.extend_from_slice(chunk);
-        src.mark_read(n);
-        Poll::Ready(Ok(StreamResult::Completed))
-    }
-}
-
-// Wasmtime drops the consumer when the producer closes its stream.
-impl Drop for Input {
-    fn drop(&mut self) {
-        if let Some(tx) = self.done.take() {
-            let _ = tx.send(Ok(std::mem::take(&mut self.data)));
-        }
-    }
-}
-
-async fn read(store: &Store, stream: StreamReader<u8>) -> Result<Vec<u8>> {
-    let (tx, rx) = oneshot::channel();
+fn input(store: &Store, blob: Resource<Bytes>) -> Result<Bytes> {
     store
-        .with(|mut ctx| {
-            stream.pipe(
-                &mut ctx,
-                Input {
-                    data: Vec::new(),
-                    done: Some(tx),
-                },
-            )
-        })
-        .map_err(io)?;
-    rx.await.map_err(io)?
+        .with(|mut ctx| ctx.get().table.get(&blob).cloned())
+        .map_err(io)
 }
 
 async fn build<T: Send + 'static>(
@@ -102,34 +47,38 @@ async fn build<T: Send + 'static>(
     store.with(|mut ctx| ctx.get().table.push(item)).map_err(io)
 }
 
-impl rules::Host for PolicyState {}
+impl rules::Host for PolicyState {
+    fn input_limit(&mut self) -> u64 {
+        MAX_INPUT as u64
+    }
+}
 
 impl rules::HostWithStore<PolicyState> for HasSelf<PolicyState> {
-    async fn load_geosite(store: &Store, stream: StreamReader<u8>) -> Result<Resource<GeoSite>> {
-        let data = read(store, stream).await?;
-        build(store, move || GeoSite::load(data.into())).await
+    async fn load_geosite(store: &Store, blob: Resource<Bytes>) -> Result<Resource<GeoSite>> {
+        let data = input(store, blob)?;
+        build(store, move || GeoSite::load(data)).await
     }
 
-    async fn load_geoip(store: &Store, stream: StreamReader<u8>) -> Result<Resource<GeoIp>> {
-        let data = read(store, stream).await?;
-        build(store, move || GeoIp::load(data.into())).await
+    async fn load_geoip(store: &Store, blob: Resource<Bytes>) -> Result<Resource<GeoIp>> {
+        let data = input(store, blob)?;
+        build(store, move || GeoIp::load(data)).await
     }
 
     async fn load_domains(
         store: &Store,
         format: rules::Format,
-        stream: StreamReader<u8>,
+        blob: Resource<Bytes>,
     ) -> Result<Resource<DomainSet>> {
-        let data = read(store, stream).await?;
+        let data = input(store, blob)?;
         build(store, move || DomainSet::load(format.into(), &data)).await
     }
 
     async fn load_ips(
         store: &Store,
         format: rules::Format,
-        stream: StreamReader<u8>,
+        blob: Resource<Bytes>,
     ) -> Result<Resource<IpSet>> {
-        let data = read(store, stream).await?;
+        let data = input(store, blob)?;
         build(store, move || IpSet::load(format.into(), &data)).await
     }
 }

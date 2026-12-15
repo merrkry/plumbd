@@ -88,6 +88,12 @@ impl PolicyHandler for TestPolicy {
             .transpose()?;
 
         let outbound = plumbd_policy_sdk::system().outbound()?;
+        if let Some(url) = env_var("PLUMBD_RULE_URL") {
+            let phase = env_var("PLUMBD_RULE_PHASE").unwrap_or_default();
+            return rules::updates(&outbound, &url, &phase)
+                .await
+                .map_err(|e| types::EngineError::Other(format!("{e:?}")));
+        }
         if let Some(authority) = env_var("PLUMBD_HTTP_CLIENT") {
             return network::http(outbound, &authority).await;
         }

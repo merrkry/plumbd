@@ -10,27 +10,83 @@
 //! assert!(!is_subdomain("notexample.org", "example.org"));
 //! ```
 //!
-//! Pass a descriptor from an authorized directory or a response obtained
-//! through the policy's outbound. Both loaders wait for the transfer result.
+//! Use [`Remote`] for a single HTTP GET. Pass the outbound that can reach the
+//! server before any rules are available, or configure a default HTTP outbound.
+//!
+//! ```no_run
+//! # use plumbd_policy_sdk::{Outbound, rules::*};
+//! # async fn example(bootstrap: &Outbound, token: &str) -> Result<(), FetchError> {
+//! let sites = Remote::new("https://rules.example.org/geosite.dat")?
+//!     .via(bootstrap)
+//!     .header("Authorization", format!("Bearer {token}"))
+//!     .load(Geosite::load).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For periodic updates, [`Subscription`] keeps the check time and HTTP
+//! validators. With host-granted storage, [`Subscription::cached`] also
+//! restores the last usable download after restart. Each slot identifies
+//! one subscription, even if its URL or credentials change. Policy decides
+//! when to publish a replacement and how to retry a failed request.
+//!
+//! ```no_run
+//! # use plumbd_policy_sdk::{Outbound, rules::*};
+//! # use std::time::Duration;
+//! # async fn example(bootstrap: &Outbound, regular: &Outbound, user: &str, password: &str) -> Result<(), FetchError> {
+//! let request = Remote::new("https://rules.example.org/direct.mrs")?
+//!     .basic_auth(user, password)?
+//!     .query("region", "eu");
+//! let mut feed = Subscription::cached("direct-eu", async |source| {
+//!     DomainSet::load(Format::Mrs, source).await
+//! })?;
+//! let mut current = feed.load(&request.clone().via(bootstrap)).await?;
+//! # let _ = current.matches("example.org");
+//! let delay = feed.last_checked()
+//!     .and_then(|checked| checked.elapsed().ok())
+//!     .map_or(Duration::ZERO, |age| Duration::from_hours(24).saturating_sub(age));
+//! plumbd_policy_sdk::time::sleep(delay).await;
+//! if let Some(next) = feed.refresh(&request.via(regular)).await? {
+//!     current = next;
+//! }
+//! # let _ = current;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! To start before networking is available, call [`Subscription::restore`]
+//! and use [`Subscription::install`] with a local file if the cache is empty.
+//! Both operations use the same parser as a refresh.
+//!
+//! All loaders borrow a [`Blob`]. For custom producers use [`Blob::read`] with
+//! [`input_limit`] and check the producer's completion before using the blob.
+//! The file and HTTP helpers perform this check for you.
 //! Selections and unions own their indexes independently of the inputs.
 //! Each set caches recent positive and negative answers in guest memory.
 //! Misses go to the host, which handles all normalization and matching.
 //!
 //! ```no_run
-//! # use plumbd_policy_sdk::{filesystem::Descriptor, http_types::Response, rules::*};
-//! # async fn example(file: &Descriptor, response: Response) -> Result<(), LoadError> {
-//! let db = Geosite::load(Source::File(file)).await?;
+//! # use plumbd_policy_sdk::{Blob, filesystem::Descriptor, http_types::Response, rules::*};
+//! # async fn example(file: &Descriptor, response: Response) -> Result<(), FetchError> {
+//! let data = Blob::from_file(file, input_limit()).await?;
+//! let db = Geosite::load(&data).await?;
 //! let local = db.select(vec!["cn".into(), "google@cn".into()]).await?;
-//! let extra = DomainSet::load(Format::Mrs, Source::Http(response)).await?;
+//! if response.get_status_code() != 200 {
+//!     return Err(FetchError::Status(response.get_status_code()));
+//! }
+//! let data = Blob::from_response(response, input_limit()).await?;
+//! let extra = DomainSet::load(Format::Mrs, &data).await?;
 //! let direct = DomainSet::union(vec![&local, &extra]).await?;
 //! let matched = direct.matches("www.example.org");
 //! # Ok(())
 //! # }
 //! ```
 mod cache;
+mod remote;
+pub use remote::{FetchError, Remote, Subscription};
 
+use crate::Blob;
 use crate::bindings::plumbd::policy::rules as raw;
-use crate::{filesystem::Descriptor, http_types::Response, wit_future};
 use cache::Cache;
 pub use plumbd_address::{
     domain::{is_strict_subdomain, is_subdomain},
@@ -39,9 +95,8 @@ pub use plumbd_address::{
         is_unique_local,
     },
 };
-pub use raw::{Format, LoadError, Selector};
+pub use raw::{Format, LoadError, Selector, input_limit};
 use std::net::IpAddr;
-use wit_bindgen::StreamReader;
 
 impl From<&str> for Selector {
     fn from(category: &str) -> Self {
@@ -49,42 +104,6 @@ impl From<&str> for Selector {
         Self {
             category: parts.next().unwrap_or_default().into(),
             attributes: parts.map(str::to_owned).collect(),
-        }
-    }
-}
-
-/// A file read from offset zero or a complete HTTP response with status 200.
-pub enum Source<'a> {
-    File(&'a Descriptor),
-    Http(Response),
-}
-
-impl Source<'_> {
-    async fn load<T>(
-        self,
-        read: impl AsyncFnOnce(StreamReader<u8>) -> Result<T, LoadError>,
-    ) -> Result<T, LoadError> {
-        match self {
-            Self::File(file) => {
-                let (stream, done) = file.read_via_stream(0);
-                let set = read(stream).await?;
-                done.await
-                    .map_err(|err| LoadError::Io(format!("{err:?}")))?;
-                Ok(set)
-            }
-            Self::Http(response) => {
-                let status = response.get_status_code();
-                if status != 200 {
-                    return Err(LoadError::Io(format!("HTTP {status}")));
-                }
-                let (_tx, rx) = wit_future::new(|| Ok(()));
-                let (stream, trailers) = Response::consume_body(response, rx);
-                let set = read(stream).await?;
-                trailers
-                    .await
-                    .map_err(|err| LoadError::Io(format!("{err:?}")))?;
-                Ok(set)
-            }
         }
     }
 }
@@ -108,25 +127,9 @@ pub struct IpSet {
     cache: Cache<16>,
 }
 
-pub async fn load_geosite(data: StreamReader<u8>) -> Result<Geosite, LoadError> {
-    raw::load_geosite(data).await.map(Geosite)
-}
-
-pub async fn load_geoip(data: StreamReader<u8>) -> Result<Geoip, LoadError> {
-    raw::load_geoip(data).await.map(Geoip)
-}
-
-pub async fn load_domains(format: Format, data: StreamReader<u8>) -> Result<DomainSet, LoadError> {
-    raw::load_domains(format, data).await.map(DomainSet::new)
-}
-
-pub async fn load_ips(format: Format, data: StreamReader<u8>) -> Result<IpSet, LoadError> {
-    raw::load_ips(format, data).await.map(IpSet::new)
-}
-
 impl Geosite {
-    pub async fn load(source: Source<'_>) -> Result<Self, LoadError> {
-        source.load(load_geosite).await
+    pub async fn load(data: &Blob) -> Result<Self, LoadError> {
+        raw::load_geosite(data).await.map(Self)
     }
 
     pub async fn select(&self, categories: Vec<Selector>) -> Result<DomainSet, LoadError> {
@@ -135,8 +138,8 @@ impl Geosite {
 }
 
 impl Geoip {
-    pub async fn load(source: Source<'_>) -> Result<Self, LoadError> {
-        source.load(load_geoip).await
+    pub async fn load(data: &Blob) -> Result<Self, LoadError> {
+        raw::load_geoip(data).await.map(Self)
     }
 
     pub async fn select(&self, categories: Vec<String>) -> Result<IpSet, LoadError> {
@@ -152,10 +155,8 @@ impl DomainSet {
         }
     }
 
-    pub async fn load(format: Format, source: Source<'_>) -> Result<Self, LoadError> {
-        source
-            .load(async |stream| load_domains(format, stream).await)
-            .await
+    pub async fn load(format: Format, data: &Blob) -> Result<Self, LoadError> {
+        raw::load_domains(format, data).await.map(Self::new)
     }
 
     pub async fn union(sets: Vec<&Self>) -> Result<Self, LoadError> {
@@ -177,10 +178,8 @@ impl IpSet {
         }
     }
 
-    pub async fn load(format: Format, source: Source<'_>) -> Result<Self, LoadError> {
-        source
-            .load(async |stream| load_ips(format, stream).await)
-            .await
+    pub async fn load(format: Format, data: &Blob) -> Result<Self, LoadError> {
+        raw::load_ips(format, data).await.map(Self::new)
     }
 
     pub async fn union(sets: Vec<&Self>) -> Result<Self, LoadError> {

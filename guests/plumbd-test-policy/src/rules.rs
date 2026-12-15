@@ -1,9 +1,11 @@
 use plumbd_policy_sdk::{
-    HttpRequest, engine,
+    Blob,
     filesystem::{DescriptorFlags, OpenFlags, PathFlags},
-    http_types::{Method, Scheme},
     preopens,
-    rules::{DomainSet, Geoip, Geosite, IpSet, LoadError, Source},
+    rules::{
+        DomainSet, FetchError, Geoip, Geosite, IpSet, LoadError, Remote, Subscription, input_limit,
+    },
+    storage::StorageError,
     types::Outbound,
 };
 
@@ -12,7 +14,7 @@ pub struct Allow {
     pub ips: IpSet,
 }
 
-pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, LoadError> {
+pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, FetchError> {
     let (dir, _) = preopens::get_directories()
         .into_iter()
         .find(|(_, path)| path == "/rules")
@@ -26,15 +28,24 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, LoadErr
         )
         .await
         .map_err(|e| LoadError::Io(format!("{e:?}")))?;
-    let ips = Geoip::load(Source::File(&file))
+    let data = Blob::from_file(&file, input_limit()).await?;
+    let ips = Geoip::load(&data)
         .await?
         .select(vec!["test".into()])
         .await?;
 
-    let db = fetch(outbound, authority, "/geosite.dat").await?;
-    if fetch(outbound, authority, "/truncated").await.is_ok() {
-        return Err(LoadError::Io("truncated HTTP response accepted".into()));
-    }
+    let db = Remote::new(&format!("http://{authority}/geosite.dat"))?
+        .via(outbound)
+        .load(Geosite::load)
+        .await?;
+    let truncated = Remote::new(&format!("http://{authority}/truncated"))?
+        .via(outbound)
+        .load(Geosite::load)
+        .await;
+    assert!(matches!(
+        truncated,
+        Err(FetchError::Storage(StorageError::Io(_)))
+    ));
     let first = db.select(vec!["one".into()]).await?;
     let second = db.select(vec!["two".into()]).await?;
     assert!(first.matches("a.local"));
@@ -44,12 +55,73 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, LoadErr
     Ok(Allow { domains, ips })
 }
 
-async fn fetch(outbound: &Outbound, authority: &str, path: &str) -> Result<Geosite, LoadError> {
-    let req = HttpRequest::new(Method::Get, Scheme::Http, authority, path)
-        .body(None)
-        .map_err(|e| LoadError::Io(format!("{e:?}")))?;
-    let response = engine::send_http(outbound, req)
-        .await
-        .map_err(|e| LoadError::Io(format!("{e:?}")))?;
-    Geosite::load(Source::Http(response)).await
+pub async fn updates(outbound: &Outbound, url: &str, phase: &str) -> Result<(), FetchError> {
+    let mut feed = Subscription::cached("sites", async |source| {
+        Geosite::load(source)
+            .await?
+            .select(vec!["one".into()])
+            .await
+    })?;
+    if phase == "offline" {
+        let Some(restored) = feed.restore().await? else {
+            panic!("missing replacement");
+        };
+        assert!(restored.matches("b.local"));
+
+        // A custom producer can parse and install the same bytes offline.
+        let (mut writer, reader) = plumbd_policy_sdk::wit_stream::new();
+        plumbd_policy_sdk::spawn_local(async move {
+            let bytes = b"\x0a\x12\x0a\x03ONE\x12\x0b\x08\x03\x12\x07c.local";
+            assert!(writer.write_all(bytes.to_vec()).await.is_empty());
+        });
+        let blob = Blob::read(reader, input_limit()).await?;
+        let db = Geosite::load(&blob).await?;
+        assert!(db.select(vec!["one".into()]).await?.matches("c.local"));
+        let installed = feed.install(&blob).await?;
+        assert!(installed.matches("c.local"));
+        assert!(
+            feed.restore()
+                .await?
+                .is_some_and(|set| set.matches("c.local"))
+        );
+        return Ok(());
+    }
+    let request = Remote::new(url)?
+        .via(outbound)
+        .header("X-Feed", "test")
+        .basic_auth("user", "p:ass")?
+        .query("key", "a &+?");
+    let initial = feed.load(&request).await?;
+    assert!(initial.matches("a.local"));
+    assert!(feed.last_checked().is_some());
+    match phase {
+        "write" => {
+            let last_success = feed.last_checked();
+            assert!(matches!(
+                feed.refresh(&request).await,
+                Err(FetchError::Load(LoadError::NotFound(_)))
+            ));
+            assert!(matches!(
+                feed.refresh(&request.clone().size_limit(4)).await,
+                Err(FetchError::Storage(StorageError::LimitExceeded))
+            ));
+            assert!(matches!(
+                feed.refresh(&request).await,
+                Err(FetchError::Status(401))
+            ));
+            assert_eq!(feed.last_checked(), last_success);
+        }
+        "update" => {
+            assert!(feed.refresh(&request).await?.is_none());
+            let Some(replacement) = feed.refresh(&request).await? else {
+                panic!("expected a new rule set");
+            };
+            assert!(replacement.matches("b.local"));
+            assert!(!replacement.matches("a.local"));
+            assert!(initial.matches("a.local"));
+            assert!(feed.refresh(&request).await?.is_none());
+        }
+        _ => panic!("unknown rule update phase"),
+    }
+    Ok(())
 }
