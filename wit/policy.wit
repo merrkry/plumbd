@@ -185,6 +185,75 @@ interface types {
         rx-bytes: u64,
     }
 
+    record tailscale-config {
+        name: string,
+        /// Omit to use the host's default hostname.
+        hostname: option<string>,
+        auth-key: option<string>,
+        control-url: option<string>,
+        tags: list<string>,
+        ephemeral: bool,
+    }
+
+    /// Network byte order, most significant half of IPv6 first.
+    record tailscale-addresses {
+        ipv4: u32,
+        ipv6: tuple<u64, u64>,
+    }
+
+    /// Control reconnects retain the existing ready state. Ready contains
+    /// the local IPv4 and IPv6 addresses. Policy owns their prefixes and routes.
+    variant tailscale-state {
+        connecting,
+        login-required(string),
+        authorized,
+        ready(tailscale-addresses),
+        unauthorized,
+        stopped,
+    }
+
+    record tailscale-network {
+        version: u64,
+        state: tailscale-state,
+    }
+
+    record tailscale-dns-resolver {
+        address: string,
+        bootstrap: list<ip-address>,
+        use-with-exit-node: bool,
+    }
+
+    record tailscale-dns {
+        version: u64,
+        stopped: bool,
+        magic-dns: bool,
+        resolvers: list<tailscale-dns-resolver>,
+        fallback: list<tailscale-dns-resolver>,
+        /// An empty resolver list selects local resolution.
+        routes: list<tuple<string, list<tailscale-dns-resolver>>>,
+        search-domains: list<string>,
+        /// Each record contains name, type and value.
+        records: list<tuple<string, string, string>>,
+        cert-domains: list<string>,
+        exit-node-filtered-set: list<string>,
+    }
+
+    /// Does not keep the interface alive. Version counters are local to this node.
+    resource tailscale-control {
+        duplicate: func() -> tailscale-control;
+        resolver: func() -> result<resolver, engine-error>;
+        network: func() -> tailscale-network;
+        dns: func() -> tailscale-dns;
+        /// Always returns the latest snapshot on change, including loss of authorization or shutdown.
+        wait-network: async func(version: u64) -> tailscale-network;
+        wait-dns: async func(version: u64) -> tailscale-dns;
+    }
+
+    record tailscale {
+        link: ip-interface,
+        control: tailscale-control,
+    }
+
     resource wireguard;
 
     /// Control handles do not keep the interface alive. Calls return closed
@@ -511,7 +580,7 @@ interface types {
 interface engine {
     use types.{
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
-        ip-interface, ip-routing, ip-stack-builder, ip-stack, wireguard, wireguard-config, socket-hints,
+        ip-interface, ip-routing, ip-stack-builder, ip-stack, wireguard, wireguard-config, socket-hints, tailscale-config, tailscale,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, outbound-config, outbound, outbound-id,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
@@ -727,6 +796,19 @@ interface engine {
     /// Consume a bound UDP socket. A userspace transport needs its own live stack.
     /// AllowedIPs selects peers within the interface and installs no stack routes.
     create-wireguard: func(config: wireguard-config, socket: udp-socket) -> result<wireguard, engine-error>;
+
+    /// Control and relay outbounds must support TCP by IP and hostname.
+    /// Direct transport takes ownership of the supplied UDP sockets.
+    record tailscale-data-plane {
+        relay: borrow<outbound>,
+        /// Only for STUN and address-family-specific DERP lookups.
+        resolver: option<borrow<resolver>>,
+        ipv4: udp-socket,
+        ipv6: option<udp-socket>,
+    }
+    generate-tailscale-identity: func() -> result<list<u8>, engine-error>;
+    /// Identity contains the secret machine, node and network lock keys.
+    create-tailscale: func(config: tailscale-config, identity: list<u8>, control: borrow<outbound>, data: tailscale-data-plane) -> result<tailscale, engine-error>;
     new-ip-stack: func() -> result<ip-stack-builder, engine-error>;
     new-ip-routing: func() -> result<ip-routing, engine-error>;
     start-ip-stack: func(builder: ip-stack-builder, config: ip-routing) -> result<ip-stack, engine-error>;

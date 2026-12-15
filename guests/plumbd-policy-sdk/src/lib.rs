@@ -95,6 +95,7 @@ clone_handle!(
     IpStack,
     AttachedInterface,
     WireguardControl,
+    TailscaleControl,
     Outbound,
     DnsClient,
     Resolver,

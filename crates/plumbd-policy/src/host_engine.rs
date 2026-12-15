@@ -570,6 +570,67 @@ impl wit_engine::Host for PolicyState {
         self.push(link)
     }
 
+    fn generate_tailscale_identity(&mut self) -> Result<Vec<u8>, types::EngineError> {
+        #[cfg(feature = "tailscale")]
+        {
+            plumbd_engine::tailscale::generate_identity()
+                .map_err(|e| types::EngineError::Other(e.to_string()))
+        }
+        #[cfg(not(feature = "tailscale"))]
+        {
+            Err(crate::tailscale::disabled())
+        }
+    }
+
+    fn create_tailscale(
+        &mut self,
+        config: types::TailscaleConfig,
+        identity: Vec<u8>,
+        control: Resource<Outbound>,
+        data: wit_engine::TailscaleDataPlane,
+    ) -> Result<types::Tailscale, types::EngineError> {
+        let ipv4 = self.take_udp(data.ipv4);
+        let ipv6 = data.ipv6.map(|r| self.take_udp(r)).transpose();
+        #[cfg(not(feature = "tailscale"))]
+        {
+            let _ = (config, identity, control, ipv4, ipv6);
+            Err(crate::tailscale::disabled())
+        }
+        #[cfg(feature = "tailscale")]
+        {
+            use plumbd_engine::{Attachable, TailscaleDataPlane, tailscale::Config};
+            let device = self
+                .engine
+                .create_tailscale(
+                    config.name,
+                    Config {
+                        identity,
+                        auth_key: config.auth_key,
+                        control_url: config.control_url,
+                        hostname: config.hostname,
+                        tags: config.tags,
+                        ephemeral: config.ephemeral,
+                    },
+                    &borrow_handle(&self.table, &control)?,
+                    TailscaleDataPlane {
+                        relay: borrow_handle(&self.table, &data.relay)?,
+                        resolver: data
+                            .resolver
+                            .map(|r| borrow_handle(&self.table, &r))
+                            .transpose()?,
+                        ipv4: ipv4?,
+                        ipv6: ipv6?,
+                    },
+                )
+                .map_err(map_engine_error)?;
+            let (link, control) = device.into_parts();
+            Ok(types::Tailscale {
+                link: self.push(link)?,
+                control: self.push(control)?,
+            })
+        }
+    }
+
     fn create_wireguard(
         &mut self,
         config: types::WireguardConfig,

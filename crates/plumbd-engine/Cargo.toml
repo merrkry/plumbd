@@ -19,6 +19,7 @@ default = [
   "hysteria2-inbound",
   "hysteria2-outbound",
   "wireguard",
+  "tailscale",
 ]
 http-inbound = ["plumbd-proto/http-inbound"]
 http-outbound = ["plumbd-proto/http-outbound"]
@@ -32,6 +33,7 @@ anytls-inbound = ["dep:plumbd-anytls", "plumbd-anytls/inbound"]
 anytls-outbound = ["dep:plumbd-anytls", "plumbd-anytls/outbound"]
 hysteria2-inbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/inbound"]
 hysteria2-outbound = ["dep:plumbd-hysteria2", "plumbd-hysteria2/outbound"]
+tailscale = ["dep:plumbd-tailscale"]
 wireguard = ["dep:plumbd-wireguard"]
 
 [dependencies]
@@ -46,6 +48,7 @@ plumbd-ip.workspace = true
 plumbd-hysteria2 = { workspace = true, default-features = false, optional = true }
 plumbd-proto = { workspace = true, default-features = false }
 plumbd-ss2022 = { workspace = true, default-features = false, optional = true }
+plumbd-tailscale = { workspace = true, optional = true }
 plumbd-tun.workspace = true
 plumbd-wireguard = { workspace = true, optional = true }
 socket2.workspace = true

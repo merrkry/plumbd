@@ -9,6 +9,7 @@ mod http_transport;
 mod io;
 mod network;
 mod socket;
+mod tailscale;
 mod wireguard;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
