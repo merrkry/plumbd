@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+ipnet = "2.12.3"
 plumbd-policy-sdk = { path = "plumbd-policy-sdk" }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 serde = "1.0.230"

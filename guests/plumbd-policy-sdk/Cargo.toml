@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.23.1"
 futures-util = { workspace = true, features = ["io"] }
+ipnet.workspace = true
 plumbd-address = { path = "../../crates/plumbd-address" }
 postcard.workspace = true
 serde = { workspace = true, features = ["derive"] }

@@ -13,8 +13,10 @@ pub mod bindings {
 pub use bindings::export as export_policy;
 pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
 pub mod dns;
+pub mod fake_ip;
 mod http;
 pub use dns::{DnsQuery, dns_handler, resolver};
+pub use fake_ip::{FakeIp, FakeIpConfig};
 pub use http::HttpRequest;
 pub mod rules;
 pub mod storage;
