@@ -21,10 +21,14 @@ pub use ip::{Attached, IpStack, IpStackBuilder};
 pub use plumbd_ip::{
     Attachable, InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
 };
+#[cfg(feature = "tailscale")]
+pub use plumbd_tailscale as tailscale;
 #[cfg(feature = "wireguard")]
 pub use plumbd_wireguard::{
     WireGuard, WireGuardConfig, WireGuardControl, WireGuardPeer, WireGuardPeerInfo,
 };
+#[cfg(feature = "tailscale")]
+pub use socket::TailscaleDataPlane;
 pub use socket::{TcpListener, TcpSocket, TcpUdpSockets, UdpSocket};
 pub use system::System;
 pub type Rule = plumbd_ip::Rule<HandlerBinding>;

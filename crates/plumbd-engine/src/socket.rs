@@ -457,8 +457,10 @@ impl IpStack {
     socket_helpers!();
 }
 
-#[cfg(feature = "wireguard")]
+#[cfg(any(feature = "wireguard", feature = "tailscale"))]
 mod transport;
+#[cfg(feature = "tailscale")]
+pub use transport::TailscaleDataPlane;
 
 #[cfg(all(test, feature = "wireguard"))]
 mod tests;

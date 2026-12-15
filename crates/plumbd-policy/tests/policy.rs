@@ -1873,16 +1873,30 @@ async fn http_client_reuses_only_idle_connections_on_the_same_outbound() {
 
 #[tokio::test]
 async fn persistent_map_restores_only_committed_changes_across_policy_instances() {
+    storage_guest(
+        "PLUMBD_PERSISTENT_MAP",
+        &["denied", "write", "update", "check"],
+    )
+    .await;
+}
+
+#[cfg(feature = "tailscale")]
+#[tokio::test]
+async fn wasi_tailscale_identity_survives_restart_and_rejects_corruption() {
+    storage_guest("PLUMBD_TAILSCALE", &["create", "restore"]).await;
+}
+
+async fn storage_guest(name: &str, phases: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let component = runtime.precompile(&test_policy_wasm()).unwrap();
-    for phase in ["denied", "write", "update", "check"] {
+    for &phase in phases {
         let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
         let launcher = runtime.launcher(
             PolicySource::Precompiled(component.clone()),
             PolicyInstanceConfig {
-                env: vec![("PLUMBD_PERSISTENT_MAP".into(), phase.into())],
+                env: vec![(name.into(), phase.into())],
                 storage: (phase != "denied").then(|| path.clone()),
                 inherit_stdio: true,
                 ..Default::default()
@@ -2011,4 +2025,14 @@ async fn remote_rules_survive_failed_updates_and_restart() {
     tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(run, serve) })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn wasi_tailscale_node_shutdown_is_local_to_the_interface() {
+    let scenario = if cfg!(feature = "tailscale") {
+        "stop"
+    } else {
+        "disabled"
+    };
+    stack_guest(Arc::new(DefaultPlatformHost), "PLUMBD_TAILSCALE", scenario).await;
 }

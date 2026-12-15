@@ -6,6 +6,7 @@ mod lifecycle;
 mod network;
 mod rules;
 mod storage;
+mod tailscale;
 mod wireguard;
 
 use plumbd_policy_sdk::{
@@ -67,6 +68,9 @@ impl PolicyHandler for TestPolicy {
         }
         if env_var("PLUMBD_STACK_SOCKS5").is_some() {
             return ip_stack::socks5().await;
+        }
+        if let Some(scenario) = env_var("PLUMBD_TAILSCALE") {
+            return tailscale::run(&scenario).await;
         }
         if let Some(scenario) = env_var("PLUMBD_WIREGUARD") {
             return wireguard::run(&scenario).await;

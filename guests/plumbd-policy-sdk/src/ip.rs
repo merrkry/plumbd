@@ -1,10 +1,13 @@
 use crate::{EngineError, Outbound, engine, types};
 use std::ops::Deref;
 
+mod tailscale;
+pub use tailscale::*;
 pub use types::{
-    IpInterface, IpStack, IpStackBuilder, Wireguard as WireGuard,
-    WireguardConfig as WireGuardConfig, WireguardControl as WireGuardControl,
-    WireguardPeer as WireGuardPeer, WireguardPeerInfo as WireGuardPeerInfo,
+    IpInterface, IpStack, IpStackBuilder, TailscaleDns, TailscaleDnsResolver,
+    Wireguard as WireGuard, WireguardConfig as WireGuardConfig,
+    WireguardControl as WireGuardControl, WireguardPeer as WireGuardPeer,
+    WireguardPeerInfo as WireGuardPeerInfo,
 };
 
 /// Transfer the interface into the builder and retain its device controls.

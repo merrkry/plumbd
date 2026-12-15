@@ -247,9 +247,10 @@ pub fn deps(root: &Path, advisories: bool) -> Result<()> {
     Ok(())
 }
 
-const PULLEY: [&str; 3] = [
+const PULLEY: [&str; 4] = [
     "pulley",
     "pulley,wireguard",
+    "pulley,tailscale",
     "pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,vless-outbound,hysteria2-outbound",
 ];
 
@@ -262,6 +263,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         "plumbd-ip",
         "plumbd-tun",
         "plumbd-wireguard",
+        "plumbd-tailscale",
         "plumbd-proto",
         "plumbd-dns",
         "plumbd-ss2022",
@@ -302,7 +304,7 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         ("plumbd-vless", &["", "inbound", "outbound"]),
         ("plumbd-anytls", &["", "inbound", "outbound"]),
         ("plumbd-hysteria2", &["", "inbound", "outbound"]),
-        ("plumbd-engine", &["", "wireguard"]),
+        ("plumbd-engine", &["", "wireguard", "tailscale"]),
         ("plumbd-policy", &PULLEY),
     ] {
         if !packages.includes(name) {
@@ -357,7 +359,7 @@ fn minimal_tests(root: &Path) -> Result<()> {
             ],
         )?;
     }
-    // The same guest must still load and release its UDP socket without WireGuard.
+    // The same guest must still load and release sockets with tunnel features disabled.
     exec(
         root,
         "cargo",
@@ -371,9 +373,10 @@ fn minimal_tests(root: &Path) -> Result<()> {
             "cranelift,host",
             "--test",
             "policy",
-            "wasi_wireguard_disabled_releases_the_socket",
             "--",
             "--exact",
+            "wasi_wireguard_disabled_releases_the_socket",
+            "wasi_tailscale_node_shutdown_is_local_to_the_interface",
         ],
     )
 }

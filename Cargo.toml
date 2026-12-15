@@ -5,6 +5,7 @@ members = [
   "crates/plumbd-ip",
   "crates/plumbd-tun",
   "crates/plumbd-wireguard",
+  "crates/plumbd-tailscale",
   "crates/plumbd-proto",
   "crates/plumbd-rules",
   "crates/plumbd-dns",
@@ -81,6 +82,7 @@ plumbd-policy = { path = "crates/plumbd-policy" }
 plumbd-proto = { path = "crates/plumbd-proto" }
 plumbd-rules = { path = "crates/plumbd-rules" }
 plumbd-ss2022 = { path = "crates/plumbd-ss2022" }
+plumbd-tailscale = { path = "crates/plumbd-tailscale" }
 plumbd-tun = { path = "crates/plumbd-tun" }
 plumbd-vless = { path = "crates/plumbd-vless" }
 plumbd-wireguard = { path = "crates/plumbd-wireguard" }
