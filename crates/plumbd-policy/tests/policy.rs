@@ -794,7 +794,38 @@ async fn wasi_wireguard_disabled_releases_the_socket() {
     .await;
 }
 
-#[cfg(all(unix, feature = "socks5-inbound", feature = "socks5-outbound"))]
+#[cfg(unix)]
+#[tokio::test]
+async fn fake_ip_routes_intercepted_tcp_and_udp_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
+        allow_direct_network: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    for phase in ["issue", "restore"] {
+        let host = HostRuntime::new(tun_pair(), HostConfig::default());
+        let launcher = runtime.launcher(
+            PolicySource::Precompiled(component.clone()),
+            PolicyInstanceConfig {
+                env: vec![("PLUMBD_FAKE_IP".into(), phase.into())],
+                storage: Some(dir.path().join("state.redb")),
+                inherit_stdio: true,
+                ..Default::default()
+            },
+        );
+        let instance = host.start(launcher).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(30), instance.wait())
+            .await
+            .expect("Fake IP policy timed out")
+            .unwrap();
+        assert_eq!(outcome, ShutdownOutcome::Drained);
+        assert_eq!(instance.engine.resource_count(), 0);
+    }
+}
+
+#[cfg(unix)]
 fn tun_pair() -> Arc<dyn plumbd_core::PlatformHost> {
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
 

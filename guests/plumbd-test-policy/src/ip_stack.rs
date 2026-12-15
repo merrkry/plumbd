@@ -1,5 +1,5 @@
 use plumbd_policy_sdk::{
-    Attachable, Attached, IpStack,
+    Attachable, Attached, DnsQuery, IpStack,
     dns::record_type,
     dns_handler,
     engine::{self, DnsData, DnsSection, DnsTarget},
@@ -56,7 +56,7 @@ async fn query(
         timeout_ms: None,
         cache_capacity: Some(0),
     })?;
-    let query = engine::new_query("virtual.test", record_type::A)?;
+    let query = DnsQuery::new("virtual.test", record_type::A)?;
     let reply = resolver.exchange(&query).await?;
     let answers = reply.records(DnsSection::Answer)?;
     assert!(matches!(answers[0].data, DnsData::Address(ip)

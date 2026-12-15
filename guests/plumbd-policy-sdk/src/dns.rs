@@ -7,11 +7,11 @@ use crate::{
     types::{self, EngineError, Resolver},
 };
 use futures_util::stream::{self, Stream};
-use std::net::IpAddr;
+use std::{net::IpAddr, ops::Deref};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
-/// Response codes for [`DnsQuery::reply`](crate::engine::DnsQuery::reply).
+/// Response codes for [`DnsQuery::reply`](crate::engine::DnsQueryHandle::reply).
 pub mod rcode {
     pub const NOERROR: u16 = 0;
     pub const FORMERR: u16 = 1;
@@ -21,7 +21,7 @@ pub mod rcode {
     pub const REFUSED: u16 = 5;
 }
 
-/// Query types for [`new_query`](crate::engine::new_query) and `Question::record_type`.
+/// Query types for [`DnsQuery::new`] and `Question::record_type`.
 pub mod record_type {
     pub const A: u16 = 1;
     pub const NS: u16 = 2;
@@ -45,14 +45,48 @@ pub mod class {
     pub const ANY: u16 = 255;
 }
 
+/// A DNS question paired with a handle to the complete message on the host.
+pub struct DnsQuery(engine::DnsQuery);
+
+impl Deref for DnsQuery {
+    type Target = engine::DnsQueryHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.handle
+    }
+}
+
+impl DnsQuery {
+    pub fn new(name: &str, record_type: u16) -> Result<Self> {
+        engine::new_query(name, record_type).map(Self)
+    }
+
+    /// Borrow the question delivered with the query, including the final dot on the name.
+    pub fn question(&self) -> &engine::Question {
+        &self.0.question
+    }
+
+    /// Build a reply with the addresses applicable to this question.
+    pub fn reply_ips(
+        &self,
+        ips: impl IntoIterator<Item = IpAddr>,
+        ttl: u32,
+    ) -> Result<engine::DnsResponse> {
+        let ips: Vec<_> = ips.into_iter().map(Into::into).collect();
+        self.addresses(&ips, ttl)
+    }
+}
+
 pub fn dns_handler(
-    callback: impl AsyncFn(engine::DnsQuery) -> Result<Option<engine::DnsResponse>> + 'static,
+    callback: impl AsyncFn(DnsQuery) -> Result<Option<engine::DnsResponse>> + 'static,
 ) -> Result<types::DnsHandler> {
     let registration = engine::register_dns_handler()?;
     dispatch(
         registration.requests,
         async move |engine::DnsCall { query, request }| {
-            if let Some(result) = until_cancelled(callback(query), request.cancelled()).await {
+            if let Some(result) =
+                until_cancelled(callback(DnsQuery(query)), request.cancelled()).await
+            {
                 engine::finish_dns(request, result);
             }
         },
@@ -94,20 +128,8 @@ impl types::DnsClient {
     }
 
     /// Exchange one DNS message without consuming the query.
-    pub async fn exchange(&self, query: &engine::DnsQuery) -> Result<engine::DnsResponse> {
+    pub async fn exchange(&self, query: &DnsQuery) -> Result<engine::DnsResponse> {
         engine::exchange_dns(self, query).await
-    }
-}
-
-impl engine::DnsQuery {
-    /// Build a reply with the addresses applicable to this question.
-    pub fn reply_ips(
-        &self,
-        ips: impl IntoIterator<Item = IpAddr>,
-        ttl: u32,
-    ) -> Result<engine::DnsResponse> {
-        let ips: Vec<_> = ips.into_iter().map(Into::into).collect();
-        self.addresses(&ips, ttl)
     }
 }
 
