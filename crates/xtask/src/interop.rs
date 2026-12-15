@@ -1,7 +1,7 @@
 //! Interoperability with independent protocol implementations.
 
 pub(crate) mod udp;
-mod wireguard;
+pub(crate) mod wireguard;
 mod xray;
 
 use crate::netns::{PlumbdDaemon, build_e2e_policy_wasm, build_host_packages, built_binary_path};
@@ -953,10 +953,14 @@ pub(super) fn find_sing_box(explicit: Option<&PathBuf>) -> Option<PathBuf> {
     find_binary(explicit, "SING_BOX_BIN", "sing-box")
 }
 
+pub(super) fn find_wg(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    find_binary(explicit, "WG_BIN", "wg")
+}
+
 pub fn run(root: &Path, args: InteropArgs) -> Result<()> {
     if matches!(args.suite, InteropSuite::All | InteropSuite::Wireguard) {
-        if let Some(wg) = find_binary(args.wg.as_ref(), "WG_BIN", "wg") {
-            wireguard::run(&wg)?;
+        if let Some(wg) = find_wg(args.wg.as_ref()) {
+            wireguard::run(root, &wg, args.release)?;
         } else if args.require_all {
             bail!("--require-all set, but `wg` was not found (set --wg or WG_BIN)");
         } else {

@@ -1,7 +1,11 @@
-//! Two Linux WireGuard peers with separate inner subnets share one Plumbd port.
+//! Interoperability with Linux WireGuard peers in an isolated network namespace.
+
+pub(crate) mod paths;
 
 use super::start_echo_server;
-use crate::netns::{in_isolated_netns, run_cmd, run_in_isolated_netns};
+use crate::netns::{
+    TunArtifacts, build_e2e_artifacts, in_isolated_netns, run_cmd, run_in_isolated_netns,
+};
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -24,19 +28,28 @@ use tokio::{
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-pub(super) fn run(wg: &Path) -> Result<()> {
+pub(super) fn run(root: &Path, wg: &Path, release: bool) -> Result<()> {
     if !in_isolated_netns()? {
+        build_e2e_artifacts(root, release)?;
         let path = wg.to_str().context("non-UTF-8 wg path")?;
+        let mut args = vec![
+            "interop",
+            "--suite",
+            "wireguard",
+            "--require-all",
+            "--wg",
+            path,
+        ];
+        if release {
+            args.push("--release");
+        }
         return run_in_isolated_netns(
-            [
-                "interop",
-                "--suite",
-                "wireguard",
-                "--require-all",
-                "--wg",
-                path,
+            args,
+            &[
+                "sh",
+                "-c",
+                "ip link add probe0 type wireguard && ip tuntap add mode tun dev probe1",
             ],
-            &["ip", "link", "add", "probe0", "type", "wireguard"],
         );
     }
     run_cmd("ip", &["link", "set", "lo", "up"])?;
@@ -49,7 +62,7 @@ pub(super) fn run(wg: &Path) -> Result<()> {
                 .context("Linux WireGuard interop timed out")?
         })?;
     eprintln!("xtask interop: WireGuard TCP, UDP, roaming and endpoint updates passed");
-    Ok(())
+    paths::verify(&TunArtifacts::resolve(root, release)?, wg)
 }
 
 fn inner(subnet: u8, host: u8) -> SocketAddr {
@@ -77,13 +90,13 @@ fn move_peer(wg: &Path, name: &str) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-fn linux_peer(
+fn install_peer(
     wg: &Path,
     name: &str,
-    subnet: u8,
+    allowed_ips: &str,
     server_key: &PublicKey,
     server: SocketAddr,
-) -> Result<WireGuardPeer> {
+) -> Result<PublicKey> {
     let key = StaticSecret::random();
     run_cmd("ip", &["link", "add", name, "type", "wireguard"])?;
     let mut setup = Command::new(wg)
@@ -99,7 +112,7 @@ fn linux_peer(
             "endpoint",
             &server.to_string(),
             "allowed-ips",
-            &format!("10.112.{subnet}.0/24"),
+            allowed_ips,
         ])
         .stdin(Stdio::piped())
         .spawn()?;
@@ -109,6 +122,23 @@ fn linux_peer(
         STANDARD.encode(key.as_bytes())
     )?;
     ensure!(setup.wait()?.success(), "wg set {name} failed");
+    Ok(PublicKey::from(&key))
+}
+
+fn linux_peer(
+    wg: &Path,
+    name: &str,
+    subnet: u8,
+    server_key: &PublicKey,
+    server: SocketAddr,
+) -> Result<WireGuardPeer> {
+    let key = install_peer(
+        wg,
+        name,
+        &format!("10.112.{subnet}.0/24"),
+        server_key,
+        server,
+    )?;
     let address = inner(subnet, 2).ip();
     run_cmd(
         "ip",
@@ -116,7 +146,7 @@ fn linux_peer(
     )?;
     run_cmd("ip", &["link", "set", name, "up"])?;
     Ok(WireGuardPeer {
-        public_key: PublicKey::from(&key).to_bytes(),
+        public_key: key.to_bytes(),
         preshared_key: None,
         allowed_ips: vec![IpCidr::new(address.into(), 32)],
         endpoint: Some((Ipv4Addr::LOCALHOST, port(wg, name)?).into()),

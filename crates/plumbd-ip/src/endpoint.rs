@@ -441,7 +441,9 @@ async fn transmit<W: PacketSend>(
         let batch_len = items.len();
         for item in items.drain(..) {
             match item {
-                Transmit::Packet(packet) => packets.push(packet),
+                Transmit::Packet(packet) | Transmit::Forwarded { packet, .. } => {
+                    packets.push(packet)
+                }
                 Transmit::PacketVectors { packet, payload } => {
                     flush_packets(
                         &mut device,

@@ -5,8 +5,8 @@ mod client;
 
 use crate::netns::{
     CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME, TunArtifacts,
-    build_e2e_artifacts, configure_isolated_network, configure_tun_routes, in_isolated_netns,
-    reexec_in_isolated_netns, run_cmd, wait_tun_removed, wait_tun_up,
+    TunPath, build_e2e_artifacts, configure_isolated_network, configure_tun_routes,
+    in_isolated_netns, reexec_in_isolated_netns, run_cmd, wait_tun_removed, wait_tun_up,
 };
 use crate::tun_test::start_in_process_socks5;
 use anyhow::{Result, ensure};
@@ -230,7 +230,7 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
             RunnerMode::Wasi,
             TUN_NAME,
             1500,
-            via,
+            via.map_or(TunPath::System, TunPath::Socks5),
             10,
             "warn,plumbd=info",
             None,

@@ -297,6 +297,13 @@ pub fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Network configuration shared by the native and WASI test runners.
+pub enum TunPath<'a> {
+    System,
+    Socks5(SocketAddr),
+    WireGuard(&'a [(&'static str, String)]),
+}
+
 /// Managed Plumbd daemon process (`plumbd run --policy <wasm>` or `xtask tun-fixture`)
 /// with structured JSON stderr event reader and `SIGKILL` cleanup on drop.
 pub struct PlumbdDaemon {
@@ -316,7 +323,7 @@ impl PlumbdDaemon {
         runner: RunnerMode,
         dev: &str,
         mtu: u16,
-        via_socks5: Option<SocketAddr>,
+        path: TunPath<'_>,
         shutdown_timeout: u64,
         rust_log: &str,
         cpu_list: Option<&str>,
@@ -342,20 +349,29 @@ impl PlumbdDaemon {
                     "--env",
                     &format!("TUN_ADDRESSES={TUN_V4_CIDR},{TUN_V6_CIDR}"),
                 ]);
-                if let Some(socks) = via_socks5 {
-                    c.args([
-                        "--env",
-                        "OUTBOUND_KIND=socks5",
-                        "--env",
-                        &format!("OUTBOUND_SERVER={socks}"),
-                    ]);
-                } else {
-                    c.args(["--env", "OUTBOUND_KIND=system"]);
+                match path {
+                    TunPath::Socks5(socks) => {
+                        c.args([
+                            "--env",
+                            "OUTBOUND_KIND=socks5",
+                            "--env",
+                            &format!("OUTBOUND_SERVER={socks}"),
+                        ]);
+                    }
+                    TunPath::System => {
+                        c.args(["--env", "OUTBOUND_KIND=system"]);
+                    }
+                    TunPath::WireGuard(settings) => {
+                        for (key, value) in settings {
+                            c.args(["--env", &format!("{key}={value}")]);
+                        }
+                    }
                 }
                 c
             }
             RunnerMode::Native => {
                 let mut c = command_with_cpu_pin(&artifacts.xtask_bin, cpu_list);
+                c.env_remove("PLUMBD_TEST_WG_PATH");
                 c.args([
                     "tun-fixture",
                     "--name",
@@ -369,8 +385,14 @@ impl PlumbdDaemon {
                     "--shutdown-timeout",
                     &shutdown_timeout.to_string(),
                 ]);
-                if let Some(socks) = via_socks5 {
-                    c.args(["--via-socks5", &socks.to_string()]);
+                match path {
+                    TunPath::Socks5(socks) => {
+                        c.args(["--via-socks5", &socks.to_string()]);
+                    }
+                    TunPath::System => {}
+                    TunPath::WireGuard(settings) => {
+                        c.envs(settings.iter().map(|(key, value)| (*key, value)));
+                    }
                 }
                 c
             }
@@ -432,6 +454,10 @@ impl PlumbdDaemon {
     }
 
     pub fn wait_event(&mut self, target: &str, timeout: Duration) -> Result<Value> {
+        self.wait_log("event", target, timeout)
+    }
+
+    pub fn wait_log(&mut self, field: &str, target: &str, timeout: Duration) -> Result<Value> {
         let deadline = Instant::now() + timeout;
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -446,7 +472,7 @@ impl PlumbdDaemon {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
                         let ev = val
                             .get("fields")
-                            .and_then(|f| f.get("event"))
+                            .and_then(|f| f.get(field))
                             .and_then(Value::as_str);
                         if ev == Some(target) {
                             return Ok(val);
