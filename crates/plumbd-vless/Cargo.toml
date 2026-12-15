@@ -6,35 +6,92 @@ publish.workspace = true
 
 [features]
 default = []
-inbound = ["hyper/server"]
-outbound = []
+inbound = [
+  "dep:aes",
+  "dep:base64",
+  "dep:bytes",
+  "dep:ctr",
+  "dep:futures-util",
+  "dep:http",
+  "dep:http-body-util",
+  "dep:hyper",
+  "hyper/server",
+  "dep:hyper-util",
+  "dep:ml-kem",
+  "dep:parking_lot",
+  "dep:plumbd-core",
+  "dep:plumbd-proto",
+  "dep:rand",
+  "dep:ring",
+  "dep:subtle",
+  "dep:tc_blake",
+  "dep:tc_digest",
+  "dep:tokio",
+  "dep:tokio-rustls",
+  "dep:tokio-util",
+  "dep:uuid",
+  "dep:x25519-dalek",
+  "dep:zeroize",
+]
+outbound = [
+  "dep:aes",
+  "dep:base64",
+  "dep:bytes",
+  "dep:ctr",
+  "dep:futures-util",
+  "dep:http",
+  "dep:http-body-util",
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:ml-kem",
+  "dep:parking_lot",
+  "dep:plumbd-core",
+  "dep:plumbd-proto",
+  "dep:rand",
+  "dep:ring",
+  "dep:rustls-pki-types",
+  "dep:tc_blake",
+  "dep:tc_digest",
+  "dep:tokio",
+  "dep:tokio-rustls",
+  "dep:tokio-util",
+  "dep:uuid",
+  "dep:x25519-dalek",
+  "dep:zeroize",
+]
 
 [dependencies]
-aes.workspace = true
-base64.workspace = true
-bytes.workspace = true
-ctr.workspace = true
-futures-util.workspace = true
-http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-ml-kem.workspace = true
-parking_lot.workspace = true
-plumbd-core.workspace = true
-plumbd-proto.workspace = true
-rand.workspace = true
-ring.workspace = true
-rustls-pki-types.workspace = true
-subtle.workspace = true
-tc_blake.workspace = true
-tc_digest.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
-tokio-rustls.workspace = true
-tokio-util.workspace = true
-uuid.workspace = true
-x25519-dalek.workspace = true
-zeroize.workspace = true
+aes = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+ml-kem = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+plumbd-core = { workspace = true, optional = true }
+plumbd-proto = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tc_blake = { workspace = true, optional = true }
+tc_digest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = [
+  "io-util",
+  "macros",
+  "rt",
+  "sync",
+  "time",
+] }
+tokio-rustls = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [lints]
 workspace = true
