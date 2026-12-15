@@ -550,7 +550,7 @@ pub async fn with_resolver() -> Result<()> {
 }
 
 pub async fn direct(target: &str, udp: Option<String>) -> Result<()> {
-    use plumbd_policy_sdk::{clocks::monotonic_clock, sockets::ip_name_lookup, time};
+    use plumbd_policy_sdk::{sockets::ip_name_lookup, time};
     use std::{
         io::{ErrorKind, Read, Write},
         net::{TcpStream, UdpSocket},
@@ -570,10 +570,13 @@ pub async fn direct(target: &str, udp: Option<String>) -> Result<()> {
         time::timeout_at(deadline, std::future::pending::<()>()).await,
         Err(time::Elapsed)
     );
-    time::timeout(Duration::from_secs(5), monotonic_clock::wait_for(0))
+    let start = Instant::now();
+    let delay = Duration::from_millis(1);
+    time::timeout(Duration::from_secs(5), time::sleep(delay))
         .await
         .map_err(|e| types::EngineError::Other(e.to_string()))?;
 
+    assert!(start.elapsed() >= delay);
     let names = ip_name_lookup::resolve_addresses("localhost".into()).await;
     let tcp = TcpStream::connect(target);
     let socket = UdpSocket::bind("127.0.0.1:0");

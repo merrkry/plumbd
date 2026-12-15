@@ -1,4 +1,4 @@
-//! Cooperative timeouts. For standalone waits, use [`crate::clocks::monotonic_clock`].
+//! Cooperative waits and timeouts on the monotonic clock.
 use crate::{clocks::monotonic_clock, network::until_cancelled};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,11 @@ impl std::fmt::Display for Elapsed {
 }
 
 impl std::error::Error for Elapsed {}
+
+/// Suspend the current task for at least `duration`.
+pub async fn sleep(duration: Duration) {
+    monotonic_clock::wait_for(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)).await;
+}
 
 /// Drop the future after `duration`. Work ready on the same poll wins.
 /// Blocking calls cannot be interrupted and completed writes are not rolled back.
