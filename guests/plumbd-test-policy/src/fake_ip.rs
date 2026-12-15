@@ -1,6 +1,6 @@
 use futures_util::FutureExt;
 use plumbd_policy_sdk::{
-    Dialer, DnsClient, DnsQuery, EngineError, FakeIp, FakeIpConfig, Outcome,
+    Dialer, DnsClient, DnsQuery, EngineError, FakeIp, FakeIpConfig, Outcome, PersistentMap,
     dns::{rcode, record_type},
     dns_handler,
     engine::{self, DnsData, DnsSection},
@@ -15,10 +15,14 @@ type Result<T> = std::result::Result<T, EngineError>;
 async fn lookup(client: &DnsClient, name: &str, kind: u16) -> Result<IpAddr> {
     let query = DnsQuery::new(name, kind)?;
     let response = client.exchange(&query).await?;
+    address(response, kind, 37)
+}
+
+fn address(response: engine::DnsResponse, kind: u16, ttl: u32) -> Result<IpAddr> {
     assert_eq!(response.rcode(), rcode::NOERROR);
     let answers = response.records(DnsSection::Answer)?;
     assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].ttl, 37);
+    assert_eq!(answers[0].ttl, ttl);
     assert_eq!(answers[0].record_type, kind);
     let DnsData::Address(ip) = answers[0].data else {
         panic!("expected address")
@@ -26,7 +30,7 @@ async fn lookup(client: &DnsClient, name: &str, kind: u16) -> Result<IpAddr> {
     Ok(ip.into())
 }
 
-async fn single_address() -> Result<()> {
+async fn single_mapping() -> Result<()> {
     let config = FakeIpConfig {
         ipv4: Some("198.19.1.7/32".parse()?),
         ipv6: None,
@@ -44,14 +48,30 @@ async fn single_address() -> Result<()> {
     assert!(empty.records(DnsSection::Answer)?.is_empty());
     let first = DnsQuery::new("first.test", record_type::A)?;
     let second = DnsQuery::new("second.test", record_type::A)?;
+    // A one-entry cache can still allocate both hosts of a /30.
+    let config = FakeIpConfig {
+        ipv4: Some("198.19.1.0/30".parse()?),
+        ..config
+    };
     let saved = FakeIp::new(config, Some("single")).await?;
     // The host may have accepted the commit when the query was cancelled.
     if let Some(result) = saved.answer(&first).now_or_never() {
         result?;
     }
-    assert!(saved.answer(&first).await?.is_some());
-    assert_eq!(saved.restore(only.clone())?.domain(), Some("first.test"));
-    assert!(saved.answer(&second).await?.is_some());
+    let issue = async |query: &DnsQuery| -> Result<_> {
+        let Some(reply) = saved.answer(query).await? else {
+            panic!("missing synthetic address")
+        };
+        Ok(ip_endpoint(address(reply, record_type::A, 0)?, 443))
+    };
+    let old = issue(&first).await?;
+    assert_eq!(saved.restore(old.clone())?.domain(), Some("first.test"));
+    let current = issue(&second).await?;
+    assert_ne!(old.ip(), current.ip());
+    assert!(matches!(
+        saved.restore(old.clone()),
+        Err(EngineError::NotFound(_))
+    ));
     drop(saved);
     // The new policy protects the restored address even with a zero DNS TTL.
     let reopened = FakeIp::new(
@@ -66,10 +86,11 @@ async fn single_address() -> Result<()> {
         panic!("missing response for a full pool")
     };
     assert_eq!(full.rcode(), rcode::SERVFAIL);
-    assert_eq!(
-        reopened.restore(only.clone())?.domain(),
-        Some("second.test")
-    );
+    assert!(matches!(
+        reopened.restore(old),
+        Err(EngineError::NotFound(_))
+    ));
+    assert_eq!(reopened.restore(current)?.domain(), Some("second.test"));
     assert!(memory.answer(&first).await?.is_some());
     assert_eq!(memory.restore(only)?.domain(), Some("first.test"));
     Ok(())
@@ -81,10 +102,8 @@ pub async fn run(phase: &str) -> Result<()> {
         capacity: 1,
         ..Default::default()
     };
-    let v4: IpAddr = "198.18.0.1".parse()?;
-    let v6: IpAddr = "2001:2::1".parse()?;
     if phase == "issue" {
-        single_address().await?;
+        single_mapping().await?;
     } else {
         assert!(matches!(
             FakeIp::new(
@@ -172,6 +191,11 @@ pub async fn run(phase: &str) -> Result<()> {
     routing.replace_rules(&rules)?;
     proxy.apply(routing)?;
     let carrier = link.outbound()?;
+    let storage_error =
+        |err: plumbd_policy_sdk::storage::MapError| EngineError::Other(err.to_string());
+    let mut cached = PersistentMap::<u8, (IpAddr, IpAddr)>::open("client-cache")
+        .await
+        .map_err(storage_error)?;
     let (tcp_ip, udp_ip) = if phase == "issue" {
         let client = engine::create_dns_client(&types::DnsClientConfig {
             upstream: types::DnsUpstream::Udp(ip_endpoint([192, 0, 2, 53], 53)),
@@ -184,9 +208,10 @@ pub async fn run(phase: &str) -> Result<()> {
             lookup(&client, "www.example.test", record_type::A),
         )
         .await?;
-        assert_eq!((first, second), (v4, v4));
+        assert_eq!(first, second);
+        assert!(first.is_ipv4());
         let other = lookup(&client, "udp.example.test", record_type::AAAA).await?;
-        assert_eq!(other, v6);
+        assert!(other.is_ipv6());
         for (name, kind, expected) in [
             ("full.example.test", record_type::A, rcode::SERVFAIL),
             ("www.example.test", record_type::HTTPS, rcode::NOERROR),
@@ -198,10 +223,12 @@ pub async fn run(phase: &str) -> Result<()> {
             assert_eq!(response.rcode(), expected);
             assert!(response.records(DnsSection::Answer)?.is_empty());
         }
+        cached.insert(0, (first, other));
+        cached.flush().await.map_err(storage_error)?;
         (first, other)
     } else {
         // Use the client's cached addresses before making any new DNS queries.
-        (v4, v6)
+        cached[&0]
     };
     let io = carrier
         .connect_tcp(ip_endpoint(tcp_ip, 443))

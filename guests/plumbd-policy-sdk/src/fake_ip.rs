@@ -75,7 +75,10 @@ impl From<ipnet::AddrParseError> for EngineError {
 /// IPv6 skips the subnet address on prefixes shorter than /127.
 /// The default reserves 198.18.0.0/15 and 2001:2::/48 for synthetic addresses.
 /// Size each pool for the number of distinct names used within the reuse
-/// delay. Older mappings remain available until needed for another name.
+/// delay. Each pool starts at a random address and advances sequentially,
+/// wrapping at the end of the range and skipping existing mappings. This
+/// reduces the chance of reassigning stale client addresses after a reset,
+/// but cannot prevent collisions when the previous mappings are lost.
 #[derive(Clone, Copy, Debug)]
 pub struct FakeIpConfig {
     pub ipv4: Option<Ipv4Net>,
@@ -87,7 +90,8 @@ pub struct FakeIpConfig {
     /// minutes. The DNS TTL is a lower bound. Set both to zero to allow
     /// immediate reuse under pressure.
     pub reuse_delay_secs: u32,
-    /// Maximum mappings per family, allocated on demand.
+    /// Maximum retained mappings per family. Eviction frees a mapping slot.
+    /// The allocator keeps walking the entire prefix while free addresses remain.
     pub capacity: usize,
 }
 
@@ -266,10 +270,19 @@ impl Inner {
                     .into(),
             ));
         }
-        let pool = |net| RefCell::new(Pool::new(net, &config));
+        let pool = |net| -> Result<_> {
+            let mut start = [0; 16];
+            getrandom::fill(&mut start)
+                .map_err(|err| EngineError::Other(format!("Fake IP random start: {err}")))?;
+            Ok(RefCell::new(Pool::new(
+                net,
+                &config,
+                u128::from_ne_bytes(start),
+            )))
+        };
         Ok(Self {
-            ipv4: config.ipv4.map(|net| pool(IpNet::V4(net))),
-            ipv6: config.ipv6.map(|net| pool(IpNet::V6(net))),
+            ipv4: config.ipv4.map(|net| pool(IpNet::V4(net))).transpose()?,
+            ipv6: config.ipv6.map(|net| pool(IpNet::V6(net))).transpose()?,
             ttl: config.ttl,
             writer: None,
         })
@@ -289,7 +302,7 @@ impl Inner {
         let Some(writer) = &self.writer else {
             let mut pool = pool.borrow_mut();
             let now = Instant::now();
-            let ip = pool.reserve(now);
+            let ip = pool.reserve(now).map(|r| r.ip);
             if let Some(ip) = ip {
                 pool.insert(ip, name, now, self.ttl);
             }
@@ -301,9 +314,13 @@ impl Inner {
         if let Some(ip) = pool.borrow_mut().lookup(name, Instant::now()) {
             return Ok(Some(ip));
         }
-        let Some(ip) = pool.borrow_mut().reserve(Instant::now()) else {
+        let Some(reservation) = pool.borrow_mut().reserve(Instant::now()) else {
             return Ok(None);
         };
+        let ip = reservation.ip;
+        if let Some(old) = reservation.evicted {
+            writer.records.remove(&old);
+        }
         writer.records.insert(ip, (name.to_owned(), self.ttl));
         writer.pending = Some(ip);
         self.publish(&mut writer).await?;
