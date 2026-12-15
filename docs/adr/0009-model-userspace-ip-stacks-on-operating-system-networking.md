@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Model userspace IP stacks on operating system networking
