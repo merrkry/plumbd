@@ -1,12 +1,40 @@
 package plumbd:policy@0.1.0;
 
-/// Policy names buckets within its host-granted storage.
+/// Policy names objects and buckets within its host-granted storage.
 interface storage {
     variant storage-error {
         not-granted,
         busy,
         invalid-name,
+        invalid-data,
+        limit-exceeded,
         io(string),
+    }
+
+    /// Immutable host bytes. Reading a stream needs no storage grant.
+    /// Check the producer's completion before using the result. The host
+    /// caps each blob at 256 MiB even if the caller requests a higher limit.
+    resource blob {
+        read: static async func(data: stream<u8>, limit: u64) -> result<blob, storage-error>;
+        size: func() -> u64;
+        %stream: func() -> stream<u8>;
+    }
+
+    record stored-blob {
+        data: blob,
+        metadata: list<u8>,
+    }
+
+    /// Exclusive access to one nonempty name, independent of KV buckets.
+    /// Each put atomically replaces content and metadata (at most 1 MiB).
+    /// Success confirms the file and, on Unix, the directory have been
+    /// synced. A cancelled call or a failed sync may still leave the new
+    /// version visible. Reopen or read the slot to check the current state.
+    resource blob-slot {
+        open: static func(name: string) -> result<blob-slot, storage-error>;
+        get: async func(limit: u64) -> result<option<stored-blob>, storage-error>;
+        put: async func(data: borrow<blob>, metadata: list<u8>) -> result<_, storage-error>;
+        remove: async func() -> result<_, storage-error>;
     }
 
     record entry {

@@ -1,7 +1,25 @@
-//! Typed, guest-resident maps backed by host-granted storage.
+//! Immutable host bytes and persistent policy state.
 //!
-//! Grant storage with `plumbd run --storage state.redb`. The policy can open
-//! multiple buckets by name without access to the host filesystem.
+//! Use [`Blob`] for a reusable input. It can be read from a custom stream,
+//! file, or HTTP response without any persistence grant. [`BlobSlot`] stores
+//! one blob and its metadata together, independently of other slots and maps.
+//! Use [`PersistentMap`] for frequent reads and edits of small records.
+//!
+//! Grant storage with `plumbd run --storage state`. The policy can open
+//! multiple buckets and slots by name without access to the host filesystem.
+//!
+//! ```no_run
+//! # use plumbd_policy_sdk::{Blob, BlobSlot, storage::StorageError};
+//! # async fn example(data: &Blob) -> Result<(), StorageError> {
+//! let slot = BlobSlot::open("catalog")?;
+//! slot.put(data, b"v1".to_vec()).await?;
+//! if let Some(saved) = slot.get(32 << 20).await? {
+//!     let stream = saved.data.stream();
+//!     assert_eq!(saved.metadata, b"v1");
+//! }
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! ```no_run
 //! use plumbd_policy_sdk::{PersistentMap, storage::MapError};
@@ -22,7 +40,35 @@ use std::{
     hash::Hash,
     ops::Deref,
 };
-pub use storage::StorageError;
+pub use storage::{Blob, BlobSlot, StorageError, StoredBlob};
+
+impl Blob {
+    /// Read from offset zero and verify the file transfer completed.
+    pub async fn from_file(
+        file: &crate::filesystem::Descriptor,
+        limit: u64,
+    ) -> Result<Self, StorageError> {
+        let (stream, done) = file.read_via_stream(0);
+        let data = Self::read(stream, limit).await?;
+        done.await.map_err(|e| StorageError::Io(format!("{e:?}")))?;
+        Ok(data)
+    }
+
+    /// Read the body and verify its completion, including trailers.
+    /// Check the response status before calling this method.
+    pub async fn from_response(
+        response: crate::http_types::Response,
+        limit: u64,
+    ) -> Result<Self, StorageError> {
+        let (_done, rx) = crate::wit_future::new(|| Ok(()));
+        let (stream, trailers) = crate::http_types::Response::consume_body(response, rx);
+        let data = Self::read(stream, limit).await?;
+        trailers
+            .await
+            .map_err(|e| StorageError::Io(format!("{e:?}")))?;
+        Ok(data)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MapError {

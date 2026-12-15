@@ -1,7 +1,8 @@
 use futures_util::FutureExt;
 use plumbd_policy_sdk::{
-    PersistentMap,
+    Blob, BlobSlot, PersistentMap, spawn_local,
     storage::{MapError, StorageError},
+    wit_stream,
 };
 
 type Map = PersistentMap<String, u64>;
@@ -24,6 +25,10 @@ impl serde::Serialize for Counter {
 pub async fn exercise(phase: &str) -> Result<(), MapError> {
     if phase == "denied" {
         assert!(matches!(
+            BlobSlot::open("nodes"),
+            Err(StorageError::NotGranted)
+        ));
+        assert!(matches!(
             Map::open("nodes").await,
             Err(MapError::Storage(StorageError::NotGranted))
         ));
@@ -38,6 +43,8 @@ pub async fn exercise(phase: &str) -> Result<(), MapError> {
         Map::open("nodes").await,
         Err(MapError::Storage(StorageError::Busy))
     ));
+    // A blob and a map can share a name without sharing data or ownership.
+    exercise_blobs(phase).await?;
     let mut stats = Map::open("stats").await?;
     if phase != "write" {
         assert_eq!(stats["0"], 99);
@@ -105,6 +112,53 @@ pub async fn exercise(phase: &str) -> Result<(), MapError> {
             assert_eq!(restored["only"], 42);
         }
         _ => panic!("unknown persistent map test phase"),
+    }
+    Ok(())
+}
+
+async fn exercise_blobs(phase: &str) -> Result<(), StorageError> {
+    let slot = BlobSlot::open("nodes")?;
+    assert!(matches!(BlobSlot::open("nodes"), Err(StorageError::Busy)));
+    let other = BlobSlot::open("../kv.redb")?;
+    match phase {
+        "write" => {
+            let (mut writer, reader) = wit_stream::new();
+            spawn_local(async move {
+                assert!(writer.write_all(vec![1, 2, 3]).await.is_empty());
+            });
+            let data = Blob::read(reader, 3).await?;
+            slot.put(&data, vec![7]).await?;
+            other.put(&data, vec![8]).await?;
+        }
+        "update" => {
+            assert!(matches!(
+                slot.get(2).await,
+                Err(StorageError::LimitExceeded)
+            ));
+            let Some(saved) = slot.get(3).await? else {
+                panic!("missing blob")
+            };
+            assert_eq!(saved.metadata, [7]);
+            assert_eq!(saved.data.size(), 3);
+            // Dropping a pending write may leave host I/O in progress.
+            if let Some(result) = slot.put(&saved.data, vec![9]).now_or_never() {
+                result?;
+            }
+            slot.remove().await?;
+            let (_, chunk) = saved.data.stream().read(Vec::with_capacity(3)).await;
+            assert_eq!(chunk, [1, 2, 3]);
+        }
+        "check" => {
+            assert!(slot.get(3).await?.is_none());
+            assert!(
+                other
+                    .get(3)
+                    .await?
+                    .is_some_and(|entry| entry.metadata == [8])
+            );
+            other.remove().await?;
+        }
+        _ => unreachable!(),
     }
     Ok(())
 }
