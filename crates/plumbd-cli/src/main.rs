@@ -53,8 +53,8 @@ enum Command {
         /// Preopen a host directory into the policy (`HOST:GUEST[:ro|:rw]`, defaults to `ro`).
         #[arg(long = "preopen", value_parser = parse_preopen)]
         preopens: Vec<PreopenedDir>,
-        /// Grant persistent policy storage in a dedicated database file.
-        #[arg(long, value_name = "FILE")]
+        /// Grant a dedicated directory for persistent policy maps and blobs.
+        #[arg(long, value_name = "DIR")]
         storage: Option<PathBuf>,
         /// Disable the optional subprocess capability for the policy.
         #[arg(long, default_value_t = false)]

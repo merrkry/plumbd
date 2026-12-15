@@ -1,3 +1,6 @@
+mod blob;
+pub use blob::BlobSlot;
+
 use crate::{
     PolicyError, PolicyState,
     bindings::storage::{self, Change, Entry, StorageError},
@@ -14,6 +17,8 @@ pub struct Bucket(Arc<str>);
 
 pub(crate) struct Storage {
     db: Arc<Mutex<Database>>,
+    blobs: Arc<Mutex<PathBuf>>,
+    slots: HashSet<Arc<str>>,
     open: HashSet<Arc<str>>,
 }
 
@@ -31,13 +36,26 @@ impl Storage {
     }
 
     fn open_blocking(path: PathBuf) -> crate::Result<Self> {
+        std::fs::create_dir_all(&path).map_err(|e| {
+            PolicyError::Startup(format!("cannot create storage '{}': {e}", path.display()))
+        })?;
         let db = Database::builder()
             .set_cache_size(1024 * 1024)
-            .create(&path)
+            .create(path.join("kv.redb"))
             .map_err(|error| {
                 PolicyError::Startup(format!("cannot open storage '{}': {error}", path.display()))
             })?;
+        // The database lock excludes other instances while we recover the directory.
+        let blobs = path.join("blobs");
+        blob::prepare(&blobs).map_err(|e| {
+            PolicyError::Startup(format!(
+                "cannot open blob directory '{}': {e}",
+                blobs.display()
+            ))
+        })?;
         Ok(Self {
+            blobs: Arc::new(Mutex::new(blobs)),
+            slots: HashSet::new(),
             db: Arc::new(Mutex::new(db)),
             open: HashSet::new(),
         })
@@ -46,6 +64,7 @@ impl Storage {
     pub(crate) async fn close(self) {
         // Wait for cancelled callers' blocking work before releasing the file
         // to the next instance. Closing redb can itself write metadata.
+        let _blobs = self.blobs.lock_owned().await;
         let guard = self.db.lock_owned().await;
         if let Err(error) = spawn_blocking(move || drop(guard)).await {
             tracing::warn!(%error, "failed to close policy storage");
@@ -177,7 +196,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("state.redb");
+            let path = dir.path().join("state");
             let (startup, cancel) = Context::root();
 
             // Occupy the only blocking thread so we can drop the setup future
@@ -198,7 +217,7 @@ mod tests {
             release.send(()).unwrap();
             barrier.await.unwrap().unwrap();
             startup.wait().await;
-            assert!(path.exists());
+            assert!(path.join("kv.redb").is_file());
             Storage::open_blocking(path).unwrap().close().await;
         });
     }

@@ -42,6 +42,7 @@ hysteria2-outbound = ["plumbd-engine/hysteria2-outbound"]
 wireguard = ["plumbd-engine/wireguard"]
 
 [dependencies]
+blake3.workspace = true
 bytes.workspace = true
 hickory-proto.workspace = true
 http.workspace = true
@@ -56,6 +57,7 @@ plumbd-proto = { workspace = true, default-features = false }
 plumbd-rules.workspace = true
 redb.workspace = true
 rustls.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
@@ -66,7 +68,6 @@ wasmtime-wasi-http.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [lints]

@@ -170,8 +170,8 @@ pub struct PolicyInstanceConfig {
     pub args: Vec<String>,
     pub inherit_stdio: bool,
     pub preopened_dirs: Vec<PreopenedDir>,
-    /// Optional database file for this policy's persistent state. Its parent
-    /// directory must exist. The policy chooses names within the database.
+    /// Dedicated storage directory for this policy, created if missing.
+    /// The host owns its layout. Policy names KV buckets and blobs independently.
     pub storage: Option<PathBuf>,
     /// Override runtime-level subprocess allowance when `Some`.
     pub allow_subprocess: Option<bool>,

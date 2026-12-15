@@ -1843,7 +1843,7 @@ async fn http_client_reuses_only_idle_connections_on_the_same_outbound() {
 #[tokio::test]
 async fn persistent_map_restores_only_committed_changes_across_policy_instances() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state.redb");
+    let path = dir.path().join("state");
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let component = runtime.precompile(&test_policy_wasm()).unwrap();
     for phase in ["denied", "write", "update", "check"] {
@@ -1860,4 +1860,124 @@ async fn persistent_map_restores_only_committed_changes_across_policy_instances(
         let instance = host.start(launcher).await.unwrap();
         assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
     }
+}
+
+#[tokio::test]
+async fn remote_rules_survive_failed_updates_and_restart() {
+    async fn get(listener: &TcpListener, path: &str) -> (TcpStream, http::HeaderMap) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut stream).lines();
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap(),
+            format!("GET {path} HTTP/1.1")
+        );
+        let mut headers = http::HeaderMap::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            headers.append(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.trim().parse().unwrap(),
+            );
+        }
+        (stream, headers)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/rules?format=dat#ignored",
+        listener.local_addr().unwrap()
+    );
+    let serve = async move {
+        let first = b"\x0a\x12\x0a\x03ONE\x12\x0b\x08\x03\x12\x07a.local";
+        let wrong = b"\x0a\x12\x0a\x03TWO\x12\x0b\x08\x03\x12\x07z.local";
+        let next = b"\x0a\x12\x0a\x03ONE\x12\x0b\x08\x03\x12\x07b.local";
+        for (validator, status, tag, body) in [
+            (None, "200 OK", "v1", &first[..]),
+            (Some("v1"), "200 OK", "wrong", wrong),
+            (Some("v1"), "200 OK", "large", next),
+            (Some("v1"), "401 Unauthorized", "denied", b""),
+            (Some("v1"), "304 Not Modified", "same", b""),
+        ] {
+            let (mut stream, headers) = get(&listener, "/rules?format=dat&key=a+%26%2B%3F").await;
+            assert_eq!(headers["x-feed"], "test");
+            assert_eq!(headers["authorization"], "Basic dXNlcjpwOmFzcw==");
+            assert_eq!(
+                headers
+                    .get("if-none-match")
+                    .map(|v| v.to_str().unwrap().to_owned()),
+                validator.map(|v| format!("\"{v}\""))
+            );
+            let head = format!(
+                "HTTP/1.1 {status}\r\nETag: \"{tag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+
+        // Two checks of a redirecting URL. Credentials stay on the original
+        // origin, and the new validator belongs only to the download URL.
+        let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/file", cdn.local_addr().unwrap());
+        let modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+        for first_download in [true, false] {
+            let (mut stream, headers) = get(&listener, "/rules?format=dat&key=a+%26%2B%3F").await;
+            if first_download {
+                assert_eq!(headers["if-none-match"], r#""same""#);
+            } else {
+                assert!(!headers.contains_key("if-modified-since"));
+            }
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(redirect.as_bytes()).await.unwrap();
+            let (mut download, headers) = get(&cdn, "/file").await;
+            assert!(!headers.contains_key("authorization"));
+            assert!(!headers.contains_key("x-feed"));
+            assert!(!headers.contains_key("if-none-match"));
+            if first_download {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nLast-Modified: {modified}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    next.len()
+                );
+                download.write_all(head.as_bytes()).await.unwrap();
+                download.write_all(next).await.unwrap();
+            } else {
+                assert_eq!(headers["if-modified-since"], modified);
+                download
+                    .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let run = async {
+        for phase in ["write", "update", "offline"] {
+            let host = HostRuntime::new(Arc::new(DefaultPlatformHost), HostConfig::default());
+            let launcher = runtime.launcher(
+                PolicySource::Precompiled(component.clone()),
+                PolicyInstanceConfig {
+                    env: vec![
+                        ("PLUMBD_RULE_URL".into(), url.clone()),
+                        ("PLUMBD_RULE_PHASE".into(), phase.into()),
+                    ],
+                    storage: Some(dir.path().join("state")),
+                    inherit_stdio: true,
+                    ..Default::default()
+                },
+            );
+            let instance = host.start(launcher).await.unwrap();
+            assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(run, serve) })
+        .await
+        .unwrap();
 }
