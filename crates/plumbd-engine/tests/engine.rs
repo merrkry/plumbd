@@ -5,8 +5,8 @@
 
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, BoxFuture, ConnState, Context, CoreError, DefaultPlatformHost, Endpoint, Resolver,
-    ShutdownOutcome, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    AnyDialer, BoxFuture, ConnState, Context, CoreError, DefaultPlatformHost, Endpoint,
+    PlatformHost, Resolver, ShutdownOutcome, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_engine::{
     Engine, EngineError, EngineEvent, EnginePhase, Forward, Handlers, Outbound, OutboundSpec,
@@ -1357,4 +1357,59 @@ async fn udp_replacement_keeps_the_existing_peer_and_routes_a_new_one() {
     let _rebound = UdpSocket::bind(addr).await.unwrap();
     first_task.abort();
     second_task.abort();
+}
+
+struct TrackingPlatformHost {
+    inner: DefaultPlatformHost,
+    protected_sockets: AtomicUsize,
+}
+
+impl PlatformHost for TrackingPlatformHost {
+    fn configure_socket(
+        &self,
+        socket: &socket2::Socket,
+        hints: &SocketHints,
+    ) -> plumbd_core::Result<()> {
+        if hints.protect {
+            self.protected_sockets.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.configure_socket(socket, hints)
+    }
+}
+
+#[tokio::test]
+async fn bound_sockets_request_protection_only_on_first_outbound_use() {
+    let platform = Arc::new(TrackingPlatformHost {
+        inner: DefaultPlatformHost,
+        protected_sockets: AtomicUsize::new(0),
+    });
+    let engine = Engine::new(platform.clone());
+    let system = engine.system();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let listener = system.bind_tcp(local).await.unwrap().listen().unwrap();
+    let mut conn = system
+        .bind_tcp(local)
+        .await
+        .unwrap()
+        .prepare_connect(listener.local_addr())
+        .unwrap();
+    let udp = system.bind_udp(local).await.unwrap();
+    let receiver = system.bind_udp(local).await.unwrap();
+    assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 0);
+
+    let (ctx, _cancel) = Context::root();
+    conn.establish(&ctx).await.unwrap();
+    let _accepted = listener.accept().await.unwrap();
+    assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 1);
+    for i in [1, 2] {
+        udp.send_to(&[i], receiver.local_addr()).await.unwrap();
+        let mut buf = [0];
+        assert_eq!(
+            receiver.recv_from(&mut buf).await.unwrap(),
+            (1, udp.local_addr())
+        );
+        assert_eq!(buf, [i]);
+        assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 2);
+    }
+    engine.abort().await;
 }

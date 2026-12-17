@@ -1,0 +1,79 @@
+accepted = [
+  "Apache-2.0",
+  "MIT",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CC0-1.0",
+  "BSL-1.0",
+  "0BSD",
+  "CDLA-Permissive-2.0",
+  "MPL-2.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+[private]
+ignore = true
+
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+files = [
+  { path = "LICENSE", checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7" },
+]
+
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+files = [
+  { path = "LICENSE", checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e" },
+]
+
+[libm.clarify]
+license = "MIT"
+files = [
+  { path = "LICENSE.txt", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" },
+]
+
+[moka.clarify]
+license = "Apache-2.0"
+files = [
+  { path = "LICENSE-APACHE", checksum = "021f4a01e58372b826203064fac216e15d51e07f7739b8ca33d4b746ec8abb3b" },
+  { path = "NOTICE", checksum = "f6d3f84b39d597c19748c6b50a04abe1634edb3c0b15392daa217ec44119f652" },
+]
+
+[netlink-packet-core.clarify]
+license = "MIT"
+files = [
+  { path = "LICENSE-MIT", checksum = "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767" },
+]
+
+[netlink-sys.clarify]
+license = "MIT"
+files = [
+  { path = "LICENSE-MIT", checksum = "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767" },
+]
+
+[ring.clarify]
+license = "Apache-2.0 AND ISC"
+files = [
+  { path = "LICENSE", checksum = "b3d734001a94efff3579978d953391aa7115f877657d25eb54037a43875d078a" },
+  { path = "LICENSE-BoringSSL", checksum = "005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d" },
+  { path = "LICENSE-other-bits", checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f" },
+]
+
+[sha1_smol.clarify]
+license = "BSD-3-Clause"
+files = [
+  { path = "LICENSE", checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51" },
+  { path = "AUTHORS", checksum = "613ce6df827bdbab4f498700a141548396b6ff26488f263654159ada4b04f78e" },
+]
+
+# The tailscale-rs crates share the license at the repository root.
+[ts_runtime.clarify]
+license = "BSD-3-Clause"
+files = [
+  { path = "../../LICENSE", checksum = "ca47fae724a2dbc238f896c2b6cfd96fa7735916d852e559a8403cd384ba7132" },
+]

@@ -20,4 +20,4 @@ Plumbd is in early development and its policy SDK and interfaces are not yet sta
 
 ## License
 
-Plumbd is licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for third-party notices.
+Plumbd is licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for third-party notices. Run `plumbd --licenses` for the bundled license texts and source links for MPL dependencies.

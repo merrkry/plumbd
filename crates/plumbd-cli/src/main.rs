@@ -1,80 +1,52 @@
-use clap::{Parser, Subcommand, ValueEnum};
-use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome};
-use plumbd_engine::{Forward, Protocol, Server, Transports};
-use plumbd_host::{EngineLauncher, HostConfig, HostError, HostRuntime, SetupFuture};
-use plumbd_policy::{
-    DirPerms, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource, PreopenedDir,
-};
+use clap::{Parser, ValueEnum};
+use plumbd_core::{Context, DefaultPlatformHost, ShutdownOutcome};
+use plumbd_policy::{PolicyInstanceConfig, PolicyRuntime, PolicySource, PreopenedDir};
 use std::{
-    io::IsTerminal, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration,
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
 };
 
 #[derive(Parser)]
-#[command(name = "plumbd", version, about = "Programmable network proxy")]
+#[command(
+    name = "plumbd",
+    version,
+    about = "Run a trusted WASI 0.3 policy component",
+    override_usage = "plumbd [OPTIONS] <POLICY.wasm> [-- <ARG>...]\n       plumbd --licenses"
+)]
 struct Cli {
-    #[command(subcommand)]
-    command: Command,
-    /// Log output format on stderr; RUST_LOG controls filtering.
-    #[arg(long, global = true, value_enum, default_value_t = LogFormat::Text)]
+    /// Compiled policy component.
+    #[arg(value_name = "POLICY.wasm", required_unless_present = "licenses")]
+    policy: Option<PathBuf>,
+    /// Arguments passed to the policy.
+    #[arg(last = true, value_name = "ARG")]
+    args: Vec<String>,
+    /// Set a policy environment variable (repeatable).
+    #[arg(long = "env", value_name = "KEY=VALUE", value_parser = parse_key_val)]
+    envs: Vec<(String, String)>,
+    /// Map a directory into the policy (repeatable, read-only by default).
+    #[arg(long = "preopen", value_name = "HOST:GUEST[:ro|rw]", value_parser = parse_preopen)]
+    preopens: Vec<PreopenedDir>,
+    /// Use a dedicated directory for persistent policy maps and blobs.
+    #[arg(long, value_name = "DIR")]
+    storage: Option<PathBuf>,
+    /// Time to allow for graceful shutdown after SIGINT or SIGTERM.
+    #[arg(long, default_value = "30s", value_parser = humantime::parse_duration)]
+    shutdown_timeout: Duration,
+    /// Host log format on stderr. RUST_LOG controls filtering.
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    /// Print licenses, third-party notices and source locations.
+    #[arg(long, exclusive = true)]
+    licenses: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum LogFormat {
     Text,
     Json,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Run a direct forwarding proxy until SIGINT or SIGTERM.
-    Direct {
-        /// Local socket address to bind.
-        #[arg(long)]
-        listen: SocketAddr,
-        /// Destination socket address (`ip:port`).
-        #[arg(long)]
-        target: SocketAddr,
-        /// Forward TCP, UDP or both on the same listen address.
-        #[arg(long, default_value = "tcp", value_parser = parse_transports)]
-        transports: Transports,
-        /// Seconds to drain active work before forcing abort.
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
-        shutdown_timeout: u64,
-    },
-    /// Run a WASI 0.3 policy component (`.wasm`) until SIGINT or SIGTERM.
-    Run {
-        /// Path to the compiled WASI 0.3 policy `.wasm` component.
-        #[arg(long)]
-        policy: PathBuf,
-        /// Environment variables passed to the policy (`KEY=VALUE`).
-        #[arg(long = "env", value_parser = parse_key_val)]
-        envs: Vec<(String, String)>,
-        /// Preopen a host directory into the policy (`HOST:GUEST[:ro|:rw]`, defaults to `ro`).
-        #[arg(long = "preopen", value_parser = parse_preopen)]
-        preopens: Vec<PreopenedDir>,
-        /// Grant a dedicated directory for persistent policy maps and blobs.
-        #[arg(long, value_name = "DIR")]
-        storage: Option<PathBuf>,
-        /// Disable the optional subprocess capability for the policy.
-        #[arg(long, default_value_t = false)]
-        no_subprocess: bool,
-        /// Disable direct WASI sockets and host DNS. Plumbd outbounds remain available.
-        #[arg(long)]
-        no_direct_network: bool,
-        /// Seconds to drain active work before forcing abort.
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
-        shutdown_timeout: u64,
-    },
-}
-
-fn parse_transports(raw: &str) -> Result<Transports, String> {
-    match raw {
-        "tcp" => Ok(Transports::Tcp),
-        "udp" => Ok(Transports::Udp),
-        "both" => Ok(Transports::Both),
-        _ => Err("expected tcp, udp or both".into()),
-    }
 }
 
 fn parse_key_val(raw: &str) -> Result<(String, String), String> {
@@ -87,64 +59,16 @@ fn parse_key_val(raw: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
-fn parse_preopen(raw: &str) -> Result<PreopenedDir, String> {
-    let mut parts = raw.split(':');
-    let host_path = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid preopen spec '{raw}': expected HOST:GUEST[:ro|:rw]"))?;
-    let guest_path = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid preopen spec '{raw}': expected HOST:GUEST[:ro|:rw]"))?;
-    let perms = match parts.next() {
-        None | Some("ro") => DirPerms::ReadOnly,
-        Some("rw") => DirPerms::ReadWrite,
-        Some(other) => {
-            return Err(format!(
-                "invalid preopen mode '{other}' in '{raw}': expected 'ro' or 'rw'"
-            ));
+fn parse_preopen(raw: &str) -> Result<PreopenedDir, &'static str> {
+    let mut fields = raw.split(':');
+    let host = fields.next().filter(|s| !s.is_empty());
+    let guest = fields.next().filter(|s| !s.is_empty());
+    match (host, guest, fields.next(), fields.next()) {
+        (Some(host), Some(guest), None | Some("ro"), None) => {
+            Ok(PreopenedDir::read_only(host, guest))
         }
-    };
-    if parts.next().is_some() {
-        return Err(format!(
-            "invalid preopen spec '{raw}': too many ':'-separated segments"
-        ));
-    }
-    Ok(PreopenedDir {
-        host_path: PathBuf::from(host_path),
-        guest_path: guest_path.to_owned(),
-        perms,
-    })
-}
-
-struct DirectLauncher {
-    listen: SocketAddr,
-    target: SocketAddr,
-    transports: Transports,
-}
-
-impl EngineLauncher for DirectLauncher {
-    fn setup(&self, _ctx: plumbd_core::Context, engine: Arc<plumbd_engine::Engine>) -> SetupFuture {
-        let listen = self.listen;
-        let target = self.target;
-        let transports = self.transports;
-        Box::pin(async move {
-            let outbound = engine.system().outbound()?;
-
-            let server = Server::new(
-                Protocol::Direct {
-                    destination: Endpoint::Ip(target),
-                    transports,
-                    udp_idle_timeout: None,
-                },
-                Forward::new(outbound),
-            )?;
-            let inbound = engine.system().listen(listen, server).await?;
-            let address = inbound.local_addr()?;
-            tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(plumbd_host::hold_until_shutdown(inbound))
-        })
+        (Some(host), Some(guest), Some("rw"), None) => Ok(PreopenedDir::read_write(host, guest)),
+        _ => Err("expected HOST:GUEST[:ro|rw]"),
     }
 }
 
@@ -207,113 +131,86 @@ impl ShutdownSignals {
     }
 }
 
-async fn stop_with_escalation(
-    instance: &plumbd_host::Instance,
-    signals: &mut ShutdownSignals,
-) -> Result<ShutdownOutcome, String> {
-    let stop_fut = instance.stop();
-    tokio::pin!(stop_fut);
-    tokio::select! {
-        biased;
-        result = &mut stop_fut => result.map_err(|e| e.to_string()),
-        () = signals.next() => {
-            tracing::warn!(
-                event = "engine_aborting",
-                "received second shutdown signal; escalating to abort"
-            );
-            instance.abort().await.map_err(|e| e.to_string())
-        }
-    }
-}
-
-async fn serve_launcher(
-    launcher: Arc<dyn EngineLauncher>,
-    shutdown_timeout: u64,
-) -> Result<(), String> {
+async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
     let mut signals = ShutdownSignals::install()?;
-
-    let host = HostRuntime::new(
+    let runtime = PolicyRuntime::new(Default::default()).map_err(|e| e.to_string())?;
+    let (startup, cancel) = Context::root();
+    let config = PolicyInstanceConfig {
+        args: std::iter::once(policy.to_string_lossy().into_owned())
+            .chain(cli.args)
+            .collect(),
+        env: cli.envs,
+        inherit_stdio: true,
+        preopened_dirs: cli.preopens,
+        storage: cli.storage,
+        ..Default::default()
+    };
+    let start = runtime.start(
+        startup,
         Arc::new(DefaultPlatformHost),
-        HostConfig {
-            shutdown_timeout: Duration::from_secs(shutdown_timeout),
-        },
+        PolicySource::File(policy),
+        config,
     );
-    let instance = tokio::select! {
+    tokio::pin!(start);
+    let session = tokio::select! {
         biased;
         () = signals.next() => {
-            tracing::info!(event = "engine_stopping", "engine stopping during startup");
-            host.wait_idle().await;
-            if host.active_engine().is_some() {
-                let _ = host.abort().await;
+            cancel.cancel();
+            if let Ok(session) = start.await {
+                session.abort().await.map_err(|e| e.to_string())?;
             }
-            tracing::info!(event = "engine_stopped", "engine stopped");
+            tracing::info!(event = "engine_stopped", "stopped during startup");
             return Ok(());
         }
-        started = host.start(launcher) => started.map_err(|e: HostError| e.to_string())?,
+        result = &mut start => result.map_err(|e| e.to_string())?,
     };
     let outcome = tokio::select! {
-        result = instance.wait() => result.map_err(|e| e.to_string())?,
+        result = session.wait() => result,
         () = signals.next() => {
             tracing::info!(event = "engine_stopping", "engine stopping");
-            stop_with_escalation(&instance, &mut signals).await?
+            let (deadline, _cancel) = Context::root().0.with_timeout(cli.shutdown_timeout);
+            tokio::select! {
+                biased;
+                result = session.stop(deadline) => result,
+                () = signals.next() => {
+                    tracing::warn!(event = "engine_aborting", "received second shutdown signal");
+                    session.abort().await
+                }
+            }
         }
-    };
+    }
+    .map_err(|e| e.to_string())?;
     if outcome == ShutdownOutcome::Aborted {
-        return Err("shutdown aborted; remaining work was cancelled".into());
+        return Err("shutdown aborted, remaining work was cancelled".into());
     }
     tracing::info!(event = "engine_stopped", "engine stopped");
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<(), String> {
-    match cli.command {
-        Command::Direct {
-            listen,
-            target,
-            transports,
-            shutdown_timeout,
-        } => {
-            let launcher: Arc<dyn EngineLauncher> = Arc::new(DirectLauncher {
-                listen,
-                target,
-                transports,
-            });
-            serve_launcher(launcher, shutdown_timeout).await
-        }
-        Command::Run {
-            policy,
-            envs,
-            preopens,
-            storage,
-            no_subprocess,
-            no_direct_network,
-            shutdown_timeout,
-        } => {
-            let mut runtime_cfg = PolicyRuntimeConfig::default();
-            if no_direct_network {
-                runtime_cfg.allow_direct_network = false;
-            }
-            if no_subprocess {
-                runtime_cfg.allow_subprocess = false;
-            }
-            let runtime = PolicyRuntime::new(runtime_cfg).map_err(|e| e.to_string())?;
-            let launcher = runtime.launcher(
-                PolicySource::File(policy),
-                PolicyInstanceConfig {
-                    env: envs,
-                    inherit_stdio: true,
-                    preopened_dirs: preopens,
-                    storage,
-                    ..Default::default()
-                },
-            );
-            serve_launcher(launcher, shutdown_timeout).await
-        }
-    }
-}
+const LICENSES: &str = concat!(
+    "Plumbd\n\n",
+    include_str!("../../../LICENSE"),
+    "\n",
+    include_str!("../../../NOTICE.md"),
+    "\n",
+    include_str!("../../plumbd-netstack/LICENSE"),
+    "\n",
+    include_str!(concat!(env!("OUT_DIR"), "/licenses.txt")),
+);
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let Some(policy) = cli.policy.take() else {
+        debug_assert!(cli.licenses);
+        return match io::stdout().lock().write_all(LICENSES.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("write licenses: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    };
     if let Err(error) = init_logging(cli.log_format) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
@@ -330,7 +227,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let exit = match runtime.block_on(run(cli)) {
+    let exit = match runtime.block_on(run(cli, policy)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(event = "engine_failed", %error, "engine failed");

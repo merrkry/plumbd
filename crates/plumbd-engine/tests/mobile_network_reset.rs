@@ -1,4 +1,4 @@
-//! Network-change pool reset integration tests exercising `HostRuntime::reset_pools()`
+//! Network-change pool reset integration tests exercising `Engine::reset_pools()`
 //! across DNS TCP, AnyTLS, and Hysteria 2 pools, covering both idle pooled sessions
 //! and sessions actively in use when a reset occurs.
 
@@ -25,15 +25,12 @@ use plumbd_core::{
     TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
-use plumbd_engine::{
-    DnsClientSpec, Engine, Forward, Outbound, OutboundSpec, Protocol, ResolverHandle, Server,
-};
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
+use plumbd_engine::{DnsClientSpec, Engine, Forward, OutboundSpec, Protocol, Server};
 use plumbd_hysteria2::{Hysteria2ClientConfig, server::Hysteria2ServerConfig};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -255,99 +252,59 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let anytls_tcp_dials = Arc::new(AtomicUsize::new(0));
     let hy2_udp_dials = Arc::new(AtomicUsize::new(0));
 
-    struct ResetLauncher {
-        dns_addr: SocketAddr,
-        anytls_addr: SocketAddr,
-        anytls_cert: Vec<u8>,
-        hy2_addr: SocketAddr,
-        hy2_cert: Vec<u8>,
-        anytls_tcp_dials: Arc<AtomicUsize>,
-        hy2_udp_dials: Arc<AtomicUsize>,
-        handles: Arc<OnceLock<(ResolverHandle, Outbound, Outbound)>>,
-    }
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let sys = engine.system().outbound().unwrap();
+    let sys_dialer = sys.dialer().unwrap();
 
-    impl EngineLauncher for ResetLauncher {
-        fn setup(&self, _startup_ctx: Context, engine: Arc<Engine>) -> SetupFuture {
-            let dns_addr = self.dns_addr;
-            let anytls_addr = self.anytls_addr;
-            let anytls_cert = self.anytls_cert.clone();
-            let hy2_addr = self.hy2_addr;
-            let hy2_cert = self.hy2_cert.clone();
-            let anytls_tcp_dials = self.anytls_tcp_dials.clone();
-            let hy2_udp_dials = self.hy2_udp_dials.clone();
-            let handles = self.handles.clone();
-            Box::pin(async move {
-                let sys = engine.system().outbound()?;
-                let sys_dialer = sys.dialer()?;
-
-                let anytls_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    dialer: Arc::new(CountingDialer {
-                        inner: sys_dialer.clone(),
-                        tcp_dials: anytls_tcp_dials,
-                        udp_dials: Arc::new(AtomicUsize::new(0)),
-                    }),
-                })?;
-                let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    dialer: Arc::new(CountingDialer {
-                        inner: sys_dialer,
-                        tcp_dials: Arc::new(AtomicUsize::new(0)),
-                        udp_dials: hy2_udp_dials,
-                    }),
-                })?;
-
-                let client = engine.create_dns_client(DnsClientSpec {
-                    config: DnsConfig::new(DnsUpstream::Tcp {
-                        server: Endpoint::Ip(dns_addr),
-                    }),
-                    carrier: sys,
-                })?;
-
-                let mut anytls_cfg =
-                    AnyTlsClientConfig::new(Endpoint::Ip(anytls_addr), "reset-pass");
-                anytls_cfg.server_name = Some("anytls.reset.test".into());
-                anytls_cfg.ca_pem = Some(anytls_cert);
-                let anytls_out = engine.create_outbound(OutboundSpec::AnyTls {
-                    config: anytls_cfg,
-                    carrier: anytls_carrier,
-                })?;
-
-                let mut hy2_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "reset-pass");
-                hy2_cfg.server_name = Some("hy2.reset.test".into());
-                hy2_cfg.ca_pem = Some(hy2_cert);
-                let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
-                    config: hy2_cfg,
-                    carrier: hy2_carrier,
-                })?;
-
-                let resolver = engine.create_resolver(Arc::new(client))?;
-                let _ = handles.set((resolver, anytls_out, hy2_out));
-                Ok(plumbd_host::hold_until_shutdown(()))
-            })
-        }
-    }
-
-    let host = HostRuntime::new(
-        Arc::new(DefaultPlatformHost),
-        HostConfig {
-            shutdown_timeout: Duration::from_secs(5),
-        },
-    );
-    let handles = Arc::new(OnceLock::new());
-    let _engine = host
-        .start(Arc::new(ResetLauncher {
-            dns_addr,
-            anytls_addr,
-            anytls_cert,
-            hy2_addr,
-            hy2_cert,
-            anytls_tcp_dials: anytls_tcp_dials.clone(),
-            hy2_udp_dials: hy2_udp_dials.clone(),
-            handles: handles.clone(),
-        }))
-        .await
+    let anytls_carrier = engine
+        .create_outbound(OutboundSpec::Custom {
+            dialer: Arc::new(CountingDialer {
+                inner: sys_dialer.clone(),
+                tcp_dials: anytls_tcp_dials.clone(),
+                udp_dials: Arc::new(AtomicUsize::new(0)),
+            }),
+        })
+        .unwrap();
+    let hy2_carrier = engine
+        .create_outbound(OutboundSpec::Custom {
+            dialer: Arc::new(CountingDialer {
+                inner: sys_dialer,
+                tcp_dials: Arc::new(AtomicUsize::new(0)),
+                udp_dials: hy2_udp_dials.clone(),
+            }),
+        })
         .unwrap();
 
-    let (resolver, anytls_out, hy2_out) = handles.get().unwrap();
+    let client = engine
+        .create_dns_client(DnsClientSpec {
+            config: DnsConfig::new(DnsUpstream::Tcp {
+                server: Endpoint::Ip(dns_addr),
+            }),
+            carrier: sys,
+        })
+        .unwrap();
+
+    let mut anytls_cfg = AnyTlsClientConfig::new(Endpoint::Ip(anytls_addr), "reset-pass");
+    anytls_cfg.server_name = Some("anytls.reset.test".into());
+    anytls_cfg.ca_pem = Some(anytls_cert);
+    let anytls_out = engine
+        .create_outbound(OutboundSpec::AnyTls {
+            config: anytls_cfg,
+            carrier: anytls_carrier,
+        })
+        .unwrap();
+
+    let mut hy2_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "reset-pass");
+    hy2_cfg.server_name = Some("hy2.reset.test".into());
+    hy2_cfg.ca_pem = Some(hy2_cert);
+    let hy2_out = engine
+        .create_outbound(OutboundSpec::Hysteria2 {
+            config: hy2_cfg,
+            carrier: hy2_carrier,
+        })
+        .unwrap();
+
+    let resolver = engine.create_resolver(Arc::new(client)).unwrap();
     let (ctx, _cancel) = Context::root();
 
     // 1. Warm DNS TCP pool + response cache (2 lookups -> 1 TCP accept, 1 A query).
@@ -364,8 +321,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
 
     // 2. Warm idle AnyTLS and Hysteria 2 pools (2 sequential streams reuse 1 carrier dial each).
     for (out, dials, label) in [
-        (anytls_out, &anytls_tcp_dials, "anytls"),
-        (hy2_out, &hy2_udp_dials, "hy2"),
+        (&anytls_out, &anytls_tcp_dials, "anytls"),
+        (&hy2_out, &hy2_udp_dials, "hy2"),
     ] {
         for msg in [b"i1", b"i2"] {
             let mut s = out
@@ -387,7 +344,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
 
     // 3. Reset while all pools are idle: DNS cache + TCP pool, AnyTLS idle pool, and
     // Hysteria 2 idle session must all be evicted, while post-reset pooling keeps working.
-    host.reset_pools();
+    engine.reset_pools();
 
     assert_eq!(
         resolver.resolve_ips(&ctx, "mobile.test").await.unwrap(),
@@ -403,8 +360,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     assert_eq!(dns_queries.load(Ordering::Acquire), 2);
 
     for (out, dials, label) in [
-        (anytls_out, &anytls_tcp_dials, "anytls"),
-        (hy2_out, &hy2_udp_dials, "hy2"),
+        (&anytls_out, &anytls_tcp_dials, "anytls"),
+        (&hy2_out, &hy2_udp_dials, "hy2"),
     ] {
         for msg in [b"r1", b"r2"] {
             let mut s = out
@@ -446,7 +403,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     assert_eq!(anytls_tcp_dials.load(Ordering::Acquire), 2);
     assert_eq!(hy2_udp_dials.load(Ordering::Acquire), 2);
 
-    host.reset_pools();
+    engine.reset_pools();
 
     // Active streams remain usable across the network-change reset.
     echo_round_trip(&mut active_anytls, b"mid").await;
@@ -456,8 +413,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
 
     // Subsequent connections must open a fresh session (#3) and then reuse it (#3).
     for (out, dials, label) in [
-        (anytls_out, &anytls_tcp_dials, "anytls"),
-        (hy2_out, &hy2_udp_dials, "hy2"),
+        (&anytls_out, &anytls_tcp_dials, "anytls"),
+        (&hy2_out, &hy2_udp_dials, "hy2"),
     ] {
         for msg in [b"p1", b"p2"] {
             let mut s = out
@@ -477,7 +434,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         );
     }
 
-    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
     assert_eq!(
         backend.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained
@@ -625,122 +582,62 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     let hy2_aborted_flag = Arc::new(AtomicBool::new(false));
     let hy2_gate = Arc::new(Notify::new());
 
-    struct InflightLauncher {
-        dns_addr: SocketAddr,
-        hy2_addr: SocketAddr,
-        hy2_cert: Vec<u8>,
-        dns_dials: Arc<AtomicUsize>,
-        dns_entered: Arc<Notify>,
-        dns_aborted: Arc<Notify>,
-        dns_aborted_flag: Arc<AtomicBool>,
-        dns_gate: Arc<Notify>,
-        hy2_dials: Arc<AtomicUsize>,
-        hy2_entered: Arc<Notify>,
-        hy2_aborted: Arc<Notify>,
-        hy2_aborted_flag: Arc<AtomicBool>,
-        hy2_gate: Arc<Notify>,
-        handles: Arc<OnceLock<(ResolverHandle, Outbound)>>,
-    }
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let sys = engine.system().outbound().unwrap();
+    let sys_dialer = sys.dialer().unwrap();
 
-    impl EngineLauncher for InflightLauncher {
-        fn setup(&self, _startup_ctx: Context, engine: Arc<Engine>) -> SetupFuture {
-            let dns_addr = self.dns_addr;
-            let hy2_addr = self.hy2_addr;
-            let hy2_cert = self.hy2_cert.clone();
-            let dns_dials = self.dns_dials.clone();
-            let dns_entered = self.dns_entered.clone();
-            let dns_aborted = self.dns_aborted.clone();
-            let dns_aborted_flag = self.dns_aborted_flag.clone();
-            let dns_gate = self.dns_gate.clone();
-            let hy2_dials = self.hy2_dials.clone();
-            let hy2_entered = self.hy2_entered.clone();
-            let hy2_aborted = self.hy2_aborted.clone();
-            let hy2_aborted_flag = self.hy2_aborted_flag.clone();
-            let hy2_gate = self.hy2_gate.clone();
-            let handles = self.handles.clone();
-            Box::pin(async move {
-                let sys = engine.system().outbound()?;
-                let sys_dialer = sys.dialer()?;
-
-                let dns_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    dialer: Arc::new(GatedFirstDialer {
-                        inner: sys_dialer.clone(),
-                        tcp_dials: dns_dials,
-                        udp_dials: Arc::new(AtomicUsize::new(0)),
-                        gate_tcp: true,
-                        gate_udp: false,
-                        first_entered: dns_entered,
-                        first_aborted: dns_aborted,
-                        aborted_flag: dns_aborted_flag,
-                        gate: dns_gate,
-                    }),
-                })?;
-
-                let hy2_carrier = engine.create_outbound(OutboundSpec::Custom {
-                    dialer: Arc::new(GatedFirstDialer {
-                        inner: sys_dialer,
-                        tcp_dials: Arc::new(AtomicUsize::new(0)),
-                        udp_dials: hy2_dials,
-                        gate_tcp: false,
-                        gate_udp: true,
-                        first_entered: hy2_entered,
-                        first_aborted: hy2_aborted,
-                        aborted_flag: hy2_aborted_flag,
-                        gate: hy2_gate,
-                    }),
-                })?;
-
-                let client = engine.create_dns_client(DnsClientSpec {
-                    config: DnsConfig::new(DnsUpstream::Tcp {
-                        server: Endpoint::Ip(dns_addr),
-                    }),
-                    carrier: dns_carrier,
-                })?;
-
-                let mut hy2_cfg =
-                    Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "inflight-pass");
-                hy2_cfg.server_name = Some("hy2.inflight.test".into());
-                hy2_cfg.ca_pem = Some(hy2_cert);
-                let hy2_out = engine.create_outbound(OutboundSpec::Hysteria2 {
-                    config: hy2_cfg,
-                    carrier: hy2_carrier,
-                })?;
-
-                let resolver = engine.create_resolver(Arc::new(client))?;
-                let _ = handles.set((resolver, hy2_out));
-                Ok(plumbd_host::hold_until_shutdown(()))
-            })
-        }
-    }
-
-    let host = HostRuntime::new(
-        Arc::new(DefaultPlatformHost),
-        HostConfig {
-            shutdown_timeout: Duration::from_secs(5),
-        },
-    );
-    let handles = Arc::new(OnceLock::new());
-    let _engine = host
-        .start(Arc::new(InflightLauncher {
-            dns_addr,
-            hy2_addr,
-            hy2_cert,
-            dns_dials: dns_dials.clone(),
-            dns_entered: dns_entered.clone(),
-            dns_aborted: dns_aborted.clone(),
-            dns_aborted_flag: dns_aborted_flag.clone(),
-            dns_gate: dns_gate.clone(),
-            hy2_dials: hy2_dials.clone(),
-            hy2_entered: hy2_entered.clone(),
-            hy2_aborted: hy2_aborted.clone(),
-            hy2_aborted_flag: hy2_aborted_flag.clone(),
-            hy2_gate: hy2_gate.clone(),
-            handles: handles.clone(),
-        }))
-        .await
+    let dns_carrier = engine
+        .create_outbound(OutboundSpec::Custom {
+            dialer: Arc::new(GatedFirstDialer {
+                inner: sys_dialer.clone(),
+                tcp_dials: dns_dials.clone(),
+                udp_dials: Arc::new(AtomicUsize::new(0)),
+                gate_tcp: true,
+                gate_udp: false,
+                first_entered: dns_entered.clone(),
+                first_aborted: dns_aborted.clone(),
+                aborted_flag: dns_aborted_flag.clone(),
+                gate: dns_gate.clone(),
+            }),
+        })
         .unwrap();
 
-    let (resolver, hy2_out) = handles.get().unwrap();
+    let hy2_carrier = engine
+        .create_outbound(OutboundSpec::Custom {
+            dialer: Arc::new(GatedFirstDialer {
+                inner: sys_dialer,
+                tcp_dials: Arc::new(AtomicUsize::new(0)),
+                udp_dials: hy2_dials.clone(),
+                gate_tcp: false,
+                gate_udp: true,
+                first_entered: hy2_entered.clone(),
+                first_aborted: hy2_aborted.clone(),
+                aborted_flag: hy2_aborted_flag.clone(),
+                gate: hy2_gate.clone(),
+            }),
+        })
+        .unwrap();
+
+    let client = engine
+        .create_dns_client(DnsClientSpec {
+            config: DnsConfig::new(DnsUpstream::Tcp {
+                server: Endpoint::Ip(dns_addr),
+            }),
+            carrier: dns_carrier,
+        })
+        .unwrap();
+
+    let mut hy2_cfg = Hysteria2ClientConfig::new(Endpoint::Ip(hy2_addr), "inflight-pass");
+    hy2_cfg.server_name = Some("hy2.inflight.test".into());
+    hy2_cfg.ca_pem = Some(hy2_cert);
+    let hy2_out = engine
+        .create_outbound(OutboundSpec::Hysteria2 {
+            config: hy2_cfg,
+            carrier: hy2_carrier,
+        })
+        .unwrap();
+
+    let resolver = engine.create_resolver(Arc::new(client)).unwrap();
     let (ctx, _cancel) = Context::root();
 
     // Start pre-reset callers whose first dials stall inside `Connecting`.
@@ -786,7 +683,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
 
     // Trigger network-change reset while BOTH pools are in `Connecting`.
     // The gates are never opened; both stale dials must be aborted promptly.
-    host.reset_pools();
+    engine.reset_pools();
 
     if !dns_aborted_flag.load(Ordering::Acquire) {
         tokio::time::timeout(Duration::from_secs(2), dns_wait_aborted)
@@ -862,7 +759,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     assert_eq!(dns_dials.load(Ordering::Acquire), 2);
     assert_eq!(hy2_dials.load(Ordering::Acquire), 2);
 
-    assert_eq!(host.stop().await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
     assert_eq!(
         backend.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained

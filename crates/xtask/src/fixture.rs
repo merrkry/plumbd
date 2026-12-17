@@ -1,12 +1,11 @@
-//! Pure-Rust datapath fixtures for driving `plumbd-engine` and `plumbd-host`
+//! Pure-Rust datapath fixtures for driving `plumbd-engine`
 //! directly without WASI. Used for fast non-E2E developer workflows, isolating
 //! WASI policy overhead in benchmarks, and dogfooding the Rust engine API.
 
 use anyhow::{Context as AnyhowContext, Result, bail};
 use clap::Args;
 use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, TunAddress, TunConfig};
-use plumbd_engine::{Engine, Forward, OutboundSpec};
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
+use plumbd_engine::{Engine, Forward, Inbound, IpStack, OutboundSpec};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 #[cfg(target_os = "linux")]
@@ -51,43 +50,37 @@ fn parse_tun_address(raw: &str) -> std::result::Result<TunAddress, String> {
     Ok(TunAddress { address, prefix })
 }
 
-struct NativeTunLauncher {
-    config: TunConfig,
-    via_socks5: Option<SocketAddr>,
-}
-
-impl EngineLauncher for NativeTunLauncher {
-    fn setup(&self, _ctx: plumbd_core::Context, engine: Arc<Engine>) -> SetupFuture {
-        let config = self.config.clone();
-        let via_socks5 = self.via_socks5;
-        Box::pin(async move {
-            #[cfg(target_os = "linux")]
-            if let Ok(path) = std::env::var("PLUMBD_TEST_WG_PATH") {
-                return wireguard::start(&engine, config, &path)
-                    .await
-                    .map_err(|error| plumbd_host::HostError::Startup(error.to_string()));
-            }
-            let system = engine.system().outbound()?;
-            let outbound = match via_socks5 {
-                Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
-                    server: Endpoint::Ip(server),
-                    credentials: None,
-                    carrier: system,
-                })?,
-                None => system,
-            };
-
-            let tun = engine.create_tun(config)?;
-            let address = tun.name().to_owned();
-            let mut builder = engine.ip_stack();
-            builder.attach(tun)?;
-            let stack = builder.start(plumbd_engine::Routing::intercept_all(Forward::new(
-                outbound,
-            )))?;
-            tracing::info!(event = "inbound_listening", ?address, "inbound listening");
-            Ok(plumbd_host::hold_until_shutdown(stack))
-        })
+async fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option<Inbound>)> {
+    let config = TunConfig {
+        name: args.name,
+        mtu: args.mtu,
+        addresses: args.addresses,
+        udp_idle_timeout: args.udp_idle_timeout.map(Duration::from_secs),
+        congestion_control: plumbd_core::TcpCongestionControl::Cubic,
+    };
+    #[cfg(target_os = "linux")]
+    if let Ok(path) = std::env::var("PLUMBD_TEST_WG_PATH") {
+        return wireguard::start(engine, config, &path).await;
     }
+    let system = engine.system().outbound()?;
+    let outbound = match args.via_socks5 {
+        Some(server) => engine.create_outbound(OutboundSpec::Socks5 {
+            server: Endpoint::Ip(server),
+            credentials: None,
+            carrier: system,
+        })?,
+        None => system,
+    };
+
+    let tun = engine.create_tun(config)?;
+    let address = tun.name().to_owned();
+    let mut builder = engine.ip_stack();
+    builder.attach(tun)?;
+    let stack = builder.start(plumbd_engine::Routing::intercept_all(Forward::new(
+        outbound,
+    )))?;
+    tracing::info!(event = "inbound_listening", ?address, "inbound listening");
+    Ok((stack, None))
 }
 
 fn install_shutdown_signal() -> Result<impl Future<Output = ()>> {
@@ -133,43 +126,20 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
         let shutdown_signal = install_shutdown_signal()?;
         tokio::pin!(shutdown_signal);
 
-        let launcher: Arc<dyn EngineLauncher> = Arc::new(NativeTunLauncher {
-            config: TunConfig {
-                name: args.name,
-                mtu: args.mtu,
-                addresses: args.addresses,
-                udp_idle_timeout: args.udp_idle_timeout.map(Duration::from_secs),
-                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
-            },
-            via_socks5: args.via_socks5,
-        });
-
-        let host = HostRuntime::new(
-            Arc::new(DefaultPlatformHost),
-            HostConfig {
-                shutdown_timeout: Duration::from_secs(args.shutdown_timeout),
-            },
-        );
-        let instance = tokio::select! {
+        let timeout = Duration::from_secs(args.shutdown_timeout);
+        let engine = Engine::new(Arc::new(DefaultPlatformHost));
+        let _resources = tokio::select! {
             biased;
             () = &mut shutdown_signal => {
-                tracing::info!(event = "engine_stopping", "fixture stopping during startup");
-                host.wait_idle().await;
-                if host.active_engine().is_some() {
-                    let _ = host.stop().await;
-                }
-                tracing::info!(event = "engine_stopped", "fixture stopped");
+                engine.abort().await;
+                tracing::info!(event = "engine_stopped", "fixture stopped during startup");
                 return Ok(());
             }
-            started = host.start(launcher) => started.context("start native TUN fixture")?,
+            result = start(&engine, args) => result.context("start native TUN fixture")?,
         };
-        let outcome = tokio::select! {
-            result = instance.wait() => result.context("native TUN fixture exited")?,
-            () = &mut shutdown_signal => {
-                tracing::info!(event = "engine_stopping", "fixture stopping");
-                instance.stop().await.context("stop native TUN fixture")?
-            }
-        };
+        shutdown_signal.await;
+        tracing::info!(event = "engine_stopping", "fixture stopping");
+        let outcome = engine.drain(Some(timeout)).await;
         if outcome == ShutdownOutcome::Aborted {
             bail!("shutdown deadline exceeded; remaining work was aborted");
         }

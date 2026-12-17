@@ -164,8 +164,8 @@ impl IpStackBuilder {
     pub fn start(self, routing: Routing) -> Result<IpStack> {
         let engine = self.engine.upgrade().ok_or(EngineError::Stopped)?;
         let stack = plumbd_ip::IpStack::new(self.interfaces).map_err(EngineError::InvalidConfig)?;
-        // Engine shutdown drains intercepted sessions before the policy's
-        // shutdown hook, which can still use the network for outbound calls.
+        // Draining entry points stops interception while the stack can
+        // still serve outbound calls.
         let intercept = Graceful::new(engine.internal.work());
         let control = Stack {
             intercept: intercept.clone(),

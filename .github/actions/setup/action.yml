@@ -6,10 +6,6 @@ runs:
     - uses: jdx/mise-action@v5
       with:
         version: 2026.12.7
-        install: ${{ runner.os != 'Windows' }}
-    - if: runner.os == 'Windows'
-      shell: bash
-      run: mise install rust
     - name: Configure Cargo
       shell: bash
       run: |

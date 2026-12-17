@@ -1,8 +1,12 @@
 [tools]
-actionlint = "1.7.12"
-"github:EmbarkStudios/cargo-deny" = "0.22.3"
-"github:bnjbvr/cargo-machete" = "0.10.1"
-"github:oxc-project/oxc" = { version = "0.82.0", version_prefix = "oxfmt_v", rename_exe = "oxfmt" }
-rumdl = "0.4.2"
-shellcheck = "0.12.0"
 rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "wasm32-wasip3" }
+"github:EmbarkStudios/cargo-about" = { version = "0.9.3", lazy = true, lazy_bins = ["cargo-about"] }
+
+actionlint = { version = "1.7.12", lazy = true }
+"github:EmbarkStudios/cargo-deny" = { version = "0.22.3", lazy = true, lazy_bins = ["cargo-deny"] }
+"github:bnjbvr/cargo-machete" = { version = "0.10.1", lazy = true, lazy_bins = ["cargo-machete"] }
+"github:oxc-project/oxc" = { version = "0.82.0", version_prefix = "oxfmt_v", rename_exe = "oxfmt", lazy = true, lazy_bins = [
+  "oxfmt",
+] }
+rumdl = { version = "0.4.2", lazy = true }
+shellcheck = { version = "0.12.0", lazy = true }

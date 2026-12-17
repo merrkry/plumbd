@@ -15,8 +15,6 @@ use plumbd_engine::{
     Engine, EngineError, Forward, IpCidr, IpInterface, Route, RouteTable, Routing, Rule, Server,
     SessionOrigin, TableId, Transports,
 };
-#[cfg(unix)]
-use plumbd_host::{EngineLauncher, HostConfig, HostRuntime, SetupFuture};
 use plumbd_ip::memory;
 use plumbd_netstack::{
     phy::ChecksumCapabilities,
@@ -262,7 +260,7 @@ fn local_stack(
 }
 
 #[tokio::test]
-async fn entry_point_drain_keeps_stack_services_available_to_the_shutdown_hook() {
+async fn draining_a_listener_keeps_stack_outbounds_available() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (stack, link, mut peer) = local_stack(&engine);
     let routed = stack.outbound().unwrap();
@@ -273,7 +271,7 @@ async fn entry_point_drain_keeps_stack_services_available_to_the_shutdown_hook()
         .unwrap()
         .into_inbound()
         .unwrap();
-    assert!(engine.drain_entry_points(None).await);
+    listener.drain(None).await;
     assert!(!listener.is_admitting());
     assert!(routed.is_admitting());
     assert!(direct.is_admitting());
@@ -858,7 +856,7 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
+async fn external_tun_fd_survives_engine_restart() {
     use rustix::{
         io::{read, write},
         net::{AddressFamily, SocketFlags, SocketType, socketpair},
@@ -896,61 +894,44 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
         }
     }
 
-    struct TunLauncher {
-        target: SocketAddr,
-    }
-
-    impl EngineLauncher for TunLauncher {
-        fn setup(&self, _startup_ctx: plumbd_core::Context, engine: Arc<Engine>) -> SetupFuture {
-            let target = self.target;
-            Box::pin(async move {
-                let outbound = engine.system().outbound()?;
-                let forward = Forward {
-                    outbound,
-                    destination: Some(Endpoint::Ip(target)),
-                };
-                let tun = engine.create_tun(TunConfig {
-                    name: "android-tun0".into(),
-                    mtu: 1500,
-                    addresses: vec![TunAddress {
-                        address: "198.18.0.1".parse().unwrap(),
-                        prefix: 24,
-                    }],
-                    udp_idle_timeout: Some(Duration::from_secs(30)),
-                    congestion_control: plumbd_core::TcpCongestionControl::Cubic,
-                })?;
-                assert_eq!(tun.name(), "android-tun0");
-                let mut builder = engine.ip_stack();
-                let tun = builder.attach(tun)?;
-                // The host address is available for explicit assignment in the userspace stack.
-                let mut routing = Routing::intercept_all(forward);
-                routing
-                    .add_address(
-                        &tun,
-                        IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24),
-                    )
-                    .map_err(plumbd_engine::EngineError::InvalidConfig)?;
-                let stack = builder.start(routing)?;
-                Ok(plumbd_host::hold_until_shutdown(stack))
+    fn attach(engine: &Engine, target: SocketAddr) -> plumbd_engine::IpStack {
+        let outbound = engine.system().outbound().unwrap();
+        let forward = Forward {
+            outbound,
+            destination: Some(Endpoint::Ip(target)),
+        };
+        let tun = engine
+            .create_tun(TunConfig {
+                name: "android-tun0".into(),
+                mtu: 1500,
+                addresses: vec![TunAddress {
+                    address: "198.18.0.1".parse().unwrap(),
+                    prefix: 24,
+                }],
+                udp_idle_timeout: Some(Duration::from_secs(30)),
+                congestion_control: plumbd_core::TcpCongestionControl::Cubic,
             })
-        }
+            .unwrap();
+        assert_eq!(tun.name(), "android-tun0");
+        let mut builder = engine.ip_stack();
+        let tun = builder.attach(tun).unwrap();
+        // The host address is available for explicit assignment in the userspace stack.
+        let mut routing = Routing::intercept_all(forward);
+        routing
+            .add_address(
+                &tun,
+                IpCidr::new(IpAddress::Ipv4([198, 18, 0, 1].into()), 24),
+            )
+            .unwrap();
+        builder.start(routing).unwrap()
     }
 
     let (echo1_addr, echo1_task) = spawn_udp_echo(b"gen1:").await;
     let (echo2_addr, echo2_task) = spawn_udp_echo(b"gen2:").await;
 
     let platform: Arc<dyn PlatformHost> = Arc::new(ExternalTunPlatform { fd: tun_fd.clone() });
-    let host = HostRuntime::new(
-        platform,
-        HostConfig {
-            shutdown_timeout: Duration::from_secs(5),
-        },
-    );
-
-    // Generation 1: start engine using the external fd.
-    host.start(Arc::new(TunLauncher { target: echo1_addr }))
-        .await
-        .unwrap();
+    let first = Engine::new(platform.clone());
+    let stack = attach(&first, echo1_addr);
 
     let src: SocketAddr = "198.18.0.2:55001".parse().unwrap();
     let dst: SocketAddr = "203.0.113.55:9999".parse().unwrap();
@@ -973,12 +954,10 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
     assert_eq!(r_dst, src);
     assert_eq!(&r_data, b"gen1:first");
 
-    // Restart host with Generation 2: the EXACT same OwnedFd stays open and moves cleanly.
-    let (outcome, _engine2) = host
-        .restart(Arc::new(TunLauncher { target: echo2_addr }))
-        .await
-        .unwrap();
-    assert_eq!(outcome, Some(ShutdownOutcome::Drained));
+    assert_eq!(first.drain(None).await, ShutdownOutcome::Drained);
+    drop((stack, first));
+    let second = Engine::new(platform.clone());
+    let stack = attach(&second, echo2_addr);
     assert_eq!(tun_fd.as_raw_fd(), original_raw_fd);
 
     let pkt2 = encode_ipv4_udp(src, dst, b"second");
@@ -997,13 +976,10 @@ async fn external_tun_fd_survives_host_runtime_restart_without_closing() {
     let (_, _, r_data2) = decode_ipv4_udp(&n2);
     assert_eq!(&r_data2, b"gen2:second");
 
-    // Stop host cleanly: only `tun_fd` and `ExternalTunPlatform` (held by `host`)
-    // retain Arc refs once the stopped engine handle is dropped.
-    let stop_outcome = host.stop().await.unwrap();
-    assert_eq!(stop_outcome, ShutdownOutcome::Drained);
-    drop(_engine2);
+    assert_eq!(second.drain(None).await, ShutdownOutcome::Drained);
+    drop((stack, second));
     assert_eq!(Arc::strong_count(&tun_fd), 2);
-    drop(host);
+    drop(platform);
     assert_eq!(Arc::strong_count(&tun_fd), 1);
 
     echo1_task.abort();

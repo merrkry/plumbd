@@ -5,7 +5,7 @@
 //! one blob and its metadata together, independently of other slots and maps.
 //! Use [`PersistentMap`] for frequent reads and edits of small records.
 //!
-//! Grant storage with `plumbd run --storage state`. The policy can open
+//! Grant storage with `plumbd --storage state policy.wasm`. The policy can open
 //! multiple buckets and slots by name without access to the host filesystem.
 //!
 //! ```no_run

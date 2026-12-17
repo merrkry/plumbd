@@ -60,7 +60,6 @@ tracing.workspace = true
 base64.workspace = true
 hickory-proto.workspace = true
 is.workspace = true
-plumbd-host.workspace = true
 plumbd-netstack.workspace = true
 proptest.workspace = true
 quinn.workspace = true

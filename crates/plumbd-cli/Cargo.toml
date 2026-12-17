@@ -10,9 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+humantime.workspace = true
 plumbd-core.workspace = true
-plumbd-engine.workspace = true
-plumbd-host.workspace = true
 plumbd-policy.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing = { workspace = true }

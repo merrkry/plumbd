@@ -1,5 +1,5 @@
 //! WASI 0.3 policy component used by end-to-end TUN, benchmark, and protocol
-//! interoperability suites via `plumbd run --policy`.
+//! interoperability suites via `plumbd`.
 
 use plumbd_policy_sdk::{
     PolicyHandler, credentials, engine, export_policy, forward, handler, system, types,

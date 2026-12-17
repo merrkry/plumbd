@@ -13,10 +13,8 @@ mod tailscale;
 mod wireguard;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
-use plumbd_core::{CancelCause, CancelHandle, Context, ShutdownOutcome};
+use plumbd_core::{CancelCause, CancelHandle, Context, PlatformHost, ShutdownOutcome};
 use plumbd_engine::{Engine, EnginePhase};
-#[cfg(feature = "host")]
-use plumbd_host::{EngineLauncher, HostError, Lifetime, SetupFuture};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -433,36 +431,6 @@ impl PolicyRuntime {
         }
     }
 
-    /// Prepare a host-independent WASI 0.3 policy generation without requiring
-    /// `plumbd-host`. Construct an [`Engine`],
-    /// then call [`PreparedPolicy::start`] to compile, instantiate, and run
-    /// the program.
-    pub fn prepare_policy(
-        &self,
-        source: PolicySource,
-        instance: PolicyInstanceConfig,
-    ) -> PreparedPolicy {
-        PreparedPolicy {
-            runtime: self.clone(),
-            source,
-            instance,
-        }
-    }
-
-    /// Create an [`EngineLauncher`] that instantiates `source` inside `HostRuntime`.
-    #[cfg(feature = "host")]
-    pub fn launcher(
-        &self,
-        source: PolicySource,
-        instance: PolicyInstanceConfig,
-    ) -> Arc<WasiPolicyLauncher> {
-        Arc::new(WasiPolicyLauncher {
-            runtime: self.clone(),
-            source,
-            instance,
-        })
-    }
-
     fn load_component(&self, source: &PolicySource) -> Result<Component> {
         match source {
             PolicySource::Bytes(bytes) => {
@@ -516,20 +484,28 @@ fn load_component_from_file(engine: &wasmtime::Engine, path: &Path) -> Result<Co
 
 /// A running program. Dropping its owner requests abort.
 pub struct PolicySession {
+    engine: Arc<Engine>,
     shutdown: CancelHandle,
     abort: CancelHandle,
     exit: watch::Receiver<Option<std::result::Result<ShutdownOutcome, String>>>,
 }
 
 impl PolicySession {
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     /// Observe the retained result after store, subprocess and engine cleanup.
     pub async fn wait(&self) -> Result<ShutdownOutcome> {
         let mut rx = self.exit.clone();
-        let _ = rx.wait_for(Option::is_some).await;
-        rx.borrow()
-            .clone()
-            .unwrap_or_else(|| Err("policy driver terminated".into()))
-            .map_err(PolicyError::Execution)
+        if rx.wait_for(Option::is_some).await.is_err() {
+            self.engine.abort().await;
+            return Err(PolicyError::Execution("policy driver terminated".into()));
+        }
+        let Some(result) = rx.borrow().clone() else {
+            unreachable!("the driver publishes its result only once");
+        };
+        result.map_err(PolicyError::Execution)
     }
 
     pub async fn stop(&self, ctx: Context) -> Result<ShutdownOutcome> {
@@ -552,32 +528,27 @@ impl Drop for PolicySession {
     }
 }
 
-/// A policy source and configuration for one engine generation.
-pub struct PreparedPolicy {
-    runtime: PolicyRuntime,
-    source: PolicySource,
-    instance: PolicyInstanceConfig,
-}
-
-impl PreparedPolicy {
-    /// Instantiate the component and enter `run`. Individual services may start later.
-    pub async fn start(self, startup_ctx: Context, engine: Arc<Engine>) -> Result<PolicySession> {
-        let Self {
-            runtime,
-            source,
-            instance,
-        } = self;
-
-        let runtime_for_compile = runtime.clone();
+impl PolicyRuntime {
+    /// Start a policy with its own engine. Returns when execution enters `run`.
+    /// Stop the session and await cleanup before reusing exclusive resources.
+    pub async fn start(
+        &self,
+        startup_ctx: Context,
+        platform: Arc<dyn PlatformHost>,
+        source: PolicySource,
+        instance: PolicyInstanceConfig,
+    ) -> Result<PolicySession> {
+        let runtime_for_compile = self.clone();
         let component = startup_ctx
-            .run(tokio::task::spawn_blocking(move || {
-                runtime_for_compile.load_component(&source)
-            }))
+            .run(async move {
+                tokio::task::spawn_blocking(move || runtime_for_compile.load_component(&source))
+                    .await
+            })
             .await
             .map_err(|_| PolicyError::Startup("startup cancelled during compilation".into()))?
             .map_err(|err| PolicyError::Startup(format!("compile task failed: {err}")))??;
 
-        let mut linker = Linker::<PolicyState>::new(&runtime.wasm_engine);
+        let mut linker = Linker::<PolicyState>::new(&self.wasm_engine);
         wasmtime_wasi::p3::add_to_linker(&mut linker)
             .map_err(|err| PolicyError::Startup(err.to_string()))?;
         wasmtime_wasi_http::p3::add_to_linker(&mut linker)
@@ -596,7 +567,7 @@ impl PreparedPolicy {
         let mut wasi_builder = WasiCtx::builder();
         if instance
             .allow_direct_network
-            .unwrap_or(runtime.config.allow_direct_network)
+            .unwrap_or(self.config.allow_direct_network)
         {
             wasi_builder
                 .inherit_network()
@@ -631,7 +602,7 @@ impl PreparedPolicy {
         let (driver_ctx, driver_cancel) = Context::root();
         let allow_subprocess = instance
             .allow_subprocess
-            .unwrap_or(runtime.config.allow_subprocess);
+            .unwrap_or(self.config.allow_subprocess);
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(instance.max_memory_bytes)
@@ -647,6 +618,7 @@ impl PreparedPolicy {
             Some(path) => Some(host_storage::Storage::open(path, &startup_ctx).await?),
             None => None,
         };
+        let engine = Arc::new(Engine::new(platform));
         let state = PolicyState {
             storage,
             shutdown_requested,
@@ -659,12 +631,12 @@ impl PreparedPolicy {
             },
             table: ResourceTable::new(),
             engine: engine.clone(),
-            driver_ctx: driver_ctx.clone(),
+            driver_ctx,
             allow_subprocess,
             limits,
         };
 
-        let mut store = Store::new(&runtime.wasm_engine, state);
+        let mut store = Store::new(&self.wasm_engine, state);
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(1);
         {
@@ -683,25 +655,34 @@ impl PreparedPolicy {
 
         let bindings = startup_ctx
             .run(EpochTrackedFuture {
-                ticker: runtime.epoch_ticker.clone(),
+                ticker: self.epoch_ticker.clone(),
                 future: PolicyBindings::instantiate_async(&mut store, &component, &linker),
             })
             .await
-            .map_err(|_| PolicyError::Startup("startup cancelled during instantiation".into()))?
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
+            .map_err(|_| PolicyError::Startup("startup cancelled during instantiation".into()))
+            .and_then(|result| result.map_err(|err| PolicyError::Startup(err.to_string())));
+        let bindings = match bindings {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                cleanup(store, driver_cancel).await;
+                return Err(error);
+            }
+        };
 
         let (started, entered) = oneshot::channel();
         let (finish, exit) = watch::channel(None);
+        let mut phase = engine.phase_subscribe();
         let session = PolicySession {
+            engine,
             shutdown,
             abort,
             exit,
         };
-        let mut phase = engine.phase_subscribe();
+        let ticker = self.epoch_ticker.clone();
         tokio::spawn(async move {
             let outcome = {
                 let execution = EpochTrackedFuture {
-                    ticker: runtime.epoch_ticker,
+                    ticker,
                     future: store.run_concurrent(async move |accessor| {
                         let _ = started.send(());
                         bindings.plumbd_policy_handler().call_run(accessor).await
@@ -719,14 +700,7 @@ impl PreparedPolicy {
                     }
                 }
             };
-            let storage = store.data_mut().storage.take();
-            drop(store);
-            driver_cancel.cancel_with(CancelCause::Aborted);
-            tokio::join!(engine.abort(), driver_ctx.wait(), async {
-                if let Some(storage) = storage {
-                    storage.close().await;
-                }
-            });
+            cleanup(store, driver_cancel).await;
             finish.send_replace(Some(outcome));
         });
 
@@ -742,40 +716,20 @@ impl PreparedPolicy {
     }
 }
 
-/// [`EngineLauncher`] implementation backed by a WASI 0.3 component.
-///
-/// Several host runtimes can share the same launcher.
-#[cfg(feature = "host")]
-pub struct WasiPolicyLauncher {
-    runtime: PolicyRuntime,
-    source: PolicySource,
-    instance: PolicyInstanceConfig,
-}
-
-#[cfg(feature = "host")]
-impl EngineLauncher for WasiPolicyLauncher {
-    fn setup(&self, startup_ctx: Context, engine: Arc<Engine>) -> SetupFuture {
-        let prepared = self
-            .runtime
-            .prepare_policy(self.source.clone(), self.instance.clone());
-
-        Box::pin(async move {
-            let session = prepared
-                .start(startup_ctx, engine)
-                .await
-                .map_err(|err| HostError::Startup(err.to_string()))?;
-            Ok(Lifetime::Program {
-                shutdown: session.shutdown.clone(),
-                abort: session.abort.clone(),
-                exit: Box::pin(async move {
-                    session
-                        .wait()
-                        .await
-                        .map_err(|e| HostError::Program(e.to_string()))
-                }),
-            })
-        })
-    }
+async fn cleanup(store: Store<PolicyState>, driver_cancel: CancelHandle) {
+    // Drop the guest and its resource table before waiting for outstanding host work.
+    let PolicyState {
+        engine,
+        driver_ctx,
+        storage,
+        ..
+    } = store.into_data();
+    driver_cancel.cancel_with(CancelCause::Aborted);
+    tokio::join!(engine.abort(), driver_ctx.wait(), async {
+        if let Some(storage) = storage {
+            storage.close().await;
+        }
+    });
 }
 
 pub(crate) struct PolicyState {

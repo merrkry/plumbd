@@ -10,9 +10,11 @@ Plumbd avoids a configuration DSL by drawing a single boundary between policy an
 
 ## Structure
 
-Applications can use the full native datapath independently of the policy runtime.
+An **engine** is the application's networking context. It owns the network resources the application creates.
 
-Each **engine** manages its own network resources and runs independently of other engines in the same process. The platform-specific **host shell** manages the process, restarts the engine and retains OS resources that outlive it.
+Native applications use the engine directly as a library. A **policy** uses it through the policy runtime.
+
+The platform-specific **host shell** manages the application lifecycle and retains OS resources across restarts.
 
 ## Core concepts and semantics
 
