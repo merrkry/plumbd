@@ -35,7 +35,7 @@ enum Client {
 
 type LiveRoutes = Arc<Mutex<AHashMap<(Client, SocketAddr), usize>>>;
 
-/// An inbound boundary such as a TUN device, protocol session or QUIC connection.
+/// A UDP scope such as an IP interface, protocol association, or QUIC connection.
 pub struct UdpScope {
     // A redial may outlive the last affinity lease. Scope the transport's
     // opaque client identifier to this inbound without retaining old leases.

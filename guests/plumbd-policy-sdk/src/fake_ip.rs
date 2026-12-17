@@ -7,7 +7,7 @@
 //! ```no_run
 //! # use plumbd_policy_sdk::{DnsClient, DnsHandler, EngineError, Outbound, types::SessionHandler};
 //! # async fn setup(real: DnsClient, outbound: Outbound) -> Result<(DnsHandler, SessionHandler), EngineError> {
-//! use plumbd_policy_sdk::{FakeIp, FakeIpConfig, dns_handler, forward, handler, rules::is_subdomain};
+//! use plumbd_policy_sdk::{FakeIp, FakeIpConfig, dns_handler, handler, relay, rules::is_subdomain};
 //!
 //! let config = FakeIpConfig {
 //!     ipv4: Some("198.18.0.0/16".parse()?),
@@ -30,11 +30,11 @@
 //! let sessions = handler(
 //!     async move |_, mut request| {
 //!         request.destination = tcp.restore(request.destination)?;
-//!         Ok(forward(&stream, request))
+//!         Ok(relay(&stream, request))
 //!     },
 //!     async move |_, mut request| {
 //!         request.destination = fake.restore(request.destination)?;
-//!         Ok(forward(&outbound, request))
+//!         Ok(relay(&outbound, request))
 //!     },
 //! )?;
 //! # Ok((dns, sessions))

@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use plumbd_core::{Endpoint, TunConfig};
 use plumbd_engine::{
-    Engine, Forward, Inbound, IpCidr, IpStack, Protocol, Routing, Rule, Server, TableId,
-    Transports, WireGuard, WireGuardConfig, WireGuardPeer,
+    Engine, Inbound, IpCidr, IpStack, Protocol, Relay, Routing, Rule, Server, TableId, Transports,
+    WireGuard, WireGuardConfig, WireGuardPeer,
 };
 
 use std::{env, net::Ipv4Addr};
@@ -81,7 +81,7 @@ pub(super) fn start(
         routing.replace_rules([
             local,
             Rule::originated().lookup(TableId::MAIN),
-            Rule::from(client).intercept(Forward::new(stack.outbound()?)),
+            Rule::from(client).intercept(Relay::new(stack.outbound()?)),
         ]);
     } else {
         routing.replace_rules([local, Rule::all().lookup(TableId::MAIN)]);
@@ -89,12 +89,12 @@ pub(super) fn start(
     stack.apply(routing)?;
     let listener = if path == "between" {
         let server = Server::new(
-            Protocol::Direct {
+            Protocol::Raw {
                 destination: Endpoint::Ip("198.18.0.1:18888".parse()?),
                 transports: Transports::Both,
                 udp_idle_timeout: None,
             },
-            Forward::new(stack.outbound()?),
+            Relay::new(stack.outbound()?),
         )?;
         Some(stack.listen("192.0.2.1:18888".parse()?, server)?)
     } else {

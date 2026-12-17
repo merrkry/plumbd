@@ -9,9 +9,10 @@ pub use types::SessionInfo;
 type Result<T> = std::result::Result<T, types::EngineError>;
 
 pub enum Outcome<C> {
-    /// The host dials after the callback returns. Use `prepare_tcp` or
-    /// `prepare_udp` and `Relay` to handle preparation errors in the guest.
-    Forward(types::Outbound, types::Endpoint),
+    /// The host dials via this outbound after the callback returns. Use
+    /// `prepare_tcp` or `prepare_udp` and `Relay` to handle preparation errors
+    /// in the guest.
+    RelayVia(types::Outbound, types::Endpoint),
     Relay(C),
     HijackDns(engine::DnsTarget),
     Reject,
@@ -28,8 +29,8 @@ impl<C> Outcome<C> {
 impl<C: Connection> Outcome<C> {
     fn into_wire(self) -> engine::RouteDecision {
         engine::RouteDecision::Complete(match self {
-            Self::Forward(outbound, destination) => {
-                return engine::RouteDecision::Forward((outbound, destination));
+            Self::RelayVia(outbound, destination) => {
+                return engine::RouteDecision::Relay((outbound, destination));
             }
             Self::Relay(c) => engine::Outcome::Relay(c.into_connection()),
             Self::HijackDns(dns) => engine::Outcome::HijackDns(dns),
@@ -139,11 +140,11 @@ impl types::SessionHandler {
 }
 
 /// Delegate dialing to the host using the request's current destination.
-pub fn forward<C: Connection>(
+pub fn relay<C: Connection>(
     outbound: &types::Outbound,
     request: IncomingRequest<'_>,
 ) -> Outcome<C> {
-    Outcome::Forward(outbound.clone(), request.destination)
+    Outcome::RelayVia(outbound.clone(), request.destination)
 }
 
 impl engine::Incoming {
@@ -217,8 +218,8 @@ pub fn handler(
     )
 }
 
-/// Forward TCP and UDP sessions to their original destinations. The host
+/// Relay TCP and UDP sessions to their original destinations. The host
 /// applies this fixed decision without calling back into the guest.
-pub fn forwarder(outbound: types::Outbound) -> Result<types::SessionHandler> {
-    engine::create_forwarder(outbound)
+pub fn relay_handler(outbound: types::Outbound) -> Result<types::SessionHandler> {
+    engine::create_relay_handler(outbound)
 }

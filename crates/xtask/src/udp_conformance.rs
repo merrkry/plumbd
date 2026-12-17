@@ -133,7 +133,7 @@ async fn measure(label: &str, path: ClientPath, primary: IpAddr, alternate: IpAd
     Ok(())
 }
 
-pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
+pub fn run(root: &Path, protocols: bool, sing_box: Option<&Path>) -> Result<()> {
     if !in_isolated_netns()? {
         build_e2e_artifacts(root, false)?;
         return reexec_in_isolated_netns();
@@ -211,7 +211,7 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
         ClientPath::Socket(Ipv6Addr::UNSPECIFIED.into()),
     )?;
     let artifacts = TunArtifacts::resolve(root, false)?;
-    if l7 {
+    if protocols {
         return crate::interop::udp::run(&rt, &artifacts, sing_box, |label, addr| {
             let path = ClientPath::Socks5(addr);
             probe(label, path, path)

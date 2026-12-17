@@ -3,7 +3,7 @@ use plumbd_policy_sdk::{
     dns::record_type,
     dns_handler,
     engine::{self, DnsData, DnsSection, DnsTarget},
-    forwarder,
+    relay_handler,
     types::{self, EngineError, Transports},
 };
 use std::net::{IpAddr, Ipv4Addr};
@@ -89,7 +89,7 @@ pub(super) async fn exercise_proxy<I: Attachable>(
     let target = client.listen(local, &server).await?;
     let target_addr = target.local_addr()?;
 
-    let route = forwarder(proxy.outbound()?)?;
+    let route = relay_handler(proxy.outbound()?)?;
     let server = engine::create_server(
         &types::ProtocolConfig::Socks5(types::Socks5InboundConfig {
             credentials: None,

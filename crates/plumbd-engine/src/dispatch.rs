@@ -13,7 +13,7 @@ use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 use tracing::Instrument;
 
-/// Unified [`InboundHandler`] shared by TUN and every socket protocol inbound.
+/// Unified [`InboundHandler`] shared by IP-stack interception and socket protocol inbounds.
 #[derive(Clone)]
 pub(crate) struct EngineInboundHandler {
     pub(crate) sessions: Arc<SessionRegistry>,

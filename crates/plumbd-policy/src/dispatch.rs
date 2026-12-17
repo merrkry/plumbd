@@ -53,7 +53,7 @@ pub(crate) fn channel(protocols: types::Transports) -> (Handlers, Requests<Route
 )]
 pub(crate) enum RouteReply {
     Complete(Outcome<Peer>),
-    Forward {
+    Relay {
         outbound: Outbound,
         destination: Endpoint,
     },
@@ -286,7 +286,7 @@ impl Incoming<'_, '_> {
         }
     }
 
-    async fn forward(
+    async fn relay(
         self,
         outbound: &Outbound,
         destination: &Endpoint,
@@ -339,10 +339,10 @@ impl WasiPolicy {
         drop(route);
         match reply? {
             RouteReply::Complete(outcome) => Ok(outcome),
-            RouteReply::Forward {
+            RouteReply::Relay {
                 outbound,
                 destination,
-            } => incoming.forward(&outbound, &destination).await,
+            } => incoming.relay(&outbound, &destination).await,
         }
     }
 }

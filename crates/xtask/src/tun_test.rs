@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use plumbd_core::{BoxFuture, DefaultPlatformHost};
 use plumbd_engine::{
-    Engine, Forward, Handlers, OutboundSpec, Outcome, Protocol, Server, TcpHandler, TcpSession,
+    Engine, Handlers, OutboundSpec, Outcome, Protocol, Relay, Server, TcpHandler, TcpSession,
     UdpHandler, UdpSession,
 };
 use serde_json::Value;
@@ -381,47 +381,47 @@ fn run_traffic_case(
     Ok(complete)
 }
 
-/// Minimal static forwarding policy for non-WASI Rust datapath fixtures.
-pub(crate) struct StaticForwardPolicy {
-    forward: Forward,
+/// Minimal static relay policy for non-WASI Rust datapath fixtures.
+pub(crate) struct StaticRelayPolicy {
+    relay: Relay,
     routed_count: AtomicU64,
 }
 
-impl StaticForwardPolicy {
+impl StaticRelayPolicy {
     pub(crate) fn routed_count(&self) -> u64 {
         self.routed_count.load(Ordering::Acquire)
     }
 }
 
-impl TcpHandler for StaticForwardPolicy {
+impl TcpHandler for StaticRelayPolicy {
     fn handle_tcp<'a>(
         &'a self,
         session: TcpSession<'a>,
     ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::TcpConn>>> {
         self.routed_count.fetch_add(1, Ordering::AcqRel);
-        self.forward.handle_tcp(session)
+        self.relay.handle_tcp(session)
     }
 }
 
-impl UdpHandler for StaticForwardPolicy {
+impl UdpHandler for StaticRelayPolicy {
     fn handle_udp<'a>(
         &'a self,
         session: UdpSession<'a>,
     ) -> BoxFuture<'a, plumbd_engine::Result<Outcome<plumbd_core::UdpConn>>> {
         self.routed_count.fetch_add(1, Ordering::AcqRel);
-        self.forward.handle_udp(session)
+        self.relay.handle_udp(session)
     }
 }
 
 /// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
-/// forwarded directly over System or through another SOCKS5 server.
+/// relayed over System or through another SOCKS5 server.
 pub(crate) fn start_in_process_socks5(
     via: Option<SocketAddr>,
 ) -> Result<(
     Arc<Engine>,
     plumbd_engine::Inbound,
     SocketAddr,
-    Arc<StaticForwardPolicy>,
+    Arc<StaticRelayPolicy>,
 )> {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let system = engine.system().outbound()?;
@@ -433,8 +433,8 @@ pub(crate) fn start_in_process_socks5(
         })?,
         None => system,
     };
-    let policy = Arc::new(StaticForwardPolicy {
-        forward: Forward::new(outbound),
+    let policy = Arc::new(StaticRelayPolicy {
+        relay: Relay::new(outbound),
         routed_count: AtomicU64::new(0),
     });
     let server = Server::new(

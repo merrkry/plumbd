@@ -27,7 +27,7 @@ use plumbd_core::{
     TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsClient, DnsConfig, DnsUpstream};
-use plumbd_engine::{DnsClientSpec, Engine, Forward, OutboundSpec, Protocol, Server};
+use plumbd_engine::{DnsClientSpec, Engine, OutboundSpec, Protocol, Relay, Server};
 use plumbd_hysteria2::{Hysteria2ClientConfig, server::Hysteria2ServerConfig};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -161,7 +161,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         Protocol::AnyTls {
             config: AnyTlsServerConfig::new("reset-pass", anytls_cert.clone(), anytls_key),
         },
-        Forward::new(backend_sys.clone()),
+        Relay::new(backend_sys.clone()),
     )
     .unwrap();
     let anytls_inbound = backend
@@ -173,7 +173,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         Protocol::Hysteria2 {
             config: Hysteria2ServerConfig::new("reset-pass", hy2_cert.clone(), hy2_key),
         },
-        Forward::new(backend_sys),
+        Relay::new(backend_sys),
     )
     .unwrap();
     let hy2_inbound = backend
@@ -493,7 +493,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         Protocol::Hysteria2 {
             config: Hysteria2ServerConfig::new("inflight-pass", hy2_cert.clone(), hy2_key),
         },
-        Forward::new(backend_sys),
+        Relay::new(backend_sys),
     )
     .unwrap();
     let hy2_inbound = backend

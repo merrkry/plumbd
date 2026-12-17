@@ -2,7 +2,7 @@
 //! interoperability suites via `plumbd`.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, credentials, engine, export_policy, forward, handler, system, types,
+    PolicyHandler, credentials, engine, export_policy, handler, relay, system, types,
 };
 use std::{env, fmt::Display, str::FromStr};
 
@@ -221,7 +221,7 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
             stack.drain(None).await;
             return Ok(());
         }
-        "direct" => {
+        "raw" => {
             let destination = require_env("INBOUND_TARGET")?.parse()?;
             let transports = match env_var("INBOUND_TRANSPORTS").as_deref() {
                 None | Some("tcp") => types::Transports::Tcp,
@@ -233,7 +233,7 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
                     )));
                 }
             };
-            types::ProtocolConfig::Direct(types::DirectInboundConfig {
+            types::ProtocolConfig::Raw(types::RawInboundConfig {
                 destination,
                 transports,
                 udp_idle_timeout_ms: None,
@@ -306,11 +306,11 @@ impl PolicyHandler for E2ePolicy {
         }
         let outbound = setup_outbound()?;
         // Exercise the guest routing callback on every session, including
-        // benchmarks. A fixed forwarder is installed entirely on the host.
+        // benchmarks. A fixed relay handler is installed entirely on the host.
         let tcp = outbound.clone();
         let route = handler(
-            async move |_, request| Ok(forward(&tcp, request)),
-            async move |_, request| Ok(forward(&outbound, request)),
+            async move |_, request| Ok(relay(&tcp, request)),
+            async move |_, request| Ok(relay(&outbound, request)),
         )?;
         serve(&route).await
     }

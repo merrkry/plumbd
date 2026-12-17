@@ -3,9 +3,7 @@
 
 use bytes::Bytes;
 use plumbd_core::{Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, TcpDialer, UdpDialer};
-use plumbd_engine::{
-    Engine, Forward, IpCidr, Protocol, Routing, Server, SessionOrigin, Transports,
-};
+use plumbd_engine::{Engine, IpCidr, Protocol, Relay, Routing, Server, SessionOrigin, Transports};
 use plumbd_ip::{IpInterface, IpStack, memory};
 use plumbd_proto::socks5::Socks5Connector;
 use std::{
@@ -52,12 +50,12 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let mut echo = local.bind_tcp(target).unwrap().listen().unwrap();
     let udp = local.bind_udp(target).unwrap();
     let direct = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(target),
             transports: Transports::Both,
             udp_idle_timeout: None,
         },
-        Forward::new(outbound.clone()),
+        Relay::new(outbound.clone()),
     )
     .unwrap();
     let other = stack.listen(SocketAddr::new(proxy, 0), direct).unwrap();
@@ -68,7 +66,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
             credentials: None,
             udp_idle_timeout: None,
         },
-        Forward::new(outbound),
+        Relay::new(outbound),
     )
     .unwrap();
     let listener = stack.listen(SocketAddr::new(proxy, 1080), server).unwrap();

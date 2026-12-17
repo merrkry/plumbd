@@ -18,9 +18,9 @@ use plumbd_core::{
     ConnMeta, Context, CoreError, Endpoint, Resolver, ShutdownOutcome, TcpConn, UdpConn,
 };
 use plumbd_engine::{
-    Attached, DnsClientHandle, Forward, Handler, Handlers, Inbound, IpAction, IpInterface, IpStack,
-    IpStackBuilder, Origin, Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server,
-    TableId, TcpSocket, TcpUdpSockets,
+    Attached, DnsClientHandle, Handler, Handlers, Inbound, IpAction, IpInterface, IpStack,
+    IpStackBuilder, Origin, Outbound, Relay, ResolverHandle, Route, RouteTable, Routing, Rule,
+    Server, TableId, TcpSocket, TcpUdpSockets,
 };
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
@@ -421,7 +421,7 @@ impl wit_engine::Host for PolicyState {
                 RouteDecision::Complete(outcome) => {
                     self.take_decision(outcome).map(RouteReply::Complete)
                 }
-                RouteDecision::Forward((target, endpoint)) => Ok(RouteReply::Forward {
+                RouteDecision::Relay((target, endpoint)) => Ok(RouteReply::Relay {
                     outbound: self.take(target)?,
                     destination: endpoint_from_wit(endpoint)?,
                 }),
@@ -480,14 +480,14 @@ impl wit_engine::Host for PolicyState {
         self.push(Arc::new(Mutex::new(source.resolve(&ctx, &host))))
     }
 
-    fn create_forwarder(
+    fn create_relay_handler(
         &mut self,
         target: Resource<Outbound>,
     ) -> Result<Resource<Handler>, types::EngineError> {
-        let forward = Forward::new(self.take(target)?);
+        let relay = Relay::new(self.take(target)?);
         let handler = self
             .engine
-            .create_handler(Handlers::shared(Arc::new(forward)))
+            .create_handler(Handlers::shared(Arc::new(relay)))
             .map_err(map_engine_error)?;
         self.push(handler)
     }

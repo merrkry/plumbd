@@ -16,23 +16,15 @@ Native applications use the engine directly as a library. A **policy** uses it t
 
 The platform-specific **host shell** manages the application lifecycle and retains OS resources across restarts.
 
-## Core concepts and semantics
+## Semantics
 
-### Inbounds and outbounds
+### Networking
 
-An **inbound** accepts client traffic. Policy chooses an **outbound** for proxied traffic and for its own requests. Policy can listen and dial through the host network or a Plumbd IP stack. An outbound can also use another outbound as its carrier.
+Policy listens and dials through the host network or through isolated Plumbd IP stacks, which can each attach multiple IP interfaces and use overlapping address ranges independently. Outbounds compose through carriers and resolvers, and serve both proxied sessions and policy's own requests.
 
-Policy can pass a domain name to an outbound that supports it or use a **resolver** to obtain IP addresses.
+On an IP stack, policy separates local delivery, IP forwarding between interfaces, and interception into proxy sessions. A relay joins two independent connections that may belong to different network stacks.
 
-With host permission, policy can use sockets and system DNS directly, bypassing Plumbd's outbounds and resolvers. Policy authors then take responsibility for routing, name resolution and avoiding routing loops.
-
-### IP stacks and proxy sessions
-
-An **IP stack** has its own addresses, ports, connections, and routes. Policy can attach multiple **IP interfaces** to a stack to connect it to several networks. Separate stacks can use overlapping address ranges independently.
-
-Policy controls which traffic a stack delivers locally, forwards between interfaces, or intercepts for proxying. Forwarding preserves the original transport endpoints and creates no proxy session.
-
-An inbound presents each incoming TCP request or UDP flow to policy as a **session**. Policy decides whether to relay each session and which outbound to use. A bidirectional relay joins two independent connections that can use different IP stacks.
+With host permission, policy can bypass Plumbd's outbounds and resolvers to use OS sockets and system DNS directly. Policy authors then take responsibility for routing, name resolution, and avoiding routing loops.
 
 ### Resource lifetimes
 

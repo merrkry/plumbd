@@ -149,7 +149,7 @@ impl InteropCtx {
                 ("OUTBOUND_SNI", HOST.into()),
                 ("OUTBOUND_CA_PEM", self.certs.ca_pem.clone()),
                 ("VLESS_ENCRYPTION", auth.encryption.clone()),
-                ("INBOUND_KIND", "direct".into()),
+                ("INBOUND_KIND", "raw".into()),
                 ("INBOUND_LISTEN", entry.to_string()),
                 ("INBOUND_TARGET", format!("127.0.0.1:{}", self.echo_port)),
                 ("INBOUND_TRANSPORTS", "both".into()),

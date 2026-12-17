@@ -2,7 +2,7 @@
 
 use super::{parse_ip_prefixes, require_env};
 use plumbd_policy_sdk::{
-    EngineError, WireGuard, WireGuardConfig, WireGuardPeer, engine, forwarder, system,
+    EngineError, WireGuard, WireGuardConfig, WireGuardPeer, engine, relay_handler, system,
     types::{self, IpAction, IpOrigin, IpRule, TableId},
 };
 use std::net::{Ipv4Addr, SocketAddr};
@@ -69,7 +69,7 @@ pub(super) async fn run(config: types::TunConfig, path: &str) -> Result<()> {
         action: IpAction::Lookup(TableId::LOCAL),
     };
     if path == "proxy" {
-        let route = forwarder(stack.outbound()?)?;
+        let route = relay_handler(stack.outbound()?)?;
         routing.replace_rules(&[
             local,
             IpRule {
@@ -96,12 +96,12 @@ pub(super) async fn run(config: types::TunConfig, path: &str) -> Result<()> {
     stack.apply(routing)?;
     let listener = if path == "between" {
         let server = engine::create_server(
-            &types::ProtocolConfig::Direct(types::DirectInboundConfig {
+            &types::ProtocolConfig::Raw(types::RawInboundConfig {
                 destination: "198.18.0.1:18888".parse()?,
                 transports: types::Transports::Both,
                 udp_idle_timeout_ms: None,
             }),
-            &forwarder(stack.outbound()?)?,
+            &relay_handler(stack.outbound()?)?,
         )?;
         Some(stack.listen("192.0.2.1:18888".parse()?, &server).await?)
     } else {

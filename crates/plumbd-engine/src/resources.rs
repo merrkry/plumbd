@@ -97,7 +97,7 @@ impl Transports {
 }
 
 pub enum Protocol {
-    Direct {
+    Raw {
         destination: plumbd_core::Endpoint,
         transports: Transports,
         /// Drain closes active UDP peer associations without waiting for idle expiry.
@@ -137,7 +137,7 @@ pub enum Protocol {
 impl Protocol {
     pub(crate) fn transports(&self) -> Transports {
         match self {
-            Self::Direct { transports, .. } => *transports,
+            Self::Raw { transports, .. } => *transports,
             #[cfg(feature = "http-inbound")]
             Self::Http { .. } => Transports::Tcp,
             #[cfg(feature = "socks5-inbound")]

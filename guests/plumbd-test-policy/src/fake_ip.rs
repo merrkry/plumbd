@@ -4,7 +4,7 @@ use plumbd_policy_sdk::{
     dns::{rcode, record_type},
     dns_handler,
     engine::{self, DnsData, DnsSection},
-    forward, handler, ip_endpoint,
+    handler, ip_endpoint, relay,
     rules::is_subdomain,
     types,
 };
@@ -153,14 +153,14 @@ pub async fn run(phase: &str) -> Result<()> {
     let route = handler(
         async move |_, mut request| {
             request.destination = tcp.restore(request.destination)?;
-            Ok(forward(&stream, request))
+            Ok(relay(&stream, request))
         },
         async move |_, mut request| {
             if request.destination.port == 53 {
                 return Ok(Outcome::hijack_dns(&dns));
             }
             request.destination = udp.restore(request.destination)?;
-            Ok(forward(&outbound, request))
+            Ok(relay(&outbound, request))
         },
     )?;
     let (client, link) = super::ip_stack::stack("client", "192.0.2.1")?;

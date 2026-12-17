@@ -195,7 +195,7 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
     assert!(seen_default && seen_explicit);
     let listen_addr = listen_addr.expect("policy did not report listen address");
 
-    // Forward a TCP session through the WASI policy inbound -> outbound.
+    // Relay a TCP session through the WASI policy inbound -> outbound.
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
     client.write_all(b"hello").await.unwrap();
     client.shutdown().await.unwrap();
