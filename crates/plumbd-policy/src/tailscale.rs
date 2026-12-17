@@ -11,7 +11,7 @@ pub enum Control {}
 
 #[cfg(not(feature = "tailscale"))]
 pub(crate) fn disabled() -> types::EngineError {
-    types::EngineError::Other("Tailscale requires the `tailscale` feature".into())
+    crate::bindings::feature_disabled("Tailscale", "tailscale")
 }
 
 #[cfg(feature = "tailscale")]
@@ -23,13 +23,10 @@ impl From<plumbd_engine::tailscale::NetworkState> for types::TailscaleNetwork {
             State::Connecting => W::Connecting,
             State::LoginRequired(url) => W::LoginRequired(url),
             State::Authorized => W::Authorized,
-            State::Ready { ipv4, ipv6 } => {
-                let bits = ipv6.to_bits();
-                W::Ready(types::TailscaleAddresses {
-                    ipv4: ipv4.to_bits(),
-                    ipv6: ((bits >> 64) as u64, bits as u64),
-                })
-            }
+            State::Ready { ipv4, ipv6 } => W::Ready(types::TailscaleAddresses {
+                ipv4: ipv4.to_bits(),
+                ipv6: crate::bindings::ipv6_to_wit(ipv6),
+            }),
             State::Unauthorized => W::Unauthorized,
             State::Stopped => W::Stopped,
         };

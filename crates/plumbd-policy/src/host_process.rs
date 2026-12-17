@@ -148,12 +148,26 @@ impl<D, W: AsyncWrite + Send + 'static> StreamConsumer<D> for AsyncWriteConsumer
     }
 }
 
+fn io_err(err: impl std::fmt::Display) -> wit_process::ProcessError {
+    wit_process::ProcessError::Io(err.to_string())
+}
+
+#[cfg(feature = "process")]
+fn map_exit_status(
+    result: std::io::Result<std::process::ExitStatus>,
+) -> Result<wit_process::ExitStatus, wit_process::ProcessError> {
+    match result {
+        Ok(status) => Ok(wit_process::ExitStatus {
+            code: status.code(),
+            success: status.success(),
+        }),
+        Err(err) => Err(io_err(err)),
+    }
+}
+
 impl wit_process::HostChild for PolicyState {
     fn kill(&mut self, self_: Resource<HostChild>) -> Result<(), wit_process::ProcessError> {
-        let child = self
-            .table
-            .get(&self_)
-            .map_err(|err| wit_process::ProcessError::Io(err.to_string()))?;
+        let child = self.table.get(&self_).map_err(io_err)?;
         child.kill_notify.notify_one();
         Ok(())
     }
@@ -166,160 +180,142 @@ impl wit_process::HostChild for PolicyState {
 
 impl wit_process::Host for PolicyState {}
 
+fn spawn_inner(
+    accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
+    options: wit_process::SpawnOptions,
+    stdin: &mut Option<StreamReader<u8>>,
+) -> Result<wit_process::SpawnedChild, wit_process::ProcessError> {
+    let (allowed, driver_ctx) = accessor.with(|mut store| {
+        let state = store.get();
+        (state.allow_subprocess, state.driver_ctx.clone())
+    });
+
+    #[cfg(not(feature = "process"))]
+    {
+        let _ = (allowed, driver_ctx, options, stdin);
+        Err(wit_process::ProcessError::Unsupported)
+    }
+
+    #[cfg(feature = "process")]
+    {
+        if !allowed {
+            return Err(wit_process::ProcessError::Unsupported);
+        }
+
+        if driver_ctx.is_cancelled() {
+            return Err(io_err("policy is shutting down"));
+        }
+
+        let mut cmd = tokio::process::Command::new(&options.program);
+        cmd.args(&options.args);
+        if options.clear_env {
+            cmd.env_clear();
+        }
+        cmd.envs(options.env);
+        if let Some(cwd) = options.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(io_err)?;
+
+        let child_stdin = child.stdin.take();
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io_err("missing child stdout"))?;
+        let child_stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io_err("missing child stderr"))?;
+
+        let kill_notify = Arc::new(Notify::new());
+        let kill_wait = kill_notify.clone();
+        let (status_tx, status_rx) =
+            oneshot::channel::<Result<wit_process::ExitStatus, wit_process::ProcessError>>();
+
+        // Use `spawn_unaborted` so the `wait_ctx.cancelled()` arm executes on
+        // policy shutdown, explicitly killing and reaping the child before
+        // `driver_ctx.wait()` returns.
+        let wait_ctx = driver_ctx.clone();
+        let spawned = driver_ctx.spawn_unaborted(async move {
+            let result = tokio::select! {
+                biased;
+                _ = wait_ctx.cancelled() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(io_err("policy shutting down"))
+                }
+                () = kill_wait.notified() => {
+                    let _ = child.kill().await;
+                    map_exit_status(child.wait().await)
+                }
+                waited = child.wait() => map_exit_status(waited),
+            };
+            let _ = status_tx.send(result);
+        });
+
+        if spawned.is_err() {
+            return Err(io_err("policy is shutting down"));
+        }
+
+        let registered = accessor.with(|mut store| {
+            if let (Some(stdin_stream), Some(child_stdin)) = (stdin.take(), child_stdin) {
+                stdin_stream
+                    .pipe(&mut store, AsyncWriteConsumer::new(child_stdin))
+                    .map_err(io_err)?;
+            }
+            let stdout = StreamReader::new(&mut store, AsyncReadProducer::new(child_stdout))
+                .map_err(io_err)?;
+            let stderr = StreamReader::new(&mut store, AsyncReadProducer::new(child_stderr))
+                .map_err(io_err)?;
+            let status = FutureReader::new(&mut store, async move {
+                let out = status_rx
+                    .await
+                    .unwrap_or_else(|_| Err(io_err("child wait task terminated")));
+                Ok::<_, wasmtime::Error>(out)
+            })
+            .map_err(io_err)?;
+            let child_res = store
+                .get()
+                .table
+                .push(HostChild {
+                    kill_notify: kill_notify.clone(),
+                })
+                .map_err(io_err)?;
+            Ok(wit_process::SpawnedChild {
+                child: child_res,
+                stdout,
+                stderr,
+                status,
+            })
+        });
+        if registered.is_err() {
+            kill_notify.notify_one();
+        }
+        registered
+    }
+}
+
 impl wit_process::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     async fn spawn(
         accessor: &Accessor<PolicyState, Self>,
         options: wit_process::SpawnOptions,
-        stdin: Option<StreamReader<u8>>,
+        mut stdin: Option<StreamReader<u8>>,
     ) -> Result<wit_process::SpawnedChild, wit_process::ProcessError> {
-        let (allowed, driver_ctx) = accessor.with(|mut store| {
-            let state = store.get();
-            (state.allow_subprocess, state.driver_ctx.clone())
-        });
-
-        #[cfg(not(feature = "process"))]
+        let result = spawn_inner(accessor, options, &mut stdin);
+        if result.is_err()
+            && let Some(mut stdin) = stdin
         {
-            let _ = (allowed, driver_ctx, options);
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.close_with(accessor);
-            }
-            Err(wit_process::ProcessError::Unsupported)
+            let _ = stdin.close_with(accessor);
         }
-
-        #[cfg(feature = "process")]
-        {
-            if !allowed {
-                if let Some(mut stdin) = stdin {
-                    let _ = stdin.close_with(accessor);
-                }
-                return Err(wit_process::ProcessError::Unsupported);
-            }
-
-            if driver_ctx.is_cancelled() {
-                if let Some(mut stdin) = stdin {
-                    let _ = stdin.close_with(accessor);
-                }
-                return Err(wit_process::ProcessError::Io(
-                    "policy is shutting down".into(),
-                ));
-            }
-
-            let mut cmd = tokio::process::Command::new(&options.program);
-            cmd.args(&options.args);
-            if options.clear_env {
-                cmd.env_clear();
-            }
-            cmd.envs(options.env);
-            if let Some(cwd) = options.cwd {
-                cmd.current_dir(cwd);
-            }
-            cmd.stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-            cmd.kill_on_drop(true);
-
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(err) => {
-                    if let Some(mut stdin) = stdin {
-                        let _ = stdin.close_with(accessor);
-                    }
-                    return Err(wit_process::ProcessError::Io(err.to_string()));
-                }
-            };
-
-            let child_stdin = child.stdin.take();
-            let child_stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| wit_process::ProcessError::Io("missing child stdout".into()))?;
-            let child_stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| wit_process::ProcessError::Io("missing child stderr".into()))?;
-
-            let kill_notify = Arc::new(Notify::new());
-            let kill_wait = kill_notify.clone();
-            let (status_tx, status_rx) =
-                oneshot::channel::<Result<wit_process::ExitStatus, wit_process::ProcessError>>();
-
-            // Use `spawn_unaborted` so the `wait_ctx.cancelled()` arm executes on
-            // policy shutdown, explicitly killing and reaping the child before
-            // `driver_ctx.wait()` returns.
-            let wait_ctx = driver_ctx.clone();
-            let spawned = driver_ctx.spawn_unaborted(async move {
-                let result = tokio::select! {
-                    biased;
-                    _ = wait_ctx.cancelled() => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        Err(wit_process::ProcessError::Io("policy shutting down".into()))
-                    }
-                    () = kill_wait.notified() => {
-                        let _ = child.kill().await;
-                        match child.wait().await {
-                            Ok(status) => Ok(wit_process::ExitStatus {
-                                code: status.code(),
-                                success: status.success(),
-                            }),
-                            Err(err) => Err(wit_process::ProcessError::Io(err.to_string())),
-                        }
-                    }
-                    waited = child.wait() => match waited {
-                        Ok(status) => Ok(wit_process::ExitStatus {
-                            code: status.code(),
-                            success: status.success(),
-                        }),
-                        Err(err) => Err(wit_process::ProcessError::Io(err.to_string())),
-                    },
-                };
-                let _ = status_tx.send(result);
-            });
-
-            if spawned.is_err() {
-                if let Some(mut stdin) = stdin {
-                    let _ = stdin.close_with(accessor);
-                }
-                return Err(wit_process::ProcessError::Io(
-                    "policy is shutting down".into(),
-                ));
-            }
-
-            accessor.with(|mut store| {
-                if let (Some(stdin_stream), Some(child_stdin)) = (stdin, child_stdin) {
-                    stdin_stream
-                        .pipe(&mut store, AsyncWriteConsumer::new(child_stdin))
-                        .map_err(|err| wit_process::ProcessError::Io(err.to_string()))?;
-                }
-                let stdout = StreamReader::new(&mut store, AsyncReadProducer::new(child_stdout))
-                    .map_err(|err| wit_process::ProcessError::Io(err.to_string()))?;
-                let stderr = StreamReader::new(&mut store, AsyncReadProducer::new(child_stderr))
-                    .map_err(|err| wit_process::ProcessError::Io(err.to_string()))?;
-                let status = FutureReader::new(&mut store, async move {
-                    let out = status_rx.await.unwrap_or_else(|_| {
-                        Err(wit_process::ProcessError::Io(
-                            "child wait task terminated".into(),
-                        ))
-                    });
-                    Ok::<_, wasmtime::Error>(out)
-                })
-                .map_err(|err| wit_process::ProcessError::Io(err.to_string()))?;
-                let child_res = store
-                    .get()
-                    .table
-                    .push(HostChild { kill_notify })
-                    .map_err(|err| wit_process::ProcessError::Io(err.to_string()))?;
-                Ok(wit_process::SpawnedChild {
-                    child: child_res,
-                    stdout,
-                    stderr,
-                    status,
-                })
-            })
-        }
+        result
     }
 }

@@ -1,7 +1,11 @@
-use crate::io::{BoxStream, IoStream};
+use crate::{
+    PolicyState,
+    bindings::borrow_handle,
+    io::{BoxStream, IoStream},
+};
 use bytes::Bytes;
 use core::pin::Pin;
-use core::task::{Context as TaskContext, Poll, ready};
+use core::task::{Context as TaskContext, Poll, Waker, ready};
 use http::{Request, Response, uri::Scheme};
 use http_body::Body;
 use http_body_util::BodyExt as _;
@@ -16,7 +20,12 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, oneshot};
-use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks, io::TokioIo};
+use wasmtime::component::{Accessor, HasSelf, Resource};
+use wasmtime_wasi_http::{
+    Error, RequestOptions, WasiBody, WasiHttpHooks, WasiHttpView as _,
+    io::TokioIo,
+    p3::{Request as WasiRequest, Response as WasiResponse, bindings::http::types::ErrorCode},
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -199,7 +208,7 @@ impl Body for OutboundResponseBody {
 /// Execute an outgoing HTTP/1.1 (or HTTPS) request over a Plumbd outbound.
 /// Preserves domain names in `Endpoint::Domain` for remote-DNS outbounds and binds
 /// the underlying TCP stream to both `driver_ctx` and the resolved outbound's lifecycle.
-pub(crate) async fn send_http_via_outbound(
+async fn send_http_via_outbound(
     driver_ctx: &Context,
     pool: HttpPool,
     target: Outbound,
@@ -355,9 +364,181 @@ fn map_dial_error(err: plumbd_engine::EngineError) -> Error {
     }
 }
 
-pub(crate) fn http_error_to_code(
-    err: &Error,
-) -> wasmtime_wasi_http::p3::bindings::http::types::ErrorCode {
+struct AbortOnDropTask(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDropTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct BodyWithKeepalive<B, K> {
+    inner: B,
+    _keepalive: K,
+}
+
+impl<B, K> Body for BodyWithKeepalive<B, K>
+where
+    B: Body<Data = Bytes> + Unpin,
+    K: Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn push_response<B>(
+    accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
+    http_res: http::Response<B>,
+) -> Result<Resource<WasiResponse>, ErrorCode>
+where
+    B: Body<Data = Bytes, Error = Error> + Send + 'static,
+{
+    accessor.with(|mut store| {
+        let state = store.get();
+        let (wasi_res, _res_io) = WasiResponse::from_http(&mut state.http_hooks, http_res);
+        state
+            .table
+            .push(wasi_res)
+            .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))
+    })
+}
+
+pub(crate) async fn send_http(
+    accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
+    target: Resource<Outbound>,
+    req: Resource<WasiRequest>,
+) -> Result<Resource<WasiResponse>, ErrorCode> {
+    let (io_result_tx, io_result_rx) = oneshot::channel::<Result<(), Error>>();
+    // Always consume `req` from the resource table and wire its completion
+    // future first so early target/engine errors never leak the resource or
+    // leave the guest's `request.new` future hanging.
+    let (target, driver_ctx, pool, http_req, options) = match accessor.with(|mut store| {
+        let wasi_req = store
+            .get()
+            .table
+            .delete(req)
+            .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
+        let getter = store.getter();
+        let (http_req, options) = wasi_req
+            .into_http_with_getter(
+                &mut store,
+                async move {
+                    match io_result_rx.await {
+                        Ok(res) => res,
+                        Err(_) => Err(Error::InternalError(Some(
+                            "HTTP connection I/O task terminated".into(),
+                        ))),
+                    }
+                },
+                move |data| getter(data).http(),
+            )
+            .map_err(|err| match err.downcast() {
+                Ok(code) => code,
+                Err(other) => ErrorCode::InternalError(Some(other.to_string())),
+            })?;
+        let state = store.get();
+        let target =
+            borrow_handle(&state.table, &target).map_err(|_| ErrorCode::ConnectionTerminated)?;
+        Ok::<_, ErrorCode>((
+            target,
+            state.driver_ctx.clone(),
+            state.http_hooks.pool.clone(),
+            http_req,
+            options,
+        ))
+    }) {
+        Ok(tuple) => tuple,
+        Err(code) => {
+            let _ = io_result_tx.send(Err(Error::from(code.clone())));
+            return Err(code);
+        }
+    };
+
+    let (res, io) = match send_http_via_outbound(
+        &driver_ctx,
+        pool,
+        target,
+        http_req,
+        options.as_deref().copied(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            let code = http_error_to_code(&err);
+            let _ = io_result_tx.send(Err(err));
+            return Err(code);
+        }
+    };
+
+    let mut io = Box::pin(io);
+    let (parts, body) = res.into_parts();
+    match io
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+    {
+        Poll::Ready(Ok(())) => {
+            let _ = io_result_tx.send(Ok(()));
+            push_response(accessor, http::Response::from_parts(parts, body))
+        }
+        Poll::Ready(Err(err)) => {
+            let code = http_error_to_code(&err);
+            let _ = io_result_tx.send(Err(err));
+            Err(code)
+        }
+        Poll::Pending => {
+            let io_ctx = driver_ctx.clone();
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let Ok(work_guard) = driver_ctx.track() else {
+                let _ = io_result_tx.send(Err(Error::ConnectionTerminated));
+                return Err(ErrorCode::ConnectionTerminated);
+            };
+            let handle = tokio::spawn(async move {
+                let _work_guard = work_guard;
+                let _done_tx = done_tx;
+                let res = io_ctx
+                    .run(io)
+                    .await
+                    .unwrap_or(Err(Error::ConnectionTerminated));
+                let _ = io_result_tx.send(res);
+            });
+            let keepalive = Arc::new(AbortOnDropTask(handle));
+            // Keep the connection I/O driver alive in the store until it completes
+            // (matching `wasmtime_wasi_http::p3::host::handler::send`) so dropping
+            // the response early does not silently abort an in-flight request upload.
+            let store_keepalive = keepalive.clone();
+            accessor
+                .spawn(async move |_| {
+                    let _keepalive = store_keepalive;
+                    let _ = done_rx.await;
+                    Ok(())
+                })
+                .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
+            let wrapped = BodyWithKeepalive {
+                inner: body,
+                _keepalive: keepalive,
+            };
+            push_response(accessor, http::Response::from_parts(parts, wrapped))
+        }
+    }
+}
+
+fn http_error_to_code(err: &Error) -> wasmtime_wasi_http::p3::bindings::http::types::ErrorCode {
     use wasmtime_wasi_http::p3::bindings::http::types::{
         DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
     };

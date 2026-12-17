@@ -10,7 +10,7 @@ use plumbd_core::{
     ResolveEvent, ResolveSender, ResolveStream, Resolver, TcpConn, TcpDialer, UdpConn, UdpDialer,
     server::BindDatagram,
 };
-use plumbd_engine::{Outcome, StreamInput, Transports};
+use plumbd_engine::{Outcome, StreamInput};
 use std::{
     io,
     net::SocketAddr,
@@ -22,19 +22,13 @@ use wasmtime::component::{Accessor, HasSelf, Resource};
 
 pub(crate) type Result<T> = std::result::Result<T, types::EngineError>;
 
-pub(crate) fn state(value: ConnState) -> wit::ConnectionState {
-    match value {
-        ConnState::Lazy => wit::ConnectionState::Lazy,
-        ConnState::Established => wit::ConnectionState::Established,
-        ConnState::Closed => wit::ConnectionState::Closed,
-    }
-}
-
-pub(crate) fn transports(value: types::Transports) -> Transports {
-    match value {
-        types::Transports::Tcp => Transports::Tcp,
-        types::Transports::Udp => Transports::Udp,
-        types::Transports::Both => Transports::Both,
+impl From<ConnState> for wit::ConnectionState {
+    fn from(value: ConnState) -> Self {
+        match value {
+            ConnState::Lazy => Self::Lazy,
+            ConnState::Established => Self::Established,
+            ConnState::Closed => Self::Closed,
+        }
     }
 }
 
@@ -48,11 +42,7 @@ impl wit::HostServer for PolicyState {
         &mut self,
         resource: Resource<plumbd_engine::Server>,
     ) -> wasmtime::Result<types::Transports> {
-        Ok(match self.table.get(&resource)?.transports() {
-            Transports::Tcp => types::Transports::Tcp,
-            Transports::Udp => types::Transports::Udp,
-            Transports::Both => types::Transports::Both,
-        })
+        Ok(self.table.get(&resource)?.transports().into())
     }
 }
 
@@ -81,7 +71,7 @@ pub type StoredTcp = Stored<TcpConn>;
 pub type StoredUdp = Stored<UdpConn>;
 
 impl<C> Stored<C> {
-    fn new(conn: C) -> Self {
+    pub(crate) fn new(conn: C) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
             during_call: None,
@@ -165,7 +155,7 @@ macro_rules! connection {
         impl ConnectionInfo for $ty {
             fn info(&self) -> wit::ConnectionInfo {
                 wit::ConnectionInfo {
-                    state: state(self.state()),
+                    state: self.state().into(),
                     outbound_id: self.resource_id().map(|raw| types::OutboundId { raw }),
                     target: self.target().map(endpoint_to_wit),
                     remote_address: self.remote_addr().map(Into::into),
@@ -504,7 +494,7 @@ pub(crate) struct FlowSocket {
     peer: SocketAddr,
     local: SocketAddr,
     tx: plumbd_core::UdpFlowSender,
-    rx: std::sync::Mutex<plumbd_core::UdpFlowReceiver>,
+    rx: parking_lot::Mutex<plumbd_core::UdpFlowReceiver>,
 }
 
 impl FlowSocket {
@@ -514,7 +504,7 @@ impl FlowSocket {
             peer,
             local,
             tx,
-            rx: std::sync::Mutex::new(rx),
+            rx: parking_lot::Mutex::new(rx),
         }
     }
 }
@@ -529,10 +519,7 @@ impl plumbd_engine::DatagramSocket for FlowSocket {
         cx: &mut TaskContext<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<SocketAddr>> {
-        let mut rx = self
-            .rx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rx = self.rx.lock();
         let data = ready!(rx.poll_recv(cx)).ok_or(io::ErrorKind::UnexpectedEof)?;
         buf.put_slice(&data[..data.len().min(buf.remaining())]);
         Poll::Ready(Ok(self.peer))

@@ -4,7 +4,7 @@ use crate::{PolicyState, bindings::types};
 #[cfg(feature = "wireguard")]
 use crate::{
     bindings::{map_engine_error, prefix_from_wit},
-    host_engine::core_error,
+    host_engine::{core_error, run_in_ctx},
 };
 #[cfg(feature = "wireguard")]
 use plumbd_engine::{Attachable, WireGuardConfig, WireGuardPeer};
@@ -24,11 +24,11 @@ pub use plumbd_engine::WireGuardControl;
 // Keep the same component interface on hosts built without WireGuard.
 #[cfg(not(feature = "wireguard"))]
 #[derive(Clone)]
-pub struct WireGuardControl;
+pub enum WireGuardControl {}
 
 #[cfg(not(feature = "wireguard"))]
 fn disabled() -> types::EngineError {
-    types::EngineError::Other("WireGuard requires the `wireguard` feature".into())
+    crate::bindings::feature_disabled("WireGuard", "wireguard")
 }
 
 #[cfg(feature = "wireguard")]
@@ -98,8 +98,13 @@ impl types::HostWireguardControl for PolicyState {
         &mut self,
         resource: Resource<WireGuardControl>,
     ) -> wasmtime::Result<Resource<WireGuardControl>> {
-        let control = self.table.get(&resource)?.clone();
-        Ok(self.table.push(control)?)
+        let control = self.table.get(&resource)?;
+        #[cfg(feature = "wireguard")]
+        {
+            Ok(self.table.push(control.clone())?)
+        }
+        #[cfg(not(feature = "wireguard"))]
+        match *control {}
     }
 
     fn drop(&mut self, resource: Resource<WireGuardControl>) -> wasmtime::Result<()> {
@@ -121,11 +126,7 @@ impl types::HostWireguardControlWithStore<PolicyState> for HasSelf<PolicyState> 
         #[cfg(feature = "wireguard")]
         {
             let (control, ctx) = accessor.with(|mut store| store.get().operation(&resource))?;
-            let peers = ctx
-                .run(control.peers())
-                .await
-                .map_err(|cause| core_error(plumbd_core::CoreError::Cancelled(cause)))?
-                .map_err(core_error)?;
+            let peers = run_in_ctx(&ctx, control.peers(), core_error).await?;
             Ok(peers
                 .into_iter()
                 .map(|peer| types::WireguardPeerInfo {
@@ -155,10 +156,12 @@ impl types::HostWireguardControlWithStore<PolicyState> for HasSelf<PolicyState> 
         #[cfg(feature = "wireguard")]
         {
             let (control, ctx) = accessor.with(|mut store| store.get().operation(&resource))?;
-            ctx.run(control.update_endpoint(key(public_key)?, endpoint.into()))
-                .await
-                .map_err(|cause| core_error(plumbd_core::CoreError::Cancelled(cause)))?
-                .map_err(core_error)
+            run_in_ctx(
+                &ctx,
+                control.update_endpoint(key(public_key)?, endpoint.into()),
+                core_error,
+            )
+            .await
         }
     }
 }
