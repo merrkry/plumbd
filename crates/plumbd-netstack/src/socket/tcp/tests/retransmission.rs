@@ -1300,3 +1300,110 @@ fn test_buffer_wraparound_tx() {
         })
     );
 }
+
+#[test]
+fn test_newreno_partial_ack_and_sack_with_window_update() {
+    let mut s = socket_established();
+    s.remote_has_sack = true;
+    s.remote_mss = 4;
+    assert_eq!(s.send_slice(b"aaaabbbbccccdddd"), Ok(16));
+    for offset in [0usize, 4, 8, 12] {
+        recv!(
+            s,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + offset,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"aaaabbbbccccdddd"[offset..offset + 4],
+                ..RECV_TEMPL
+            })
+        );
+    }
+
+    // Establish the cumulative ACK before the receiver reports the gap.
+    send!(
+        s,
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        }
+    );
+    // Window updates that repeat a SACK or report unsent bytes must not
+    // trigger a retransmit. Three advances above the gap should.
+    for (step, (end, duplicates)) in [(14, 1), (14, 0), (18, 0), (15, 1), (16, 2), (17, 3)]
+        .into_iter()
+        .enumerate()
+    {
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: SEND_TEMPL.window_len + (step as u16 + 1) * 10,
+                sack_ranges: [
+                    Some(((LOCAL_SEQ + 13).0 as u32, (LOCAL_SEQ + end).0 as u32)),
+                    None,
+                    None
+                ],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.local_rx_dup_acks, duplicates);
+        assert_eq!(s.recovery_seq.is_some(), duplicates == 3);
+    }
+    assert_eq!(s.recovery_seq, Some(LOCAL_SEQ + 17));
+    // Fast retransmit first lost segment.
+    recv!(
+        s,
+        Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaaa"[..],
+            ..RECV_TEMPL
+        })
+    );
+
+    // Partial ACK covering only "aaaa": NewReno immediately retransmits "bbbb".
+    send!(
+        s,
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 5),
+            ..SEND_TEMPL
+        }
+    );
+    assert!(s.pending_fast_retransmit);
+    recv!(
+        s,
+        Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 5,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"bbbb"[..],
+            ..RECV_TEMPL
+        })
+    );
+
+    // A second partial ACK can be superseded before dispatch.
+    send!(
+        s,
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 9),
+            ..SEND_TEMPL
+        }
+    );
+    assert!(s.pending_fast_retransmit);
+
+    // Full recovery ACK exits NewReno recovery.
+    send!(
+        s,
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 17),
+            ..SEND_TEMPL
+        }
+    );
+    assert_eq!(s.recovery_seq, None);
+    assert!(!s.pending_fast_retransmit);
+    assert_eq!(s.local_rx_dup_acks, 0);
+}
