@@ -1,4 +1,7 @@
-use crate::{Domain, DomainSet, Error, Index, IpSet, Ips, MAX_ENTRIES, MAX_INPUT, Result, Rule};
+use crate::{
+    Compiled, Domain, DomainSet, Error, Index, IpSet, Ips, MAX_ENTRIES, MAX_INPUT, Result, Rule,
+    cache::{self, Cache},
+};
 use ahash::AHashMap;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -23,9 +26,9 @@ pub struct GeoSite(Arc<Database<Domain>>);
 #[derive(Clone)]
 pub struct GeoIp(Arc<Database<Ips>>);
 
-struct Database<T> {
+struct Database<T: 'static> {
     entries: AHashMap<String, Bytes>,
-    compiled: Mutex<AHashMap<Selector, Weak<Rule<T>>>>,
+    compiled: Mutex<AHashMap<Selector, Weak<Compiled<T>>>>,
 }
 
 impl GeoSite {
@@ -35,7 +38,7 @@ impl GeoSite {
 
     pub fn select(&self, selectors: &[Selector]) -> Result<DomainSet> {
         self.0
-            .select(selectors.iter().cloned(), domain_rules)
+            .select(selectors.iter().cloned(), &cache::DOMAINS, domain_rules)
             .map(DomainSet)
     }
 }
@@ -52,6 +55,7 @@ impl GeoIp {
                     category: category.clone(),
                     attributes: Vec::new(),
                 }),
+                &cache::IPS,
                 ip_rules,
             )
             .map(IpSet)
@@ -88,7 +92,7 @@ struct Category {
     name: String,
 }
 
-impl<T> Database<T> {
+impl<T: 'static> Database<T> {
     fn load(data: Bytes) -> Result<Arc<Self>> {
         if data.len() > MAX_INPUT {
             return Err(Error::Limit("input"));
@@ -113,6 +117,7 @@ impl<T> Database<T> {
     fn select(
         &self,
         selectors: impl Iterator<Item = Selector>,
+        shared: &'static Cache<T>,
         build: fn(Bytes, &[String]) -> Result<Rule<T>>,
     ) -> Result<Index<T>> {
         let mut roots = Vec::new();
@@ -136,12 +141,14 @@ impl<T> Database<T> {
                 roots.push(root);
                 continue;
             }
-            let root = Arc::new(build(entry.clone(), &key.attributes)?);
+            let root = shared.get_or_compile(cache::Source::Geo(&key.attributes), entry, || {
+                build(entry.clone(), &key.attributes)
+            })?;
             let mut cache = self.compiled.lock();
-            if cache.len() >= 4096 {
+            if cache.len() >= cache::MAX_INDEXES {
                 cache.retain(|_, v| v.strong_count() > 0);
             }
-            if cache.len() < 4096 {
+            if cache.len() < cache::MAX_INDEXES {
                 cache.insert(key, Arc::downgrade(&root));
             }
             roots.push(root);
@@ -185,12 +192,8 @@ fn domain_rules(data: Bytes, attrs: &[String]) -> Result<Rule<Domain>> {
         match rule.kind {
             0 => keywords.push(rule.value.to_lowercase()),
             1 => patterns.push(rule.value),
-            2 => {
-                index.suffix.insert(rule.value.to_lowercase());
-            }
-            3 => {
-                index.exact.insert(rule.value.to_lowercase());
-            }
+            2 => index.insert_suffix(rule.value.to_lowercase()),
+            3 => index.insert_exact(rule.value.to_lowercase()),
             _ => return Err(Error::Unsupported("GeoSite domain type")),
         }
         Ok(())

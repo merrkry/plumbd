@@ -1,5 +1,7 @@
 use crate::{
-    Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Result, Rule, geo::address,
+    Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Result, Rule,
+    cache::{Cache, Source},
+    geo::address,
     trie::Trie,
 };
 use flate2::{Decompress, FlushDecompress, Status};
@@ -7,12 +9,21 @@ use std::{io::Read, net::IpAddr, sync::Arc};
 
 const MAX_DECODED: usize = 128 << 20;
 
-pub(super) fn load<T: Payload>(format: Format, data: &[u8]) -> Result<Index<T>> {
+pub(super) fn load<T: Payload>(
+    cache: &'static Cache<T>,
+    format: Format,
+    data: &[u8],
+) -> Result<Index<T>> {
     if data.len() > MAX_INPUT {
         return Err(Error::Limit("input"));
     }
+    let root = cache.get_or_compile(Source::Binary(format), data, || decode_rule(format, data))?;
+    Ok(Index(Arc::from([root])))
+}
+
+fn decode_rule<T: Payload>(format: Format, data: &[u8]) -> Result<Rule<T>> {
     let mut bytes = Vec::new();
-    let roots = match format {
+    match format {
         Format::Mrs => {
             let mut decoder = zstd::Decoder::with_buffer(data)?;
             decoder.window_log_max(27)?;
@@ -37,7 +48,7 @@ pub(super) fn load<T: Payload>(format: Format, data: &[u8]) -> Result<Index<T>> 
             reader.take(extra)?;
             let index = T::mrs(&mut reader)?;
             reader.end()?;
-            vec![Arc::new(Rule::Leaf(index))]
+            Ok(Rule::Leaf(index))
         }
         Format::Srs => {
             let [b'S', b'R', b'S', version, compressed @ ..] = data else {
@@ -54,13 +65,16 @@ pub(super) fn load<T: Payload>(format: Format, data: &[u8]) -> Result<Index<T>> 
             }
             let mut roots = Vec::new();
             for _ in 0..count {
-                roots.push(Arc::new(reader.rule::<T>(0)?));
+                roots.push(reader.rule::<T>(0)?);
             }
             reader.end()?;
-            roots
+            if roots.len() == 1 {
+                Ok(roots.swap_remove(0))
+            } else {
+                Ok(Rule::Any(roots))
+            }
         }
-    };
-    Ok(Index(roots.into()))
+    }
 }
 
 // Read through the zlib trailer. EOF alone does not distinguish a truncated

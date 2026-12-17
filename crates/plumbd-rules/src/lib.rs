@@ -1,11 +1,13 @@
 //! Immutable membership queries. Loading and selecting can block. Matching never does I/O.
 
 mod binary;
+mod cache;
 mod geo;
 mod trie;
 
 use ahash::AHashSet;
 use aho_corasick::AhoCorasick;
+use cache::Compiled;
 pub use geo::{GeoIp, GeoSite, Selector};
 pub use plumbd_address::{
     domain::{is_strict_subdomain, is_subdomain},
@@ -56,7 +58,7 @@ pub struct IpSet(Index<Ips>);
 
 impl DomainSet {
     pub fn load(format: Format, data: &[u8]) -> Result<Self> {
-        binary::load(format, data).map(Self)
+        binary::load(&cache::DOMAINS, format, data).map(Self)
     }
 
     pub fn union(sets: &[Self]) -> Self {
@@ -72,7 +74,7 @@ impl DomainSet {
 
 impl IpSet {
     pub fn load(format: Format, data: &[u8]) -> Result<Self> {
-        binary::load(format, data).map(Self)
+        binary::load(&cache::IPS, format, data).map(Self)
     }
 
     pub fn union(sets: &[Self]) -> Self {
@@ -86,7 +88,7 @@ impl IpSet {
 }
 
 // Unions share compiled roots and never introduce additional nesting.
-struct Index<T>(Arc<[Arc<Rule<T>>]>);
+struct Index<T: 'static>(Arc<[Arc<Compiled<T>>]>);
 
 impl<T> Clone for Index<T> {
     fn clone(&self) -> Self {
@@ -95,10 +97,7 @@ impl<T> Clone for Index<T> {
 }
 
 impl<T> Index<T> {
-    fn union<'a>(sets: impl Iterator<Item = &'a Self>) -> Self
-    where
-        T: 'a,
-    {
+    fn union<'a>(sets: impl Iterator<Item = &'a Self>) -> Self {
         let mut seen = AHashSet::new();
         Self(
             sets.flat_map(|set| set.0.iter())
@@ -109,7 +108,7 @@ impl<T> Index<T> {
     }
 
     fn matches(&self, test: impl Fn(&T) -> bool) -> bool {
-        self.0.iter().any(|rule| rule.matches(&test))
+        self.0.iter().any(|root| root.rule.matches(&test))
     }
 }
 
@@ -141,14 +140,25 @@ impl<T> Rule<T> {
 
 #[derive(Default)]
 struct Domain {
-    exact: AHashSet<String>,
-    suffix: AHashSet<String>,
+    exact: AHashSet<Box<str>>,
+    suffix: AHashSet<Box<str>>,
+    suffix_dots: u64,
     trie: Option<Trie>,
     keywords: Option<AhoCorasick>,
     regex: Option<RegexSet>,
 }
 
 impl Domain {
+    fn insert_exact(&mut self, value: String) {
+        self.exact.insert(value.into_boxed_str());
+    }
+
+    fn insert_suffix(&mut self, value: String) {
+        let dots = value.bytes().filter(|&b| b == b'.').count().min(63);
+        self.suffix_dots |= 1u64 << dots;
+        self.suffix.insert(value.into_boxed_str());
+    }
+
     fn compile(mut self, keywords: Vec<String>, patterns: Vec<String>) -> Result<Self> {
         if !keywords.is_empty() {
             self.keywords =
@@ -158,22 +168,29 @@ impl Domain {
             // Go's Perl character classes (such as \w) are ASCII.
             self.regex = Some(RegexSetBuilder::new(patterns).unicode(false).build()?);
         }
+        self.exact.shrink_to_fit();
+        self.suffix.shrink_to_fit();
         Ok(self)
     }
 
     fn matches(&self, name: &str) -> bool {
-        if self.trie.as_ref().is_some_and(|trie| trie.matches(name)) || self.exact.contains(name) {
+        if self.trie.as_ref().is_some_and(|trie| trie.matches(name))
+            || (!self.exact.is_empty() && self.exact.contains(name))
+        {
             return true;
         }
-        if !self.suffix.is_empty() {
+        if self.suffix_dots != 0 {
+            let min_dots = self.suffix_dots.trailing_zeros() as usize;
+            let mut dots = name.bytes().filter(|&b| b == b'.').count();
             let mut part = name;
-            loop {
-                if self.suffix.contains(part) {
+            while dots >= min_dots {
+                if self.suffix_dots & (1u64 << dots.min(63)) != 0 && self.suffix.contains(part) {
                     return true;
                 }
                 let Some((_, rest)) = part.split_once('.') else {
                     break;
                 };
+                dots -= 1;
                 part = rest;
             }
         }
@@ -185,24 +202,109 @@ impl Domain {
     }
 }
 
-struct Ips(Vec<(IpAddr, IpAddr)>);
+struct Ips {
+    v4: Box<[(u32, u32)]>,
+    v6: Box<[(u128, u128)]>,
+}
+
+fn compact_ranges<T: Ord + Copy>(
+    mut ranges: Vec<(T, T)>,
+    next_after: impl Fn(T) -> T,
+) -> Box<[(T, T)]> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= next_after(prev.1) {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+    ranges.into_boxed_slice()
+}
+
+fn contains_range<T: Ord + Copy>(ranges: &[(T, T)], value: T) -> bool {
+    let i = ranges.partition_point(|&(start, _)| start <= value);
+    i != 0 && value <= ranges[i - 1].1
+}
 
 impl Ips {
-    fn new(mut ranges: Vec<(IpAddr, IpAddr)>) -> Self {
-        ranges.sort_unstable();
-        ranges.dedup_by(|next, prev| {
-            if next.0 <= prev.1 {
-                prev.1 = prev.1.max(next.1);
-                true
-            } else {
-                false
+    fn new(ranges: Vec<(IpAddr, IpAddr)>) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for (start, end) in ranges {
+            match (start, end) {
+                (IpAddr::V4(s), IpAddr::V4(e)) => v4.push((s.to_bits(), e.to_bits())),
+                (IpAddr::V6(s), IpAddr::V6(e)) => v6.push((s.to_bits(), e.to_bits())),
+                _ => debug_assert!(false, "mixed IP address families in range"),
             }
-        });
-        Self(ranges)
+        }
+        Self {
+            v4: compact_ranges(v4, |v| v.saturating_add(1)),
+            v6: compact_ranges(v6, |v| v.saturating_add(1)),
+        }
     }
 
     fn matches(&self, ip: IpAddr) -> bool {
-        let i = self.0.partition_point(|&(start, _)| start <= ip);
-        i != 0 && ip <= self.0[i - 1].1
+        match ip {
+            IpAddr::V4(ip) => contains_range(&self.v4, ip.to_bits()),
+            IpAddr::V6(ip) => contains_range(&self.v6, ip.to_bits()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adjacent_ip_ranges_compact_without_overflow_at_max_addresses() {
+        let mut ranges = Vec::new();
+        for (start, end) in [(256, 511), (0, 255)] {
+            ranges.push((
+                std::net::Ipv4Addr::from_bits(start).into(),
+                std::net::Ipv4Addr::from_bits(end).into(),
+            ));
+            ranges.push((
+                std::net::Ipv6Addr::from_bits(start.into()).into(),
+                std::net::Ipv6Addr::from_bits(end.into()).into(),
+            ));
+        }
+        for max in [IpAddr::from([255; 4]), IpAddr::from([255; 16])] {
+            ranges.extend([(max, max); 2]);
+        }
+        let ips = Ips::new(ranges);
+        assert_eq!(&*ips.v4, &[(0, 511), (u32::MAX, u32::MAX)]);
+        assert_eq!(&*ips.v6, &[(0, 511), (u128::MAX, u128::MAX)]);
+        for addr in [
+            "0.0.1.255",
+            "::1ff",
+            "255.255.255.255",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(ips.matches(addr.parse().unwrap()));
+        }
+        for addr in ["0.0.2.0", "::200"] {
+            assert!(!ips.matches(addr.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn domain_suffix_bitmask_handles_zero_and_over_63_dot_labels() {
+        let mut domain = Domain::default();
+        domain.insert_suffix("org".into());
+        domain.insert_suffix("a.b.example".into());
+        let deep = vec!["x"; 66].join(".");
+        domain.insert_suffix(deep.clone());
+        let domain = domain.compile(Vec::new(), Vec::new()).unwrap();
+
+        assert!(domain.matches("org"));
+        assert!(domain.matches("sub.org"));
+        assert!(!domain.matches("notorg"));
+        assert!(domain.matches("a.b.example"));
+        assert!(domain.matches("z.a.b.example"));
+        assert!(!domain.matches("b.example"));
+        assert!(domain.matches(&deep));
+        assert!(domain.matches(&format!("leaf.{deep}")));
+        assert!(!domain.matches(&vec!["x"; 65].join(".")));
     }
 }
