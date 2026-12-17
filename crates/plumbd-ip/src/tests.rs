@@ -1,3 +1,4 @@
+mod backpressure;
 mod routing;
 mod sockets;
 mod udp_lifecycle;

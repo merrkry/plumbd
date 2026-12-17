@@ -1,4 +1,4 @@
-use super::{BlockedToken, Forwarded, ForwardedPacket, Worker};
+use super::{BlockedQueue, BlockedToken, DriveSource, Forwarded, ForwardedPacket, Worker};
 use crate::{
     endpoint::IpContext,
     packet::{FlowId, FlowKey, Packet, RouteKey, TcpKey},
@@ -37,6 +37,26 @@ enum TcpRole {
     },
 }
 
+impl TcpRole {
+    fn emit<'a>(
+        &self,
+        output: Option<&'a queue::Sender<Transmit>>,
+        queue: &BlockedQueue,
+    ) -> tcp::Emit<'a> {
+        if let Self::Intercepted { blocked, .. } = self
+            && (blocked.is_some() || queue.holding_head())
+        {
+            return tcp::Emit::Defer;
+        }
+        output.map_or(tcp::Emit::Drop, tcp::Emit::Send)
+    }
+}
+
+pub(super) struct RetiredTcp {
+    pub connection: tcp::Connection,
+    _guard: Option<WorkGuard>,
+}
+
 pub(super) struct TcpEntry {
     queue_owner: Option<QueueOwner>,
     pub connection: tcp::Connection,
@@ -46,12 +66,6 @@ pub(super) struct TcpEntry {
 }
 
 impl TcpEntry {
-    pub(super) fn clear_blocked(&mut self) {
-        if let TcpRole::Intercepted { blocked, .. } = &mut self.role {
-            *blocked = None;
-        }
-    }
-
     fn port(&self) -> Option<&TcpSocket> {
         match &self.role {
             TcpRole::Local { port, .. } => port.as_ref(),
@@ -166,6 +180,11 @@ impl Worker {
                 .connection
                 .abort_and_emit(now, path.output, &mut self.arena);
         }
+        for (_, mut retired) in self.retired_tcp.drain() {
+            retired
+                .connection
+                .abort_and_emit(now, None, &mut self.arena);
+        }
         self.half_open_tcp = 0;
         self.intercepted_tcp = 0;
         self.timers.clear();
@@ -190,12 +209,30 @@ impl Worker {
         Some(entry)
     }
 
+    fn retire_tcp_entry(&mut self, entry: TcpEntry) {
+        debug_assert!(!entry.is_half_open());
+        let guard = match entry.role {
+            TcpRole::Intercepted {
+                phase: InterceptedPhase::Active { _guard },
+                ..
+            } => _guard,
+            _ => None,
+        };
+        self.retired_tcp.insert(
+            entry.generation,
+            RetiredTcp {
+                connection: entry.connection,
+                _guard: guard,
+            },
+        );
+    }
+
     pub(super) fn drive_tcp(
         &mut self,
         key: TcpKey,
         generation: u64,
         now: Instant,
-        from_runnable: bool,
+        source: DriveSource,
     ) {
         let contended = self.tcp.len() + self.udp.len() > 1;
         let Some(entry) = self
@@ -203,13 +240,32 @@ impl Worker {
             .get_mut(&key)
             .filter(|e| e.generation == generation)
         else {
+            if let Some(retired) = self.retired_tcp.get_mut(&generation) {
+                if source == DriveSource::Runnable {
+                    retired.connection.consume_ready();
+                }
+                let turn = retired.connection.poll(
+                    now,
+                    self.stopping,
+                    false,
+                    tcp::Emit::Drop,
+                    &mut self.arena,
+                );
+                if matches!(turn.progress, tcp::Progress::Closed) {
+                    self.retired_tcp.remove(&generation);
+                }
+            }
             return;
         };
         if let Some(at) = entry.deadline.take() {
             self.timers.remove(&(at, generation));
         }
         match &mut entry.role {
-            TcpRole::Intercepted { blocked, .. } => self.blocked.remove(blocked.take()),
+            TcpRole::Intercepted { blocked, .. } if source == DriveSource::Blocked => {
+                debug_assert!(blocked.is_some());
+                *blocked = None;
+            }
+            TcpRole::Intercepted { .. } => {}
             TcpRole::Local { wait, .. } => *wait = None,
         }
         let path = self
@@ -217,7 +273,7 @@ impl Worker {
             .ingress
             .tcp_path(self.id, key, entry.port(), &mut self.routes);
         entry.connection.set_link(path.link);
-        if from_runnable {
+        if source == DriveSource::Runnable {
             entry.connection.consume_ready();
         }
         if let TcpRole::Local {
@@ -237,10 +293,13 @@ impl Worker {
                 return;
             }
         }
-        let turn =
-            entry
-                .connection
-                .poll(now, self.stopping, contended, path.output, &mut self.arena);
+        let emit = entry.role.emit(path.output, &self.blocked);
+        let turn = entry
+            .connection
+            .poll(now, self.stopping, contended, emit, &mut self.arena);
+        if !key.local && source != DriveSource::Blocked && turn.emitted {
+            self.blocked.note_bypass();
+        }
 
         if let Some(stream) = turn.accepted {
             debug_assert!(entry.is_half_open());
@@ -276,20 +335,29 @@ impl Worker {
             }
         }
 
+        if let TcpRole::Intercepted { blocked, .. } = &mut entry.role
+            && !matches!(turn.progress, tcp::Progress::Blocked { .. })
+        {
+            self.blocked.remove(blocked.take());
+        }
+        entry.deadline = match turn.progress {
+            tcp::Progress::Idle(deadline) => deadline,
+            tcp::Progress::Blocked { expiry, .. } => expiry,
+            _ => None,
+        };
+        if let Some(at) = entry.deadline {
+            self.timers.insert((at, generation), key);
+        }
         match turn.progress {
-            tcp::Progress::Idle(deadline) => {
+            tcp::Progress::Idle(_) => {
                 if entry.connection.is_time_wait()
                     && let Some(owner) = &mut entry.queue_owner
                 {
                     owner.mark_idle();
                 }
-                entry.deadline = deadline;
-                if let Some(at) = deadline {
-                    self.timers.insert((at, generation), key);
-                }
             }
             tcp::Progress::Again => entry.connection.wake(),
-            tcp::Progress::Blocked(bytes) => match &mut entry.role {
+            tcp::Progress::Blocked { bytes, .. } => match &mut entry.role {
                 TcpRole::Local { port, wait, .. } => {
                     let Some(tx) = path.output.cloned() else {
                         unreachable!()
@@ -314,9 +382,16 @@ impl Worker {
                     }
                 }
                 TcpRole::Intercepted { blocked, .. } => {
-                    *blocked = Some(self.blocked.insert(FlowId::Tcp(key, generation), bytes));
+                    blocked.get_or_insert_with(|| {
+                        self.blocked.insert(FlowId::Tcp(key, generation), bytes)
+                    });
                 }
             },
+            tcp::Progress::Retired => {
+                if let Some(entry) = self.remove_tcp(&key) {
+                    self.retire_tcp_entry(entry);
+                }
+            }
             tcp::Progress::Closed => {
                 if let Some(entry) = self.remove_tcp(&key)
                     && let TcpRole::Local {
@@ -344,7 +419,7 @@ impl Worker {
 
     fn at_tcp_limit(&self) -> bool {
         self.half_open_tcp >= self.limits.max_half_open_tcp
-            || self.tcp.len() >= self.limits.max_tcp_flows
+            || self.tcp.len() + self.retired_tcp.len() >= self.limits.max_tcp_flows
     }
 
     fn insert_tcp(
@@ -425,7 +500,7 @@ impl Worker {
                     },
                     queue_owner,
                 );
-                self.drive_tcp(key, generation, now, false);
+                self.drive_tcp(key, generation, now, DriveSource::Other);
             }
             Err(error) => {
                 let _ = result.send(Err(error));
@@ -515,8 +590,11 @@ impl Worker {
             && repr.control == TcpControl::Syn
             && repr.ack_number.is_none()
             && self.tcp.get(&key).is_some_and(|e| e.connection.is_closed())
+            && let Some(entry) = self.remove_tcp(&key)
+            && entry.connection.needs_retired_drain()
         {
-            self.remove_tcp(&key);
+            entry.connection.wake();
+            self.retire_tcp_entry(entry);
         }
 
         let mut initial_sequence = None;
@@ -526,7 +604,7 @@ impl Worker {
             && self.half_open_tcp < self.limits.max_half_open_tcp
             && let Some(entry) = self.tcp.get(&key).filter(|e| e.connection.is_time_wait())
         {
-            self.drive_tcp(key, entry.generation, now, false);
+            self.drive_tcp(key, entry.generation, now, DriveSource::Other);
             initial_sequence = self
                 .tcp
                 .get(&key)
@@ -542,14 +620,18 @@ impl Worker {
                 .ingress
                 .tcp_path(self.id, key, entry.port(), &mut self.routes);
             entry.connection.set_link(path.link);
-            entry.connection.input_owned(
+            let emit = entry.role.emit(path.output, &self.blocked);
+            let emitted = entry.connection.input_owned(
                 ip,
                 &repr,
                 backing.cloned(),
                 now,
-                path.output,
+                emit,
                 &mut self.arena,
             );
+            if !key.local && emitted {
+                self.blocked.note_bypass();
+            }
             return Ok(true);
         }
 
@@ -599,7 +681,13 @@ impl Worker {
             None
         };
         let Some(role) = role else {
-            let _ = tcp::reject(&mut self.arena, output, ip, &repr);
+            if (key.local || !self.blocked.holding_head())
+                && repr.control != TcpControl::Rst
+                && tcp::reject(&mut self.arena, output, ip, &repr).is_ok()
+                && !key.local
+            {
+                self.blocked.note_bypass();
+            }
             return Ok(false);
         };
         if self.at_tcp_limit() {
@@ -616,14 +704,12 @@ impl Worker {
             self.pool.clone(),
             tcp::Open::Passive { initial_sequence },
         )?;
-        connection.input_owned(
-            ip,
-            &repr,
-            backing.cloned(),
-            now,
-            Some(output),
-            &mut self.arena,
-        );
+        let emit = role.emit(Some(output), &self.blocked);
+        let emitted =
+            connection.input_owned(ip, &repr, backing.cloned(), now, emit, &mut self.arena);
+        if !key.local && emitted {
+            self.blocked.note_bypass();
+        }
         self.insert_tcp(key, connection, generation, role, queue_owner);
         Ok(true)
     }
@@ -765,13 +851,14 @@ impl Worker {
                 .ingress
                 .tcp_path(self.id, key, entry.port(), &mut self.routes);
             entry.connection.set_link(path.link);
+            let emit = path.output.map_or(tcp::Emit::Drop, tcp::Emit::Send);
             for segment in batch.segments {
                 entry.connection.input_owned(
                     &segment.ip,
                     &segment.repr(),
                     Some(segment.payload.clone()),
                     now,
-                    path.output,
+                    emit,
                     &mut self.arena,
                 );
             }

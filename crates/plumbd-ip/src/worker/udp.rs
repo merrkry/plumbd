@@ -1,4 +1,4 @@
-use super::{BlockedToken, FlowEvent, Worker, udp_direct};
+use super::{BlockedToken, DriveOutcome, DriveSource, FlowEvent, Worker, udp_direct};
 use crate::{
     packet::{FlowId, FlowKey, Packet, RouteKey},
     stack::QueueOwner,
@@ -80,37 +80,64 @@ impl Worker {
         flow: FlowKey,
         generation: u64,
         now: Instant,
-        from_runnable: bool,
-    ) -> bool {
+        source: DriveSource,
+    ) -> DriveOutcome {
         let Some(entry) = self
             .udp
             .get_mut(&flow)
             .filter(|entry| entry.generation == generation)
         else {
-            return false;
+            return DriveOutcome::default();
         };
         let UdpState::Direct(direct) = &mut entry.state else {
-            return false;
+            return DriveOutcome::default();
         };
-        if from_runnable {
+        if source == DriveSource::Runnable {
             direct.consume_ready();
         }
-        self.blocked.remove(entry.blocked.take());
-        let progress = if entry.ctx.is_cancelled() {
-            udp_direct::Progress::Closed
+        if entry.ctx.is_cancelled() {
+            self.remove_udp(&flow);
+            return DriveOutcome::default();
+        }
+        // Keep blocked output scheduling independent of request-side wakes:
+        // flush outbound requests without letting a blocked or competing flow
+        // jump ahead of a protected head in BlockedQueue.
+        if source == DriveSource::Blocked {
+            debug_assert!(entry.blocked.is_some());
+            entry.blocked = None;
         } else {
-            direct.poll(&self.output, now)
-        };
-        match progress {
-            udp_direct::Progress::Idle { produced } => produced,
-            udp_direct::Progress::Blocked(bytes) => {
+            if entry.blocked.is_some() {
+                direct.flush_requests(now);
+                return DriveOutcome::default();
+            }
+            if self.blocked.holding_head() {
+                direct.flush_requests(now);
+                entry.blocked = Some(
+                    self.blocked
+                        .insert(FlowId::Udp(flow, generation), direct.next_reply_cost()),
+                );
+                return DriveOutcome {
+                    produced: 0,
+                    blocked: true,
+                };
+            }
+        }
+        let progress = direct.poll(&self.output, now);
+        if source != DriveSource::Blocked && progress.produced > 0 {
+            self.blocked.note_bypass();
+        }
+        match progress.state {
+            udp_direct::ProgressState::Idle => {}
+            udp_direct::ProgressState::Blocked(bytes) => {
                 entry.blocked = Some(self.blocked.insert(FlowId::Udp(flow, generation), bytes));
-                true
             }
-            udp_direct::Progress::Closed => {
+            udp_direct::ProgressState::Closed => {
                 self.remove_udp(&flow);
-                false
             }
+        }
+        DriveOutcome {
+            produced: progress.produced,
+            blocked: matches!(progress.state, udp_direct::ProgressState::Blocked(_)),
         }
     }
 
