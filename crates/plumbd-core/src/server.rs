@@ -13,6 +13,32 @@ use tokio::{
     net::{TcpListener, UdpSocket},
 };
 
+/// Reusable storage for one UDP datagram or GRO aggregate. Only slots in
+/// the prefix returned by `poll_recv_batch` contain fresh results.
+pub struct RecvSlot<B = Box<[u8]>> {
+    pub buffer: B,
+    pub meta: Option<RecvMeta>,
+}
+
+impl RecvSlot {
+    pub fn new(size: usize) -> Self {
+        Self {
+            buffer: vec![0; size].into_boxed_slice(),
+            meta: None,
+        }
+    }
+}
+
+/// Metadata returned for each datagram received by [`DatagramSocket::poll_recv_batch`].
+#[derive(Clone, Copy, Debug)]
+pub struct RecvMeta {
+    /// Bytes written into the matching buffer.
+    pub len: usize,
+    /// Linux `UDP_GRO` segment size when coalesced, or `0` for a single datagram.
+    pub segment_size: u16,
+    pub peer: SocketAddr,
+}
+
 /// An addressed datagram endpoint. Each receive returns one datagram and its sender.
 /// A shared ingress may discard a reply on backpressure to keep other peers moving.
 pub trait DatagramSocket: Send + Sync + 'static {
@@ -29,6 +55,48 @@ pub trait DatagramSocket: Send + Sync + 'static {
         data: &[u8],
         peer: SocketAddr,
     ) -> Poll<io::Result<usize>>;
+
+    /// Best-effort enable UDP Generic Receive Offload when supported by the transport.
+    fn enable_gro(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Receive a prefix of the supplied slots. A truncated or invalid
+    /// datagram occupies a slot marked `None` on transports reporting truncation.
+    fn poll_recv_batch(
+        &self,
+        cx: &mut TaskContext<'_>,
+        slots: &mut [RecvSlot],
+    ) -> Poll<io::Result<usize>> {
+        let Some(slot) = slots.first_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        let mut buf = ReadBuf::new(&mut slot.buffer);
+        let peer = std::task::ready!(self.poll_recv_from(cx, &mut buf))?;
+        slot.meta = Some(RecvMeta {
+            len: buf.filled().len(),
+            segment_size: 0,
+            peer,
+        });
+        Poll::Ready(Ok(1))
+    }
+
+    /// Send a prefix of `packets`, returning the number of packets accepted.
+    fn poll_send_batch(
+        &self,
+        cx: &mut TaskContext<'_>,
+        packets: &[(&[u8], SocketAddr)],
+        _gso: &mut bool,
+    ) -> Poll<io::Result<usize>> {
+        if packets.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let (data, peer) = packets[0];
+        if std::task::ready!(self.poll_send_to(cx, data, peer))? != data.len() {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        Poll::Ready(Ok(1))
+    }
 }
 
 impl DatagramSocket for UdpSocket {
@@ -52,6 +120,52 @@ impl DatagramSocket for UdpSocket {
         peer: SocketAddr,
     ) -> Poll<io::Result<usize>> {
         self.poll_send_to(cx, data, peer)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enable_gro(&self) -> io::Result<()> {
+        crate::udp_batch::prepare_socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_recv_batch(
+        &self,
+        cx: &mut TaskContext<'_>,
+        slots: &mut [RecvSlot],
+    ) -> Poll<io::Result<usize>> {
+        if slots.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            std::task::ready!(self.poll_recv_ready(cx))?;
+            match self.try_io(tokio::io::Interest::READABLE, || {
+                crate::udp_batch::try_recv_batch(self, slots)
+            }) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_send_batch(
+        &self,
+        cx: &mut TaskContext<'_>,
+        packets: &[(&[u8], SocketAddr)],
+        gso: &mut bool,
+    ) -> Poll<io::Result<usize>> {
+        if packets.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            std::task::ready!(self.poll_send_ready(cx))?;
+            match self.try_io(tokio::io::Interest::WRITABLE, || {
+                crate::udp_batch::try_send_batch(self, packets, gso)
+            }) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result),
+            }
+        }
     }
 }
 

@@ -3025,6 +3025,7 @@ dependencies = [
  "bytes",
  "crossbeam-queue",
  "futures-util",
+ "libc",
  "parking_lot 0.13.0",
  "plumbd-address",
  "proptest",

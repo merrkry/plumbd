@@ -10,8 +10,6 @@ mod resources;
 mod sessions;
 mod socket;
 mod system;
-#[cfg(target_os = "linux")]
-mod udp_batch;
 
 pub use handler::{
     Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
