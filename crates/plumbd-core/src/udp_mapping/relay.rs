@@ -3,8 +3,8 @@
 
 use super::{Mapping, MappingTraffic, UdpMappings};
 use crate::{
-    CancelCause, ConnMeta, Context, CoreError, Endpoint, Result, UdpConn, UdpFlow,
-    context::CancelOnDrop, queue,
+    CancelCause, ConnMeta, Context, Endpoint, Result, UdpConn, UdpFlow, context::CancelOnDrop,
+    queue,
 };
 use bytes::Bytes;
 use std::sync::{Arc, Weak};
@@ -104,10 +104,7 @@ impl Relay {
         // individual routes but must stop when the inbound scope closes.
         let (ctx, cancel) = scope.child();
         let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-        let link = dial.after_cancel({
-            let cancel = cancel.clone();
-            move |cause| cancel.cancel_with(cause)
-        });
+        let link = dial.link_cancel(cancel.clone());
         let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |p: &(Endpoint, Bytes)| p.1.len());
         let weak = Arc::downgrade(mapping);
         let driver = open(
@@ -129,8 +126,7 @@ impl Relay {
             if let Some(mapping) = weak.upgrade() {
                 mapping.close();
             }
-        })
-        .map_err(CoreError::Cancelled)?;
+        })?;
         Ok(Self {
             tx,
             ctx,
@@ -159,7 +155,7 @@ impl UdpMappings<Relay> {
             Box::pin(async move {
                 let (ctx, cancel) = conn.child();
                 let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                let work = ctx.track().map_err(CoreError::Cancelled)?;
+                let work = ctx.track()?;
                 let (tx, mut rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let incoming = if let (Some(origin), Some(addr)) = (origin, remote_addr) {
                     let scope = origin.scope.clone();
@@ -182,15 +178,11 @@ impl UdpMappings<Relay> {
                             }
                         };
                         let _ = lifetime.run(send).await;
-                    })
-                    .map_err(CoreError::Cancelled)?;
+                    })?;
                     incoming
                 } else {
                     let (reply, incoming) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                    let link = dial.after_cancel({
-                        let cancel = cancel.clone();
-                        move |cause| cancel.cancel_with(cause)
-                    });
+                    let link = dial.link_cancel(cancel.clone());
                     let driver = open(
                         ctx.clone(),
                         Uploads::Private(target.clone(), rx),
@@ -201,8 +193,7 @@ impl UdpMappings<Relay> {
                     ctx.spawn(async move {
                         let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
                         driver.await;
-                    })
-                    .map_err(CoreError::Cancelled)?;
+                    })?;
                     incoming
                 };
                 Ok((

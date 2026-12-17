@@ -263,16 +263,19 @@ impl<T> Mapping<T> {
 
     /// Discard this generation on control EOF or transport failure.
     pub fn close(&self) {
-        if let Some(pool) = self.pool.upgrade() {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let retired = {
             let mut state = pool.state.lock();
-            if state
+            state
                 .entries
                 .get(&self.key)
                 .is_some_and(|m| std::ptr::eq(m.mapping.as_ref(), self))
-            {
-                state.remove(self.key);
-            }
-        }
+                .then(|| state.remove(self.key))
+                .flatten()
+        };
+        drop(retired);
     }
 }
 
@@ -293,15 +296,25 @@ struct Entry<T> {
     idle: Option<Idle>,
 }
 
-impl<T> Drop for Entry<T> {
-    fn drop(&mut self) {
-        // A transport reader may already have upgraded its weak reference.
-        self.mapping.replies.peers.lock().take();
-        if let Some(id) = self.mapping.key.outbound {
+impl<T> Entry<T> {
+    /// Revoke peer delivery and affinity publication while still holding the
+    /// pool lock so a superseded generation cannot publish over a replacement.
+    fn revoke(&self) {
+        let mut peers = self.mapping.replies.peers.lock();
+        if peers.take().is_some()
+            && let Some(id) = self.mapping.key.outbound
+        {
             self.mapping
                 .affinity
                 .retire(id, &self.mapping.replies.traffic);
         }
+    }
+}
+
+impl<T> Drop for Entry<T> {
+    fn drop(&mut self) {
+        // A transport reader may already have upgraded its weak reference.
+        self.revoke();
     }
 }
 
@@ -319,6 +332,7 @@ impl<T> State<T> {
         if let Some(idle) = &entry.idle {
             self.idle.remove(&idle.generation);
         }
+        entry.revoke();
         Some(entry)
     }
 }
@@ -353,7 +367,7 @@ impl<T: Send + Sync> ConnectionPool for UdpMappings<T> {
             let mut state = self.state.lock();
             let idle = std::mem::take(&mut state.idle);
             idle.into_values()
-                .filter_map(|key| state.entries.remove(&key))
+                .filter_map(|key| state.remove(key))
                 .collect::<Vec<_>>()
         };
         drop(retired);
@@ -473,7 +487,9 @@ impl<T: Send + Sync + 'static> Drop for Registration<T> {
         let traffic = &self.mapping.replies.traffic;
         debug_assert!(entry.idle.is_none());
         if *draining || traffic.snapshot().tx_packets == 0 {
-            entries.remove(&key);
+            let retired = state.remove(key);
+            drop(state);
+            drop(retired);
             return;
         }
         *generation = generation.wrapping_add(1);
@@ -491,7 +507,7 @@ impl<T: Send + Sync + 'static> Drop for Registration<T> {
                     state
                         .idle
                         .remove(&generation)
-                        .and_then(|key| state.entries.remove(&key))
+                        .and_then(|key| state.remove(key))
                 };
                 drop(expired);
             })
@@ -499,12 +515,10 @@ impl<T: Send + Sync + 'static> Drop for Registration<T> {
         entry.idle = Some(Idle { timer, generation });
         idle.insert(generation, key);
         // Capacity pressure can evict only mappings with no active routes.
-        let retired = if idle.len() > pool.max_idle {
-            idle.pop_first()
-                .and_then(|(_, oldest)| entries.remove(&oldest))
-        } else {
-            None
-        };
+        let oldest = (idle.len() > pool.max_idle)
+            .then(|| idle.pop_first().map(|(_, oldest)| oldest))
+            .flatten();
+        let retired = oldest.and_then(|oldest| state.remove(oldest));
         drop(state);
         drop(retired);
     }
@@ -791,5 +805,53 @@ mod tests {
         assert!(!Arc::ptr_eq(&current.mapping, &replacement.mapping));
         drop((new, current));
         assert!(Arc::ptr_eq(&open().mapping, &replacement.mapping));
+    }
+
+    #[tokio::test]
+    async fn superseded_opener_cannot_overwrite_or_retire_replacement_counters() {
+        let scope = UdpScope::default();
+        let client = "192.0.2.1:43000".parse().unwrap();
+        let target = "198.18.0.1:3478".parse().unwrap();
+        let pool = Arc::new(UdpMappings::<()>::default());
+
+        let (origin, old_claim) = scope.bind(client, target, |_, _, _| unreachable!());
+        let affinity = origin.affinity();
+        let (old, _old_rx) = pool
+            .register(origin.with_outbound(Some(7)), target)
+            .unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let old_mapping = old.mapping.clone();
+        let opener = tokio::spawn(async move {
+            old_mapping
+                .transport(|| async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                    Ok(())
+                })
+                .await
+                .map(|_| ())
+        });
+        entered_rx.await.unwrap();
+
+        // Remove the old generation under the pool lock while keeping the
+        // retired Entry alive across replacement registration and old opener
+        // completion, exercising the window before Entry::drop runs.
+        let retired = pool.state.lock().remove(old.mapping.key);
+        assert!(retired.is_some());
+        let (origin, _new_claim) = scope.bind(client, target, |_, _, _| unreachable!());
+        let (new, _new_rx) = pool
+            .register(origin.with_outbound(Some(7)), target)
+            .unwrap();
+        new.mapping.transport(|| async { Ok(()) }).await.unwrap();
+        new.mapping.replies.traffic.sent(99, 1);
+        assert_eq!(affinity.mapping(7).unwrap().traffic().tx_bytes, 99);
+
+        let _ = release_tx.send(());
+        assert!(matches!(opener.await.unwrap(), Err(CoreError::Closed)));
+        assert_eq!(affinity.mapping(7).unwrap().traffic().tx_bytes, 99);
+        drop((retired, old, old_claim));
+        assert_eq!(affinity.mapping(7).unwrap().traffic().tx_bytes, 99);
     }
 }

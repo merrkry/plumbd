@@ -143,44 +143,42 @@ impl dyn AnyDialer {
             || self.as_domain_udp().is_some()
     }
 
+    fn require_transport(
+        transport: &'static str,
+        target: &Endpoint,
+        has_ip: bool,
+        has_domain: bool,
+    ) -> Result<()> {
+        match target {
+            Endpoint::Ip(_) if has_ip => Ok(()),
+            Endpoint::Domain { .. } if has_domain => Ok(()),
+            Endpoint::Ip(_) => Err(missing_capability_error(transport, target, has_domain)),
+            Endpoint::Domain { .. } => Err(missing_capability_error(transport, target, has_ip)),
+        }
+    }
+
     /// Validate that this dialer can dial TCP to `target`, distinguishing
     /// target-layer mismatch ([`CoreError::InvalidTarget`]) from missing TCP
     /// transport support ([`CoreError::UnsupportedTransport`]).
     pub fn require_tcp(&self, target: &Endpoint) -> Result<()> {
-        match target {
-            Endpoint::Ip(_) if self.as_ip_tcp().is_some() => Ok(()),
-            Endpoint::Domain { .. } if self.as_domain_tcp().is_some() => Ok(()),
-            Endpoint::Ip(_) => Err(missing_capability_error(
-                "tcp",
-                target,
-                self.as_domain_tcp().is_some(),
-            )),
-            Endpoint::Domain { .. } => Err(missing_capability_error(
-                "tcp",
-                target,
-                self.as_ip_tcp().is_some(),
-            )),
-        }
+        Self::require_transport(
+            "tcp",
+            target,
+            self.as_ip_tcp().is_some(),
+            self.as_domain_tcp().is_some(),
+        )
     }
 
     /// Validate that this dialer can dial UDP to `target`, distinguishing
     /// target-layer mismatch ([`CoreError::InvalidTarget`]) from missing UDP
     /// transport support ([`CoreError::UnsupportedTransport`]).
     pub fn require_udp(&self, target: &Endpoint) -> Result<()> {
-        match target {
-            Endpoint::Ip(_) if self.as_ip_udp().is_some() => Ok(()),
-            Endpoint::Domain { .. } if self.as_domain_udp().is_some() => Ok(()),
-            Endpoint::Ip(_) => Err(missing_capability_error(
-                "udp",
-                target,
-                self.as_domain_udp().is_some(),
-            )),
-            Endpoint::Domain { .. } => Err(missing_capability_error(
-                "udp",
-                target,
-                self.as_ip_udp().is_some(),
-            )),
-        }
+        Self::require_transport(
+            "udp",
+            target,
+            self.as_ip_udp().is_some(),
+            self.as_domain_udp().is_some(),
+        )
     }
 
     /// Dynamically dispatch a TCP dial to `target`.
@@ -242,9 +240,9 @@ impl dyn AnyDialer {
     }
 }
 
-/// Implement [`TcpDialer<SocketAddr>`] and [`TcpDialer<DomainEndpoint>`] (and
-/// optionally [`UdpDialer<SocketAddr>`] and [`UdpDialer<DomainEndpoint>`]) by
-/// forwarding to endpoint-accepting helper methods on a protocol connector.
+/// Implement [`TcpDialer`] (`tcp for ...`) or [`UdpDialer`] (`udp for ...`)
+/// for both `SocketAddr` and `DomainEndpoint` by forwarding to an
+/// endpoint-accepting helper method on a protocol connector.
 #[macro_export]
 macro_rules! impl_endpoint_dialers {
     (

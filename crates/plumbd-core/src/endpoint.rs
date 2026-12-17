@@ -1,4 +1,4 @@
-pub use plumbd_address::{DomainEndpoint, Endpoint};
+pub use plumbd_address::{DomainEndpoint, Endpoint, is_valid_hostname};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

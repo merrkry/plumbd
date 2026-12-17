@@ -21,20 +21,20 @@ pub mod util;
 
 pub use activity::Activity;
 pub use conn::{
-    Client, ConnLease, ConnMeta, ConnState, IncomingTcp, Server, TcpConn, TcpIo, TcpReply, UdpConn,
-    UdpIo, UdpIoReceiver, UdpIoSender,
+    ConnLease, ConnMeta, ConnState, IncomingTcp, TcpConn, TcpIo, TcpReply, UdpConn, UdpIo,
+    UdpIoReceiver, UdpIoSender,
 };
 pub use context::{
-    CancelCause, CancelGuard, CancelHandle, Context, Graceful, ScopedPacketIo, ScopedStream,
-    ShutdownController, ShutdownOutcome, WorkGuard,
+    CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, Graceful, ScopedPacketIo,
+    ScopedStream, ShutdownController, ShutdownOutcome, WorkGuard,
 };
 pub use dial::{AnyDialer, ConnectionPool, NoTransport, TcpDialer, Transport, UdpDialer};
-pub use endpoint::{DomainEndpoint, Endpoint, TransportProtocol};
+pub use endpoint::{DomainEndpoint, Endpoint, TransportProtocol, is_valid_hostname};
 pub use error::{CoreError, Result};
 pub use io::{
     BoxFuture, BoxPacketIo, BoxStream, ChunkBuffer, InboundHandler, PacketIo, ProxyStream,
     TrafficCounters, TrafficSnapshot, UdpDirectHandoff, UdpFlow, UdpFlowReceiver, UdpFlowSender,
-    is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
+    box_stream, is_transient_udp_recv_error, prefix_stream, relay_tcp_boxed, relay_udp_flow,
 };
 pub use platform::{
     DefaultPlatformHost, PlatformHost, SocketHints, TcpCongestionControl, TunAddress, TunConfig,

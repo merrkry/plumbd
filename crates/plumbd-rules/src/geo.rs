@@ -213,13 +213,12 @@ struct Cidr {
 }
 
 pub(super) fn address(bytes: &[u8]) -> Result<IpAddr> {
-    match bytes {
-        [a, b, c, d] => Ok(Ipv4Addr::new(*a, *b, *c, *d).into()),
-        bytes if bytes.len() == 16 => Ok(Ipv6Addr::from(
-            <[u8; 16]>::try_from(bytes).map_err(|_| Error::Invalid("IPv6 length"))?,
-        )
-        .into()),
-        _ => Err(Error::Invalid("IP length")),
+    if let Ok(octets) = <[u8; 4]>::try_from(bytes) {
+        Ok(Ipv4Addr::from(octets).into())
+    } else if let Ok(octets) = <[u8; 16]>::try_from(bytes) {
+        Ok(Ipv6Addr::from(octets).into())
+    } else {
+        Err(Error::Invalid("IP length"))
     }
 }
 

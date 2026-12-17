@@ -2,7 +2,6 @@ use crate::{
     Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Result, Rule, geo::address,
     trie::Trie,
 };
-use bytes::Buf;
 use flate2::{Decompress, FlushDecompress, Status};
 use std::{io::Read, net::IpAddr, sync::Arc};
 
@@ -121,8 +120,11 @@ impl<'a> Reader<'a> {
     }
 
     fn fixed(&mut self) -> Result<usize> {
-        self.take(8)?
-            .get_u64()
+        let bytes: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| Error::Invalid("truncated payload"))?;
+        u64::from_be_bytes(bytes)
             .try_into()
             .map_err(|_| Error::Limit("length"))
     }
@@ -211,7 +213,7 @@ impl<'a> Reader<'a> {
         };
         match self.byte()? {
             0 => Ok(rule),
-            1 => Ok(rule.invert_if(true)),
+            1 => Ok(Rule::Not(Box::new(rule))),
             _ => Err(Error::Invalid("invert flag")),
         }
     }
