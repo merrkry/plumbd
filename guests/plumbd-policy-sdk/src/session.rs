@@ -1,6 +1,6 @@
 use crate::{
     TcpConnection, UdpConnection, engine,
-    network::{dispatch, until_cancelled},
+    network::{dispatch_batch, until_cancelled},
     types,
 };
 use std::net::SocketAddr;
@@ -9,6 +9,9 @@ pub use types::SessionInfo;
 type Result<T> = std::result::Result<T, types::EngineError>;
 
 pub enum Outcome<C> {
+    /// The host dials after the callback returns. Use `prepare_tcp` or
+    /// `prepare_udp` and `Relay` to handle preparation errors in the guest.
+    Forward(types::Outbound, types::Endpoint),
     Relay(C),
     HijackDns(engine::DnsTarget),
     Reject,
@@ -21,13 +24,16 @@ impl<C> Outcome<C> {
         Self::HijackDns(engine::DnsTarget::Handler(handler.clone()))
     }
 
-    fn into_wire(self, wrap: fn(C) -> engine::Connection) -> engine::Outcome {
-        match self {
+    fn into_wire(self, wrap: fn(C) -> engine::Connection) -> engine::RouteDecision {
+        engine::RouteDecision::Complete(match self {
+            Self::Forward(outbound, destination) => {
+                return engine::RouteDecision::Forward((outbound, destination));
+            }
             Self::Relay(c) => engine::Outcome::Relay(wrap(c)),
             Self::HijackDns(dns) => engine::Outcome::HijackDns(dns),
             Self::Reject => engine::Outcome::Reject,
             Self::Drop => engine::Outcome::Drop,
-        }
+        })
     }
 }
 
@@ -53,24 +59,9 @@ impl<C> Request<C> {
 pub type IncomingRequest<'a> = Request<&'a engine::Incoming>;
 
 /// The transport determines the type of connection a handler can relay.
-pub trait Connection: wire::Transport {
-    fn prepare(
-        outbound: &types::Outbound,
-        destination: types::Endpoint,
-    ) -> impl Future<Output = Result<Self>>;
-}
-
-impl Connection for TcpConnection {
-    async fn prepare(outbound: &types::Outbound, destination: types::Endpoint) -> Result<Self> {
-        outbound.prepare_tcp(destination).await
-    }
-}
-
-impl Connection for UdpConnection {
-    async fn prepare(outbound: &types::Outbound, destination: types::Endpoint) -> Result<Self> {
-        outbound.prepare_udp(destination).await
-    }
-}
+pub trait Connection: wire::Transport {}
+impl Connection for TcpConnection {}
+impl Connection for UdpConnection {}
 
 mod wire {
     use super::{Result, TcpConnection, UdpConnection, engine, types};
@@ -136,13 +127,12 @@ impl types::SessionHandler {
     }
 }
 
-pub async fn forward<C: Connection>(
+/// Delegate dialing to the host using the request's current destination.
+pub fn forward<C: Connection>(
     outbound: &types::Outbound,
     request: IncomingRequest<'_>,
-) -> Result<Outcome<C>> {
-    C::prepare(outbound, request.destination)
-        .await
-        .map(Outcome::Relay)
+) -> Outcome<C> {
+    Outcome::Forward(outbound.clone(), request.destination)
 }
 
 impl engine::Incoming {
@@ -162,20 +152,27 @@ impl engine::Incoming {
 
 fn register_handler(
     protocols: types::Transports,
-    callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<engine::Outcome> + 'static,
+    callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<engine::RouteDecision> + 'static,
 ) -> Result<types::SessionHandler> {
     let registration = engine::register_handler(protocols)?;
-    dispatch(registration.requests, async move |call| {
-        let request = Request {
-            input: &call.input,
-            destination: call.destination,
-            source: call.source.map(Into::into),
-        };
-        let decision = callback(call.info, request);
-        if let Some(result) = until_cancelled(decision, call.input.cancelled()).await {
-            engine::respond(call.input, result);
-        }
-    });
+    dispatch_batch(
+        registration.requests,
+        async move |call| {
+            let request = Request {
+                input: &call.input,
+                destination: call.destination,
+                source: call.source.map(Into::into),
+            };
+            let decision = callback(call.info, request);
+            let input = &call.input;
+            let decision = until_cancelled(decision, || input.cancelled()).await?;
+            Some(engine::RouteReply {
+                request: call.input,
+                decision,
+            })
+        },
+        engine::respond_batch,
+    );
     Ok(registration.handle)
 }
 
@@ -217,11 +214,8 @@ pub fn handler(
     )
 }
 
-/// Forward TCP and UDP sessions to their original destinations.
+/// Forward TCP and UDP sessions to their original destinations. The host
+/// applies this fixed decision without calling back into the guest.
 pub fn forwarder(outbound: types::Outbound) -> Result<types::SessionHandler> {
-    let tcp = outbound.clone();
-    handler(
-        async move |_, request| forward(&tcp, request).await,
-        async move |_, request| forward(&outbound, request).await,
-    )
+    engine::create_forwarder(outbound)
 }

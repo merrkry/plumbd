@@ -746,7 +746,7 @@ impl PolicyConfig {
             request.destination = destination;
         }
         let outbound = self.outbound.borrow().clone();
-        forward(&outbound, request).await
+        Ok(forward(&outbound, request))
     }
 }
 

@@ -1,29 +1,68 @@
 use crate::{DomainEndpoint, engine, spawn_local, types};
-use futures_util::future::{Either, select};
-use std::{net::SocketAddr, pin::pin, rc::Rc};
-use wit_bindgen::StreamReader;
+use std::{future::Future, net::SocketAddr, pin::pin, rc::Rc};
+use wit_bindgen::{StreamReader, StreamResult};
 type Result<T> = std::result::Result<T, types::EngineError>;
 
-/// Each callback owns its captures until it completes. Dropping the last
-/// native registration ends the stream, releasing the shared closure.
-pub(crate) fn dispatch<T: 'static>(
+pub(crate) fn dispatch<T: 'static>(requests: StreamReader<T>, callback: impl AsyncFn(T) + 'static) {
+    dispatch_batch(
+        requests,
+        async move |item| {
+            callback(item).await;
+            None::<()>
+        },
+        |_| {},
+    );
+}
+
+/// Poll each callback once in the reader. A suspended callback owns its
+/// pinned future and finishes independently, even after registration ends.
+pub(crate) fn dispatch_batch<T: 'static, R: 'static>(
     mut requests: StreamReader<T>,
-    callback: impl AsyncFn(T) + 'static,
+    callback: impl AsyncFn(T) -> Option<R> + 'static,
+    respond: fn(Vec<R>),
 ) {
     let callback = Rc::new(callback);
     spawn_local(async move {
-        while let Some(item) = requests.next().await {
-            let callback = callback.clone();
-            spawn_local(async move { callback(item).await });
+        let mut buf = Vec::with_capacity(32);
+        loop {
+            let (status, returned) = requests.read(buf).await;
+            buf = returned;
+            let mut replies = Vec::with_capacity(buf.len());
+            for item in buf.drain(..) {
+                let callback = callback.clone();
+                let mut work = Box::pin(async move { callback(item).await });
+                match std::future::poll_fn(|cx| std::task::Poll::Ready(work.as_mut().poll(cx)))
+                    .await
+                {
+                    std::task::Poll::Ready(reply) => replies.extend(reply),
+                    std::task::Poll::Pending => {
+                        spawn_local(async move {
+                            if let Some(reply) = work.await {
+                                respond(vec![reply]);
+                            }
+                        });
+                    }
+                }
+            }
+            if !replies.is_empty() {
+                respond(replies);
+            }
+            if matches!(status, StreamResult::Dropped) {
+                break;
+            }
         }
     });
 }
 
+/// Poll work first so synchronous decisions need no host cancellation listener.
 pub(crate) async fn until_cancelled<T>(
     work: impl Future<Output = T>,
-    cancelled: impl Future<Output = ()>,
+    cancelled: impl AsyncFnOnce(),
 ) -> Option<T> {
-    match select(pin!(work), pin!(cancelled)).await {
+    use futures_util::future::{Either, select};
+    let work = pin!(work);
+    let cancel = pin!(async { cancelled().await });
+    match select(work, cancel).await {
         Either::Left((value, _)) => Some(value),
         Either::Right(_) => None,
     }
@@ -94,7 +133,8 @@ impl Dialer {
         let registration = engine::register_dialer(caps)?;
         dispatch(registration.requests, async move |call| {
             let work = self.dial(call.protocol, call.destination);
-            if let Some(result) = until_cancelled(work, call.request.cancelled()).await {
+            let req = &call.request;
+            if let Some(result) = until_cancelled(work, || req.cancelled()).await {
                 engine::finish_dial(call.request, result);
             }
         });
@@ -151,7 +191,7 @@ fn opener<T: 'static>(
             request,
             ..
         }) = requests.next().await
-            && let Some(result) = until_cancelled(open(destination), request.cancelled()).await
+            && let Some(result) = until_cancelled(open(destination), || request.cancelled()).await
         {
             engine::finish_dial(request, result.map(wrap));
         }

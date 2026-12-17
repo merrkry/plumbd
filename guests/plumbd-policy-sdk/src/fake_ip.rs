@@ -30,11 +30,11 @@
 //! let sessions = handler(
 //!     async move |_, mut request| {
 //!         request.destination = tcp.restore(request.destination)?;
-//!         forward(&stream, request).await
+//!         Ok(forward(&stream, request))
 //!     },
 //!     async move |_, mut request| {
 //!         request.destination = fake.restore(request.destination)?;
-//!         forward(&outbound, request).await
+//!         Ok(forward(&outbound, request))
 //!     },
 //! )?;
 //! # Ok((dns, sessions))

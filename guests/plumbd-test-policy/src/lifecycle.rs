@@ -41,7 +41,7 @@ pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
         if outer.replace(!outer.get()) {
             get(&carrier, &nested, "/nested").await?;
         }
-        forward(&carrier, request).await
+        Ok(forward(&carrier, request))
     })?;
     let server = engine::create_server(
         &types::ProtocolConfig::Direct(types::DirectInboundConfig {
@@ -107,7 +107,7 @@ pub async fn pending<C: Connection>(
                 client.exchange(&query).await?;
             }
         }
-        _ => return forward(outbound, request).await,
+        _ => return Ok(forward(outbound, request)),
     }
     panic!("pending operation completed before cancellation")
 }

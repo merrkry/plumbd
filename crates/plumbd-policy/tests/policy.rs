@@ -1265,7 +1265,8 @@ async fn wasi_policy_route_burst_exceeding_queue_capacity_completes_all() {
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
-    const BURST: usize = 64;
+    // More than two full request queues, with a final partial batch.
+    const BURST: usize = 257;
     let barrier = Arc::new(Barrier::new(BURST));
     let mut joins = Vec::with_capacity(BURST);
     for idx in 0..BURST {

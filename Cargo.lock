@@ -3164,6 +3164,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
+ "parking_lot 0.13.0",
  "plumbd-core",
  "plumbd-dns",
  "plumbd-engine",

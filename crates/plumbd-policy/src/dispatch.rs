@@ -10,20 +10,21 @@ use crate::{
     },
     network::Peer,
 };
+use parking_lot::Mutex;
 use plumbd_core::{
-    BoxFuture, ConnState,
+    BoxFuture, ConnState, Endpoint,
     udp_mapping::{UdpAffinity, UdpMapping},
 };
 use plumbd_engine::{
-    EngineError, Handlers, Outcome, SessionInfo, SniffConfig, SniffInfo, TcpHandler, TcpSession,
-    UdpHandler, UdpSession,
+    EngineError, Handlers, Outbound, Outcome, SessionInfo, SniffConfig, SniffInfo, TcpHandler,
+    TcpSession, UdpHandler, UdpSession,
 };
 use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot};
 use wasmtime::{
     StoreContextMut,
     component::{
@@ -31,7 +32,7 @@ use wasmtime::{
     },
 };
 
-pub(crate) const REQUEST_BUFFER: usize = 32;
+pub(crate) const REQUEST_BUFFER: usize = 128;
 
 pub(crate) fn channel(protocols: types::Transports) -> (Handlers, Requests<RouteRequest>) {
     // Only queued requests occupy capacity. A callback can start another
@@ -46,6 +47,126 @@ pub(crate) fn channel(protocols: types::Transports) -> (Handlers, Requests<Route
     (handlers, Requests(rx))
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline decision avoids heap-boxing every WASI route reply"
+)]
+pub(crate) enum RouteReply {
+    Complete(Outcome<Peer>),
+    Forward {
+        outbound: Outbound,
+        destination: Endpoint,
+    },
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a route returns its decision on the stack"
+)]
+enum RouteEvent {
+    Reply(plumbd_engine::Result<RouteReply>),
+    Inspect(Command),
+}
+
+struct State {
+    connection: ConnState,
+    reply: Option<plumbd_engine::Result<RouteReply>>,
+    command: Option<Command>,
+    closed: bool,
+}
+
+// Only the route future borrows the session. One shared allocation holds
+// both directions of the exchange, including the optional inspection slot.
+struct Exchange {
+    state: Mutex<State>,
+    changed: Notify,
+}
+
+impl Exchange {
+    fn new(connection: ConnState) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                connection,
+                reply: None,
+                command: None,
+                closed: false,
+            }),
+            changed: Notify::new(),
+        })
+    }
+
+    // Create the listener before checking state. notify_waiters covers
+    // concurrent guest operations, including those waiting for the same slot.
+    async fn wait<T>(&self, mut check: impl FnMut(&mut State) -> Option<T>) -> T {
+        loop {
+            let changed = self.changed.notified();
+            if let Some(value) = check(&mut self.state.lock()) {
+                return value;
+            }
+            changed.await;
+        }
+    }
+
+    async fn send_command(&self, command: Command) -> Result<(), ()> {
+        let mut command = Some(command);
+        self.wait(|state| {
+            if state.closed || state.reply.is_some() {
+                return Some(Err(()));
+            }
+            if state.command.is_some() {
+                return None;
+            }
+            state.command = command.take();
+            Some(Ok(()))
+        })
+        .await?;
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    async fn decide(&self, incoming: &mut Incoming<'_, '_>) -> plumbd_engine::Result<RouteReply> {
+        loop {
+            // A plain decision needs only one listener. During inspection the
+            // reply must still be able to interrupt a blocked sniff or accept.
+            let event = self
+                .wait(|state| {
+                    state
+                        .reply
+                        .take()
+                        .map(RouteEvent::Reply)
+                        .or_else(|| state.command.take().map(RouteEvent::Inspect))
+                })
+                .await;
+            let command = match event {
+                RouteEvent::Reply(reply) => return reply,
+                RouteEvent::Inspect(command) => command,
+            };
+            self.changed.notify_waiters();
+            tokio::select! {
+                biased;
+                reply = self.wait(|state| state.reply.take()) => return reply,
+                () = incoming.execute(command, self) => {}
+            }
+        }
+    }
+}
+
+struct Route(Arc<Exchange>);
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        // The guest may still have operations borrowing the incoming handle.
+        if Arc::get_mut(&mut self.0).is_none() {
+            let mut state = self.0.state.lock();
+            state.closed = true;
+            let command = state.command.take();
+            drop(state);
+            drop(command);
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 pub(crate) struct RouteRequest {
     info: types::SessionInfo,
     source: Option<types::SocketAddress>,
@@ -55,14 +176,23 @@ pub(crate) struct RouteRequest {
 
 pub struct Request {
     affinity: Option<UdpAffinity>,
-    reply_tx: oneshot::Sender<plumbd_engine::Result<Outcome<Peer>>>,
-    commands: mpsc::Sender<Command>,
-    state: watch::Receiver<ConnState>,
+    shared: Arc<Exchange>,
+    responded: bool,
 }
 
 impl Request {
-    pub(crate) fn respond(self, result: plumbd_engine::Result<Outcome<Peer>>) {
-        let _ = self.reply_tx.send(result);
+    pub(crate) fn respond(mut self, reply: plumbd_engine::Result<RouteReply>) {
+        self.shared.state.lock().reply = Some(reply);
+        self.responded = true;
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if !self.responded {
+            self.shared.state.lock().reply = Some(Err(EngineError::Closed));
+        }
+        self.shared.changed.notify_waiters();
     }
 }
 
@@ -84,13 +214,13 @@ enum Incoming<'a, 'b> {
 }
 
 impl Incoming<'_, '_> {
-    async fn execute(&mut self, command: Command, state: &watch::Sender<ConnState>) {
+    async fn execute(&mut self, command: Command, shared: &Exchange) {
         match command {
             Command::Accept(reply) => {
                 let value = match self {
                     Self::Tcp(session) => {
                         let result = session.accept().await;
-                        state.send_replace(session.state());
+                        shared.state.lock().connection = session.state();
                         result
                     }
                     Self::Udp(_) => Err(EngineError::Policy("only TCP supports accept".into())),
@@ -111,6 +241,21 @@ impl Incoming<'_, '_> {
             }
         }
     }
+
+    async fn forward(
+        self,
+        outbound: &Outbound,
+        destination: &Endpoint,
+    ) -> plumbd_engine::Result<Outcome<Peer>> {
+        match self {
+            Self::Tcp(session) => Ok(Outcome::Relay(Peer::Tcp(
+                session.dial(outbound, destination).await?,
+            ))),
+            Self::Udp(session) => Ok(Outcome::Relay(Peer::Udp(
+                session.dial(outbound, destination).await?,
+            ))),
+        }
+    }
 }
 
 impl WasiPolicy {
@@ -119,40 +264,41 @@ impl WasiPolicy {
         info: &SessionInfo,
         mut incoming: Incoming<'_, '_>,
     ) -> plumbd_engine::Result<Outcome<Peer>> {
-        let (reply_tx, mut reply_rx) = oneshot::channel();
-        let (updates, state) = watch::channel(match &incoming {
+        let initial_state = match &incoming {
             Incoming::Tcp(session) => session.state(),
             Incoming::Udp(_) => ConnState::Established,
-        });
-        let (commands, mut rx) = mpsc::channel(1);
-        self.tx
-            .send(RouteRequest {
-                info: session_info_to_wit(info),
-                source: info.source.map(Into::into),
-                destination: endpoint_to_wit(&info.destination),
-                request: Request {
-                    affinity: match &incoming {
-                        Incoming::Tcp(_) => None,
-                        Incoming::Udp(session) => session.affinity(),
-                    },
-                    reply_tx,
-                    commands,
-                    state,
-                },
-            })
-            .await
-            .map_err(|_| EngineError::Closed)?;
-
-        // The guest may outlive its route. Borrow the incoming connection only
-        // inside this future so cancellation restores any buffered payload.
-        let inspect = async {
-            while let Some(command) = rx.recv().await {
-                incoming.execute(command, &updates).await;
-            }
         };
-        tokio::select! {
-            result = &mut reply_rx => result.map_err(|_| EngineError::Closed)?,
-            () = inspect => reply_rx.await.map_err(|_| EngineError::Closed)?
+        let permit = match self.tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.tx.reserve().await.map_err(|_| EngineError::Closed)?
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(EngineError::Closed),
+        };
+        let route = Route(Exchange::new(initial_state));
+        permit.send(RouteRequest {
+            info: session_info_to_wit(info),
+            source: info.source.map(Into::into),
+            destination: endpoint_to_wit(&info.destination),
+            request: Request {
+                affinity: match &incoming {
+                    Incoming::Tcp(_) => None,
+                    Incoming::Udp(session) => session.affinity(),
+                },
+                shared: route.0.clone(),
+                responded: false,
+            },
+        });
+
+        // Release guest borrows before a potentially recursive dial.
+        let reply = route.0.decide(&mut incoming).await;
+        drop(route);
+        match reply? {
+            RouteReply::Complete(outcome) => Ok(outcome),
+            RouteReply::Forward {
+                outbound,
+                destination,
+            } => incoming.forward(&outbound, &destination).await,
         }
     }
 }
@@ -203,7 +349,7 @@ pub(crate) trait Delivery: Send + 'static {
 impl Delivery for RouteRequest {
     type Item = wit_engine::RouteRequest;
     fn deliver(self, state: &mut PolicyState) -> wasmtime::Result<Option<Self::Item>> {
-        if self.request.reply_tx.is_closed() {
+        if self.request.shared.state.lock().closed {
             return Ok(None);
         }
         Ok(Some(wit_engine::RouteRequest {
@@ -228,23 +374,36 @@ impl<T: Delivery> StreamProducer<PolicyState> for Requests<T> {
         mut dst: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if dst.remaining(&mut store)? == Some(0) {
+        let limit = dst.remaining(&mut store)?.unwrap_or(32).min(32);
+        if limit == 0 {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        loop {
+        let first = loop {
             match self.0.poll_recv(cx) {
                 Poll::Ready(Some(item)) => {
-                    let Some(value) = item.deliver(store.data_mut())? else {
-                        continue;
-                    };
-                    dst.set_buffer(vec![value].into());
-                    return Poll::Ready(Ok(StreamResult::Completed));
+                    if let Some(value) = item.deliver(store.data_mut())? {
+                        break value;
+                    }
                 }
                 Poll::Ready(None) => return Poll::Ready(Ok(StreamResult::Dropped)),
                 Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
                 Poll::Pending => return Poll::Pending,
             }
+        };
+        let mut batch = Vec::with_capacity(limit);
+        batch.push(first);
+        while batch.len() < limit {
+            match self.0.try_recv() {
+                Ok(item) => {
+                    if let Some(value) = item.deliver(store.data_mut())? {
+                        batch.push(value);
+                    }
+                }
+                Err(_) => break,
+            }
         }
+        dst.set_buffer(batch.into());
+        Poll::Ready(Ok(StreamResult::Completed))
     }
 }
 
@@ -342,7 +501,7 @@ impl wit_engine::HostIncoming for PolicyState {
         request: Resource<Request>,
     ) -> wasmtime::Result<wit_engine::ConnectionState> {
         Ok(crate::network::state(
-            *self.table.get(&request)?.state.borrow(),
+            self.table.get(&request)?.shared.state.lock().connection,
         ))
     }
 
@@ -357,11 +516,9 @@ impl wit_engine::HostIncomingWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         request: Resource<Request>,
     ) -> wasmtime::Result<()> {
-        // Only the native route holds the receiver. Its drop signals
-        // cancellation even if the guest never requested a sniff.
-        let tx = accessor
-            .with(|mut store| store.get().table.get(&request).map(|r| r.commands.clone()))?;
-        tx.closed().await;
+        let shared =
+            accessor.with(|mut store| store.get().table.get(&request).map(|r| r.shared.clone()))?;
+        shared.wait(|state| state.closed.then_some(())).await;
         Ok(())
     }
 
@@ -370,11 +527,12 @@ impl wit_engine::HostIncomingWithStore<PolicyState> for HasSelf<PolicyState> {
         request: Resource<Request>,
     ) -> Result<(), types::EngineError> {
         let closed = |_| types::EngineError::Closed("route finished".into());
-        let tx = accessor
-            .with(|mut store| store.get().table.get(&request).map(|r| r.commands.clone()))
+        let shared = accessor
+            .with(|mut store| store.get().table.get(&request).map(|r| r.shared.clone()))
             .map_err(closed)?;
         let (reply, result) = oneshot::channel();
-        tx.send(Command::Accept(reply))
+        shared
+            .send_command(Command::Accept(reply))
             .await
             .map_err(|_| types::EngineError::Closed("route finished".into()))?;
         result
@@ -389,11 +547,12 @@ impl wit_engine::HostIncomingWithStore<PolicyState> for HasSelf<PolicyState> {
         config: types::SniffConfig,
     ) -> Result<Option<types::SniffInfo>, types::EngineError> {
         let config = sniff_config_from_wit(config);
-        let tx = accessor
-            .with(|mut store| store.get().table.get(&request).map(|r| r.commands.clone()))
+        let shared = accessor
+            .with(|mut store| store.get().table.get(&request).map(|r| r.shared.clone()))
             .map_err(|_| types::EngineError::Closed("route finished".into()))?;
         let (reply, result) = oneshot::channel();
-        tx.send(Command::Sniff { config, reply })
+        shared
+            .send_command(Command::Sniff { config, reply })
             .await
             .map_err(|_| types::EngineError::Closed("route finished".into()))?;
         let sniffed = result
@@ -409,6 +568,25 @@ mod tests {
     use super::*;
     use plumbd_core::{Context, DefaultPlatformHost, Endpoint, IncomingTcp};
     use plumbd_engine::Engine;
+
+    #[tokio::test]
+    async fn cancelling_a_route_releases_queued_and_waiting_commands() {
+        let shared = Exchange::new(ConnState::Established);
+        let route = Route(shared.clone());
+        let (first, queued) = oneshot::channel();
+        shared.send_command(Command::Accept(first)).await.unwrap();
+        let (next, waiting) = oneshot::channel();
+        {
+            let send = shared.send_command(Command::Accept(next));
+            tokio::pin!(send);
+            let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            drop(route);
+            assert!(send.await.is_err());
+        }
+        assert!(queued.await.is_err());
+        assert!(waiting.await.is_err());
+    }
 
     #[tokio::test]
     async fn abandoning_a_request_releases_the_borrow_and_keeps_the_handler_live() {
@@ -432,7 +610,7 @@ mod tests {
                 .await
                 .unwrap()
                 .request
-                .respond(Ok(Outcome::Reject))
+                .respond(Ok(RouteReply::Complete(Outcome::Reject)))
         },);
         assert!(matches!(second, Ok(Outcome::Reject)));
         assert!(requests.recv().await.is_none());
@@ -468,12 +646,12 @@ mod tests {
             .await
             .unwrap();
         let route = routes.recv().await.unwrap();
-        let sniff = route.request.commands;
-        assert_eq!(*route.request.state.borrow(), ConnState::Lazy);
+        let shared = route.request.shared.clone();
+        assert_eq!(shared.state.lock().connection, ConnState::Lazy);
         let (reply, rejected) = oneshot::channel();
         assert!(
-            sniff
-                .send(Command::Sniff {
+            shared
+                .send_command(Command::Sniff {
                     config: SniffConfig::default(),
                     reply
                 })
@@ -484,35 +662,38 @@ mod tests {
             rejected.await.unwrap(),
             Err(EngineError::NotAccepted)
         ));
-        assert_eq!(*route.request.state.borrow(), ConnState::Lazy);
+        assert_eq!(shared.state.lock().connection, ConnState::Lazy);
         let (accept, accepted) = oneshot::channel();
-        assert!(sniff.send(Command::Accept(accept)).await.is_ok());
+        assert!(shared.send_command(Command::Accept(accept)).await.is_ok());
         accepted.await.unwrap().unwrap();
-        assert_eq!(*route.request.state.borrow(), ConnState::Established);
+        assert_eq!(shared.state.lock().connection, ConnState::Established);
         let (reply, result) = oneshot::channel();
         let config = SniffConfig {
             timeout: Duration::from_secs(30),
             ..SniffConfig::default()
         };
-        assert!(sniff.send(Command::Sniff { config, reply }).await.is_ok());
+        assert!(
+            shared
+                .send_command(Command::Sniff { config, reply })
+                .await
+                .is_ok()
+        );
 
         // Wait for the handler to take the sniff command before handing off.
-        drop(sniff.reserve().await.unwrap());
+        shared
+            .wait(|state| state.command.is_none().then_some(()))
+            .await;
         let success = b"HTTP/1.1 200 Connection Established\r\n\r\n";
         let mut response = vec![0; success.len()];
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, success);
         let (ctx, _cancel) = Context::root();
         let peer = system.dial_tcp(&ctx, &Endpoint::Ip(origin)).await.unwrap();
-        assert!(
-            route
-                .request
-                .reply_tx
-                .send(Ok(Outcome::Relay(Peer::Tcp(peer))))
-                .is_ok()
-        );
+        route
+            .request
+            .respond(Ok(RouteReply::Complete(Outcome::Relay(Peer::Tcp(peer)))));
         assert!(result.await.is_err());
-        assert!(sniff.is_closed());
+        assert!(shared.state.lock().closed);
         let (mut upstream, _) = listener.accept().await.unwrap();
         upstream.write_all(b"banner").await.unwrap();
         let mut banner = [0; 6];
