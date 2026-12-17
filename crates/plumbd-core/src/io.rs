@@ -672,7 +672,7 @@ impl UdpFlow {
         }
     }
 
-    /// Allow a transparent relay to reply from a different peer.
+    /// Allow an address-preserving relay to reply from a different peer.
     pub fn with_origin(mut self, origin: crate::udp_mapping::UdpOrigin) -> Self {
         self.origin = Some(origin);
         self

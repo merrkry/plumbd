@@ -300,7 +300,7 @@ impl System<'_> {
     }
 }
 
-/// Direct IP-only host network outbound with cross-platform socket protection
+/// IP-only host network outbound with cross-platform socket protection
 /// hooks and batched Linux UDP (`recvmmsg` / `sendmmsg` / GRO / GSO).
 struct SystemOutbound {
     platform: Arc<dyn PlatformHost>,

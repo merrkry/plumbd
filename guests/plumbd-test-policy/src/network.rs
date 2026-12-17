@@ -244,8 +244,8 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
         async move |_, request| intercept_dns(request.input, &tcp).await,
         async move |_, request| intercept_dns(request.input, &dns).await,
     )?;
-    let direct = engine::create_server(
-        &types::ProtocolConfig::Direct(types::DirectInboundConfig {
+    let raw = engine::create_server(
+        &types::ProtocolConfig::Raw(types::RawInboundConfig {
             destination: ip_endpoint([192, 0, 2, 53], 53),
             transports: Transports::Both,
             udp_idle_timeout_ms: None,
@@ -253,7 +253,7 @@ pub async fn dns(system: types::Outbound, report: String) -> Result<()> {
         &intercept,
     )?;
     let intercepted = plumbd_policy_sdk::system()
-        .listen("127.0.0.1:0".parse()?, &direct)
+        .listen("127.0.0.1:0".parse()?, &raw)
         .await?;
     for binding in [&standalone, &intercepted] {
         let addr = binding.local_addr()?;
@@ -361,7 +361,7 @@ pub async fn happy_eyeballs(system: types::Outbound, gate: String, port: u16) ->
     let route = tcp_handler(async move |info, request| {
         assert!(info.origin.is_none());
         assert_eq!(request.source, None);
-        Ok(plumbd_policy_sdk::forward(&outbound, request))
+        Ok(plumbd_policy_sdk::relay(&outbound, request))
     })?;
     let (input, _other) = engine::tcp_pair()?;
     let mut request = Request::new(input, domain_endpoint("race.test", port));
@@ -407,7 +407,7 @@ pub async fn udp(system: types::Outbound) -> Result<()> {
             timeout_ms: None,
         };
         assert!(request.input.accept_and_sniff(config).await?.is_none());
-        Ok(plumbd_policy_sdk::forward(&dial, request))
+        Ok(plumbd_policy_sdk::relay(&dial, request))
     })?;
     let (input, _other) = engine::udp_pair()?;
     let mut request = Request::new(input, ip_endpoint([127, 0, 0, 1], 9));
@@ -792,7 +792,7 @@ pub async fn affinity(
     split_port: u16,
 ) -> Result<()> {
     use futures_util::future::{AbortHandle, abortable};
-    use plumbd_policy_sdk::{AffinityMap, forward};
+    use plumbd_policy_sdk::{AffinityMap, relay};
     use std::{
         cell::Cell,
         task::{Poll, Waker},
@@ -823,7 +823,7 @@ pub async fn affinity(
                 .ok_or_else(|| types::EngineError::Other("missing UDP affinity".into()))?;
             if request.destination.port == split_port {
                 assert!(affinity.mapping(&system).is_some());
-                return Ok(forward(&split, request));
+                return Ok(relay(&split, request));
             }
             let n = calls.get() + 1;
             calls.set(n);
@@ -867,7 +867,7 @@ pub async fn affinity(
                 assert_eq!(affinity.mappings().len(), 2);
                 assert!(affinity.mapping(&split).is_some());
             }
-            Ok(forward(&chosen.outbound, request))
+            Ok(relay(&chosen.outbound, request))
         },
     )?;
     let stack = builder.start(route.intercept_all()?)?;

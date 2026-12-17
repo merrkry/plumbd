@@ -11,8 +11,8 @@ mod wireguard;
 
 use plumbd_policy_sdk::{
     Connection, HttpRequest, IncomingRequest, Outcome, PolicyHandler, SessionInfo,
-    default_sniff_config, engine, export_policy, forward, forwarder, handler, http_client,
-    http_types, process, spawn_local, system, types, wit_stream,
+    default_sniff_config, engine, export_policy, handler, http_client, http_types, process, relay,
+    relay_handler, spawn_local, system, types, wit_stream,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -535,7 +535,7 @@ impl PolicyHandler for TestPolicy {
                 default_destination = Some(target);
                 types::ProtocolConfig::Http(types::HttpInboundConfig { credentials: None })
             } else {
-                types::ProtocolConfig::Direct(types::DirectInboundConfig {
+                types::ProtocolConfig::Raw(types::RawInboundConfig {
                     destination: target,
                     transports: types::Transports::Tcp,
                     udp_idle_timeout_ms: None,
@@ -547,7 +547,7 @@ impl PolicyHandler for TestPolicy {
         let mut outbound = outbound;
         if let Some(ss_psk) = env_var("PLUMBD_SS2022_LOOPBACK_PSK") {
             let carrier = outbound.clone();
-            let route = forwarder(carrier)?;
+            let route = relay_handler(carrier)?;
             let server = engine::create_server(
                 &types::ProtocolConfig::Ss2022(types::Ss2022InboundConfig {
                     method: types::Ss2022Method::Aes128Gcm,
@@ -754,7 +754,7 @@ impl PolicyConfig {
             request.destination = destination;
         }
         let outbound = self.outbound.borrow().clone();
-        Ok(forward(&outbound, request))
+        Ok(relay(&outbound, request))
     }
 }
 

@@ -179,14 +179,14 @@ impl UdpSession<'_> {
     }
 }
 
-/// Forward over one outbound, optionally overriding the requested endpoint.
+/// Relay over one outbound, optionally overriding the requested endpoint.
 #[derive(Clone)]
-pub struct Forward {
+pub struct Relay {
     pub outbound: Outbound,
     pub destination: Option<Endpoint>,
 }
 
-impl Forward {
+impl Relay {
     pub fn new(outbound: Outbound) -> Self {
         Self {
             outbound,
@@ -195,13 +195,13 @@ impl Forward {
     }
 }
 
-impl From<Forward> for HandlerBinding {
-    fn from(value: Forward) -> Self {
+impl From<Relay> for HandlerBinding {
+    fn from(value: Relay) -> Self {
         Handlers::shared(Arc::new(value)).into()
     }
 }
 
-impl TcpHandler for Forward {
+impl TcpHandler for Relay {
     fn handle_tcp<'a>(
         &'a self,
         session: TcpSession<'a>,
@@ -216,7 +216,7 @@ impl TcpHandler for Forward {
     }
 }
 
-impl UdpHandler for Forward {
+impl UdpHandler for Relay {
     fn handle_udp<'a>(
         &'a self,
         session: UdpSession<'a>,

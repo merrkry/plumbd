@@ -20,8 +20,8 @@ use bytes::Bytes;
 use common::{self_signed_cert, spawn_tcp_echo, spawn_udp_echo};
 use plumbd_core::{BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome};
 use plumbd_engine::{
-    AnyTlsClientConfig, AnyTlsServerConfig, Engine, Forward, Handlers, Hysteria2ClientConfig,
-    Hysteria2ServerConfig, OutboundSpec, Outcome, Protocol, Result, Server, SniffConfig,
+    AnyTlsClientConfig, AnyTlsServerConfig, Engine, Handlers, Hysteria2ClientConfig,
+    Hysteria2ServerConfig, OutboundSpec, Outcome, Protocol, Relay, Result, Server, SniffConfig,
     SniffProtocol, Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler, TcpSession,
 };
 use std::{
@@ -34,7 +34,7 @@ use tokio::{
 };
 
 struct Sniffing {
-    forward: Forward,
+    relay: Relay,
     observed_sniff: Mutex<Vec<Option<String>>>,
 }
 
@@ -54,12 +54,12 @@ impl TcpHandler for Sniffing {
                 .lock()
                 .unwrap()
                 .push(sniffed.and_then(|s| s.domain));
-            self.forward.handle_tcp(session).await
+            self.relay.handle_tcp(session).await
         })
     }
 }
 
-/// Exercise the same connectors as a transparent relay, including when there
+/// Exercise the same connectors as an address-preserving relay, including when there
 /// is no policy route left to receive the alternate reply.
 async fn check_udp_mapping(outbound: &plumbd_engine::Outbound, ctx: &Context) {
     use plumbd_core::{UdpFlow, udp_mapping::UdpScope};
@@ -131,7 +131,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
             credentials: None,
             udp_idle_timeout: None,
         },
-        Forward::new(srv_sys.clone()),
+        Relay::new(srv_sys.clone()),
     )
     .unwrap();
     let socks_inbound = srv_engine
@@ -147,7 +147,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     });
     let server = Server::new(
         Protocol::Shadowsocks2022 { config: ss_cfg },
-        Forward::new(srv_sys.clone()),
+        Relay::new(srv_sys.clone()),
     )
     .unwrap();
     let ss_inbound = srv_engine
@@ -221,7 +221,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
                 Protocol::Shadowsocks2022 {
                     config: replacement,
                 },
-                Forward::new(srv_sys),
+                Relay::new(srv_sys),
             )
             .unwrap(),
         )
@@ -260,7 +260,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let srv_engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let srv_sys = srv_engine.system().outbound().unwrap();
     let srv_policy = Arc::new(Sniffing {
-        forward: Forward::new(srv_sys.clone()),
+        relay: Relay::new(srv_sys.clone()),
         observed_sniff: Mutex::default(),
     });
     let srv_cfg = AnyTlsServerConfig::new("anytls-pass", cert_pem.clone(), key_pem);
@@ -268,7 +268,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         Protocol::AnyTls { config: srv_cfg },
         Handlers::Both {
             tcp: srv_policy.clone(),
-            udp: Arc::new(Forward::new(srv_sys)),
+            udp: Arc::new(Relay::new(srv_sys)),
         },
     )
     .unwrap();
@@ -375,7 +375,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
             credentials: None,
             udp_idle_timeout: None,
         },
-        Forward::new(srv_sys.clone()),
+        Relay::new(srv_sys.clone()),
     )
     .unwrap();
     let socks_inbound = srv_engine
@@ -390,7 +390,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         Protocol::Hysteria2 {
             config: hy2_srv_cfg.clone(),
         },
-        Forward::new(srv_sys.clone()),
+        Relay::new(srv_sys.clone()),
     )
     .unwrap();
     let hy2_inbound = srv_engine
@@ -442,11 +442,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     // A replacement can change authentication but not the socket framing.
     let replace = |config| {
         hy2_inbound.serve(
-            Server::new(
-                Protocol::Hysteria2 { config },
-                Forward::new(srv_sys.clone()),
-            )
-            .unwrap(),
+            Server::new(Protocol::Hysteria2 { config }, Relay::new(srv_sys.clone())).unwrap(),
         )
     };
     hy2_srv_cfg.obfs_password = None;
@@ -515,7 +511,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         Protocol::Hysteria2 {
             config: hy2_srv_cfg,
         },
-        Forward::new(srv_sys),
+        Relay::new(srv_sys),
     )
     .unwrap();
     let hy2_inbound = srv_engine

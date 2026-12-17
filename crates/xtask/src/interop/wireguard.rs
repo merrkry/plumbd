@@ -11,7 +11,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use plumbd_core::{Context, DefaultPlatformHost, Endpoint, ShutdownOutcome, TransportProtocol};
 use plumbd_engine::{
-    Engine, EngineEvent, Forward, IpCidr, Routing, Rule, SessionOrigin, TableId, WireGuardConfig,
+    Engine, EngineEvent, IpCidr, Relay, Routing, Rule, SessionOrigin, TableId, WireGuardConfig,
     WireGuardPeer,
 };
 use std::{
@@ -183,7 +183,7 @@ async fn exercise(wg: &Path) -> Result<()> {
     }
     let (echo_port, stop, echo) = start_echo_server().await?;
     let proxy = SocketAddr::new(inner(1, 100).ip(), 4242);
-    let handler = Forward {
+    let handler = Relay {
         outbound: engine.system().outbound()?,
         destination: Some(Endpoint::Ip((Ipv4Addr::LOCALHOST, echo_port).into())),
     };

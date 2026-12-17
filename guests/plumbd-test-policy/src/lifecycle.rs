@@ -1,6 +1,6 @@
 use super::{http_send, types};
 use plumbd_policy_sdk::{
-    Connection, DnsQuery, IncomingRequest, Outcome, dns::record_type, engine, forward, http_types,
+    Connection, DnsQuery, IncomingRequest, Outcome, dns::record_type, engine, http_types, relay,
     spawn_local, tcp_handler,
 };
 use std::cell::Cell;
@@ -33,10 +33,10 @@ pub async fn callbacks(outbound: types::Outbound, target: &str) -> Result<()> {
         if outer.replace(!outer.get()) {
             get(&carrier, &nested, "/nested").await?;
         }
-        Ok(forward(&carrier, request))
+        Ok(relay(&carrier, request))
     })?;
     let server = engine::create_server(
-        &types::ProtocolConfig::Direct(types::DirectInboundConfig {
+        &types::ProtocolConfig::Raw(types::RawInboundConfig {
             destination: target.parse()?,
             transports: types::Transports::Tcp,
             udp_idle_timeout_ms: None,
@@ -99,7 +99,7 @@ pub async fn pending<C: Connection>(
                 client.exchange(&query).await?;
             }
         }
-        _ => return Ok(forward(outbound, request)),
+        _ => return Ok(relay(outbound, request)),
     }
     panic!("pending operation completed before cancellation")
 }

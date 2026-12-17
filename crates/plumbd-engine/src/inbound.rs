@@ -2,8 +2,9 @@
 //! snapshot of the service, so replacement never changes a live handshake.
 use crate::{
     DatagramSocket, DnsTarget, Engine, EngineError, EngineInner, EnginePhase, HandlerBinding,
-    Inbound, InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports, direct,
+    Inbound, InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports,
     dispatch::EngineInboundHandler,
+    raw,
     resources::Call,
     socket::{BoundTcp, DatagramInput},
 };
@@ -107,7 +108,7 @@ fn stream_service<S: StreamServer + Send + Sync + 'static>(
 }
 
 enum Service {
-    Direct(Arc<EngineInboundHandler>, Endpoint, Duration),
+    Raw(Arc<EngineInboundHandler>, Endpoint, Duration),
     Dns(Arc<listener::Server>),
     #[cfg(any(
         feature = "http-inbound",
@@ -134,7 +135,7 @@ impl Server {
             Ok::<_, EngineError>(source.handler(handlers.clone()))
         };
         Ok(match protocol {
-            Protocol::Direct {
+            Protocol::Raw {
                 destination,
                 transports,
                 udp_idle_timeout,
@@ -144,13 +145,13 @@ impl Server {
                     .min(plumbd_proto::MAX_IDLE_TIMEOUT);
                 if idle.is_zero() {
                     return Err(EngineError::InvalidConfig(
-                        "direct UDP idle timeout must be positive".into(),
+                        "raw UDP idle timeout must be positive".into(),
                     ));
                 }
                 Self {
                     transports,
                     attach: Arc::new(move |source| {
-                        Ok(Service::Direct(prepare(source)?, destination.clone(), idle))
+                        Ok(Service::Raw(prepare(source)?, destination.clone(), idle))
                     }),
                 }
             }
@@ -273,7 +274,7 @@ impl Server {
 impl Service {
     async fn stream(&self, ctx: &Context, admission: &Context, input: StreamInput) {
         match self {
-            Self::Direct(handler, destination, _) => {
+            Self::Raw(handler, destination, _) => {
                 handler
                     .handle_tcp_session(
                         ctx,
@@ -304,7 +305,7 @@ impl Service {
     // The running packet loop owns peer state and the transport framing.
     fn compatible_udp(&self, next: &Self) -> bool {
         match (self, next) {
-            (Self::Direct(..), Self::Direct(..)) | (Self::Dns(_), Self::Dns(_)) => true,
+            (Self::Raw(..), Self::Raw(..)) | (Self::Dns(_), Self::Dns(_)) => true,
             #[cfg(feature = "ss2022-inbound")]
             (Self::Shadowsocks2022(_), Self::Shadowsocks2022(_)) => true,
             #[cfg(feature = "hysteria2-inbound")]
@@ -323,9 +324,9 @@ fn start_udp(
     selection: Selection,
 ) -> Result<()> {
     match initial {
-        Service::Direct(..) => direct::serve_udp(socket.socket(), graceful, move || {
+        Service::Raw(..) => raw::serve_udp(socket.socket(), graceful, move || {
             let current = selection.read();
-            let Service::Direct(handler, dest, idle) = current.as_ref() else {
+            let Service::Raw(handler, dest, idle) = current.as_ref() else {
                 unreachable!()
             };
             (handler.clone(), dest.clone(), *idle)
@@ -477,7 +478,7 @@ impl Inbound {
     }
 
     /// Start accepting traffic, or change the service for subsequent accepts.
-    /// TCP snapshots the service per connection, direct UDP per peer, DNS UDP
+    /// TCP snapshots the service per connection, raw UDP per peer, DNS UDP
     /// per query, Shadowsocks per association and QUIC per connection. Live UDP
     /// loops require the same protocol and QUIC socket framing on replacement.
     pub fn serve(&self, server: Server) -> Result<()> {

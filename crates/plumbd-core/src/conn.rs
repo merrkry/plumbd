@@ -787,7 +787,7 @@ impl UdpConn {
         Self::lazy_routed(meta, move |dial, conn, _| opener(dial, conn))
     }
 
-    /// The origin is present only for transparent, address-aware relays.
+    /// The origin is present only for address-preserving UDP relays.
     pub fn lazy_routed<F>(meta: ConnMeta, opener: F) -> Self
     where
         F: FnOnce(

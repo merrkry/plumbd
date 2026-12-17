@@ -12,8 +12,8 @@ use plumbd_core::{
     PlatformHost, Resolver, ShutdownOutcome, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
 };
 use plumbd_engine::{
-    Engine, EngineError, EngineEvent, EnginePhase, Forward, Handlers, Outbound, OutboundSpec,
-    Protocol, Server, Transports,
+    Engine, EngineError, EngineEvent, EnginePhase, Handlers, Outbound, OutboundSpec, Protocol,
+    Relay, Server, Transports,
 };
 use std::{
     net::SocketAddr,
@@ -35,13 +35,13 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
 
     let outbound = engine.system().outbound().unwrap();
-    let forward = Forward {
+    let forward = Relay {
         outbound: outbound.clone(),
         destination: None,
     };
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(echo_addr),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -102,8 +102,8 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
 async fn server_requires_handlers_for_each_enabled_transport() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let outbound = engine.system().outbound().unwrap();
-    let forward = Arc::new(Forward::new(outbound));
-    let direct = |transports| Protocol::Direct {
+    let forward = Arc::new(Relay::new(outbound));
+    let direct = |transports| Protocol::Raw {
         destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
         transports,
         udp_idle_timeout: None,
@@ -137,13 +137,13 @@ async fn udp_only_forward_supports_target_override_and_prompt_drain() {
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let outbound = engine.system().outbound().unwrap();
-    let forward = Forward {
+    let forward = Relay {
         outbound,
         destination: Some(Endpoint::Ip(override_addr)),
     };
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(default_addr),
             transports: Transports::Udp,
             // Use default 60s idle timeout: connectionless UDP drain must close
@@ -234,7 +234,7 @@ async fn make_before_break_replacement_drains_old_outbound_cleanly() {
     let forward = Handlers::Tcp(current.clone());
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(echo_addr),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -319,7 +319,7 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -618,7 +618,7 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -689,13 +689,13 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let outbound = engine.system().outbound().unwrap();
-    let forward = Forward {
+    let forward = Relay {
         outbound,
         destination: None,
     };
 
     let zero = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(echo_addr),
             transports: Transports::Both,
             udp_idle_timeout: Some(Duration::ZERO),
@@ -705,7 +705,7 @@ async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout()
     assert!(matches!(zero, Err(EngineError::InvalidConfig(_))));
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(echo_addr),
             transports: Transports::Both,
             udp_idle_timeout: Some(Duration::MAX),
@@ -990,7 +990,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     // half-closed its write side and stopped reading while reply bytes are buffered.
     let bp_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let bp_sys = bp_engine.system().outbound().unwrap();
-    let forward = Forward {
+    let forward = Relay {
         outbound: bp_sys.clone(),
         destination: None,
     };
@@ -1013,7 +1013,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
         }
     });
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(burst_addr),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -1094,7 +1094,7 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
         })))
         .unwrap();
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(listener.local_addr().unwrap()),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -1305,12 +1305,12 @@ async fn udp_replacement_keeps_the_existing_peer_and_routes_a_new_one() {
     let outbound = engine.system().outbound().unwrap();
     let server = |destination| {
         Server::new(
-            Protocol::Direct {
+            Protocol::Raw {
                 destination: Endpoint::Ip(destination),
                 transports: Transports::Udp,
                 udp_idle_timeout: None,
             },
-            Forward::new(outbound.clone()),
+            Relay::new(outbound.clone()),
         )
         .unwrap()
     };

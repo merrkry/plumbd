@@ -230,7 +230,7 @@ async fn switch_protocol_on_bound_port_mid_handshake() {
     );
     assert!(TcpListener::bind(addr).await.is_err());
     let incompatible = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(local()),
             transports: Transports::Udp,
             udp_idle_timeout: None,

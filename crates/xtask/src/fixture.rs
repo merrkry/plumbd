@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, TunAddress, TunConfig};
-use plumbd_engine::{Engine, Forward, Inbound, IpStack, OutboundSpec};
+use plumbd_engine::{Engine, Inbound, IpStack, OutboundSpec, Relay};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 #[cfg(target_os = "linux")]
@@ -22,7 +22,7 @@ pub struct TunFixtureArgs {
     /// TUN interface MTU.
     #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u16).range(1280..=65535))]
     pub mtu: u16,
-    /// Optional SOCKS5 proxy address (`ip:port`) to forward TUN traffic through.
+    /// Optional SOCKS5 proxy address (`ip:port`) to relay TUN traffic through.
     #[arg(long)]
     pub via_socks5: Option<SocketAddr>,
     /// Optional UDP flow idle timeout in seconds.
@@ -76,9 +76,7 @@ fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option<Inbou
     let address = tun.name().to_owned();
     let mut builder = engine.ip_stack();
     builder.attach(tun)?;
-    let stack = builder.start(plumbd_engine::Routing::intercept_all(Forward::new(
-        outbound,
-    )))?;
+    let stack = builder.start(plumbd_engine::Routing::intercept_all(Relay::new(outbound)))?;
     tracing::info!(event = "inbound_listening", ?address, "inbound listening");
     Ok((stack, None))
 }

@@ -603,12 +603,12 @@ pub(crate) fn protocol_from_wit(
     config: types::ProtocolConfig,
 ) -> Result<Protocol, types::EngineError> {
     match config {
-        types::ProtocolConfig::Direct(direct) => {
-            let destination = endpoint_from_wit(direct.destination)?;
-            Ok(Protocol::Direct {
+        types::ProtocolConfig::Raw(raw) => {
+            let destination = endpoint_from_wit(raw.destination)?;
+            Ok(Protocol::Raw {
                 destination,
-                transports: direct.transports.into(),
-                udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
+                transports: raw.transports.into(),
+                udp_idle_timeout: raw.udp_idle_timeout_ms.map(Duration::from_millis),
             })
         }
         #[cfg(feature = "http-inbound")]

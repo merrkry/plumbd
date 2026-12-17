@@ -135,7 +135,7 @@ interface types {
         both,
     }
 
-    record direct-inbound-config {
+    record raw-inbound-config {
         destination: endpoint,
         transports: transports,
         udp-idle-timeout-ms: option<u64>,
@@ -430,7 +430,7 @@ interface types {
     }
 
     variant protocol-config {
-        direct(direct-inbound-config),
+        raw(raw-inbound-config),
         http(http-inbound-config),
         socks5(socks5-inbound-config),
         ss2022(ss2022-inbound-config),
@@ -589,7 +589,7 @@ interface engine {
         error-code as http-error-code, request as http-request, response as http-response,
     };
 
-    /// One peer per flow. None means closed. An empty list is a valid packet.
+    /// One peer per flow. None means closed. An empty list is a valid datagram.
     resource udp-io {
         send: async func(data: list<u8>) -> result<_, engine-error>;
         recv: async func() -> result<option<list<u8>>, engine-error>;
@@ -727,7 +727,7 @@ interface engine {
     resource udp-affinity {
         id: func() -> u64;
         duplicate: func() -> udp-affinity;
-        /// Only established transparent mappings are visible. Neither query
+        /// Only established address-preserving mappings are visible. Neither query
         /// opens a transport, reserves an outbound, or refreshes a deadline.
         mapping: func(target: borrow<outbound>) -> option<udp-mapping>;
         mappings: func() -> list<udp-mapping>;
@@ -755,12 +755,12 @@ interface engine {
     variant dns-target { forward(dns-client), handler(dns-handler) }
     variant outcome { relay(connection), hijack-dns(dns-target), reject, drop }
     /// Bind one outbound for all sessions without a per-session guest callback.
-    create-forwarder: func(target: outbound) -> result<session-handler, engine-error>;
+    create-relay-handler: func(target: outbound) -> result<session-handler, engine-error>;
     record handler-registration { handle: session-handler, requests: stream<route-request> }
     register-handler: func(protocols: transports) -> result<handler-registration, engine-error>;
-    /// Forwarding defers the dial to the native session. A completed
+    /// Relaying via an outbound defers the dial to the native session. A completed
     /// decision can instead supply a prepared connection or a local action.
-    variant route-decision { forward(tuple<outbound, endpoint>), complete(outcome) }
+    variant route-decision { relay(tuple<outbound, endpoint>), complete(outcome) }
     record route-reply { request: incoming, decision: result<route-decision, engine-error> }
     respond-batch: func(replies: list<route-reply>);
 

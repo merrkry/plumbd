@@ -39,13 +39,13 @@ pub enum TcpCongestionControl {
     /// and local buffer limits). Suitable for host-local TUN interfaces where
     /// traffic stays in-memory without a lossy physical hop.
     None,
-    /// CUBIC congestion control. Safe default for transparent router or LAN
+    /// CUBIC congestion control. Safe default for intercepting routers or LAN
     /// gateways where clients traverse a real network hop to reach TUN.
     #[default]
     Cubic,
 }
 
-/// Configuration for a TUN inbound interface.
+/// Configuration for a TUN interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunConfig {
     pub name: String,
@@ -69,8 +69,8 @@ pub trait PlatformHost: Send + Sync {
     /// Optional pre-opened TUN descriptor owned by an external host shell
     /// (for example Android `VpnService.Builder.establish`).
     ///
-    /// Returning `Ok(Some(fd))` binds the TUN inbound to `fd` without closing it
-    /// when the inbound or engine stops, so the host can reuse the same fd across
+    /// Returning `Ok(Some(fd))` binds the TUN interface to `fd` without closing it
+    /// when the interface or engine stops, so the host can reuse the same fd across
     /// policy restarts. Returning `Ok(None)` creates a platform-managed TUN device.
     #[cfg(unix)]
     fn external_tun_fd(&self, _config: &TunConfig) -> Result<Option<Arc<OwnedFd>>> {

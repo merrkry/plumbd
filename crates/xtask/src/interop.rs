@@ -432,7 +432,7 @@ impl InteropCtx {
 
         let entry_port = reserve_free_port()?;
         let mut envs = vec![
-            ("INBOUND_KIND", "direct".to_owned()),
+            ("INBOUND_KIND", "raw".to_owned()),
             ("INBOUND_LISTEN", format!("127.0.0.1:{entry_port}")),
             ("INBOUND_TARGET", format!("127.0.0.1:{}", self.echo_port)),
             (
@@ -841,7 +841,7 @@ impl InteropCtx {
                 wait_udp_bound(proxy_port, &mut hy, Duration::from_secs(10)).await?;
 
                 let mut envs = vec![
-                    ("INBOUND_KIND", "direct".to_owned()),
+                    ("INBOUND_KIND", "raw".to_owned()),
                     ("INBOUND_LISTEN", format!("127.0.0.1:{entry_port}")),
                     ("INBOUND_TARGET", format!("127.0.0.1:{}", self.echo_port)),
                     ("INBOUND_TRANSPORTS", "both".to_owned()),

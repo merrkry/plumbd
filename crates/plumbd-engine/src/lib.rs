@@ -1,17 +1,17 @@
 //! Native datapath, session tracking and resource lifecycle management.
 
-mod direct;
 mod dispatch;
 mod handler;
 mod inbound;
 mod ip;
+mod raw;
 mod resources;
 mod sessions;
 mod socket;
 mod system;
 
 pub use handler::{
-    Forward, HandlerBinding, Handlers, Outcome, TcpHandler, TcpSession, UdpHandler, UdpSession,
+    HandlerBinding, Handlers, Outcome, Relay, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
 pub use inbound::Server;
 pub use ip::{Attached, IpStack, IpStackBuilder};

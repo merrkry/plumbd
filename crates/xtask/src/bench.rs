@@ -364,7 +364,7 @@ fn cases_for(
     profile: BenchProfile,
     wireguard: Option<Mode>,
 ) -> (Vec<u16>, Vec<BenchCase>, u64, u64, usize) {
-    // The injector tests a TUN proxy's transport validation. L3 forwarding
+    // The injector tests a TUN proxy's transport validation. IP forwarding
     // preserves transport headers, and the two-tunnel path has no TUN.
     let (mixed, malformed) = match wireguard {
         None => ("mixed-malformed", true),

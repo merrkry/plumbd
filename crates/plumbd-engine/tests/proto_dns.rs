@@ -20,8 +20,8 @@ use hickory_proto::{
 use plumbd_core::{BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome};
 use plumbd_dns::{DnsHandler, DnsHandlerResult};
 use plumbd_engine::{
-    Credentials, DnsClientSpec, DnsConfig, DnsUpstream, Engine, EngineError, Forward, Handlers,
-    Outbound, OutboundSpec, Outcome, Protocol, Server, SniffConfig, SniffProtocol, TcpHandler,
+    Credentials, DnsClientSpec, DnsConfig, DnsUpstream, Engine, EngineError, Handlers, Outbound,
+    OutboundSpec, Outcome, Protocol, Relay, Server, SniffConfig, SniffProtocol, TcpHandler,
     TcpSession, Transports, UdpHandler, UdpSession,
 };
 use plumbd_proto::tls;
@@ -57,7 +57,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         Protocol::Http {
             credentials: Some(http_creds.clone()),
         },
-        Forward::new(backend_sys.clone()),
+        Relay::new(backend_sys.clone()),
     )
     .unwrap();
     let http_server_inbound = backend
@@ -70,7 +70,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
             credentials: Some(socks_creds.clone()),
             udp_idle_timeout: Some(Duration::from_secs(30)),
         },
-        Forward::new(backend_sys),
+        Relay::new(backend_sys),
     )
     .unwrap();
     let socks_server_inbound = backend
@@ -108,7 +108,7 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
 
     let server = Server::new(
         Protocol::Http { credentials: None },
-        Forward::new(chained_socks_out.clone()),
+        Relay::new(chained_socks_out.clone()),
     )
     .unwrap();
     let front_http_inbound = front
@@ -117,14 +117,14 @@ async fn chained_http_and_socks5_inbounds_and_outbounds_with_auth_and_drain() {
         .unwrap();
     let front_http_addr = front_http_inbound.local_addr().unwrap();
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip(udp_echo),
             transports: Transports::Both,
             udp_idle_timeout: Some(Duration::from_secs(30)),
         },
         Handlers::Both {
-            tcp: Arc::new(Forward::new(chained_socks_out)),
-            udp: Arc::new(Forward::new(direct_socks_out)),
+            tcp: Arc::new(Relay::new(chained_socks_out)),
+            udp: Arc::new(Relay::new(direct_socks_out)),
         },
     )
     .unwrap();
@@ -270,7 +270,7 @@ async fn sniff_routes_tls_and_quic_sessions_by_sni_with_lossless_replay() {
 
     // Direct TCP+UDP inbound pointing to unreachable dummy port 9; only sniffed SNI routes cleanly!
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             transports: Transports::Both,
             udp_idle_timeout: Some(Duration::from_secs(10)),
@@ -431,7 +431,7 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
 
     // The resolving outbound accepts a domain target.
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Domain {
                 host: "app.local".into(),
                 port: echo_addr.port(),
@@ -439,7 +439,7 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
             transports: Transports::Tcp,
             udp_idle_timeout: None,
         },
-        Forward::new(app_resolve),
+        Relay::new(app_resolve),
     )
     .unwrap();
     let direct_inbound = engine
@@ -535,7 +535,7 @@ async fn cancelled_sniff_session_preserves_stream_for_forwarding() {
     let sys_out = engine.system().outbound().unwrap();
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
@@ -586,12 +586,12 @@ async fn lazy_relay_reads_server_banner_without_client_payload() {
     let sys_out = engine.system().outbound().unwrap();
 
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip("127.0.0.1:9".parse().unwrap()),
             transports: Transports::Tcp,
             udp_idle_timeout: None,
         },
-        Forward {
+        Relay {
             outbound: sys_out,
             destination: Some(Endpoint::Ip(server_addr)),
         },
@@ -825,7 +825,7 @@ fn intercept_dns(
         .create_handler(Handlers::shared(Arc::new(Intercept(target))))
         .unwrap();
     let server = Server::new(
-        Protocol::Direct {
+        Protocol::Raw {
             destination: Endpoint::Ip("192.0.2.1:53".parse().unwrap()),
             transports: Transports::Both,
             udp_idle_timeout: None,

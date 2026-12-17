@@ -14,7 +14,7 @@ use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
-    Engine, EngineError, Forward, IpCidr, IpInterface, Route, RouteTable, Routing, Rule, Server,
+    Engine, EngineError, IpCidr, IpInterface, Relay, Route, RouteTable, Routing, Rule, Server,
     SessionOrigin, TableId, Transports,
 };
 use plumbd_ip::memory;
@@ -184,7 +184,7 @@ async fn attached_interface_only_dials_while_its_stack_is_running() {
 
     // A handler stored in the stack can safely capture its own outbound.
     stack
-        .apply(Routing::intercept_all(Forward::new(routed)))
+        .apply(Routing::intercept_all(Relay::new(routed)))
         .unwrap();
     let last = stack.clone();
     drop(stack);
@@ -377,12 +377,12 @@ async fn stack_abort_revokes_prepared_connections_and_serving_inputs() {
         .into_inbound()
         .unwrap();
     let server = Server::new(
-        plumbd_engine::Protocol::Direct {
+        plumbd_engine::Protocol::Raw {
             destination: target,
             transports: Transports::Both,
             udp_idle_timeout: None,
         },
-        Forward::new(out.clone()),
+        Relay::new(out.clone()),
     )
     .unwrap();
     listener.serve(server).unwrap();
@@ -475,7 +475,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let actual_out = engine.system().outbound().unwrap();
     let forward = |addr| {
-        Arc::new(Forward {
+        Arc::new(Relay {
             outbound: actual_out.clone(),
             destination: Some(Endpoint::Ip(addr)),
         })
@@ -494,7 +494,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     link.udp_idle_timeout = Duration::from_secs(30);
     let interface = builder.attach(link).unwrap();
     let stack = builder
-        .start(Routing::intercept_all(Forward {
+        .start(Routing::intercept_all(Relay {
             outbound: actual_out.clone(),
             destination: Some(Endpoint::Ip(tcp_echo_addr)),
         }))
@@ -638,7 +638,7 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     builder.attach(tun).unwrap();
     let original = system();
     let stack = builder
-        .start(Routing::intercept_all(Forward::new(original.clone())))
+        .start(Routing::intercept_all(Relay::new(original.clone())))
         .unwrap();
     let client = "192.0.2.1:43000".parse().unwrap();
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -673,7 +673,7 @@ async fn udp_mapping_follows_client_and_outbound_across_destination_changes() {
     }
     // A replacement System outbound has its own routing and socket hints.
     stack
-        .apply(Routing::intercept_all(Forward::new(system())))
+        .apply(Routing::intercept_all(Relay::new(system())))
         .unwrap();
     assert_ne!(send(&c).await, mapped);
     let session = engine
@@ -775,7 +775,7 @@ async fn check_udp_routes(routes: &[(usize, usize, usize)]) {
         // New policy applies to new flows. Live flows keep their first route.
         let expected = *active[client][target].get_or_insert(&peers[selected]);
         stack
-            .apply(Routing::intercept_all(Forward {
+            .apply(Routing::intercept_all(Relay {
                 outbound: outbound.clone(),
                 destination: Some(Endpoint::Ip(peers[selected].local_addr().unwrap())),
             }))
@@ -843,7 +843,7 @@ async fn external_tun_fd_survives_engine_restart() {
 
     fn attach(engine: &Engine, target: SocketAddr) -> plumbd_engine::IpStack {
         let outbound = engine.system().outbound().unwrap();
-        let forward = Forward {
+        let forward = Relay {
             outbound,
             destination: Some(Endpoint::Ip(target)),
         };
@@ -952,7 +952,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
 
         let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
         let outbound = engine.system().outbound().unwrap();
-        let forward = Forward {
+        let forward = Relay {
             outbound: outbound.clone(),
             destination: Some(Endpoint::Ip(target_addr)),
         };
