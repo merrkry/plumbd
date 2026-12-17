@@ -24,9 +24,7 @@ status: accepted
 
 Give first-class support only to Rust guests that use Plumbd's policy SDK. Design and test the policy API around idiomatic Rust. WASI 0.3 tooling is still immature outside Rust, and each additional SDK would need its own way to express the same concepts.
 
-Use WIT to describe what crosses the host boundary. Designing the policy API around generated bindings would force authors to work directly with the concrete types those bindings expose.
-
-For example, forwarding a session through the bindings requires choosing a TCP or UDP operation and wrapping the connection in nested variants. The Rust SDK offers one generic forwarding function. The compiler selects the trait implementation for the handler's connection type, and the SDK constructs the variants.
+Use WIT to describe what crosses the host boundary. Use Rust types in the SDK to express which resources a policy borrows or takes ownership of. This lets the compiler check ownership rules without requiring policy authors to know how the host and guest exchange those resources.
 
 ### Consequences
 
