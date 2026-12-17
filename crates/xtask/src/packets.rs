@@ -7,10 +7,7 @@ use std::{
     ffi::CString,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -105,12 +102,39 @@ struct UdpMutation {
     bad_ip_cksum: bool,
 }
 
-fn build_udp_packet(
+fn wrap_ip_header(
+    src: IpAddr,
+    dst: IpAddr,
+    proto: u8,
+    segment: &[u8],
+    bad_ipv4_cksum: bool,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(40 + segment.len());
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            pkt.extend_from_slice(&ipv4_header(
+                s,
+                d,
+                proto,
+                segment.len() as u16,
+                bad_ipv4_cksum,
+            ));
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            pkt.extend_from_slice(&ipv6_header(s, d, proto, segment.len() as u16));
+        }
+        _ => {}
+    }
+    pkt.extend_from_slice(segment);
+    pkt
+}
+
+fn build_udp_segment(
     src: IpAddr,
     dst: IpAddr,
     dst_port: u16,
     payload: &[u8],
-    mutation: UdpMutation,
+    mutation: &UdpMutation,
 ) -> Vec<u8> {
     let real_len = (8 + payload.len()) as u16;
     let wire_len = mutation.override_len.unwrap_or(real_len);
@@ -134,25 +158,18 @@ fn build_udp_packet(
         c
     };
     udp[6..8].copy_from_slice(&cksum.to_be_bytes());
+    udp
+}
 
-    let mut pkt = Vec::new();
-    match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => {
-            pkt.extend_from_slice(&ipv4_header(
-                s,
-                d,
-                17,
-                udp.len() as u16,
-                mutation.bad_ip_cksum,
-            ));
-        }
-        (IpAddr::V6(s), IpAddr::V6(d)) => {
-            pkt.extend_from_slice(&ipv6_header(s, d, 17, udp.len() as u16));
-        }
-        _ => {}
-    }
-    pkt.extend_from_slice(&udp);
-    pkt
+fn build_udp_packet(
+    src: IpAddr,
+    dst: IpAddr,
+    dst_port: u16,
+    payload: &[u8],
+    mutation: UdpMutation,
+) -> Vec<u8> {
+    let udp = build_udp_segment(src, dst, dst_port, payload, &mutation);
+    wrap_ip_header(src, dst, 17, &udp, mutation.bad_ip_cksum)
 }
 
 fn build_tcp_packet(
@@ -172,19 +189,7 @@ fn build_tcp_packet(
     tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
     let cksum = transport_checksum(src, dst, 6, &tcp);
     tcp[16..18].copy_from_slice(&cksum.to_be_bytes());
-
-    let mut pkt = Vec::new();
-    match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => {
-            pkt.extend_from_slice(&ipv4_header(s, d, 6, tcp.len() as u16, false));
-        }
-        (IpAddr::V6(s), IpAddr::V6(d)) => {
-            pkt.extend_from_slice(&ipv6_header(s, d, 6, tcp.len() as u16));
-        }
-        _ => {}
-    }
-    pkt.extend_from_slice(&tcp);
-    pkt
+    wrap_ip_header(src, dst, 6, &tcp, false)
 }
 
 fn build_ipv6_overlapping_fragments(
@@ -196,17 +201,13 @@ fn build_ipv6_overlapping_fragments(
     // Build a valid UDP payload of 1024 bytes starting with "INVALID-overlap".
     let mut body = b"INVALID-overlap".to_vec();
     body.resize(1024, b'X');
-    let mut udp = Vec::with_capacity(8 + body.len());
-    udp.extend_from_slice(&UDP_SRC_PORT.to_be_bytes());
-    udp.extend_from_slice(&dst_port.to_be_bytes());
-    udp.extend_from_slice(&((8 + body.len()) as u16).to_be_bytes());
-    udp.extend_from_slice(&0u16.to_be_bytes());
-    udp.extend_from_slice(&body);
-    let mut cksum = transport_checksum(IpAddr::V6(src), IpAddr::V6(dst), 17, &udp);
-    if cksum == 0 {
-        cksum = 0xFFFF;
-    }
-    udp[6..8].copy_from_slice(&cksum.to_be_bytes());
+    let udp = build_udp_segment(
+        IpAddr::V6(src),
+        IpAddr::V6(dst),
+        dst_port,
+        &body,
+        &UdpMutation::default(),
+    );
 
     // Three overlapping fragments per RFC 5722: [0..512), [256..768), [768..end).
     let slices: &[(usize, usize, bool)] =
@@ -257,7 +258,7 @@ fn send_raw(fd: &OwnedFd, ifindex: i32, eth_proto: u16, packet: &[u8]) -> Result
 /// Background raw packet injector that feeds malformed IPv4/IPv6 packets and a
 /// valid `CONTROL` positive-control datagram into a live TUN interface.
 pub struct PacketInjector {
-    stop: Arc<AtomicBool>,
+    stop_tx: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<Result<BTreeMap<&'static str, u64>>>>,
 }
 
@@ -280,14 +281,13 @@ impl PacketInjector {
         // SAFETY: `raw_fd` is a freshly created, unowned file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+        let (stop_tx, stop_rx) = mpsc::channel();
         let eth_proto = if src.is_ipv4() { ETH_P_IP } else { ETH_P_IPV6 };
 
         let handle = thread::spawn(move || {
             let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
             let mut seq = 0u64;
-            while !stop_flag.load(Ordering::Relaxed) {
+            loop {
                 seq += 1;
 
                 // 1. Bad UDP checksum.
@@ -389,19 +389,22 @@ impl PacketInjector {
                 send_raw(&fd, ifindex, eth_proto, &control)?;
                 *counts.entry("positive-control").or_insert(0) += 1;
 
-                thread::sleep(Duration::from_millis(100));
+                match stop_rx.recv_timeout(Duration::from_millis(100)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
             Ok(counts)
         });
 
         Ok(Self {
-            stop,
+            stop_tx: Some(stop_tx),
             handle: Some(handle),
         })
     }
 
     pub fn stop(mut self) -> Result<BTreeMap<&'static str, u64>> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop_tx.take();
         let Some(handle) = self.handle.take() else {
             return Ok(BTreeMap::new());
         };
@@ -413,7 +416,7 @@ impl PacketInjector {
 
 impl Drop for PacketInjector {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop_tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

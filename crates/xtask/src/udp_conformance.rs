@@ -5,8 +5,8 @@ mod client;
 
 use crate::netns::{
     CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME, TunArtifacts,
-    TunPath, build_e2e_artifacts, configure_isolated_network, configure_tun_routes,
-    in_isolated_netns, reexec_in_isolated_netns, run_cmd, wait_tun_removed, wait_tun_up,
+    TunDaemonConfig, TunPath, build_e2e_artifacts, configure_isolated_network, in_isolated_netns,
+    reexec_in_isolated_netns, run_cmd,
 };
 use crate::tun_test::start_in_process_socks5;
 use anyhow::{Result, ensure};
@@ -228,19 +228,14 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
         ("TUN → SOCKS5 → System", Some(socks)),
     ] {
         let before = policy.routed_count();
-        let mut daemon = PlumbdDaemon::spawn_tun(
+        let mut daemon = PlumbdDaemon::start_tun(
             &artifacts,
-            RunnerMode::Wasi,
-            TUN_NAME,
-            1500,
-            via.map_or(TunPath::System, TunPath::Socks5),
-            10,
-            "warn,plumbd=info",
-            None,
+            &TunDaemonConfig {
+                path: via.map_or(TunPath::System, TunPath::Socks5),
+                rust_log: "warn,plumbd=info",
+                ..TunDaemonConfig::new(RunnerMode::Wasi, 1500)
+            },
         )?;
-        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-        wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-        configure_tun_routes(TUN_NAME)?;
         probe(
             label,
             ClientPath::Socket(CLIENT_V4),
@@ -250,8 +245,7 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
             (policy.routed_count() > before) == via.is_some(),
             "unexpected SOCKS5 routing for {label}"
         );
-        daemon.stop_graceful(Duration::from_secs(15))?;
-        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+        daemon.stop_tun(TUN_NAME, Duration::from_secs(15))?;
     }
     ensure!(
         rt.block_on(engine.drain(Some(IO_TIMEOUT))) == plumbd_core::ShutdownOutcome::Drained,

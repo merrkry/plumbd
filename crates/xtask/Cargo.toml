@@ -30,6 +30,7 @@ plumbd-proto = { workspace = true, features = ["socks5-inbound"] }
 rcgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 x25519-dalek.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

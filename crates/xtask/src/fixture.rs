@@ -2,7 +2,7 @@
 //! directly without WASI. Used for fast non-E2E developer workflows, isolating
 //! WASI policy overhead in benchmarks, and dogfooding the Rust engine API.
 
-use anyhow::{Context as AnyhowContext, Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, TunAddress, TunConfig};
 use plumbd_engine::{Engine, Forward, Inbound, IpStack, OutboundSpec};

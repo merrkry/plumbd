@@ -3,8 +3,8 @@
 use super::{install_peer, port};
 use crate::netns::{
     CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME, TunArtifacts,
-    TunPath, configure_isolated_network, configure_tun_routes, in_isolated_netns, run_cmd,
-    wait_tun_removed, wait_tun_up,
+    TunDaemonConfig, TunPath, configure_isolated_network, configure_tun_routes, in_isolated_netns,
+    run_cmd, wait_tun_up,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -158,13 +158,11 @@ impl<'a> Network<'a> {
         }
         let mut daemon = PlumbdDaemon::spawn_tun(
             artifacts,
-            runner,
-            TUN_NAME,
-            mtu,
-            TunPath::WireGuard(&settings),
-            10,
-            "warn,plumbd=info,xtask=info",
-            cpu_list,
+            &TunDaemonConfig {
+                path: TunPath::WireGuard(&settings),
+                cpu_list,
+                ..TunDaemonConfig::new(runner, mtu)
+            },
         )?;
         daemon.wait_log("message", "WireGuard path ready", Duration::from_secs(30))?;
         if mode == Mode::Between {
@@ -253,8 +251,11 @@ pub(super) fn verify(artifacts: &TunArtifacts, wg: &Path) -> Result<()> {
                 })?;
                 network.check_transfers(&before, 2 * TCP_BYTES)?;
             }
-            daemon.stop_graceful(Duration::from_secs(15))?;
-            wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+            if mode == Mode::Between {
+                daemon.stop_graceful(Duration::from_secs(15))?;
+            } else {
+                daemon.stop_tun(TUN_NAME, Duration::from_secs(15))?;
+            }
         }
     }
     Ok(())

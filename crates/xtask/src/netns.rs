@@ -7,11 +7,11 @@ use clap::ValueEnum;
 use serde_json::Value;
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Lines, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -297,11 +297,47 @@ pub fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Send `SIGTERM` to a child process owned by the caller.
+pub fn send_sigterm_pid(pid: u32) -> Result<()> {
+    let pid = libc::pid_t::try_from(pid).context("pid overflow")?;
+    // SAFETY: `pid` is a positive child PID owned by this process.
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("send SIGTERM");
+    }
+    Ok(())
+}
+
 /// Network configuration shared by the native and WASI test runners.
 pub enum TunPath<'a> {
     System,
     Socks5(SocketAddr),
     WireGuard(&'a [(&'static str, String)]),
+}
+
+/// Configuration for launching a TUN-backed Plumbd daemon.
+pub struct TunDaemonConfig<'a> {
+    pub runner: RunnerMode,
+    pub dev: &'a str,
+    pub mtu: u16,
+    pub path: TunPath<'a>,
+    pub shutdown_timeout: u64,
+    pub rust_log: &'a str,
+    pub cpu_list: Option<&'a str>,
+}
+
+impl<'a> TunDaemonConfig<'a> {
+    pub fn new(runner: RunnerMode, mtu: u16) -> Self {
+        Self {
+            runner,
+            dev: TUN_NAME,
+            mtu,
+            path: TunPath::System,
+            shutdown_timeout: 10,
+            rust_log: "warn,plumbd=info,xtask=info",
+            cpu_list: None,
+        }
+    }
 }
 
 /// Managed Plumbd daemon process (`plumbd <wasm>` or `xtask tun-fixture`)
@@ -314,38 +350,25 @@ pub struct PlumbdDaemon {
 }
 
 impl PlumbdDaemon {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "daemon launcher forwards explicit TUN and runner options"
-    )]
-    pub fn spawn_tun(
-        artifacts: &TunArtifacts,
-        runner: RunnerMode,
-        dev: &str,
-        mtu: u16,
-        path: TunPath<'_>,
-        shutdown_timeout: u64,
-        rust_log: &str,
-        cpu_list: Option<&str>,
-    ) -> Result<Self> {
-        let mut cmd = match runner {
+    pub fn spawn_tun(artifacts: &TunArtifacts, cfg: &TunDaemonConfig<'_>) -> Result<Self> {
+        let mut cmd = match cfg.runner {
             RunnerMode::Wasi => {
-                let mut c = command_with_cpu_pin(&artifacts.plumbd_bin, cpu_list);
+                let mut c = command_with_cpu_pin(&artifacts.plumbd_bin, cfg.cpu_list);
                 c.args([
                     "--log-format",
                     "json",
                     "--shutdown-timeout",
-                    &format!("{shutdown_timeout}s"),
+                    &format!("{}s", cfg.shutdown_timeout),
                     "--env",
                     "INBOUND_KIND=tun",
                     "--env",
-                    &format!("TUN_NAME={dev}"),
+                    &format!("TUN_NAME={}", cfg.dev),
                     "--env",
-                    &format!("TUN_MTU={mtu}"),
+                    &format!("TUN_MTU={}", cfg.mtu),
                     "--env",
                     &format!("TUN_ADDRESSES={TUN_V4_CIDR},{TUN_V6_CIDR}"),
                 ]);
-                match path {
+                match cfg.path {
                     TunPath::Socks5(socks) => {
                         c.args([
                             "--env",
@@ -367,22 +390,22 @@ impl PlumbdDaemon {
                 c
             }
             RunnerMode::Native => {
-                let mut c = command_with_cpu_pin(&artifacts.xtask_bin, cpu_list);
+                let mut c = command_with_cpu_pin(&artifacts.xtask_bin, cfg.cpu_list);
                 c.env_remove("PLUMBD_TEST_WG_PATH");
                 c.args([
                     "tun-fixture",
                     "--name",
-                    dev,
+                    cfg.dev,
                     "--address",
                     TUN_V4_CIDR,
                     "--address",
                     TUN_V6_CIDR,
                     "--mtu",
-                    &mtu.to_string(),
+                    &cfg.mtu.to_string(),
                     "--shutdown-timeout",
-                    &shutdown_timeout.to_string(),
+                    &cfg.shutdown_timeout.to_string(),
                 ]);
-                match path {
+                match cfg.path {
                     TunPath::Socks5(socks) => {
                         c.args(["--via-socks5", &socks.to_string()]);
                     }
@@ -394,7 +417,16 @@ impl PlumbdDaemon {
                 c
             }
         };
-        Self::spawn_with_cmd(cmd.env("RUST_LOG", rust_log))
+        Self::spawn_with_cmd(cmd.env("RUST_LOG", cfg.rust_log))
+    }
+
+    /// Spawn a TUN daemon, wait for `inbound_listening` and interface UP, then install TUN routes.
+    pub fn start_tun(artifacts: &TunArtifacts, cfg: &TunDaemonConfig<'_>) -> Result<Self> {
+        let mut daemon = Self::spawn_tun(artifacts, cfg)?;
+        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
+        wait_tun_up(cfg.dev, Duration::from_secs(5))?;
+        configure_tun_routes(cfg.dev)?;
+        Ok(daemon)
     }
 
     /// Spawn `plumbd --log-format json <wasm>` with explicit `--env` pairs.
@@ -490,13 +522,7 @@ impl PlumbdDaemon {
     }
 
     pub fn send_sigterm(&self) -> Result<()> {
-        let pid = libc::pid_t::try_from(self.child.id()).context("pid overflow")?;
-        // SAFETY: `pid` is a positive child PID owned by this process.
-        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error()).context("send SIGTERM to plumbd");
-        }
-        Ok(())
+        send_sigterm_pid(self.child.id()).context("send SIGTERM to plumbd")
     }
 
     pub fn wait_exit(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
@@ -526,6 +552,12 @@ impl PlumbdDaemon {
         Ok(())
     }
 
+    /// Gracefully stop a TUN daemon and wait for the TUN device to disappear.
+    pub fn stop_tun(&mut self, dev: &str, timeout: Duration) -> Result<()> {
+        self.stop_graceful(timeout)?;
+        wait_tun_removed(dev, Duration::from_secs(5))
+    }
+
     pub fn logs(&self) -> String {
         self.captured.join("\n")
     }
@@ -533,6 +565,90 @@ impl PlumbdDaemon {
 
 impl Drop for PlumbdDaemon {
     fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(reader) = self._reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Managed `plumbd-tun-traffic --controlled` subprocess that drives the
+/// `ready` -> `start` -> `complete` -> `finish` protocol and cleans up on drop.
+pub struct ControlledTraffic {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl ControlledTraffic {
+    pub fn spawn(mut cmd: Command) -> Result<Self> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd.spawn().context("spawn plumbd-tun-traffic")?;
+        let stdin = child.stdin.take().context("traffic stdin not piped")?;
+        let stdout = child.stdout.take().context("traffic stdout not piped")?;
+        let mut handle = Self {
+            child,
+            stdin: Some(stdin),
+            lines: BufReader::new(stdout).lines(),
+        };
+        let ready_line = handle
+            .lines
+            .next()
+            .context("traffic generator exited before ready")??;
+        let ready: Value = serde_json::from_str(&ready_line).context("parse ready JSON")?;
+        ensure!(
+            ready["event"] == "ready",
+            "expected ready event, got {ready}"
+        );
+        Ok(handle)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn start(&mut self) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context("traffic stdin already closed")?;
+        writeln!(stdin, "start")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    pub fn wait_complete(&mut self) -> Result<Value> {
+        let line = self
+            .lines
+            .next()
+            .context("traffic generator exited before complete")??;
+        let complete: Value = serde_json::from_str(&line).context("parse complete JSON")?;
+        ensure!(
+            complete["event"] == "complete",
+            "expected complete event, got {complete}"
+        );
+        Ok(complete)
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        if let Some(mut stdin) = self.stdin.take() {
+            writeln!(stdin, "finish")?;
+            stdin.flush()?;
+        }
+        let status = self.child.wait().context("wait for plumbd-tun-traffic")?;
+        ensure!(status.success(), "plumbd-tun-traffic exited with {status}");
+        Ok(())
+    }
+}
+
+impl Drop for ControlledTraffic {
+    fn drop(&mut self) {
+        self.stdin.take();
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -756,18 +872,7 @@ pub fn build_host_packages(root: &Path, packages: &[&str], release: bool) -> Res
     if release {
         args.push("--release");
     }
-    eprintln!("+ cargo {}", args.join(" "));
-    let status = Command::new("cargo")
-        .args(&args)
-        .current_dir(root)
-        .status()
-        .with_context(|| format!("build host packages: {}", packages.join(", ")))?;
-    ensure!(
-        status.success(),
-        "cargo {} failed with {status}",
-        args.join(" ")
-    );
-    Ok(())
+    crate::exec(root, "cargo", &args)
 }
 
 /// Build the `plumbd-e2e-policy` WASI 0.3 guest component and return its `.wasm` path.
@@ -785,17 +890,7 @@ pub fn build_e2e_policy_wasm(root: &Path, release: bool) -> Result<PathBuf> {
     if release {
         args.push("--release");
     }
-    eprintln!("+ cargo {}", args.join(" "));
-    let status = Command::new("cargo")
-        .args(&args)
-        .current_dir(root)
-        .status()
-        .context("build plumbd-e2e-policy wasm")?;
-    ensure!(
-        status.success(),
-        "cargo {} failed with {status}",
-        args.join(" ")
-    );
+    crate::exec(root, "cargo", &args)?;
     Ok(e2e_policy_wasm_path(root, release))
 }
 

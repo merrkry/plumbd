@@ -3,10 +3,9 @@
 
 use crate::{
     netns::{
-        CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME,
-        TunArtifacts, TunPath, build_e2e_artifacts, configure_isolated_network,
-        configure_tun_routes, in_isolated_netns, reexec_in_isolated_netns, wait_tun_removed,
-        wait_tun_up,
+        CLIENT_V4, CLIENT_V6, ControlledTraffic, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode,
+        TUN_NAME, TunArtifacts, TunDaemonConfig, TunPath, build_e2e_artifacts,
+        configure_isolated_network, in_isolated_netns, reexec_in_isolated_netns, wait_tun_removed,
     },
     packets::PacketInjector,
 };
@@ -19,17 +18,19 @@ use plumbd_engine::{
 };
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    net::{IpAddr, SocketAddr},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    thread,
     time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener as AsyncTcpListener, TcpSocket, TcpStream as AsyncTcpStream},
+    sync::oneshot,
 };
 
 const START_PORT: u16 = 12000;
@@ -248,19 +249,8 @@ pub fn run(root: &Path, args: TunTestArgs) -> Result<()> {
             "=== TUN matrix runner={} mtu={mtu} ===",
             args.runner.label()
         );
-        let mut daemon = PlumbdDaemon::spawn_tun(
-            &artifacts,
-            args.runner,
-            TUN_NAME,
-            mtu,
-            TunPath::System,
-            10,
-            "warn,plumbd=info,xtask=info",
-            None,
-        )?;
-        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-        wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-        configure_tun_routes(TUN_NAME)?;
+        let mut daemon =
+            PlumbdDaemon::start_tun(&artifacts, &TunDaemonConfig::new(args.runner, mtu))?;
 
         for &(family, src, dst) in &[
             ("ipv4", CLIENT_V4, REMOTE_V4),
@@ -311,8 +301,7 @@ pub fn run(root: &Path, args: TunTestArgs) -> Result<()> {
             }
         }
 
-        daemon.stop_graceful(Duration::from_secs(15))?;
-        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+        daemon.stop_tun(TUN_NAME, Duration::from_secs(15))?;
     }
 
     if args.case.is_none() {
@@ -368,41 +357,16 @@ fn run_traffic_case(
     if case.malformed {
         cmd.arg("--expect-positive-control");
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
 
-    let mut child = cmd.spawn().context("spawn plumbd-tun-traffic")?;
-    let mut stdin = child.stdin.take().context("traffic stdin not piped")?;
-    let stdout = child.stdout.take().context("traffic stdout not piped")?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let ready_line = lines
-        .next()
-        .context("traffic generator exited before ready")??;
-    let ready: Value = serde_json::from_str(&ready_line).context("parse ready JSON")?;
-    ensure!(
-        ready["event"] == "ready",
-        "expected ready event, got {ready}"
-    );
-
+    let mut traffic = ControlledTraffic::spawn(cmd)?;
     let injector = if case.malformed {
         Some(PacketInjector::start(dev, src, dst, port)?)
     } else {
         None
     };
 
-    writeln!(stdin, "start")?;
-    stdin.flush()?;
-
-    let complete_line = lines
-        .next()
-        .context("traffic generator exited before complete")??;
-    let complete: Value = serde_json::from_str(&complete_line).context("parse complete JSON")?;
-    ensure!(
-        complete["event"] == "complete",
-        "expected complete event, got {complete}"
-    );
+    traffic.start()?;
+    let complete = traffic.wait_complete()?;
 
     if let Some(inj) = injector {
         let counts = inj.stop()?;
@@ -413,12 +377,7 @@ fn run_traffic_case(
         );
     }
 
-    writeln!(stdin, "finish")?;
-    stdin.flush()?;
-    drop(stdin);
-
-    let status = child.wait().context("wait for plumbd-tun-traffic")?;
-    ensure!(status.success(), "plumbd-tun-traffic exited with {status}");
+    traffic.finish()?;
     Ok(complete)
 }
 
@@ -508,19 +467,13 @@ fn run_generic_relay_test(
         start_in_process_socks5(None)?
     };
 
-    let mut daemon = PlumbdDaemon::spawn_tun(
+    let mut daemon = PlumbdDaemon::start_tun(
         artifacts,
-        runner,
-        TUN_NAME,
-        1500,
-        TunPath::Socks5(socks_addr),
-        10,
-        "warn,plumbd=info,xtask=info",
-        None,
+        &TunDaemonConfig {
+            path: TunPath::Socks5(socks_addr),
+            ..TunDaemonConfig::new(runner, 1500)
+        },
     )?;
-    daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-    wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-    configure_tun_routes(TUN_NAME)?;
 
     for &(family, src, dst) in &[
         ("ipv4", CLIENT_V4, REMOTE_V4),
@@ -567,8 +520,7 @@ fn run_generic_relay_test(
         }
     }
 
-    daemon.stop_graceful(Duration::from_secs(15))?;
-    wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+    daemon.stop_tun(TUN_NAME, Duration::from_secs(15))?;
     let outcome = rt.block_on(socks_engine.drain(Some(Duration::from_secs(5))));
     ensure!(
         outcome == plumbd_core::ShutdownOutcome::Drained,
@@ -582,71 +534,22 @@ fn run_generic_relay_test(
     Ok(())
 }
 
-fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
-    let mut pfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: `pfd` points to one initialized `pollfd` for a live listener FD.
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error()).context("poll listener");
-    }
-    if rc == 0 {
-        bail!("timed out waiting {timeout:?} for incoming TCP connection");
-    }
-    let (stream, _) = listener.accept().context("accept TCP connection")?;
-    Ok(stream)
-}
-
-/// Bind a blocking TCP client socket to `src:0` and connect to `dst:port` so it
+/// Bind an async TCP client socket to `src:0` and connect to `dst:port` so it
 /// routes through `TUN_NAME`.
-fn connect_bound(src: IpAddr, dst: IpAddr, port: u16) -> Result<TcpStream> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let stream: TcpStream = rt.block_on(async move {
-        let s = if src.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()?
-        } else {
-            tokio::net::TcpSocket::new_v6()?
-        };
-        s.bind(SocketAddr::new(src, 0))?;
-        let conn = tokio::time::timeout(
-            Duration::from_secs(5),
-            s.connect(SocketAddr::new(dst, port)),
-        )
-        .await
-        .context("bound TCP connect timed out")??;
-        Ok::<_, anyhow::Error>(conn.into_std()?)
-    })?;
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    Ok(stream)
-}
-
-fn set_so_linger_rst(stream: &TcpStream) -> Result<()> {
-    let linger = libc::linger {
-        l_onoff: 1,
-        l_linger: 0,
+async fn connect_bound(src: IpAddr, dst: IpAddr, port: u16) -> Result<AsyncTcpStream> {
+    let socket = if src.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
     };
-    // SAFETY: `stream` owns a live socket descriptor and `linger` is initialized.
-    let rc = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            (&linger as *const libc::linger).cast(),
-            std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error()).context("set SO_LINGER");
-    }
-    Ok(())
+    socket.bind(SocketAddr::new(src, 0))?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        socket.connect(SocketAddr::new(dst, port)),
+    )
+    .await
+    .context("bound TCP connect timed out")?
+    .context("bound TCP connect failed")
 }
 
 /// Verify RST abort, SIGTERM graceful drain finishing active IPv4+IPv6 TCP streams,
@@ -657,32 +560,21 @@ fn run_lifecycle_tests(
     next_port: &mut u16,
 ) -> Result<()> {
     eprintln!("=== TUN lifecycle tests ({}) ===", runner.label());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
 
     // 1. Immediate SO_LINGER RST + Graceful SIGTERM drain + duplicate name failure.
-    let mut daemon = PlumbdDaemon::spawn_tun(
-        artifacts,
-        runner,
-        TUN_NAME,
-        1500,
-        TunPath::System,
-        10,
-        "warn,plumbd=info,xtask=info",
-        None,
-    )?;
-    daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-    wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-    configure_tun_routes(TUN_NAME)?;
+    let mut daemon = PlumbdDaemon::start_tun(artifacts, &TunDaemonConfig::new(runner, 1500))?;
 
     // 1a. Duplicate TUN name startup failure must fail cleanly without killing the live daemon.
     let mut dup = PlumbdDaemon::spawn_tun(
         artifacts,
-        runner,
-        TUN_NAME,
-        1500,
-        TunPath::System,
-        5,
-        "warn,plumbd=info,xtask=info",
-        None,
+        &TunDaemonConfig {
+            shutdown_timeout: 5,
+            ..TunDaemonConfig::new(runner, 1500)
+        },
     )?;
     let dup_status = dup.wait_exit(Duration::from_secs(10))?;
     ensure!(
@@ -691,91 +583,112 @@ fn run_lifecycle_tests(
     );
 
     // 1b. Client SO_LINGER(1, 0) abort cleanly closes upstream on IPv4 & IPv6.
-    for &(src, dst) in &[(CLIENT_V4, REMOTE_V4), (CLIENT_V6, REMOTE_V6)] {
-        let port = *next_port;
-        *next_port += 1;
-        let listener = TcpListener::bind(SocketAddr::new(dst, port))?;
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
-        let srv = thread::spawn(move || -> Result<()> {
-            let mut s = accept_with_timeout(&listener, Duration::from_secs(5))?;
-            s.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut buf = [0u8; 9];
-            s.read_exact(&mut buf)?;
-            ensure!(
-                &buf == b"rst-check",
-                "unexpected pre-abort payload: {buf:?}"
-            );
-            let _ = ack_tx.send(());
-            let mut tail = [0u8; 16];
-            match s.read(&mut tail) {
-                Ok(0) => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionAborted
-                    ) => {}
-                Ok(n) => bail!("unexpected extra {n} bytes after client abort"),
-                Err(err) => bail!("unexpected error waiting for upstream close after abort: {err}"),
-            }
-            Ok(())
-        });
-        let mut client = connect_bound(src, dst, port)?;
-        client.write_all(b"rst-check")?;
-        ack_rx
-            .recv_timeout(Duration::from_secs(5))
-            .context("server did not receive pre-RST payload")?;
-        set_so_linger_rst(&client)?;
-        drop(client);
-        srv.join()
-            .map_err(|_| anyhow::anyhow!("RST echo thread panicked"))??;
-    }
+    rt.block_on(async {
+        for &(src, dst) in &[(CLIENT_V4, REMOTE_V4), (CLIENT_V6, REMOTE_V6)] {
+            let port = *next_port;
+            *next_port += 1;
+            let listener = AsyncTcpListener::bind(SocketAddr::new(dst, port)).await?;
+            let (ack_tx, ack_rx) = oneshot::channel::<()>();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .context("timed out waiting for incoming TCP connection")??;
+                let mut buf = [0u8; 9];
+                tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+                    .await
+                    .context("timed out reading pre-abort payload")??;
+                ensure!(
+                    &buf == b"rst-check",
+                    "unexpected pre-abort payload: {buf:?}"
+                );
+                let _ = ack_tx.send(());
+                let mut tail = [0u8; 16];
+                match tokio::time::timeout(Duration::from_secs(5), s.read(&mut tail))
+                    .await
+                    .context("timed out waiting for upstream close after abort")?
+                {
+                    Ok(0) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Ok(n) => bail!("unexpected extra {n} bytes after client abort"),
+                    Err(err) => {
+                        bail!("unexpected error waiting for upstream close after abort: {err}")
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            let mut client = connect_bound(src, dst, port).await?;
+            client.write_all(b"rst-check").await?;
+            tokio::time::timeout(Duration::from_secs(5), ack_rx)
+                .await
+                .context("server did not receive pre-RST payload")??;
+            client.set_zero_linger()?;
+            drop(client);
+            srv.await.context("RST echo task panicked")??;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
 
     // 1c. Graceful SIGTERM drain with active IPv4 and IPv6 TCP streams.
-    let mut active_clients = Vec::new();
-    let mut server_threads = Vec::new();
-    for &(src, dst) in &[(CLIENT_V4, REMOTE_V4), (CLIENT_V6, REMOTE_V6)] {
-        let port = *next_port;
-        *next_port += 1;
-        let listener = TcpListener::bind(SocketAddr::new(dst, port))?;
-        let srv = thread::spawn(move || -> Result<()> {
-            let mut s = accept_with_timeout(&listener, Duration::from_secs(5))?;
-            s.set_read_timeout(Some(Duration::from_secs(10)))?;
-            s.set_write_timeout(Some(Duration::from_secs(10)))?;
-            s.write_all(b"ready")?;
-            let mut data = Vec::new();
-            s.read_to_end(&mut data)?;
-            ensure!(
-                data == b"during-drain",
-                "unexpected drained payload: {data:?}"
-            );
-            s.write_all(b"trailer-eof")?;
-            s.shutdown(std::net::Shutdown::Write)?;
-            Ok(())
-        });
-        let mut client = connect_bound(src, dst, port)?;
-        let mut banner = [0u8; 5];
-        client.read_exact(&mut banner)?;
-        ensure!(&banner == b"ready", "unexpected banner");
-        active_clients.push(client);
-        server_threads.push(srv);
-    }
+    let (active_clients, server_tasks) = rt.block_on(async {
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for &(src, dst) in &[(CLIENT_V4, REMOTE_V4), (CLIENT_V6, REMOTE_V6)] {
+            let port = *next_port;
+            *next_port += 1;
+            let listener = AsyncTcpListener::bind(SocketAddr::new(dst, port)).await?;
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .context("timed out waiting for drain connection")??;
+                s.write_all(b"ready").await?;
+                let mut data = Vec::new();
+                tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut data))
+                    .await
+                    .context("timed out reading drained payload")??;
+                ensure!(
+                    data == b"during-drain",
+                    "unexpected drained payload: {data:?}"
+                );
+                s.write_all(b"trailer-eof").await?;
+                s.shutdown().await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            let mut client = connect_bound(src, dst, port).await?;
+            let mut banner = [0u8; 5];
+            tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut banner))
+                .await
+                .context("timed out reading drain banner")??;
+            ensure!(&banner == b"ready", "unexpected banner");
+            clients.push(client);
+            tasks.push(srv);
+        }
+        Ok::<_, anyhow::Error>((clients, tasks))
+    })?;
 
     daemon.send_sigterm()?;
     daemon.wait_event("engine_stopping", Duration::from_secs(5))?;
 
-    for mut client in active_clients {
-        client.write_all(b"during-drain")?;
-        client.shutdown(std::net::Shutdown::Write)?;
-        let mut trailer = Vec::new();
-        client.read_to_end(&mut trailer)?;
-        ensure!(trailer == b"trailer-eof", "lost trailer during drain");
-    }
-    for srv in server_threads {
-        srv.join()
-            .map_err(|_| anyhow::anyhow!("drain server thread panicked"))??;
-    }
+    rt.block_on(async {
+        for mut client in active_clients {
+            client.write_all(b"during-drain").await?;
+            client.shutdown().await?;
+            let mut trailer = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut trailer))
+                .await
+                .context("timed out reading drain trailer")??;
+            ensure!(trailer == b"trailer-eof", "lost trailer during drain");
+        }
+        for srv in server_tasks {
+            srv.await.context("drain server task panicked")??;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
     daemon.wait_event("engine_stopped", Duration::from_secs(10))?;
     let status = daemon.wait_exit(Duration::from_secs(5))?;
     ensure!(
@@ -786,49 +699,48 @@ fn run_lifecycle_tests(
     wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
 
     // 2. Forced shutdown timeout (1s) with stalled TCP stream -> non-zero exit & TUN removed.
-    let mut stalled_daemon = PlumbdDaemon::spawn_tun(
+    let mut stalled_daemon = PlumbdDaemon::start_tun(
         artifacts,
-        runner,
-        TUN_NAME,
-        1500,
-        TunPath::System,
-        1,
-        "warn,plumbd=info,xtask=info",
-        None,
+        &TunDaemonConfig {
+            shutdown_timeout: 1,
+            ..TunDaemonConfig::new(runner, 1500)
+        },
     )?;
-    stalled_daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-    wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-    configure_tun_routes(TUN_NAME)?;
 
     let stall_port = *next_port;
     *next_port += 1;
-    let listener = TcpListener::bind(SocketAddr::new(REMOTE_V4, stall_port))?;
-    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let hold_srv = Arc::clone(&hold);
-    let srv = thread::spawn(move || {
-        if let Ok(mut s) = accept_with_timeout(&listener, Duration::from_secs(5)) {
-            let _ = s.write_all(b"ok");
-            let mut buf = [0u8; 64];
-            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            while hold_srv.load(Ordering::Relaxed) {
-                match s.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+    let (stalled_client, hold_tx, srv) = rt.block_on(async {
+        let listener = AsyncTcpListener::bind(SocketAddr::new(REMOTE_V4, stall_port)).await?;
+        let (hold_tx, hold_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            if let Ok(Ok((mut s, _))) =
+                tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+            {
+                let _ = s.write_all(b"ok").await;
+                let mut buf = [0u8; 64];
+                tokio::select! {
+                    _ = hold_rx => {}
+                    _ = async {
+                        while matches!(s.read(&mut buf).await, Ok(1..)) {}
+                    } => {}
                 }
             }
-        }
-    });
+        });
 
-    let mut stalled_client = connect_bound(CLIENT_V4, REMOTE_V4, stall_port)?;
-    let mut ok = [0u8; 2];
-    stalled_client.read_exact(&mut ok)?;
-    ensure!(&ok == b"ok", "stalled stream banner mismatch");
+        let mut client = connect_bound(CLIENT_V4, REMOTE_V4, stall_port).await?;
+        let mut ok = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut ok))
+            .await
+            .context("timed out reading stalled stream banner")??;
+        ensure!(&ok == b"ok", "stalled stream banner mismatch");
+        Ok::<_, anyhow::Error>((client, hold_tx, srv))
+    })?;
 
     stalled_daemon.send_sigterm()?;
     let exit_status = stalled_daemon.wait_exit(Duration::from_secs(10))?;
-    hold.store(false, Ordering::Relaxed);
+    let _ = hold_tx.send(());
     drop(stalled_client);
-    let _ = srv.join();
+    let _ = rt.block_on(srv);
     ensure!(
         exit_status.code() == Some(1),
         "forced shutdown with stalled stream must exit cleanly with status 1, got {exit_status}"

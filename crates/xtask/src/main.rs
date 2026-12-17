@@ -77,7 +77,7 @@ enum Task {
         l7: bool,
         /// Also substitute sing-box at either or both ends of each L7 relay.
         #[arg(long, requires = "l7")]
-        sing_box: Option<std::path::PathBuf>,
+        sing_box: Option<PathBuf>,
     },
     /// Run isolated Linux TUN benchmarks or 64-port UDP churn regression.
     #[cfg(target_os = "linux")]
