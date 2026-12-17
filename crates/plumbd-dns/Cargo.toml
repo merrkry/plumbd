@@ -10,6 +10,7 @@ hickory-proto.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-util.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 plumbd-core.workspace = true

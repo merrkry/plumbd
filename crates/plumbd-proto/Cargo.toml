@@ -10,7 +10,7 @@ http-inbound = ["dep:base64"]
 http-outbound = ["dep:base64"]
 socks5-inbound = []
 socks5-outbound = []
-quinn = ["dep:quinn", "dep:parking_lot"]
+quinn = ["dep:quinn"]
 
 [dependencies]
 ahash.workspace = true
@@ -22,8 +22,7 @@ hickory-proto.workspace = true
 http.workspace = true
 httparse.workspace = true
 memchr.workspace = true
-parking_lot = { workspace = true, optional = true }
-plumbd-address.workspace = true
+parking_lot.workspace = true
 plumbd-core.workspace = true
 quinn = { workspace = true, optional = true }
 ring.workspace = true

@@ -208,9 +208,7 @@ impl<S: AsRef<dyn DatagramSocket> + Send + Sync> PacketReceive for Receiver<S> {
                     debug_assert!((1..=self.rx.buffers.len()).contains(&count));
                     self.rx.slots = 0..count;
                 }
-                Poll::Ready(Err(err))
-                    if is_transient_udp_recv_error(&err)
-                        || err.kind() == io::ErrorKind::Interrupted => {}
+                Poll::Ready(Err(err)) if is_transient_udp_recv_error(&err) => {}
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             }
         }

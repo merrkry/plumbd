@@ -242,7 +242,7 @@ impl AsyncUdpSocket for NativeUdpSocket {
             match self.socket.poll_recv_from(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err))
-                    if plumbd_proto::is_transient_udp_recv_error(&err)
+                    if plumbd_core::is_transient_udp_recv_error(&err)
                         || err.kind() == io::ErrorKind::ConnectionAborted =>
                 {
                     continue;

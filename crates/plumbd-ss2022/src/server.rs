@@ -11,13 +11,11 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use plumbd_core::{
     CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
-    InboundHandler, UdpFlow, queue,
+    InboundHandler, UdpFlow, is_transient_udp_recv_error, queue,
     server::{DatagramSocket, StreamInput, StreamServer},
     udp_mapping::{MappingTraffic, UdpScope},
 };
-use plumbd_proto::{
-    HandshakeLimiter, MAX_IDLE_TIMEOUT, is_transient_udp_recv_error, with_handshake_timeout,
-};
+use plumbd_proto::{HandshakeLimiter, MAX_IDLE_TIMEOUT, with_handshake_timeout};
 use rand::RngExt;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;

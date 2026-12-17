@@ -49,15 +49,38 @@ fn config() -> Config {
 }
 
 #[test]
-fn hostname_defaults_to_the_runtime_and_can_be_overridden() {
+fn config_validates_identity_and_control_url_and_applies_overrides() {
     let mut defaults = config().into_runtime().unwrap().control_config;
     let configured = std::mem::take(&mut defaults);
     assert_eq!(configured.hostname, defaults.hostname);
 
+    let mut bad_identity = config();
+    bad_identity.identity = b"not-json".to_vec();
+    assert!(bad_identity.into_runtime().is_err());
+
+    for bad_url in [
+        "not a url",
+        "ftp://control.invalid",
+        "file:///etc/passwd",
+        "https://",
+    ] {
+        let mut bad = config();
+        bad.control_url = Some(bad_url.into());
+        assert!(
+            bad.into_runtime().is_err(),
+            "expected control_url '{bad_url}' to be rejected"
+        );
+    }
+
     let mut custom = config();
+    custom.control_url = Some("https://headscale.example:8443".into());
     custom.hostname = Some("office".into());
     let control = custom.into_runtime().unwrap().control_config;
     assert_eq!(control.hostname.as_deref(), Some("office"));
+    assert_eq!(
+        control.server_url.as_str(),
+        "https://headscale.example:8443/"
+    );
 }
 
 #[test]

@@ -4,11 +4,12 @@ use super::{DatagramCodec, Role, UotServer, Xudp, XudpCodec};
 use crate::uot::server::Routes;
 use ahash::AHashMap;
 use bytes::Bytes;
+use parking_lot::Mutex;
 use plumbd_core::{BoxStream, Context, Endpoint, InboundHandler};
 use std::{
     net::SocketAddr,
     num::NonZeroU64,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -46,7 +47,7 @@ impl XudpServer {
     }
 
     fn attach(&self, id: NonZeroU64, stream: Attachment) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self.sessions.lock();
         if let Some(tx) = sessions.get(&id) {
             // Bound handovers even if a peer repeatedly replaces a live stream.
             let result = tx.try_send(stream);
@@ -155,8 +156,8 @@ async fn run(
                 // Serialize expiry with attachment so no accepted stream is
                 // stranded in a queue belonging to a retired session.
                 let Some(sessions) = sessions.upgrade() else {return};
-                let mut sessions = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(next) = rx.try_recv() {
+                let mut sessions = sessions.lock();
+                if let Some(next) = try_next_live(&mut rx) {
                     next
                 } else {
                     sessions.remove(&id);
@@ -165,6 +166,15 @@ async fn run(
             }
         };
     }
+}
+
+fn try_next_live(rx: &mut mpsc::Receiver<Attachment>) -> Option<Attachment> {
+    while let Ok(next) = rx.try_recv() {
+        if !next.done.is_closed() {
+            return Some(next);
+        }
+    }
+    None
 }
 
 // A caller can cancel its connection while the handover is queued.

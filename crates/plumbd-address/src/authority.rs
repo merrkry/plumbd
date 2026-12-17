@@ -87,3 +87,49 @@ fn parse_port(port_str: &str, raw: &str) -> Result<u16, String> {
     }
     Ok(port)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_ipv6_and_domain_authorities_and_rejects_malformed() {
+        assert_eq!(
+            "127.0.0.1:443".parse::<Endpoint>().unwrap(),
+            Endpoint::Ip("127.0.0.1:443".parse().unwrap())
+        );
+        assert_eq!(
+            "[2001:db8::1]:8443".parse::<Endpoint>().unwrap(),
+            Endpoint::Ip("[2001:db8::1]:8443".parse().unwrap())
+        );
+        assert_eq!(
+            "Example.COM:80".parse::<Endpoint>().unwrap(),
+            Endpoint::Domain {
+                host: "example.com".into(),
+                port: 80
+            }
+        );
+        assert_eq!(
+            Endpoint::Ip("[::1]:443".parse().unwrap()).to_string(),
+            "[::1]:443"
+        );
+
+        for bad in [
+            "",
+            "example.com",
+            "example.com:0",
+            "example.com:+80",
+            "user@example.com:443",
+            "::1:443",
+            "[127.0.0.1]:443",
+            "[fe80::1%eth0]:443",
+            "-bad.example:443",
+            "bad .example:443",
+        ] {
+            assert!(
+                bad.parse::<Endpoint>().is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+}

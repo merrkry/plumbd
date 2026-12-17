@@ -76,7 +76,7 @@ pub(crate) fn serve_udp(
                     received = socket.recv_from(&mut buf) => {
                         let (n, peer) = match received {
                             Ok(pair) => pair,
-                            Err(error) if plumbd_proto::is_transient_udp_recv_error(&error) => continue,
+                            Err(error) if plumbd_core::is_transient_udp_recv_error(&error) => continue,
                             Err(error) => {
                                 tracing::warn!(%error, "UDP input stopped");
                                 break CancelCause::Aborted;

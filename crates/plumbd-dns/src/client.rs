@@ -4,7 +4,6 @@ use crate::{DnsError, Result, cache::ResponseCache, transport::Transport};
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
     rr::RecordType,
-    serialize::binary::{BinDecodable, BinEncodable},
 };
 use plumbd_core::{AnyDialer, Context, Endpoint};
 use std::{sync::Arc, time::Duration};
@@ -123,16 +122,6 @@ impl DnsClient {
             .await?;
         cache.insert(&request, &response);
         Ok(response)
-    }
-
-    /// Exchange a raw DNS wire query, returning raw DNS wire response bytes.
-    pub async fn exchange_wire(&self, ctx: &Context, wire: &[u8]) -> Result<Vec<u8>> {
-        let request = Message::from_bytes(wire)
-            .map_err(|err| DnsError::Protocol(format!("invalid DNS query: {err}")))?;
-        let response = self.exchange_message(ctx, request).await?;
-        response
-            .to_bytes()
-            .map_err(|err| DnsError::Protocol(format!("encode DNS response: {err}")))
     }
 
     /// Build a hostname resolver sharing this client's upstream and cache.

@@ -10,7 +10,6 @@ use std::{
     cmp::Reverse,
     io,
     net::{IpAddr, SocketAddr},
-    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -41,15 +40,10 @@ fn rfc6724_sort_key(ip: IpAddr) -> (Reverse<u8>, u8) {
             (35, scope)
         }
         IpAddr::V6(v6) => {
-            let seg = v6.segments();
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                let scope = if mapped.is_loopback() || mapped.is_link_local() {
-                    2
-                } else {
-                    14
-                };
-                return (Reverse(35), scope);
+                return rfc6724_sort_key(IpAddr::V4(mapped));
             }
+            let seg = v6.segments();
             let precedence = if v6.is_loopback() {
                 50 // ::1/128
             } else if seg[0] == 0x2002 {
@@ -441,10 +435,151 @@ impl InterleavedCandidates {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DelayMode {
+enum Delay {
     Off,
-    Resolution,
-    Attempt,
+    Resolution(tokio::time::Instant),
+    Attempt(tokio::time::Instant),
+}
+
+enum NextStep {
+    Launch(IpAddr),
+    Wait(Option<tokio::time::Instant>),
+    Done,
+}
+
+struct HappyEyeballs {
+    candidates: InterleavedCandidates,
+    delay: Delay,
+    last_attempt_at: Option<tokio::time::Instant>,
+    resolution_delay_elapsed: bool,
+    resolve_done: bool,
+    resolve_err: Option<String>,
+    last_dial_err: Option<CoreError>,
+}
+
+impl HappyEyeballs {
+    fn new() -> Self {
+        Self {
+            candidates: InterleavedCandidates::new(),
+            delay: Delay::Off,
+            last_attempt_at: None,
+            resolution_delay_elapsed: false,
+            resolve_done: false,
+            resolve_err: None,
+            last_dial_err: None,
+        }
+    }
+
+    // Enforce RFC 8305 section 5 Minimum Connection Attempt Delay (10ms) on every
+    // launch path, including immediately after a fast failure.
+    fn try_launch(&mut self, now: tokio::time::Instant, in_flight: usize) -> Option<IpAddr> {
+        if self.candidates.is_empty() {
+            if in_flight == 0 {
+                self.delay = Delay::Off;
+            }
+            return None;
+        }
+        if let Some(prev) = self.last_attempt_at {
+            let earliest = prev + MIN_ATTEMPT_DELAY;
+            if now < earliest {
+                self.delay = Delay::Attempt(earliest);
+                return None;
+            }
+        }
+        let ip = self.candidates.pop_next()?;
+        self.last_attempt_at = Some(now);
+        self.delay = Delay::Attempt(now + ATTEMPT_DELAY);
+        Some(ip)
+    }
+
+    fn next_step(&mut self, now: tokio::time::Instant, in_flight: usize) -> NextStep {
+        if in_flight == 0 && !self.candidates.is_empty() {
+            // RFC 8305 section 3: if IPv4 arrives first while resolution is still
+            // in flight and no IPv6 candidate has arrived yet, wait up to
+            // RESOLUTION_DELAY before starting IPv4.
+            if self.last_attempt_at.is_none()
+                && !self.resolve_done
+                && !self.candidates.has_v6()
+                && !self.resolution_delay_elapsed
+            {
+                if !matches!(self.delay, Delay::Resolution(_)) {
+                    self.delay = Delay::Resolution(now + RESOLUTION_DELAY);
+                }
+            } else if !matches!(self.delay, Delay::Attempt(_))
+                && let Some(ip) = self.try_launch(now, in_flight)
+            {
+                return NextStep::Launch(ip);
+            }
+        }
+
+        if self.resolve_done && in_flight == 0 && self.candidates.is_empty() {
+            return NextStep::Done;
+        }
+
+        let deadline = match self.delay {
+            Delay::Off => None,
+            Delay::Resolution(at) => Some(at),
+            Delay::Attempt(at) => (!self.candidates.is_empty()).then_some(at),
+        };
+        NextStep::Wait(deadline)
+    }
+
+    fn on_resolve_event(&mut self, event: Option<ResolveEvent>) {
+        match event {
+            Some(ResolveEvent::Addresses(ips)) => {
+                self.candidates.push_batch(ips);
+                // Once any IPv6 answer arrives, AAAA has responded so the
+                // resolution delay ends and RFC 6724 order picks the first attempt.
+                if matches!(self.delay, Delay::Resolution(_)) && self.candidates.has_v6() {
+                    self.delay = Delay::Off;
+                }
+            }
+            Some(ResolveEvent::Error(msg)) => {
+                if self.resolve_err.is_none() {
+                    self.resolve_err = Some(msg);
+                }
+            }
+            None => {
+                self.resolve_done = true;
+                if matches!(self.delay, Delay::Resolution(_)) {
+                    self.delay = Delay::Off;
+                }
+            }
+        }
+    }
+
+    fn on_attempt_failed(
+        &mut self,
+        err: CoreError,
+        now: tokio::time::Instant,
+        in_flight: usize,
+    ) -> Option<IpAddr> {
+        self.last_dial_err = Some(err);
+        self.try_launch(now, in_flight)
+    }
+
+    fn on_timer(&mut self, now: tokio::time::Instant, in_flight: usize) -> Option<IpAddr> {
+        match self.delay {
+            Delay::Resolution(_) => {
+                self.resolution_delay_elapsed = true;
+                self.delay = Delay::Off;
+                None
+            }
+            Delay::Attempt(_) => self.try_launch(now, in_flight),
+            Delay::Off => None,
+        }
+    }
+
+    fn into_error(self, host: &str) -> CoreError {
+        self.last_dial_err.unwrap_or_else(|| {
+            CoreError::Io(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                self.resolve_err.unwrap_or_else(|| {
+                    format!("DNS resolution returned no addresses for '{host}'")
+                }),
+            ))
+        })
+    }
 }
 
 async fn dial_tcp_streaming_happy_eyeballs<R, T, U>(
@@ -473,19 +608,13 @@ where
     let _cancel_on_drop = race_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
 
     let mut resolve_stream = inner.resolver.resolve(&race_ctx, &host);
-    let mut resolve_done = false;
-    let mut resolve_err: Option<String> = None;
-    let mut candidates = InterleavedCandidates::new();
+    let mut state = HappyEyeballs::new();
     let mut in_flight: FuturesUnordered<BoxFuture<'static, Result<TcpConn>>> =
         FuturesUnordered::new();
-    let mut last_dial_err: Option<CoreError> = None;
-    let mut started_any = false;
-    let mut resolution_delay_elapsed = false;
-    let mut last_attempt_at: Option<tokio::time::Instant> = None;
 
     let timer = tokio::time::sleep(ATTEMPT_DELAY);
     tokio::pin!(timer);
-    let mut delay_mode = DelayMode::Off;
+    let mut armed: Option<tokio::time::Instant> = None;
 
     let spawn_attempt =
         |ip: IpAddr, in_flight: &mut FuturesUnordered<BoxFuture<'static, Result<TcpConn>>>| {
@@ -507,79 +636,22 @@ where
             }));
         };
 
-    // Enforce RFC 8305 section 5 Minimum Connection Attempt Delay (10ms) on every
-    // launch path, including immediately after a fast failure.
-    let try_launch_next =
-        |candidates: &mut InterleavedCandidates,
-         in_flight: &mut FuturesUnordered<BoxFuture<'static, Result<TcpConn>>>,
-         last_attempt_at: &mut Option<tokio::time::Instant>,
-         timer: &mut Pin<&mut tokio::time::Sleep>,
-         delay_mode: &mut DelayMode| {
-            if candidates.is_empty() {
-                if in_flight.is_empty() {
-                    *delay_mode = DelayMode::Off;
-                }
-                return;
-            }
-            let now = tokio::time::Instant::now();
-            if let Some(prev) = *last_attempt_at {
-                let earliest = prev + MIN_ATTEMPT_DELAY;
-                if now < earliest {
-                    timer.as_mut().reset(earliest);
-                    *delay_mode = DelayMode::Attempt;
-                    return;
-                }
-            }
-            if let Some(ip) = candidates.pop_next() {
-                spawn_attempt(ip, in_flight);
-                *last_attempt_at = Some(now);
-                timer.as_mut().reset(now + ATTEMPT_DELAY);
-                *delay_mode = DelayMode::Attempt;
-            }
-        };
-
     let outcome = loop {
-        if in_flight.is_empty() && !candidates.is_empty() {
-            // RFC 8305 section 3: if IPv4 arrives first while resolution is still
-            // in flight and no IPv6 candidate has arrived yet, wait up to
-            // RESOLUTION_DELAY before starting IPv4.
-            if !started_any && !resolve_done && !candidates.has_v6() && !resolution_delay_elapsed {
-                if delay_mode != DelayMode::Resolution {
-                    timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + RESOLUTION_DELAY);
-                    delay_mode = DelayMode::Resolution;
-                }
-            } else if delay_mode != DelayMode::Attempt {
-                try_launch_next(
-                    &mut candidates,
-                    &mut in_flight,
-                    &mut last_attempt_at,
-                    &mut timer,
-                    &mut delay_mode,
-                );
-                if last_attempt_at.is_some() {
-                    started_any = true;
-                }
+        let deadline = match state.next_step(tokio::time::Instant::now(), in_flight.len()) {
+            NextStep::Launch(ip) => {
+                spawn_attempt(ip, &mut in_flight);
+                continue;
             }
-        }
-
-        if resolve_done && in_flight.is_empty() && candidates.is_empty() {
-            break Err(last_dial_err.unwrap_or_else(|| {
-                CoreError::Io(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    resolve_err.unwrap_or_else(|| {
-                        format!("DNS resolution returned no addresses for '{host}'")
-                    }),
-                ))
-            }));
-        }
-
-        let wait_timer = match delay_mode {
-            DelayMode::Off => false,
-            DelayMode::Resolution => true,
-            DelayMode::Attempt => !candidates.is_empty(),
+            NextStep::Done => break Err(state.into_error(&host)),
+            NextStep::Wait(deadline) => deadline,
         };
+        if let Some(at) = deadline
+            && armed != Some(at)
+        {
+            timer.as_mut().reset(at);
+            armed = Some(at);
+        }
+
         tokio::select! {
             biased;
             cause = dial_ctx.cancelled() => break Err(CoreError::Cancelled(cause)),
@@ -587,62 +659,21 @@ where
                 match res {
                     Ok(conn) => break Ok(conn),
                     Err(err) => {
-                        last_dial_err = Some(err);
-                        try_launch_next(
-                            &mut candidates,
-                            &mut in_flight,
-                            &mut last_attempt_at,
-                            &mut timer,
-                            &mut delay_mode,
-                        );
-                        if last_attempt_at.is_some() {
-                            started_any = true;
+                        if let Some(ip) =
+                            state.on_attempt_failed(err, tokio::time::Instant::now(), in_flight.len())
+                        {
+                            spawn_attempt(ip, &mut in_flight);
                         }
                     }
                 }
             }
-            event = resolve_stream.next(), if !resolve_done => {
-                match event {
-                    Some(ResolveEvent::Addresses(ips)) => {
-                        candidates.push_batch(ips);
-                        // Once any IPv6 answer arrives, AAAA has responded so the
-                        // resolution delay ends and RFC 6724 order picks the first attempt.
-                        if delay_mode == DelayMode::Resolution && candidates.has_v6() {
-                            delay_mode = DelayMode::Off;
-                        }
-                    }
-                    Some(ResolveEvent::Error(msg)) => {
-                        if resolve_err.is_none() {
-                            resolve_err = Some(msg);
-                        }
-                    }
-                    None => {
-                        resolve_done = true;
-                        if delay_mode == DelayMode::Resolution {
-                            delay_mode = DelayMode::Off;
-                        }
-                    }
-                }
+            event = resolve_stream.next(), if !state.resolve_done => {
+                state.on_resolve_event(event);
             }
-            () = &mut timer, if wait_timer => {
-                match delay_mode {
-                    DelayMode::Resolution => {
-                        resolution_delay_elapsed = true;
-                        delay_mode = DelayMode::Off;
-                    }
-                    DelayMode::Attempt => {
-                        try_launch_next(
-                            &mut candidates,
-                            &mut in_flight,
-                            &mut last_attempt_at,
-                            &mut timer,
-                            &mut delay_mode,
-                        );
-                        if last_attempt_at.is_some() {
-                            started_any = true;
-                        }
-                    }
-                    DelayMode::Off => {}
+            () = &mut timer, if deadline.is_some() => {
+                armed = None;
+                if let Some(ip) = state.on_timer(tokio::time::Instant::now(), in_flight.len()) {
+                    spawn_attempt(ip, &mut in_flight);
                 }
             }
         }
@@ -1025,7 +1056,7 @@ mod tests {
         assert_eq!(conn.remote_addr(), Some("[::1]:5353".parse().unwrap()));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn losing_attempt_worker_cancels_when_winner_completes() {
         let (loser_started_tx, loser_started_rx) = tokio::sync::oneshot::channel();
         let (loser_cancelled_tx, loser_cancelled_rx) = tokio::sync::oneshot::channel();
