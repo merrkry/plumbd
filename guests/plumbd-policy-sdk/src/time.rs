@@ -23,7 +23,7 @@ pub async fn sleep(duration: Duration) {
 pub async fn timeout<T>(duration: Duration, work: impl Future<Output = T>) -> Result<T, Elapsed> {
     let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
     let deadline = monotonic_clock::now().saturating_add(nanos);
-    until_cancelled(work, monotonic_clock::wait_until(deadline))
+    until_cancelled(work, || monotonic_clock::wait_until(deadline))
         .await
         .ok_or(Elapsed)
 }

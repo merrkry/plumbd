@@ -12,10 +12,11 @@ use crate::{
     packet::{FlowId, TcpKey},
     storage::PacketArena,
     transmit::Transmit,
+    worker::{FlowEvent, FlowWake},
 };
 use bytes::Bytes;
-use crossbeam_queue::SegQueue;
 use futures_util::task::AtomicWaker;
+use parking_lot::Mutex;
 use plumbd_core::{
     pool::Pool,
     queue::{self, Capacity},
@@ -27,11 +28,12 @@ use plumbd_netstack::{
     },
     wire::*,
 };
+use std::collections::VecDeque;
 use std::result::Result;
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     task::Context,
@@ -44,6 +46,25 @@ const INITIAL: usize = 128 * 1024;
 const MAX_WINDOW: usize = (u16::MAX as usize) << 7;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+// Separate the sequence spaces of different four-tuples with a keyed
+// digest. Reopening the same tuple advances the clock even after port reuse.
+fn initial_sequence(flow: crate::packet::FlowKey) -> u32 {
+    static KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
+    static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    let mut hash = blake3::Hasher::new_keyed(&KEY);
+    for addr in [flow.source, flow.destination] {
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => hash.update(&ip.octets()),
+            std::net::IpAddr::V6(ip) => hash.update(&ip.octets()),
+        };
+        hash.update(&addr.port().to_be_bytes());
+    }
+    let mut prefix = [0; 4];
+    prefix.copy_from_slice(&hash.finalize().as_bytes()[..4]);
+    // 64 ns per tick, with TCP sequence number wraparound.
+    u32::from_be_bytes(prefix).wrapping_add((EPOCH.elapsed().as_nanos() / 64) as u32)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Link {
     pub mtu: usize,
@@ -52,10 +73,73 @@ pub(crate) struct Link {
     pub congestion_control: plumbd_core::TcpCongestionControl,
 }
 
+/// Keep the first chunk inline. Only additional chunks need a heap
+/// allocation, which can be released when the connection enters TIME_WAIT.
+struct SmallQueueInner<T> {
+    head: Option<T>,
+    tail: VecDeque<T>,
+}
+
+struct SmallQueue<T> {
+    inner: Mutex<SmallQueueInner<T>>,
+    non_empty: AtomicBool,
+}
+
+impl<T> SmallQueue<T> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SmallQueueInner {
+                head: None,
+                tail: VecDeque::new(),
+            }),
+            non_empty: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.non_empty.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn push(&self, item: T) {
+        let mut inner = self.inner.lock();
+        if inner.head.is_none() {
+            inner.head = Some(item);
+        } else {
+            inner.tail.push_back(item);
+        }
+        self.non_empty.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<T> {
+        if !self.non_empty.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut inner = self.inner.lock();
+        let item = inner.head.take()?;
+        inner.head = inner.tail.pop_front();
+        if inner.head.is_none() {
+            self.non_empty.store(false, Ordering::Release);
+        }
+        Some(item)
+    }
+
+    fn release_memory(&self) {
+        let mut inner = self.inner.lock();
+        if inner.head.is_none() && inner.tail.is_empty() {
+            inner.tail = VecDeque::new();
+            self.non_empty.store(false, Ordering::Release);
+        }
+    }
+}
+
 struct Shared {
-    attachment: SegQueue<direct::Attachment>,
-    incoming: SegQueue<Bytes>,
-    outgoing: SegQueue<Bytes>,
+    attachment: Mutex<Option<direct::Attachment>>,
+    has_attachment: AtomicBool,
+    incoming: SmallQueue<Bytes>,
+    outgoing: SmallQueue<Bytes>,
     rx: Arc<Counters>,
     tx: Arc<Counters>,
     reader: AtomicWaker,
@@ -65,9 +149,7 @@ struct Shared {
     abort: AtomicBool,
     reset: AtomicBool,
     retired: AtomicBool,
-    queued: AtomicBool,
-    ready: mpsc::UnboundedSender<FlowId>,
-    id: FlowId,
+    ready: FlowWake,
     pool: Pool,
 }
 
@@ -82,9 +164,7 @@ impl std::task::Wake for Shared {
 
 impl Shared {
     pub(super) fn wake(&self) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            let _ = self.ready.send(self.id);
-        }
+        self.ready.schedule();
     }
 }
 
@@ -96,6 +176,7 @@ struct Host {
     now: plumbd_netstack::time::Instant,
     mtu: usize,
     local: IpAddress,
+    flow: crate::packet::FlowKey,
     gso: bool,
     initial_sequence: Option<TcpSeqNumber>,
 }
@@ -108,7 +189,7 @@ impl tcp::TcpContext for Host {
     fn random_u32(&mut self) -> u32 {
         self.initial_sequence
             .take()
-            .map_or_else(rand::random, |sequence| sequence.0 as u32)
+            .map_or_else(|| initial_sequence(self.flow), |sequence| sequence.0 as u32)
     }
 
     fn ip_mtu(&self) -> usize {
@@ -176,7 +257,7 @@ impl Connection {
     pub fn new(
         key: TcpKey,
         link: Link,
-        ready: mpsc::UnboundedSender<FlowId>,
+        ready: mpsc::UnboundedSender<FlowEvent>,
         generation: u64,
         pool: Pool,
         open: Open,
@@ -185,9 +266,10 @@ impl Connection {
         let rx_counters = Counters::new(INITIAL);
         let tx_counters = Counters::new(INITIAL);
         let shared = Arc::new(Shared {
-            attachment: SegQueue::new(),
-            incoming: SegQueue::new(),
-            outgoing: SegQueue::new(),
+            attachment: Mutex::new(None),
+            has_attachment: AtomicBool::new(false),
+            incoming: SmallQueue::new(),
+            outgoing: SmallQueue::new(),
             rx: rx_counters.clone(),
             tx: tx_counters.clone(),
             reader: AtomicWaker::new(),
@@ -197,9 +279,7 @@ impl Connection {
             abort: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             retired: AtomicBool::new(false),
-            queued: AtomicBool::new(false),
-            ready,
-            id: FlowId::Tcp(key, generation),
+            ready: FlowWake::new(FlowId::Tcp(key, generation), ready),
             pool: pool.clone(),
         });
         let rx = Storage::rx(pool.clone(), rx_counters);
@@ -219,6 +299,7 @@ impl Connection {
             mtu: link.mtu,
             gso: link.gso,
             local: flow.destination.ip().into(),
+            flow,
             initial_sequence: None,
         };
         let local = IpEndpoint::new(host.local, flow.destination.port());
@@ -324,8 +405,8 @@ impl Connection {
         self.socket.time_wait_reuse(ip, repr)
     }
 
-    pub fn begin_turn(&self) {
-        self.shared.queued.store(false, Ordering::Release);
+    pub fn consume_ready(&self) {
+        self.shared.ready.consume();
     }
 
     fn refresh(&mut self, now: Instant) {
@@ -411,6 +492,7 @@ impl Connection {
         &mut self,
         now: Instant,
         stopping: bool,
+        contended: bool,
         output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) -> Turn {
@@ -422,8 +504,10 @@ impl Connection {
             self.socket.abort();
         }
         if !self.handed_over
-            && let Some(attachment) = self.shared.attachment.pop()
+            && self.shared.has_attachment.load(Ordering::Acquire)
+            && let Some(attachment) = self.shared.attachment.lock().take()
         {
+            self.shared.has_attachment.store(false, Ordering::Release);
             self.handed_over = true;
             self.tx_wake_pending = false;
             let waker = std::task::Waker::from(self.shared.clone());
@@ -512,14 +596,18 @@ impl Connection {
             }
         }
         let checksum_offload = self.checksum_offload;
+        const MAX_EMIT_BYTES_PER_TURN: usize = 256 * 1024;
+        let mut emitted_bytes = 0usize;
         for _ in 0..32 {
             let mut sent = false;
+            let mut seg_bytes = 0usize;
             let result = self.socket.dispatch_scattered(
                 &mut self.host,
                 |_, meta, (ip, repr), storage, range| {
                     // A missing route loses this segment. TCP can retransmit
                     // after the route returns without changing its endpoints.
                     let Some(output) = output else { return Ok(()) };
+                    seg_bytes = range.len();
                     let result = emit::emit_scattered(
                         arena,
                         output,
@@ -561,12 +649,35 @@ impl Connection {
             if !sent {
                 break;
             }
+            emitted_bytes += seg_bytes;
+            if contended && emitted_bytes >= MAX_EMIT_BYTES_PER_TURN {
+                return Turn {
+                    progress: Progress::Again,
+                    accepted,
+                };
+            }
         }
         if !self.handed_over && (self.socket.can_recv() || !self.shared.outgoing.is_empty()) {
             return Turn {
                 progress: Progress::Again,
                 accepted,
             };
+        }
+        if self.socket.state() == State::TimeWait
+            && self.direct.is_none()
+            && !self.socket.can_recv()
+            && self.shared.outgoing.is_empty()
+        {
+            // Release heap buffers while waiting out TIME_WAIT under high churn,
+            // preserving any unread data still queued in `incoming` for `Stream`.
+            self.socket
+                .receive_context(|storage| storage.as_rx_mut().release_memory());
+            self.socket
+                .send_context(|storage| storage.as_tx_mut().release_memory());
+            if self.shared.incoming.is_empty() {
+                self.shared.incoming.release_memory();
+            }
+            self.shared.outgoing.release_memory();
         }
         let deadline = match self.socket.poll_at(&mut self.host) {
             PollAt::Now => {
@@ -601,7 +712,7 @@ impl Drop for Connection {
         }
         self.shared.retired.store(true, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
-        while let Some(attachment) = self.shared.attachment.pop() {
+        if let Some(attachment) = self.shared.attachment.lock().take() {
             drop(attachment);
         }
         self.shared.reader.wake();

@@ -7,7 +7,7 @@ use std::{
     fmt, io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -132,16 +132,26 @@ struct Shared<T> {
     updated: AtomicU64,
     completed: AtomicUsize,
     refreshing: AtomicBool,
+    ops: AtomicU32,
     bytes: AtomicUsize,
     senders: AtomicUsize,
     closed: AtomicBool,
     target: AtomicUsize,
+    reader_waiting: AtomicBool,
+    waiters: AtomicUsize,
     readable: AtomicWaker,
     writable: Notify,
     size: fn(&T) -> usize,
 }
 
 impl<T> Shared<T> {
+    #[inline]
+    fn refresh_maybe(&self) {
+        if (self.ops.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+            self.refresh();
+        }
+    }
+
     fn refresh(&self) {
         let now = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let updated = self.updated.load(Ordering::Acquire);
@@ -166,15 +176,55 @@ impl<T> Shared<T> {
         self.refreshing.store(false, Ordering::Release);
     }
 
+    #[inline]
     fn release(&self, cost: usize) {
-        let old = self.bytes.fetch_sub(cost, Ordering::AcqRel);
+        let old = self.bytes.fetch_sub(cost, Ordering::SeqCst);
         debug_assert!(old >= cost);
+    }
+
+    #[inline]
+    fn notify_writable(&self) {
+        // The sender publishes its waiter before checking bytes again. In the
+        // same SeqCst order we release bytes before checking for waiters, so
+        // at least one side observes the other even on a failed reservation.
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            self.writable.notify_waiters();
+        }
+    }
+
+    #[inline]
+    fn wake_reader(&self) -> bool {
+        // Pairs with poll_recv's reader_waiting.store(true, SeqCst) before its
+        // second pop attempt and caller's fence(SeqCst) after items.push.
+        if self.reader_waiting.load(Ordering::SeqCst)
+            && self.reader_waiting.swap(false, Ordering::AcqRel)
+        {
+            self.readable.wake();
+            return true;
+        }
+        false
     }
 
     fn discard(&self) {
         while let Some((_, cost)) = self.items.pop() {
             self.release(cost);
         }
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    #[inline]
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -199,6 +249,7 @@ impl<T> CloseHandle<T> {
         self.0.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         self.0.discard();
+        self.0.reader_waiting.store(false, Ordering::Release);
         self.0.readable.wake();
         self.0.writable.notify_waiters();
     }
@@ -223,10 +274,13 @@ pub fn channel<T>(initial: usize, size: fn(&T) -> usize) -> (Sender<T>, Receiver
         updated: AtomicU64::new(0),
         completed: AtomicUsize::new(0),
         refreshing: AtomicBool::new(false),
+        ops: AtomicU32::new(0),
         bytes: AtomicUsize::new(0),
         senders: AtomicUsize::new(1),
         closed: AtomicBool::new(false),
         target: AtomicUsize::new(initial),
+        reader_waiting: AtomicBool::new(false),
+        waiters: AtomicUsize::new(0),
         readable: AtomicWaker::new(),
         writable: Notify::new(),
         size,
@@ -250,9 +304,9 @@ impl<T> Clone for Sender<T> {
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         if self.0.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Pair with Receiver::poll_recv's register + SeqCst fence so the final
-            // sender drop cannot race with a parking receiver and lose the wakeup.
+            // A reader may still be registering when the last sender exits.
             fence(Ordering::SeqCst);
+            self.0.reader_waiting.store(false, Ordering::Release);
             self.0.readable.wake();
         }
     }
@@ -263,7 +317,18 @@ pub struct Permit<'a, T> {
     cost: usize,
 }
 
+pub struct BatchPermit<'a, T> {
+    sender: &'a Sender<T>,
+    remaining: usize,
+    pushed: bool,
+}
+
 impl<T> Sender<T> {
+    #[inline]
+    fn item_overhead() -> usize {
+        std::mem::size_of::<(T, usize)>().max(1)
+    }
+
     pub fn close_handle(&self) -> CloseHandle<T> {
         CloseHandle(self.0.clone())
     }
@@ -272,26 +337,40 @@ impl<T> Sender<T> {
         self.0.closed.load(Ordering::Acquire)
     }
 
-    pub fn try_reserve(&self, bytes: usize) -> Result<Permit<'_, T>, Error> {
+    fn reserve_cost(&self, cost: usize, single: bool) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
+        self.0.refresh_maybe();
+        let mut refreshed = false;
+        loop {
+            let target = self.0.target.load(Ordering::Acquire);
+            if self
+                .0
+                .bytes
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                    if (used != 0 || !single) && cost > target.saturating_sub(used) {
+                        return None;
+                    }
+                    used.checked_add(cost)
+                })
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if refreshed {
+                return Err(Error::Full);
+            }
+            self.0.refresh();
+            refreshed = true;
+        }
+    }
 
+    pub fn try_reserve(&self, bytes: usize) -> Result<Permit<'_, T>, Error> {
         let cost = bytes
-            .checked_add(std::mem::size_of::<(T, usize)>().max(1))
+            .checked_add(Self::item_overhead())
             .ok_or(Error::Full)?;
-
-        self.0.refresh();
-        let target = self.0.target.load(Ordering::Acquire);
-        self.0
-            .bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                if used != 0 && cost > target.saturating_sub(used) {
-                    return None;
-                }
-                used.checked_add(cost)
-            })
-            .map_err(|_| Error::Full)?;
+        self.reserve_cost(cost, true)?;
 
         let permit = Permit { sender: self, cost };
         if self.is_closed() {
@@ -301,15 +380,48 @@ impl<T> Sender<T> {
         Ok(permit)
     }
 
+    /// Reserve byte credits for `count` items totaling `total_bytes` in one
+    /// atomic operation so a burst can push and wake the consumer once.
+    pub fn try_reserve_many(
+        &self,
+        count: usize,
+        total_bytes: usize,
+    ) -> Result<BatchPermit<'_, T>, Error> {
+        let overhead = count
+            .checked_mul(Self::item_overhead())
+            .ok_or(Error::Full)?;
+        let cost = total_bytes.checked_add(overhead).ok_or(Error::Full)?;
+        if cost != 0 {
+            self.reserve_cost(cost, count == 1)?;
+        } else if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        let permit = BatchPermit {
+            sender: self,
+            remaining: cost,
+            pushed: false,
+        };
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        Ok(permit)
+    }
+
     pub async fn reserve(&self, bytes: usize) -> Result<Permit<'_, T>, Error> {
         coop::cooperative(self.wait_for_capacity(bytes)).await
     }
 
     async fn wait_for_capacity(&self, bytes: usize) -> Result<Permit<'_, T>, Error> {
+        if let Ok(permit) = self.try_reserve(bytes) {
+            return Ok(permit);
+        } else if self.is_closed() {
+            return Err(Error::Closed);
+        }
         loop {
             let notified = self.0.writable.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let _waiter = WaiterGuard::enter(&self.0.waiters);
             match self.try_reserve(bytes) {
                 Err(Error::Full) => notified.await,
                 result => return result,
@@ -330,9 +442,7 @@ impl<T> Sender<T> {
 
 impl<T> Permit<'_, T> {
     pub fn send(mut self, item: T) {
-        debug_assert!(
-            (self.sender.0.size)(&item) <= self.cost - std::mem::size_of::<(T, usize)>().max(1)
-        );
+        debug_assert!((self.sender.0.size)(&item) <= self.cost - Sender::<T>::item_overhead());
         if self.sender.is_closed() {
             return;
         }
@@ -344,7 +454,7 @@ impl<T> Permit<'_, T> {
         if self.sender.0.closed.load(Ordering::Acquire) {
             self.sender.0.discard();
         }
-        self.sender.0.readable.wake();
+        self.sender.0.wake_reader();
     }
 }
 
@@ -352,8 +462,51 @@ impl<T> Drop for Permit<'_, T> {
     fn drop(&mut self) {
         if self.cost != 0 {
             self.sender.0.release(self.cost);
-            self.sender.0.writable.notify_waiters();
+            self.sender.0.notify_writable();
         }
+    }
+}
+
+impl<T> BatchPermit<'_, T> {
+    pub fn push(&mut self, item: T) {
+        let item_cost = (self.sender.0.size)(&item).checked_add(Sender::<T>::item_overhead());
+        let Some(cost) = item_cost.filter(|cost| *cost <= self.remaining) else {
+            panic!("batch exceeded reserved queue capacity");
+        };
+        if self.sender.is_closed() {
+            return;
+        }
+        self.remaining -= cost;
+        self.sender.0.items.push((item, cost));
+        self.pushed = true;
+    }
+
+    /// Finish the batch as on drop. A true result means the reader had
+    /// requested a wakeup. This is a scheduling hint, not a delivery receipt.
+    pub fn commit(mut self) -> bool {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> bool {
+        if self.remaining != 0 {
+            let unused = std::mem::take(&mut self.remaining);
+            self.sender.0.release(unused);
+            self.sender.0.notify_writable();
+        }
+        if std::mem::take(&mut self.pushed) {
+            fence(Ordering::SeqCst);
+            if self.sender.0.closed.load(Ordering::Acquire) {
+                self.sender.0.discard();
+            }
+            return self.sender.0.wake_reader();
+        }
+        false
+    }
+}
+
+impl<T> Drop for BatchPermit<'_, T> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -382,33 +535,48 @@ impl<T> Receiver<T> {
         item
     }
 
+    #[inline]
     fn complete(&mut self, cost: usize) {
         self.shared.release(cost);
-        self.shared.refresh();
         self.shared.completed.fetch_add(cost, Ordering::Relaxed);
-        self.shared.writable.notify_waiters();
+        self.shared.refresh_maybe();
+        self.shared.notify_writable();
     }
 
     pub fn close_handle(&self) -> CloseHandle<T> {
         CloseHandle(self.shared.clone())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.prefix.as_ref().is_none_or(|prefix| prefix.is_empty()) && self.shared.items.is_empty()
+    }
+
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.poll_read(cx, Self::try_recv)
+    }
+
+    fn poll_read<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut(&mut Self) -> Result<R, TryRecvError>,
+    ) -> Poll<Option<R>> {
         let budget = ready!(coop::poll_proceed(cx));
-        let result = match self.try_recv() {
-            Err(TryRecvError::Empty) => {
-                self.shared.readable.register(cx.waker());
-                // Pair with send, drop and close, then check again so a
-                // concurrent push or closure cannot miss the new waker.
-                fence(Ordering::SeqCst);
-                self.try_recv()
+        let mut result = read(self);
+        if matches!(result, Err(TryRecvError::Empty)) {
+            // Always register again. A producer may have cleared reader_waiting
+            // earlier but taken the latest waker only just before this poll.
+            self.shared.readable.register(cx.waker());
+            // Publish interest before rechecking the queue and final sender.
+            self.shared.reader_waiting.store(true, Ordering::SeqCst);
+            result = read(self);
+            if !matches!(result, Err(TryRecvError::Empty)) {
+                self.shared.reader_waiting.store(false, Ordering::Relaxed);
             }
-            result => result,
-        };
+        }
         match result {
-            Ok(item) => {
+            Ok(value) => {
                 budget.made_progress();
-                Poll::Ready(Some(item))
+                Poll::Ready(Some(value))
             }
             Err(TryRecvError::Empty) => Poll::Pending,
             Err(TryRecvError::Closed) => Poll::Ready(None),
@@ -442,24 +610,17 @@ impl<T> Receiver<T> {
         }
     }
 
-    pub async fn recv_many(&mut self, out: &mut Vec<T>, limit: usize) -> usize {
-        std::future::poll_fn(|cx| self.poll_recv_many(cx, out, limit)).await
-    }
-
-    pub fn poll_recv_many(
-        &mut self,
-        cx: &mut Context<'_>,
-        out: &mut Vec<T>,
-        limit: usize,
-    ) -> Poll<usize> {
+    /// Drain up to `limit` queued items without blocking, releasing their byte
+    /// credits in a single atomic completion.
+    pub fn try_recv_many(&mut self, out: &mut Vec<T>, limit: usize) -> Result<usize, TryRecvError> {
         if limit == 0 {
-            return Poll::Ready(0);
+            return Ok(0);
         }
-        let Some(first) = ready!(self.poll_recv(cx)) else {
-            return Poll::Ready(0);
-        };
-        out.push(first);
-        let mut count = 1;
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.prefix = None;
+            return Err(TryRecvError::Closed);
+        }
+        let mut count = 0;
         let mut cost = 0;
         while count < limit {
             if let Some(item) = self.pop_prefix() {
@@ -474,10 +635,35 @@ impl<T> Receiver<T> {
             cost += bytes;
             count += 1;
         }
-        if cost != 0 {
-            self.complete(cost);
+        if count != 0 {
+            if cost != 0 {
+                self.complete(cost);
+            }
+            return Ok(count);
         }
-        Poll::Ready(count)
+        // A final sender could have pushed between the last pop and the
+        // sender-count check. Reuse the single-item close protocol.
+        self.try_recv().map(|item| {
+            out.push(item);
+            1
+        })
+    }
+
+    pub async fn recv_many(&mut self, out: &mut Vec<T>, limit: usize) -> usize {
+        std::future::poll_fn(|cx| self.poll_recv_many(cx, out, limit)).await
+    }
+
+    pub fn poll_recv_many(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut Vec<T>,
+        limit: usize,
+    ) -> Poll<usize> {
+        if limit == 0 {
+            return Poll::Ready(0);
+        }
+        self.poll_read(cx, |rx| rx.try_recv_many(out, limit))
+            .map(Option::unwrap_or_default)
     }
 }
 
@@ -494,6 +680,80 @@ impl<T> Drop for Receiver<T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_late_wake_cannot_disarm_the_next_batch() {
+        use std::task::{Wake, Waker};
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let (tx, mut rx) = channel(256, |_: &u8| 1);
+        assert!(rx.poll_recv(&mut cx).is_pending());
+
+        // Pause a producer between clearing the flag and taking the waker.
+        assert!(tx.0.reader_waiting.swap(false, Ordering::AcqRel));
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        tx.0.readable.wake();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert!(rx.poll_recv(&mut cx).is_pending());
+
+        let mut batch = tx.try_reserve_many(2, 2).unwrap();
+        batch.push(1);
+        batch.push(2);
+        assert!(batch.commit());
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        let mut next = tx.try_reserve_many(1, 1).unwrap();
+        next.push(3);
+        assert!(!next.commit());
+        let mut out = vec![];
+        assert_eq!(rx.try_recv_many(&mut out, 3), Ok(3));
+        assert_eq!(out, [1, 2, 3]);
+        assert_eq!(tx.0.bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_batches_return_unused_credits_and_drain_after_last_sender() {
+        let (tx, mut rx) = channel(256, Vec::<u8>::len);
+        assert!(matches!(tx.try_reserve_many(2, 512), Err(Error::Full)));
+        let mut batch = tx.try_reserve_many(2, 160).unwrap();
+        batch.push(vec![1; 80]);
+        {
+            let mut send = std::pin::pin!(tx.send(vec![2; 80]));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            drop(batch);
+            assert_eq!(send.poll(&mut cx), Poll::Ready(Ok(())));
+        }
+        drop(tx);
+        rx.prepend(vec![vec![0]]);
+        let mut out = vec![];
+        assert_eq!(rx.recv_many(&mut out, 2).await, 2);
+        assert_eq!(rx.recv_many(&mut out, 2).await, 1);
+        assert_eq!(rx.recv_many(&mut out, 2).await, 0);
+        assert_eq!(out, [vec![0], vec![1; 80], vec![2; 80]]);
+        assert_eq!(rx.shared.bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn closing_during_a_batch_discards_published_and_unused_credits() {
+        let (tx, mut rx) = channel(256, Vec::<u8>::len);
+        let mut batch = tx.try_reserve_many(2, 2).unwrap();
+        batch.push(vec![1]);
+        rx.close_handle().close();
+        batch.push(vec![2]);
+        drop(batch);
+        assert_eq!(
+            rx.try_recv_many(&mut Vec::new(), 2),
+            Err(TryRecvError::Closed)
+        );
+        assert_eq!(rx.shared.bytes.load(Ordering::Acquire), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn consumption_grows_capacity_but_a_stalled_consumer_does_not() {
         let (tx, mut rx) = channel(128, Vec::<u8>::len);
@@ -509,6 +769,23 @@ mod tests {
         for _ in 0..8 {
             tx.try_send(vec![0; 80]).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_blocked_reservation_releases_its_waiter() {
+        let (tx, mut rx) = channel(256, Vec::<u8>::len);
+        tx.try_send(vec![1; 128]).unwrap();
+        let reservation = tx.reserve(128);
+        tokio::pin!(reservation);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(reservation.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tx.0.waiters.load(Ordering::Acquire), 1);
+        reservation.set(tx.reserve(8));
+        reservation.as_mut().await.unwrap().send(vec![2; 8]);
+        assert_eq!(tx.0.waiters.load(Ordering::Acquire), 0);
+        assert_eq!(rx.try_recv().unwrap(), vec![1; 128]);
+        assert_eq!(rx.try_recv().unwrap(), vec![2; 8]);
+        assert_eq!(tx.0.bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]

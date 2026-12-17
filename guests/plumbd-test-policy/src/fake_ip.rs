@@ -153,14 +153,14 @@ pub async fn run(phase: &str) -> Result<()> {
     let route = handler(
         async move |_, mut request| {
             request.destination = tcp.restore(request.destination)?;
-            forward(&stream, request).await
+            Ok(forward(&stream, request))
         },
         async move |_, mut request| {
             if request.destination.port == 53 {
                 return Ok(Outcome::hijack_dns(&dns));
             }
             request.destination = udp.restore(request.destination)?;
-            forward(&outbound, request).await
+            Ok(forward(&outbound, request))
         },
     )?;
     let (client, link) = super::ip_stack::stack("client", "192.0.2.1")?;

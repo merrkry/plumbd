@@ -224,9 +224,18 @@ pub struct IpMeta {
 }
 
 impl IpMeta {
-    /// Parse once during device offload validation and reuse the result at ingress.
+    /// Validate the IP header once at the device and reuse it at ingress.
     pub fn parse(data: &[u8]) -> Option<Self> {
         Some(parse(data)?.meta(data))
+    }
+
+    pub fn source(&self) -> std::net::IpAddr {
+        self.ip.src_addr().into()
+    }
+
+    /// Length of the IP packet without link or tunnel padding.
+    pub fn packet_len(&self) -> usize {
+        self.payload_offset() + self.ip.payload_len()
     }
 
     pub fn is_fragment(&self) -> bool {
@@ -243,7 +252,7 @@ impl IpMeta {
 
     pub(crate) fn bind<'a>(&self, data: &'a [u8]) -> Parsed<'a> {
         let start = usize::from(self.payload_offset);
-        let end = start + self.ip.payload_len();
+        let end = self.packet_len();
         debug_assert!(end <= data.len());
         Parsed {
             ip: self.ip.clone(),

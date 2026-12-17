@@ -3,6 +3,7 @@ use plumbd_core::{
     AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, Endpoint, PacketIo,
     PlatformHost, Result, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow,
     pool::{Lease, Pool},
+    server::RecvSlot,
     udp_mapping::{Mapping, Registration, Replies, UdpMappings},
 };
 use socket2::{Domain, Protocol, Socket, Type};
@@ -20,7 +21,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 thread_local! {
     // Synchronous UDP receive scratch shared by sockets on one executor thread.
     // Bounded to at most 32 maximum datagrams regardless of idle flow count.
-    static UDP_RECEIVE_SCRATCH: RefCell<Vec<Lease>> = const { RefCell::new(Vec::new()) };
+    static UDP_RECEIVE_SCRATCH: RefCell<Vec<RecvSlot<Lease>>> = const { RefCell::new(Vec::new()) };
 }
 
 struct SharedSocket {
@@ -73,7 +74,7 @@ struct NativeUdp {
     routed: Option<RoutedSocket>,
     receiver: Receiver,
     #[cfg(target_os = "linux")]
-    sender: crate::udp_batch::Sender,
+    sender: plumbd_core::udp_batch::Sender,
 }
 
 impl NativeUdp {
@@ -85,7 +86,7 @@ impl NativeUdp {
             routed,
             receiver: Receiver::new(),
             #[cfg(target_os = "linux")]
-            sender: crate::udp_batch::Sender::new(is_ipv4),
+            sender: plumbd_core::udp_batch::Sender::new(is_ipv4),
         }
     }
 }
@@ -112,45 +113,38 @@ impl Receiver {
         &self,
         socket: &UdpSocket,
         delivery: &mut Delivery<'_>,
-        buffers: &mut Vec<Lease>,
+        buffers: &mut Vec<RecvSlot<Lease>>,
     ) -> io::Result<(usize, usize)> {
         debug_assert!((1..=32).contains(&self.batch));
         while buffers.len() < self.batch {
-            buffers.push(self.pool.acquire(65536));
+            buffers.push(RecvSlot {
+                buffer: self.pool.acquire(65536),
+                meta: None,
+            });
         }
         let buffers = &mut buffers[..self.batch];
-        let mut lengths = [0usize; 32];
-        let mut sources = [SocketAddr::from(([0; 4], 0)); 32];
-        #[cfg(target_os = "linux")]
-        let mut segments = [0u16; 32];
-        #[cfg(not(target_os = "linux"))]
-        let segments = [0u16; 32];
-
         #[cfg(target_os = "linux")]
         let count = socket.try_io(Interest::READABLE, || {
-            crate::udp_batch::receive(
-                socket,
-                buffers,
-                &mut lengths,
-                &mut segments,
-                matches!(delivery, Delivery::Shared(_)).then_some(&mut sources),
-            )
+            plumbd_core::udp_batch::try_recv_batch(socket, buffers)
         })?;
         #[cfg(not(target_os = "linux"))]
-        let count = socket
-            .try_recv_from(buffers[0].as_mut())
-            .map(|(n, source)| {
-                sources[0] = source;
-                lengths[0] = n;
-                1
-            })?;
+        let count = {
+            let (len, peer) = socket.try_recv_from(buffers[0].buffer.as_mut())?;
+            buffers[0].meta = Some(plumbd_core::server::RecvMeta {
+                len,
+                segment_size: 0,
+                peer,
+            });
+            1
+        };
 
         let mut datagrams = 0;
-        for (i, buffer) in buffers.iter_mut().enumerate().take(count) {
-            let length = lengths[i];
-            if length == usize::MAX {
+        for slot in &mut buffers[..count] {
+            let Some(meta) = slot.meta else {
                 continue;
-            }
+            };
+            let length = meta.len;
+            let buffer = &mut slot.buffer;
             // Compact-copy datagrams using at most half of a 64 KiB receive lease
             // so queued replies never pin disproportionately large scratch slabs.
             let payload = if length > 32768 {
@@ -158,10 +152,10 @@ impl Receiver {
             } else {
                 self.pool.copy(&buffer.as_ref()[..length])
             };
-            let size = if segments[i] == 0 {
+            let size = if meta.segment_size == 0 {
                 length.max(1)
             } else {
-                usize::from(segments[i])
+                usize::from(meta.segment_size)
             };
             let mut offset = 0;
             loop {
@@ -173,7 +167,7 @@ impl Receiver {
                 };
                 datagrams += 1;
                 match delivery {
-                    Delivery::Shared(replies) => replies.deliver(sources[i], packet),
+                    Delivery::Shared(replies) => replies.deliver(meta.peer, packet),
                     Delivery::Private(out) => out.push(packet),
                 }
                 if end == length {
@@ -235,7 +229,7 @@ impl PacketIo for NativeUdp {
             return Poll::Ready(Ok(0));
         }
         #[cfg(target_os = "linux")]
-        let packets = &packets[..packets.len().min(crate::udp_batch::MAX_BATCH)];
+        let packets = &packets[..packets.len().min(32)];
         #[cfg(not(target_os = "linux"))]
         let packets = &packets[..1];
         loop {
@@ -471,7 +465,7 @@ fn bind_udp_socket(
 
     let socket = UdpSocket::from_std(raw.into())?;
     #[cfg(target_os = "linux")]
-    if let Err(error) = crate::udp_batch::enable_gro(&socket) {
+    if let Err(error) = plumbd_core::udp_batch::enable_gro(&socket) {
         tracing::debug!(%error, "UDP GRO unavailable");
     }
     Ok(socket)

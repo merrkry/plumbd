@@ -2,7 +2,7 @@
 //! interoperability suites via `plumbd run --policy`.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, credentials, engine, export_policy, forwarder, system, types,
+    PolicyHandler, credentials, engine, export_policy, forward, handler, system, types,
 };
 use std::env;
 
@@ -304,7 +304,13 @@ impl PolicyHandler for E2ePolicy {
             return wireguard::run(tun_config()?, &path).await;
         }
         let outbound = setup_outbound()?;
-        let route = forwarder(outbound)?;
+        // Exercise the guest routing callback on every session, including
+        // benchmarks. A fixed forwarder is installed entirely on the host.
+        let tcp = outbound.clone();
+        let route = handler(
+            async move |_, request| Ok(forward(&tcp, request)),
+            async move |_, request| Ok(forward(&outbound, request)),
+        )?;
         serve(&route).await
     }
 }

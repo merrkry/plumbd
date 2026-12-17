@@ -1,3 +1,4 @@
+use super::{FlowEvent, FlowWake};
 use crate::{
     packet::{FlowId, FlowKey},
     transmit::Transmit,
@@ -23,7 +24,7 @@ use tokio::{
     time::Instant,
 };
 
-pub(super) struct Transfer {
+pub(crate) struct Transfer {
     pub flow: FlowKey,
     pub generation: u64,
     io: BoxPacketIo,
@@ -36,7 +37,7 @@ pub(super) struct Transfer {
 pub(super) struct Handoff {
     pub flow: FlowKey,
     pub generation: u64,
-    pub sender: mpsc::UnboundedSender<Transfer>,
+    pub sender: mpsc::UnboundedSender<FlowEvent>,
     pub activity: Activity,
     pub cancel: CancelHandle,
     pub handed_off: Arc<AtomicBool>,
@@ -51,7 +52,7 @@ impl UdpDirectHandoff for Handoff {
     ) -> BoxFuture<'static, io::Result<()>> {
         self.handed_off.store(true, Ordering::Release);
         let (done, completion) = oneshot::channel();
-        let result = self.sender.send(Transfer {
+        let result = self.sender.send(FlowEvent::UdpTransfer(Box::new(Transfer {
             flow: self.flow,
             generation: self.generation,
             io,
@@ -59,7 +60,7 @@ impl UdpDirectHandoff for Handoff {
             counters,
             activity: self.activity,
             done,
-        });
+        })));
         let cancel_on_drop = self.cancel.cancel_on_drop(CancelCause::Cancelled);
         Box::pin(async move {
             let _cancel_on_drop = cancel_on_drop;
@@ -68,24 +69,6 @@ impl UdpDirectHandoff for Handoff {
                 .await
                 .map_err(|_| io::Error::other("IP UDP transfer stopped"))
         })
-    }
-}
-
-struct Ready {
-    id: FlowId,
-    sender: mpsc::UnboundedSender<FlowId>,
-    queued: AtomicBool,
-}
-
-impl Wake for Ready {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            let _ = self.sender.send(self.id);
-        }
     }
 }
 
@@ -101,7 +84,7 @@ struct State {
     counters: Arc<TrafficCounters>,
     activity: Activity,
     done: Option<oneshot::Sender<()>>,
-    ready: Arc<Ready>,
+    ready: Arc<FlowWake>,
 }
 
 pub(super) struct Direct {
@@ -110,7 +93,7 @@ pub(super) struct Direct {
 }
 
 impl Direct {
-    pub fn new(mut transfer: Transfer, sender: mpsc::UnboundedSender<FlowId>) -> Self {
+    pub fn new(mut transfer: Transfer, sender: mpsc::UnboundedSender<FlowEvent>) -> Self {
         let mut pending = VecDeque::new();
         let mut bytes = 0;
         // The worker processes this transfer between input frames. Its old queue
@@ -120,11 +103,10 @@ impl Direct {
             pending.push_back(packet);
         }
         let reply = udp::reply_flow(transfer.flow, transfer.flow.destination);
-        let ready = Arc::new(Ready {
-            id: FlowId::Udp(transfer.flow, transfer.generation),
+        let ready = Arc::new(FlowWake::new(
+            FlowId::Udp(transfer.flow, transfer.generation),
             sender,
-            queued: AtomicBool::new(false),
-        });
+        ));
         let waker = Waker::from(ready.clone());
         let direct = Self {
             waker,
@@ -151,10 +133,8 @@ impl Direct {
         self.state.ready.wake_by_ref();
     }
 
-    /// Clear the deduplication flag when the worker consumes a ready event from
-    /// its runnable queue, not when driving this flow via output-capacity wakeups.
-    pub fn clear_queued(&self) {
-        self.state.ready.queued.store(false, Ordering::Release);
+    pub fn consume_ready(&self) {
+        self.state.ready.consume();
     }
 
     pub fn enqueue(&mut self, packet: Bytes, now: Instant) -> bool {
@@ -430,7 +410,7 @@ mod tests {
         );
         let (output, mut packets) = queue::channel(1, Transmit::size);
         output
-            .try_send(Transmit::Packet(vec![0; 40].into()))
+            .try_send(Transmit::Packet(Bytes::from(vec![0; 40]).into()))
             .unwrap();
         let now = Instant::now();
         assert!(matches!(direct.poll(&output, now), Progress::Blocked(_)));
@@ -686,7 +666,7 @@ mod tests {
         assert_eq!(count, 1);
 
         // Once the runnable event is consumed and cleared, a subsequent wake queues again.
-        direct.clear_queued();
+        direct.consume_ready();
         direct.wake();
         assert!(events.try_recv().is_ok());
         assert!(events.try_recv().is_err());

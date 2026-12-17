@@ -13,7 +13,9 @@ use gotatun_noise::{
 use gotatun_packet::{Packet, WgKind};
 use ip_network::IpNetwork;
 use ip_network_table::IpNetworkTable;
-use plumbd_ip::{Attachable, IpCidr, IpInterface, unicast};
+use parking_lot::Mutex;
+use plumbd_core::pool::PacketBuffer;
+use plumbd_ip::{Attachable, IpCidr, IpInterface, IpMeta, PacketData, Received, unicast};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -81,26 +83,46 @@ struct Device {
     public: PublicKey,
     limiter: Arc<RateLimiter>,
     by_key: HashMap<[u8; 32], usize>,
-    prefixes: IpNetworkTable<usize>,
-    peers: Vec<Peer>,
+    prefixes: AllowedIps,
+    peers: Vec<Mutex<Peer>>,
     local: SocketAddr,
     mtu: u16,
     receivers: Receivers,
 }
 
+// A short prefix list fits in a few cache lines. Keep the radix table
+// for larger configurations, and use the same longest-match rule in both.
+enum AllowedIps {
+    Small(Vec<(IpNetwork, usize)>),
+    Table(Box<IpNetworkTable<usize>>),
+}
+
+impl From<IpNetworkTable<usize>> for AllowedIps {
+    fn from(table: IpNetworkTable<usize>) -> Self {
+        let (v4, v6) = table.len();
+        if v4 + v6 > 16 {
+            return Self::Table(Box::new(table));
+        }
+        let mut entries: Vec<_> = table.iter().map(|(net, &peer)| (net, peer)).collect();
+        entries.sort_unstable_by_key(|(net, _)| std::cmp::Reverse(net.netmask()));
+        Self::Small(entries)
+    }
+}
+
 // Each peer can have several live receiver indices during a rekey.
 struct Receivers {
     indices: IndexTable,
-    owners: HashMap<u32, usize>,
+    owners: Mutex<HashMap<u32, usize>>,
 }
 
-enum Output {
-    Network(SocketAddr, Packet),
-    Stack(Packet),
-}
+type Datagram = (SocketAddr, Packet);
 
 impl Receivers {
-    fn network(&mut self, peer: usize, to: SocketAddr, packet: WgKind) -> Output {
+    fn lookup(&self, index: u32) -> Option<usize> {
+        self.owners.lock().get(&index).copied()
+    }
+
+    fn network(&self, peer: usize, to: SocketAddr, packet: WgKind) -> Datagram {
         // The sender index we advertise is the receiver index on replies.
         let index = match &packet {
             WgKind::HandshakeInit(p) => Some(p.sender_idx.get()),
@@ -108,14 +130,28 @@ impl Receivers {
             _ => None,
         };
         if let Some(index) = index {
-            self.owners.insert(index, peer);
+            self.owners.lock().insert(index, peer);
         }
-        Output::Network(to, packet.into())
+        (to, packet.into())
     }
 
-    fn prune(&mut self) {
-        self.owners.retain(|idx, _| self.indices.in_use(*idx));
+    fn prune(&self) {
+        self.owners
+            .lock()
+            .retain(|idx, _| self.indices.in_use(*idx));
     }
+}
+
+struct Encrypted {
+    from: SocketAddr,
+    allocation: usize,
+    kind: WgKind,
+}
+
+#[derive(Default)]
+struct ReceiveBatch {
+    pending: Vec<(usize, Encrypted)>,
+    decrypted: Vec<(usize, usize, Packet)>,
 }
 
 impl Device {
@@ -138,7 +174,7 @@ impl Device {
         let public = PublicKey::from(&private);
         let limiter = Arc::new(RateLimiter::new(&public, 100));
         let mut prefixes = IpNetworkTable::new();
-        let mut by_key = HashMap::new();
+        let mut by_key = HashMap::with_capacity(peers.len());
         let mut states = Vec::with_capacity(peers.len());
         for (index, peer) in peers.into_iter().enumerate() {
             let key = PublicKey::from(peer.public_key);
@@ -159,7 +195,7 @@ impl Device {
                     return Err(format!("duplicate WireGuard AllowedIPs prefix {network}"));
                 }
             }
-            states.push(Peer {
+            states.push(Mutex::new(Peer {
                 public_key: peer.public_key,
                 endpoint: peer.endpoint,
                 tunnel: Tunn::new(
@@ -170,101 +206,173 @@ impl Device {
                     indices.clone(),
                     limiter.clone(),
                 ),
-            });
+            }));
         }
         Ok(Self {
             private,
             public,
             limiter,
             by_key,
-            prefixes,
+            prefixes: prefixes.into(),
             peers: states,
             local,
             mtu,
             receivers: Receivers {
                 indices,
-                owners: HashMap::new(),
+                owners: Mutex::default(),
             },
         })
     }
 
     fn owner(&self, ip: IpAddr) -> Option<usize> {
-        self.prefixes.longest_match(ip).map(|(_, index)| *index)
-    }
-
-    fn outgoing(&mut self, packet: Packet, mut emit: impl FnMut(Output)) {
-        if packet.len() > usize::from(self.mtu) {
-            return;
-        }
-        let Ok(packet) = packet.try_into_ip() else {
-            return;
-        };
-        let Some(index) = packet.destination().and_then(|ip| self.owner(ip)) else {
-            return;
-        };
-        let peer = &mut self.peers[index];
-        if let Some(to) = peer.endpoint
-            && let Some(data) = peer
-                .tunnel
-                .handle_outgoing_packet(packet.into_bytes(), || self.mtu)
-        {
-            emit(self.receivers.network(index, to, data));
+        match &self.prefixes {
+            AllowedIps::Small(entries) => entries
+                .iter()
+                .find(|(net, _)| net.contains(ip))
+                .map(|&(_, peer)| peer),
+            AllowedIps::Table(table) => table.longest_match(ip).map(|(_, &peer)| peer),
         }
     }
 
-    fn incoming(&mut self, from: SocketAddr, packet: Packet, mut emit: impl FnMut(Output)) {
-        let packet = match self.limiter.verify_packet(from, packet) {
-            Ok(valid) => valid,
-            Err(TunnResult::WriteToNetwork(cookie)) => {
-                emit(Output::Network(from, cookie.into()));
-                return;
-            }
-            Err(_) => return,
-        };
-        let index = match &packet {
-            WgKind::HandshakeInit(p) => parse_handshake_anon(&self.private, &self.public, p)
-                .ok()
-                .and_then(|h| self.by_key.get(&h.peer_static_public)),
-            WgKind::HandshakeResp(p) => self.receivers.owners.get(&p.receiver_idx.get()),
-            WgKind::CookieReply(p) => self.receivers.owners.get(&p.receiver_idx.get()),
-            WgKind::Data(p) => self.receivers.owners.get(&p.header.receiver_idx.get()),
-        };
-        let Some(&index) = index else { return };
-        let peer = &mut self.peers[index];
-        match peer.tunnel.handle_incoming_packet(packet) {
-            // A cookie reply cannot authenticate an endpoint change.
-            TunnResult::Err(_) | TunnResult::Done => {}
-            TunnResult::WriteToNetwork(response) => {
-                peer.endpoint = Some(from);
-                let queued = peer.tunnel.get_queued_packets(|| self.mtu);
-                for packet in std::iter::once(response).chain(queued) {
-                    emit(self.receivers.network(index, from, packet));
-                }
-            }
-            TunnResult::WriteToTunnel(packet) => {
-                peer.endpoint = Some(from);
-                if packet.is_empty() {
-                    // An authenticated keepalive can also move the endpoint.
-                    return;
-                }
-                let Ok(ip) = packet.try_into_ipvx() else {
-                    return;
+    // Process adjacent packets in order. Only GotaTun and the peer's
+    // endpoint need serialization. Limit each turn to let RX and TX alternate.
+    fn process<T>(
+        &self,
+        packets: &mut Vec<(usize, T)>,
+        mut handle: impl FnMut(usize, &mut Peer, T),
+    ) {
+        let mut packets = packets.drain(..).peekable();
+        while let Some(&(index, _)) = packets.peek() {
+            let mut peer = self.peers[index].lock();
+            for _ in 0..16 {
+                let Some((_, packet)) = packets.next_if(|(i, _)| *i == index) else {
+                    break;
                 };
-                let (source, packet): (IpAddr, Packet) = ip.either(
-                    |v4| (v4.header.source().into(), v4.into_bytes()),
-                    |v6| (v6.header.source().into(), v6.into_bytes()),
-                );
-                if self.owner(source) == Some(index) {
-                    emit(Output::Stack(packet));
-                }
+                handle(index, &mut peer, packet);
             }
         }
     }
 
-    fn tick(&mut self, mut emit: impl FnMut(Output)) {
+    fn outgoing(
+        &self,
+        packets: impl Iterator<Item = Packet>,
+        pending: &mut Vec<(usize, Packet)>,
+        out: &mut Vec<Datagram>,
+    ) {
+        debug_assert!(pending.is_empty());
+        pending.extend(packets.filter_map(|packet| {
+            if packet.len() > usize::from(self.mtu) {
+                return None;
+            }
+            let packet = packet.try_into_ip().ok()?;
+            let index = self.owner(packet.destination()?)?;
+            Some((index, packet.into_bytes()))
+        }));
+        self.process(pending, |index, peer, packet| {
+            if let Some(to) = peer.endpoint
+                && let Some(data) = peer.tunnel.handle_outgoing_packet(packet, || self.mtu)
+            {
+                out.push(self.receivers.network(index, to, data));
+            }
+        });
+    }
+
+    fn incoming(
+        &self,
+        datagrams: impl Iterator<Item = Datagram>,
+        batch: &mut ReceiveBatch,
+        mut reply: impl FnMut(Datagram),
+        out: &mut Vec<Received>,
+    ) {
+        debug_assert!(batch.pending.is_empty() && batch.decrypted.is_empty());
+        // Session indices can be reused after a rekey. Only cache a lookup
+        // during classification, before this batch changes any peer state.
+        let mut last = None;
+        for (from, mut packet) in datagrams {
+            // Decryption advances past the transport header. Charge the
+            // original allocation, including the bytes before the IP packet.
+            let allocation = packet.buf_mut().capacity();
+            let kind = match self.limiter.verify_packet(from, packet) {
+                Ok(valid) => valid,
+                Err(TunnResult::WriteToNetwork(cookie)) => {
+                    reply((from, cookie.into()));
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let index = match &kind {
+                WgKind::HandshakeInit(p) => parse_handshake_anon(&self.private, &self.public, p)
+                    .ok()
+                    .and_then(|h| self.by_key.get(&h.peer_static_public).copied()),
+                WgKind::HandshakeResp(p) => self.receivers.lookup(p.receiver_idx.get()),
+                WgKind::CookieReply(p) => self.receivers.lookup(p.receiver_idx.get()),
+                WgKind::Data(p) => {
+                    let receiver = p.header.receiver_idx.get();
+                    if let Some((id, peer)) = last
+                        && id == receiver
+                    {
+                        Some(peer)
+                    } else {
+                        let owner = self.receivers.lookup(receiver);
+                        last = owner.map(|peer| (receiver, peer));
+                        owner
+                    }
+                }
+            };
+            if let Some(index) = index {
+                batch.pending.push((
+                    index,
+                    Encrypted {
+                        from,
+                        allocation,
+                        kind,
+                    },
+                ));
+            }
+        }
+
+        self.process(&mut batch.pending, |index, peer, packet| {
+            let from = packet.from;
+            match peer.tunnel.handle_incoming_packet(packet.kind) {
+                // Cookies do not authenticate an endpoint change.
+                TunnResult::Err(_) | TunnResult::Done => {}
+                TunnResult::WriteToNetwork(response) => {
+                    peer.endpoint = Some(from);
+                    let queued = peer.tunnel.get_queued_packets(|| self.mtu);
+                    for packet in std::iter::once(response).chain(queued) {
+                        reply(self.receivers.network(index, from, packet));
+                    }
+                }
+                TunnResult::WriteToTunnel(inner) => {
+                    // Authenticated keepalives may also move the endpoint.
+                    peer.endpoint = Some(from);
+                    if !inner.is_empty() {
+                        batch.decrypted.push((index, packet.allocation, inner));
+                    }
+                }
+            }
+        });
+
+        for (index, allocation, mut packet) in batch.decrypted.drain(..) {
+            let mut data = PacketBuffer::new(std::mem::take(packet.buf_mut()), allocation);
+            // Use the same validated header for AllowedIPs, padding and routing.
+            let Some(ip) = IpMeta::parse(&data) else {
+                continue;
+            };
+            if self.owner(ip.source()) == Some(index) {
+                data.truncate(ip.packet_len());
+                let mut frame = Received::from_data(PacketData::Mutable(data), allocation);
+                frame.ip = Some(ip);
+                out.push(frame);
+            }
+        }
+    }
+
+    fn tick(&self, mut emit: impl FnMut(Datagram)) {
         self.limiter.try_reset_count();
         self.receivers.prune();
-        for (index, peer) in self.peers.iter_mut().enumerate() {
+        for (index, peer) in self.peers.iter().enumerate() {
+            let mut peer = peer.lock();
             if let Some(to) = peer.endpoint
                 && let Ok(Some(packet)) = peer.tunnel.update_timers()
             {

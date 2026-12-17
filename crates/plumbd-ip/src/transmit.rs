@@ -1,4 +1,4 @@
-use crate::{TcpOffload, storage};
+use crate::{PacketData, TcpOffload, storage};
 use bytes::Bytes;
 use std::net::SocketAddr;
 
@@ -6,10 +6,10 @@ use std::net::SocketAddr;
 /// all associations share the same fragment identification state.
 #[derive(Debug)]
 pub(crate) enum Transmit {
-    Packet(Bytes),
+    Packet(PacketData),
     /// Forwarded packets retain individual buffers outside the TCP packet arena.
     Forwarded {
-        packet: Bytes,
+        packet: PacketData,
         allocation_size: usize,
     },
     PacketVectors {

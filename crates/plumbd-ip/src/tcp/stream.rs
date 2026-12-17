@@ -29,6 +29,72 @@ impl Stream {
             write_eof: false,
         }
     }
+    // Register only when the operation would block. Recheck after registration
+    // so a concurrent enqueue, reset or FIN cannot leave us asleep.
+    fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut registered = false;
+        loop {
+            if self.shared.reset.load(Ordering::Acquire) {
+                return Poll::Ready(Err(reset_error()));
+            }
+            // Read EOF before the last pop. FIN is published after all data.
+            let eof = self.shared.eof.load(Ordering::Acquire);
+            if self.head.is_empty()
+                && let Some(bytes) = self.shared.incoming.pop()
+            {
+                self.head = bytes;
+            }
+            if !self.head.is_empty() || eof {
+                self.read_eof = self.head.is_empty();
+                return Poll::Ready(Ok(()));
+            }
+            if registered {
+                return Poll::Pending;
+            }
+            self.shared.reader.register(cx.waker());
+            registered = true;
+        }
+    }
+
+    fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        len: usize,
+        take: impl FnOnce(usize) -> Bytes,
+    ) -> Poll<io::Result<usize>> {
+        let budget = ready!(coop::poll_proceed(cx));
+        let mut registered = false;
+        loop {
+            if self.shared.reset.load(Ordering::Acquire) {
+                return Poll::Ready(Err(reset_error()));
+            }
+            if self.write_eof {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if len == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            let tx = &self.shared.tx;
+            let available = tx
+                .target
+                .load(Ordering::Acquire)
+                .saturating_sub(tx.outstanding.load(Ordering::Acquire));
+            let n = len.min(available);
+            if n != 0 {
+                let bytes = take(n);
+                tx.outstanding.fetch_add(n, Ordering::Release);
+                self.shared.outgoing.push(bytes);
+                self.shared.wake();
+                budget.made_progress();
+                return Poll::Ready(Ok(n));
+            }
+            if registered {
+                return Poll::Pending;
+            }
+            self.shared.writer.register(cx.waker());
+            registered = true;
+        }
+    }
 }
 
 impl Drop for Stream {
@@ -50,42 +116,26 @@ impl AsyncRead for Stream {
             return Poll::Ready(Ok(()));
         }
         let budget = ready!(coop::poll_proceed(cx));
-        self.shared.reader.register(cx.waker());
-        if self.shared.reset.load(Ordering::Acquire) {
-            return Poll::Ready(Err(reset_error()));
-        }
+        ready!(self.poll_head(cx))?;
         let before = out.filled().len();
-        while out.remaining() != 0 {
-            if self.head.is_empty() {
-                let Some(bytes) = self.shared.incoming.pop() else {
-                    break;
-                };
-                self.head = bytes;
-            }
+        while !self.head.is_empty() {
             let n = out.remaining().min(self.head.len());
             out.put_slice(&self.head[..n]);
             self.head.advance(n);
+            if out.remaining() == 0 {
+                break;
+            }
+            let Some(bytes) = self.shared.incoming.pop() else {
+                break;
+            };
+            self.head = bytes;
         }
         let n = out.filled().len() - before;
         if n != 0 {
-            let old = self.shared.rx.outstanding.fetch_sub(n, Ordering::AcqRel);
-            debug_assert!(old >= n);
-            self.shared.rx.released.fetch_add(n, Ordering::Release);
-            self.shared.wake();
-            budget.made_progress();
-            return Poll::Ready(Ok(()));
+            self.consume_chunk(n);
         }
-        if self.shared.eof.load(Ordering::Acquire) {
-            if let Some(bytes) = self.shared.incoming.pop() {
-                self.head = bytes;
-                return self.poll_read(cx, out);
-            }
-            self.read_eof = true;
-            budget.made_progress();
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
+        budget.made_progress();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -95,33 +145,9 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let budget = ready!(coop::poll_proceed(cx));
-        self.shared.writer.register(cx.waker());
-        if self.shared.reset.load(Ordering::Acquire) {
-            return Poll::Ready(Err(reset_error()));
-        }
-        if self.write_eof {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let available = self
-            .shared
-            .tx
-            .target
-            .load(Ordering::Acquire)
-            .saturating_sub(self.shared.tx.outstanding.load(Ordering::Acquire));
-        let n = data.len().min(available).min(65536);
-        if n == 0 {
-            return Poll::Pending;
-        }
-        let bytes = self.shared.pool.copy(&data[..n]);
-        self.shared.tx.outstanding.fetch_add(n, Ordering::Release);
-        self.shared.outgoing.push(bytes);
-        self.shared.wake();
-        budget.made_progress();
-        Poll::Ready(Ok(n))
+        self.poll_send(cx, data.len().min(65536), |n| {
+            self.shared.pool.copy(&data[..n])
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -164,16 +190,17 @@ impl ProxyStream for Stream {
             return Some(Box::pin(async { Err(reset_error()) }));
         }
         let (done, completion) = oneshot::channel();
-        self.shared.attachment.push(direct::Attachment {
+        *self.shared.attachment.lock() = Some(direct::Attachment {
             peer,
             prefix,
             head,
             counters: counters.clone(),
             done,
         });
+        self.shared.has_attachment.store(true, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.shared.retired.load(Ordering::Relaxed) {
-            while let Some(attachment) = self.shared.attachment.pop() {
+            if let Some(attachment) = self.shared.attachment.lock().take() {
                 drop(attachment);
             }
         } else {
@@ -196,29 +223,9 @@ impl ProxyStream for Stream {
         _: &mut ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
         let budget = ready!(coop::poll_proceed(cx));
-        self.shared.reader.register(cx.waker());
-        if self.shared.reset.load(Ordering::Acquire) {
-            return Poll::Ready(Err(reset_error()));
-        }
-        if self.head.is_empty()
-            && let Some(bytes) = self.shared.incoming.pop()
-        {
-            self.head = bytes;
-        }
-        if !self.head.is_empty() {
-            budget.made_progress();
-            return Poll::Ready(Ok(std::mem::take(&mut self.head)));
-        }
-        if self.shared.eof.load(Ordering::Acquire) {
-            if let Some(bytes) = self.shared.incoming.pop() {
-                budget.made_progress();
-                return Poll::Ready(Ok(bytes));
-            }
-            self.read_eof = true;
-            Poll::Ready(Ok(Bytes::new()))
-        } else {
-            Poll::Pending
-        }
+        ready!(self.poll_head(cx))?;
+        budget.made_progress();
+        Poll::Ready(Ok(std::mem::take(&mut self.head)))
     }
 
     fn needs_consume_chunk(&self) -> bool {
@@ -237,31 +244,6 @@ impl ProxyStream for Stream {
         cx: &mut Context<'_>,
         bytes: &mut Bytes,
     ) -> Poll<io::Result<usize>> {
-        let budget = ready!(coop::poll_proceed(cx));
-        self.shared.writer.register(cx.waker());
-        if self.shared.reset.load(Ordering::Acquire) {
-            return Poll::Ready(Err(reset_error()));
-        }
-        if self.write_eof {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let available = self
-            .shared
-            .tx
-            .target
-            .load(Ordering::Acquire)
-            .saturating_sub(self.shared.tx.outstanding.load(Ordering::Acquire));
-        let n = bytes.len().min(available);
-        if n == 0 {
-            return Poll::Pending;
-        }
-        self.shared.tx.outstanding.fetch_add(n, Ordering::Release);
-        self.shared.outgoing.push(bytes.split_to(n));
-        self.shared.wake();
-        budget.made_progress();
-        Poll::Ready(Ok(n))
+        self.poll_send(cx, bytes.len(), |n| bytes.split_to(n))
     }
 }

@@ -10,7 +10,6 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use plumbd_core::{BoxFuture, Context, InboundHandler, TcpCongestionControl, queue};
-use plumbd_netstack::wire::IpRepr;
 use std::{
     io,
     num::NonZeroU64,
@@ -28,7 +27,9 @@ pub(crate) struct Inputs {
     pub inbox: queue::Receiver<Forwarded>,
 }
 
-type Runner = Box<dyn FnOnce(IpContext, Vec<Inputs>) -> BoxFuture<'static, io::Result<()>> + Send>;
+type Runner = Box<
+    dyn FnOnce(IpContext, Vec<Inputs>) -> io::Result<BoxFuture<'static, io::Result<()>>> + Send,
+>;
 type Driver =
     Box<dyn FnOnce(&Context, &Context) -> io::Result<BoxFuture<'static, io::Result<()>>> + Send>;
 
@@ -75,6 +76,7 @@ pub struct IpInterface {
     name: String,
     mtu: usize,
     queues: usize,
+    dedicated: bool,
     id: InterfaceId,
     pub udp_idle_timeout: Duration,
     pub congestion_control: TcpCongestionControl,
@@ -88,12 +90,22 @@ impl IpInterface {
         mtu: u16,
         queues: Vec<(R, W)>,
     ) -> Self {
-        Self::from_queues(
-            name.into(),
-            mtu,
-            queues.into_iter().map(|queue| move || Ok(queue)).collect(),
-            false,
-        )
+        Self::from_queues(name.into(), mtu, queues.len(), false, move |_, _| {
+            Ok(queues.into_iter().map(|queue| move || Ok(queue)).collect())
+        })
+    }
+
+    /// Claim a single transport synchronously at stack startup, before any
+    /// worker runs. The two halves own receive and transmit readiness.
+    pub fn open<R: PacketReceive + 'static, W: PacketSend + 'static>(
+        name: impl Into<String>,
+        mtu: u16,
+        start: impl FnOnce(&Context, &Context) -> io::Result<(R, W)> + Send + 'static,
+    ) -> Self {
+        Self::from_queues(name.into(), mtu, 1, false, move |admission, work| {
+            let queue = start(admission, work)?;
+            Ok(vec![move || Ok(queue)])
+        })
     }
 
     /// Run a packet protocol alongside the interface workers. Startup claims
@@ -131,10 +143,16 @@ impl IpInterface {
         W: PacketSend + 'static,
         Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
     {
-        Self::from_queues(name, mtu, queues, true)
+        Self::from_queues(name, mtu, queues.len(), true, move |_, _| Ok(queues))
     }
 
-    fn from_queues<R, W, Q>(name: String, mtu: u16, queues: Vec<Q>, dedicated: bool) -> Self
+    fn from_queues<R, W, Q>(
+        name: String,
+        mtu: u16,
+        count: usize,
+        dedicated: bool,
+        start: impl FnOnce(&Context, &Context) -> io::Result<Vec<Q>> + Send + 'static,
+    ) -> Self
     where
         R: PacketReceive + 'static,
         W: PacketSend + 'static,
@@ -144,13 +162,18 @@ impl IpInterface {
         Self {
             name,
             mtu,
-            queues: queues.len(),
+            queues: count,
+            dedicated,
             id: InterfaceId::next(),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             congestion_control: TcpCongestionControl::default(),
             driver: None,
             run: Box::new(move |context, packets| {
-                Box::pin(run_workers(queues, mtu, context, dedicated, packets))
+                let queues = start(&context.admission, &context.work)?;
+                debug_assert_eq!(queues.len(), count);
+                Ok(Box::pin(run_workers(
+                    queues, mtu, context, dedicated, packets,
+                )))
             }),
         }
     }
@@ -192,34 +215,57 @@ pub struct IpStack {
     local: Option<queue::Sender<Received>>,
 }
 
+mod ownership;
+use ownership::FlowDirectory;
+pub(crate) use ownership::QueueOwner;
+
 pub(crate) struct Egress {
     hash: ahash::RandomState,
+    directory: Option<Arc<FlowDirectory>>,
     pub inboxes: Vec<queue::Sender<Forwarded>>,
     pub mtu: usize,
+    pub dedicated: bool,
     pub congestion_control: TcpCongestionControl,
     pub capabilities: Vec<std::sync::OnceLock<crate::tcp::Link>>,
     pub queues: Vec<queue::Sender<Transmit>>,
 }
 
+// A route change can redirect a full TCP window to a cold worker inbox.
+// This queue carries traffic for existing sessions across workers and has
+// an independent budget from device output and fragment reassembly.
+const WORKER_INBOX_INITIAL_BYTES: usize = 2 * 1024 * 1024;
+
 impl Egress {
-    fn new(link: &IpInterface) -> (Self, Vec<Inputs>) {
+    fn new(link: &IpInterface, link_count: usize) -> (Self, Vec<Inputs>) {
+        const MIB: usize = 1024 * 1024;
+        // Forwarders from other links can converge on one queue and cannot
+        // wait for its writer. Base the initial budget on 1024 MTU-sized
+        // packets, bounded in bytes for both small and jumbo frames.
+        // Queues charge retained storage only as packets arrive.
+        let tx_bytes = if link_count > 1 {
+            (1024 * link.mtu).clamp(4 * MIB, 6 * MIB)
+        } else {
+            MIB
+        };
         let mut queues = Vec::new();
         let mut inboxes = Vec::new();
         let inputs = (0..link.queues)
             .map(|_| {
-                let (output, packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
-                let (sender, inbox) =
-                    queue::channel(crate::reassembly::DEFAULT_BYTES, Forwarded::size);
+                let (output, packets) = queue::channel(tx_bytes, Transmit::size);
+                let (sender, inbox) = queue::channel(WORKER_INBOX_INITIAL_BYTES, Forwarded::size);
                 queues.push(output);
                 inboxes.push(sender);
                 Inputs { packets, inbox }
             })
             .collect();
+        let directory = (link.queues > 1).then(|| FlowDirectory::new(link.queues));
         (
             Self {
                 hash: ahash::RandomState::new(),
+                directory,
                 inboxes,
                 mtu: link.mtu,
+                dedicated: link.dedicated,
                 congestion_control: link.congestion_control,
                 capabilities: (0..link.queues).map(|_| Default::default()).collect(),
                 queues,
@@ -228,13 +274,44 @@ impl Egress {
         )
     }
 
-    // Active opens and received segments must reach the same TCP state.
+    #[inline]
+    pub fn is_multi_queue(&self) -> bool {
+        self.directory.is_some()
+    }
+
+    pub fn output(&self, ingress_queue: usize) -> &queue::Sender<Transmit> {
+        &self.queues[ingress_queue % self.queues.len()]
+    }
+
+    pub fn record_queue_bytes(&self, queue: usize, bytes: u64) {
+        if let Some(dir) = &self.directory {
+            dir.record(queue, bytes);
+        }
+    }
+
+    /// Deterministic hash owner (used for fragment shard routing and fallback).
     pub fn owner(&self, key: crate::packet::RouteKey) -> usize {
         if self.inboxes.len() == 1 {
             return 0;
         }
         debug_assert!(!self.inboxes.is_empty());
         (self.hash.hash_one(key) as usize) % self.inboxes.len()
+    }
+
+    pub fn lookup_owner(&self, key: crate::packet::RouteKey) -> Option<usize> {
+        self.directory.as_ref()?.lookup(key)
+    }
+
+    pub fn assign_owner(
+        &self,
+        key: crate::packet::RouteKey,
+        preferred: Option<usize>,
+    ) -> (usize, Option<QueueOwner>) {
+        let Some(dir) = &self.directory else {
+            return (0, None);
+        };
+        let owner = dir.assign(key, preferred.unwrap_or_else(|| self.owner(key)));
+        (owner.queue, Some(owner))
     }
 }
 
@@ -247,23 +324,12 @@ pub(crate) struct Ingress {
 }
 
 impl Ingress {
-    pub fn lookup(&self, ip: &IpRepr) -> Decision {
-        self.ports
-            .router
-            .ingress(self.index, ip.src_addr(), ip.dst_addr())
-    }
-
     pub fn link(&self) -> &Egress {
         &self.ports.links[self.index]
     }
 
     pub fn output(&self, id: usize) -> queue::Sender<Transmit> {
         self.link().queues[id].clone()
-    }
-
-    pub fn forward(&self, index: usize, id: usize, frame: Received) -> bool {
-        let target = &self.ports.links[index];
-        crate::forward::send(frame, target.mtu, &target.queues[id % target.queues.len()])
     }
 }
 
@@ -280,7 +346,10 @@ impl IpStack {
             }
         }
         let router = Router::new(interfaces.iter().map(IpInterface::id).collect());
-        let (links, inputs) = interfaces.iter().map(Egress::new).unzip();
+        let (links, inputs) = interfaces
+            .iter()
+            .map(|link| Egress::new(link, interfaces.len()))
+            .unzip();
         Ok(Self {
             inputs,
             ports: Arc::new(Ports::new(links, router.clone())),
@@ -330,7 +399,7 @@ impl IpStack {
                 udp_idle_timeout: interface.udp_idle_timeout,
                 congestion_control: interface.congestion_control,
             };
-            tasks.push((interface.run)(context, inputs));
+            tasks.push((interface.run)(context, inputs)?);
         }
         // Only receive workers retain senders, so transmitters drain on shutdown.
         drop(self.ports);

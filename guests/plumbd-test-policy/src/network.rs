@@ -361,7 +361,7 @@ pub async fn happy_eyeballs(system: types::Outbound, gate: String, port: u16) ->
     let route = tcp_handler(async move |info, request| {
         assert!(info.origin.is_none());
         assert_eq!(request.source, None);
-        plumbd_policy_sdk::forward(&outbound, request).await
+        Ok(plumbd_policy_sdk::forward(&outbound, request))
     })?;
     let (input, _other) = engine::tcp_pair()?;
     let mut request = Request::new(input, domain_endpoint("race.test", port));
@@ -407,7 +407,7 @@ pub async fn udp(system: types::Outbound) -> Result<()> {
             timeout_ms: None,
         };
         assert!(request.input.accept_and_sniff(config).await?.is_none());
-        plumbd_policy_sdk::forward(&dial, request).await
+        Ok(plumbd_policy_sdk::forward(&dial, request))
     })?;
     let (input, _other) = engine::udp_pair()?;
     let mut request = Request::new(input, ip_endpoint([127, 0, 0, 1], 9));
@@ -823,7 +823,7 @@ pub async fn affinity(
                 .ok_or_else(|| types::EngineError::Other("missing UDP affinity".into()))?;
             if request.destination.port == split_port {
                 assert!(affinity.mapping(&system).is_some());
-                return forward(&split, request).await;
+                return Ok(forward(&split, request));
             }
             let n = calls.get() + 1;
             calls.set(n);
@@ -867,7 +867,7 @@ pub async fn affinity(
                 assert_eq!(affinity.mappings().len(), 2);
                 assert!(affinity.mapping(&split).is_some());
             }
-            forward(&chosen.outbound, request).await
+            Ok(forward(&chosen.outbound, request))
         },
     )?;
     let stack = builder.start(route.intercept_all()?)?;

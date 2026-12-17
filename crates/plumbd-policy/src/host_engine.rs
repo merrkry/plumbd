@@ -7,7 +7,7 @@ use crate::{
         session_snapshot_to_wit, socket_hints_from_wit, stack_id_to_wit, tun_from_wit, types,
         wit_engine,
     },
-    dispatch::{self, Request},
+    dispatch,
     dns::{DnsRequest, Query, Response},
     http_transport::{http_error_to_code, send_http_via_outbound},
     io::{HostTcpIo, HostUdpIo},
@@ -21,9 +21,9 @@ use core::task::{Context as TaskContext, Poll, Waker};
 use http_body::Body;
 use plumbd_core::{ConnMeta, CoreError, Resolver, ShutdownOutcome, TcpConn, UdpConn};
 use plumbd_engine::{
-    Attached, DnsClientHandle, Handler, Inbound, IpAction, IpInterface, IpStack, IpStackBuilder,
-    Origin, Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server, TableId, TcpSocket,
-    TcpUdpSockets,
+    Attached, DnsClientHandle, Forward, Handler, Handlers, Inbound, IpAction, IpInterface, IpStack,
+    IpStackBuilder, Origin, Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server,
+    TableId, TcpSocket, TcpUdpSockets,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -479,19 +479,25 @@ impl PolicyState {
 }
 
 impl wit_engine::Host for PolicyState {
-    fn respond(
-        &mut self,
-        request: Resource<Request>,
-        decision: Result<wit_engine::Outcome, types::EngineError>,
-    ) -> wasmtime::Result<()> {
-        let request = self.table.delete(request)?;
-        let result = decision
-            .and_then(|v| self.take_decision(v))
-            .map_err(|err| match err {
+    fn respond_batch(&mut self, replies: Vec<wit_engine::RouteReply>) -> wasmtime::Result<()> {
+        use dispatch::RouteReply;
+        use wit_engine::RouteDecision;
+        for reply in replies {
+            let request = self.table.delete(reply.request)?;
+            let result = reply.decision.and_then(|decision| match decision {
+                RouteDecision::Complete(outcome) => {
+                    self.take_decision(outcome).map(RouteReply::Complete)
+                }
+                RouteDecision::Forward((target, endpoint)) => Ok(RouteReply::Forward {
+                    outbound: self.take(target)?,
+                    destination: endpoint_from_wit(endpoint)?,
+                }),
+            });
+            request.respond(result.map_err(|err| match err {
                 types::EngineError::NotAccepted => plumbd_engine::EngineError::NotAccepted,
                 other => plumbd_engine::EngineError::Policy(format!("{other:?}")),
-            });
-        request.respond(result);
+            }));
+        }
         Ok(())
     }
 
@@ -539,6 +545,18 @@ impl wit_engine::Host for PolicyState {
     ) -> Result<Resource<Resolution>, types::EngineError> {
         let (source, ctx) = self.operation(&source)?;
         self.push(Arc::new(Mutex::new(source.resolve(&ctx, &host))))
+    }
+
+    fn create_forwarder(
+        &mut self,
+        target: Resource<Outbound>,
+    ) -> Result<Resource<Handler>, types::EngineError> {
+        let forward = Forward::new(self.take(target)?);
+        let handler = self
+            .engine
+            .create_handler(Handlers::shared(Arc::new(forward)))
+            .map_err(map_engine_error)?;
+        self.push(handler)
     }
 
     fn create_server(

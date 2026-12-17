@@ -530,6 +530,8 @@ pub struct Socket<B = SocketBuffer> {
     remote_win_scale: Option<u8>,
     /// Whether or not the remote supports selective ACK as described in RFC 2018.
     remote_has_sack: bool,
+    /// Furthest SACK right edge above the cumulative ACK.
+    sack_high: Option<TcpSeqNumber>,
     /// The maximum number of data octets that the remote side may receive.
     remote_mss: usize,
     /// The timestamp of the last packet received.
@@ -543,6 +545,10 @@ pub struct Socket<B = SocketBuffer> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// RFC 6582 NewReno recovery frontier: highest sequence sent when entering
+    /// fast recovery. Partial ACKs below this frontier immediately retransmit
+    /// the next unacknowledged segment instead of stalling for RTO.
+    recovery_seq: Option<TcpSeqNumber>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -635,12 +641,14 @@ impl<B: Buffer> Socket<B> {
             remote_win_shift: window_shift,
             remote_win_scale: None,
             remote_has_sack: false,
+            sack_high: None,
             remote_mss: DEFAULT_MSS,
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            recovery_seq: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1012,6 +1020,12 @@ impl<B: Buffer> Socket<B> {
             .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
+        self.sack_high = None;
+        self.local_rx_last_ack = None;
+        self.local_rx_last_seq = None;
+        self.local_rx_dup_acks = 0;
+        self.pending_fast_retransmit = false;
+        self.recovery_seq = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -1370,6 +1384,16 @@ impl<B: Buffer> Socket<B> {
         debug_assert_eq!(self.rx_buffer.capacity(), capacity);
     }
 
+    /// Inspect or trim transmit storage metadata regardless of socket state.
+    /// The callback must not alter logical bytes or capacity.
+    pub fn send_context(&mut self, configure: impl FnOnce(&mut B)) {
+        let length = self.tx_buffer.len();
+        let capacity = self.tx_buffer.capacity();
+        configure(&mut self.tx_buffer);
+        debug_assert_eq!(self.tx_buffer.len(), length);
+        debug_assert_eq!(self.tx_buffer.capacity(), capacity);
+    }
+
     /// Consume through custom storage, returning exactly the number removed.
     /// The callback must preserve unconsumed and out-of-order bytes.
     pub fn recv_buffer<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
@@ -1650,6 +1674,32 @@ impl<B: Buffer> Socket<B> {
             };
             addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
         }
+    }
+
+    // A window update counts as loss evidence only if the receiver reports
+    // new data beyond a gap (RFC 5681, section 2). Track only extensions of
+    // the right edge, so repeating the same block cannot trigger recovery.
+    fn note_sacks(&mut self, ack: TcpSeqNumber, repr: &TcpRepr) -> bool {
+        if ack >= self.remote_last_seq {
+            self.sack_high = None;
+            return false;
+        }
+        if self.sack_high.is_some_and(|high| high <= ack) {
+            self.sack_high = None;
+        }
+        let previous = self.sack_high;
+        for &(left, right) in repr.sack_ranges.iter().flatten() {
+            let left = TcpSeqNumber(left as i32);
+            let right = TcpSeqNumber(right as i32);
+            if ack < left
+                && left < right
+                && self.sack_high.unwrap_or(ack) < right
+                && right <= self.remote_last_seq
+            {
+                self.sack_high = Some(right);
+            }
+        }
+        self.sack_high != previous
     }
 
     pub fn process(
@@ -2178,18 +2228,13 @@ impl<B: Buffer> Socket<B> {
         }
 
         if let Some(ack_number) = repr.ack_number {
-            // TODO: When flow control is implemented,
-            // refractor the following block within that implementation
-
+            let new_sack = self.remote_has_sack && self.note_sacks(ack_number, repr);
             match self.local_rx_last_ack {
-                // Duplicate ACK if payload empty and ACK doesn't move send window ->
-                // Increment duplicate ACK count, notify congestion controller and
-                // set for retransmit if we just received the third duplicate ACK
                 Some(last_rx_ack)
                     if repr.payload.is_empty()
                         && last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
-                        && !is_window_update =>
+                        && (!is_window_update || new_sack) =>
                 {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
@@ -2205,7 +2250,8 @@ impl<B: Buffer> Socket<B> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    if self.local_rx_dup_acks == 3 && self.recovery_seq.is_none() {
+                        self.recovery_seq = Some(self.remote_last_seq);
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2219,17 +2265,32 @@ impl<B: Buffer> Socket<B> {
                     );
                 }
 
-                // No duplicate ACK means we reset the duplicate ACK count
-                // and notify the congestion controller of the fresh ACK
+                // Fresh ACK (or partial ACK during NewReno recovery).
                 _ => {
-                    if self.local_rx_dup_acks > 0 {
-                        self.local_rx_dup_acks = 0;
-                        net_debug!("reset duplicate ACK count");
+                    let partial_ack = self
+                        .recovery_seq
+                        .is_some_and(|recover| ack_len > 0 && ack_number < recover);
+                    if partial_ack {
+                        self.pending_fast_retransmit = true;
+                        self.rtte.on_retransmit();
+                        let rto = self.rtte.retransmission_timeout();
+                        self.timer.set_for_retransmit(cx.now(), rto);
+                    } else {
+                        if self
+                            .recovery_seq
+                            .is_some_and(|recover| ack_number >= recover)
+                        {
+                            self.recovery_seq = None;
+                            self.pending_fast_retransmit = false;
+                        }
+                        if self.local_rx_dup_acks > 0 {
+                            self.local_rx_dup_acks = 0;
+                            net_debug!("reset duplicate ACK count");
+                        }
+                        self.rtte.on_ack(cx.now(), ack_number);
                     }
                     self.local_rx_last_ack = Some(ack_number);
 
-                    // Notify of fresh ACK
-                    self.rtte.on_ack(cx.now(), ack_number);
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
                     self.congestion_controller.inner_mut().on_ack(
                         cx.now(),
@@ -2640,6 +2701,9 @@ impl<B: Buffer> Socket<B> {
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
                 self.remote_last_seq = self.local_seq_no;
+                self.sack_high = None;
+                self.recovery_seq = None;
+                self.local_rx_dup_acks = 0;
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();

@@ -37,6 +37,7 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
+const EPOCH_IDLE_GRACE_TICKS: u8 = 2;
 const DEFAULT_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_MAX_TABLE_ELEMENTS: usize = 100_000;
 const DEFAULT_MAX_MEMORIES: usize = 16;
@@ -211,14 +212,14 @@ impl Default for PolicyInstanceConfig {
 
 struct TickerShared {
     active_polls: AtomicUsize,
+    activity: AtomicBool,
     sleeping: AtomicBool,
     stopped: std::sync::Mutex<bool>,
     cvar: Condvar,
 }
 
-/// Background OS thread that advances the Wasmtime epoch clock only while at
-/// least one guest future poll is actively executing, sleeping on a condvar
-/// with zero timer wakeups whenever all loaded policy stores are idle.
+/// Advance the Wasmtime epoch only while a guest is executing. After a
+/// short idle period, park the thread until the next guest poll.
 struct EpochTicker {
     shared: Arc<TickerShared>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -263,6 +264,7 @@ impl EpochTicker {
         let engine = engine.clone();
         let shared = Arc::new(TickerShared {
             active_polls: AtomicUsize::new(0),
+            activity: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             stopped: std::sync::Mutex::new(false),
             cvar: Condvar::new(),
@@ -276,36 +278,37 @@ impl EpochTicker {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                // Allow short gaps between requests without parking the
+                // ticker and waking it for every individual guest poll.
+                let mut idle = EPOCH_IDLE_GRACE_TICKS;
                 while !*stopped {
-                    if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
+                    if idle == EPOCH_IDLE_GRACE_TICKS {
                         shared_thread.sleeping.store(true, Ordering::SeqCst);
-                        // Re-check after publishing `sleeping = true` while holding
-                        // `stopped` so an `enter_poll` transition cannot miss a wakeup.
+                        // Publish sleeping before rechecking the count. Paired
+                        // with enter_poll, this prevents a lost first wake.
                         if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
-                            stopped = match shared_thread.cvar.wait(stopped) {
-                                Ok(guard) => guard,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            shared_thread.sleeping.store(false, Ordering::SeqCst);
-                            continue;
+                            stopped = shared_thread
+                                .cvar
+                                .wait(stopped)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                         shared_thread.sleeping.store(false, Ordering::SeqCst);
-                    }
-                    let (next, _) = match shared_thread
-                        .cvar
-                        .wait_timeout(stopped, EPOCH_TICK_INTERVAL)
-                    {
-                        Ok(res) => res,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    stopped = next;
-                    if *stopped {
-                        break;
-                    }
-                    if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
+                        idle = 0;
                         continue;
                     }
-                    engine.increment_epoch();
+                    (stopped, _) = shared_thread
+                        .cvar
+                        .wait_timeout(stopped, EPOCH_TICK_INTERVAL)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let active = shared_thread.activity.swap(false, Ordering::Relaxed);
+                    if shared_thread.active_polls.load(Ordering::SeqCst) != 0 {
+                        engine.increment_epoch();
+                        idle = 0;
+                    } else if active {
+                        idle = 0;
+                    } else {
+                        idle += 1;
+                    }
                 }
             })
             .map_err(PolicyError::Io)?;
@@ -317,6 +320,7 @@ impl EpochTicker {
     }
 
     fn enter_poll(&self) -> EpochPollGuard<'_> {
+        self.shared.activity.store(true, Ordering::Relaxed);
         let prev = self.shared.active_polls.fetch_add(1, Ordering::SeqCst);
         if prev == 0 && self.shared.sleeping.load(Ordering::SeqCst) {
             let _guard = match self.shared.stopped.lock() {

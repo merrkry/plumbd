@@ -74,7 +74,7 @@ pub(crate) struct Pending {
 
 impl Pending {
     fn push(&mut self, frame: Received, now: Instant) -> bool {
-        debug_assert!(frame.allocation_size >= frame.bytes.len());
+        debug_assert!(frame.allocation_size >= frame.as_slice().len());
         if self.frames.len() >= MAX_PENDING_FRAGMENTS {
             return false;
         }

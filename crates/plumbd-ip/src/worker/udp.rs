@@ -1,6 +1,7 @@
-use super::{BlockedToken, Worker, udp_direct};
+use super::{BlockedToken, FlowEvent, Worker, udp_direct};
 use crate::{
     packet::{FlowId, FlowKey, Packet, RouteKey},
+    stack::QueueOwner,
     transmit::Transmit,
     udp,
 };
@@ -19,6 +20,7 @@ pub(super) enum UdpState {
 
 pub(super) struct UdpEntry {
     _session: crate::fragments::Session,
+    _queue_owner: Option<QueueOwner>,
     pub state: UdpState,
     pub blocked: Option<BlockedToken>,
     pub activity: Activity,
@@ -34,14 +36,16 @@ impl Drop for UdpEntry {
 }
 
 pub(super) struct Completion {
-    tx: mpsc::UnboundedSender<(FlowKey, u64)>,
+    tx: mpsc::UnboundedSender<FlowEvent>,
     flow: FlowKey,
     generation: u64,
 }
 
 impl Drop for Completion {
     fn drop(&mut self) {
-        let _ = self.tx.send((self.flow, self.generation));
+        let _ = self
+            .tx
+            .send(FlowEvent::UdpClosed(self.flow, self.generation));
     }
 }
 
@@ -66,7 +70,7 @@ impl Worker {
         {
             entry.state = UdpState::Direct(Box::new(udp_direct::Direct::new(
                 transfer,
-                self.ready.clone(),
+                self.events.clone(),
             )));
         }
     }
@@ -89,7 +93,7 @@ impl Worker {
             return false;
         };
         if from_runnable {
-            direct.clear_queued();
+            direct.consume_ready();
         }
         self.blocked.remove(entry.blocked.take());
         let progress = if entry.ctx.is_cancelled() {
@@ -116,27 +120,39 @@ impl Worker {
         frame: Option<&crate::Received>,
         verified: bool,
         handler: Option<crate::Handler>,
+        mut queue_owner: Option<QueueOwner>,
         now: Instant,
     ) -> std::io::Result<bool> {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
             return Ok(false);
         };
-        let owner = self.context.ingress.link().owner(RouteKey::udp(flow));
-        if owner != self.id {
-            self.forward_packet(packet, owner);
-            return Ok(false);
+        if self.udp.get(&flow).is_some_and(|e| e.ctx.is_cancelled()) {
+            self.remove_udp(&flow);
+        }
+        let route_key = RouteKey::udp(flow);
+        if self.context.ingress.link().is_multi_queue()
+            && queue_owner.is_none()
+            && !self.owns_flow(route_key)
+        {
+            let (owner, assigned) = self
+                .context
+                .ingress
+                .link()
+                .assign_owner(route_key, Some(self.id));
+            if owner != self.id {
+                self.forward_packet(packet, owner, assigned);
+                return Ok(false);
+            }
+            queue_owner = assigned;
         }
         let backing = packet
             .owned_bytes()
-            .or_else(|| frame.map(|frame| &frame.bytes));
+            .or_else(|| frame.and_then(|frame| frame.as_bytes()));
 
         let segment = frame
             .and_then(|frame| frame.udp_segment_size)
             .map(|size| usize::from(size.get()))
             .unwrap_or(payload.len().max(1));
-        if self.udp.get(&flow).is_some_and(|e| e.ctx.is_cancelled()) {
-            self.remove_udp(&flow);
-        }
 
         if !self.udp.contains_key(&flow) {
             let Some(handler) = handler else {
@@ -190,7 +206,7 @@ impl Worker {
                 .with_direct_handoff(Box::new(udp_direct::Handoff {
                     flow,
                     generation,
-                    sender: self.udp_transfers.clone(),
+                    sender: self.events.clone(),
                     activity: activity.clone(),
                     cancel: flow_cancel.clone(),
                     handed_off: handed_off.clone(),
@@ -200,7 +216,7 @@ impl Worker {
             let idle_timeout = self.context.udp_idle_timeout;
             let admission = self.context.admission.clone();
             let completion = Completion {
-                tx: self.done.clone(),
+                tx: self.events.clone(),
                 flow,
                 generation,
             };
@@ -254,6 +270,10 @@ impl Worker {
                 return Ok(false);
             }
 
+            debug_assert_eq!(
+                queue_owner.is_some(),
+                self.context.ingress.link().is_multi_queue()
+            );
             self.udp.insert(
                 flow,
                 UdpEntry {
@@ -261,6 +281,7 @@ impl Worker {
                         .shared
                         .fragments
                         .register(crate::TransportProtocol::Udp, flow),
+                    _queue_owner: queue_owner,
                     state: UdpState::Pending(in_tx),
                     blocked: None,
                     activity,

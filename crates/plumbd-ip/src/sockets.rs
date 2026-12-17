@@ -276,10 +276,11 @@ impl TcpSocket {
             source: peer,
             destination: self.local,
         };
-        let inbox = {
+        let (inbox, queue_owner) = {
             let ports = self.sockets.ports()?;
             let link = &ports.links[index];
-            link.inboxes[link.owner(RouteKey::tcp(flow))].clone()
+            let (owner, queue_owner) = link.assign_owner(RouteKey::tcp(flow), None);
+            (link.inboxes[owner].clone(), queue_owner)
         };
         let (result, rx) = oneshot::channel();
         inbox
@@ -287,6 +288,7 @@ impl TcpSocket {
                 flow,
                 port: self,
                 result,
+                queue_owner,
             }))
             .await
             .map_err(|_| closed())?;
@@ -345,6 +347,7 @@ pub(crate) struct Connect {
     pub flow: FlowKey,
     pub port: TcpSocket,
     pub result: oneshot::Sender<io::Result<BoxStream>>,
+    pub queue_owner: Option<crate::stack::QueueOwner>,
 }
 
 #[derive(Clone)]

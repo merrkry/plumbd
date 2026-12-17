@@ -15,10 +15,11 @@ mod transmit;
 mod udp;
 mod worker;
 
+pub use checksum::verify_tcp;
 use endpoint::IpContext;
 pub use endpoint::{
-    DEFAULT_UDP_IDLE_TIMEOUT, PacketReceive, PacketSend, ReceiveBuffer, Received, TcpOffload,
-    validate_runtime_params,
+    DEFAULT_UDP_IDLE_TIMEOUT, PacketData, PacketReceive, PacketSend, ReceiveBuffer, Received,
+    SinglePacketReceive, TcpOffload, validate_runtime_params,
 };
 pub use packet::{IpMeta, TransportProtocol, unicast};
 pub use plumbd_netstack::wire::IpCidr;

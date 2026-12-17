@@ -754,9 +754,15 @@ interface engine {
     }
     variant dns-target { forward(dns-client), handler(dns-handler) }
     variant outcome { relay(connection), hijack-dns(dns-target), reject, drop }
+    /// Bind one outbound for all sessions without a per-session guest callback.
+    create-forwarder: func(target: outbound) -> result<session-handler, engine-error>;
     record handler-registration { handle: session-handler, requests: stream<route-request> }
     register-handler: func(protocols: transports) -> result<handler-registration, engine-error>;
-    respond: func(request: incoming, decision: result<outcome, engine-error>);
+    /// Forwarding defers the dial to the native session. A completed
+    /// decision can instead supply a prepared connection or a local action.
+    variant route-decision { forward(tuple<outbound, endpoint>), complete(outcome) }
+    record route-reply { request: incoming, decision: result<route-decision, engine-error> }
+    respond-batch: func(replies: list<route-reply>);
 
     resource server { transports: func() -> transports; }
     create-server: func(config: protocol-config, handler: borrow<session-handler>) -> result<server, engine-error>;

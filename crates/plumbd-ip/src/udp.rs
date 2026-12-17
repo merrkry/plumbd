@@ -14,7 +14,8 @@ pub(crate) fn max_payload(addr: SocketAddr) -> usize {
     if addr.is_ipv4() { 65507 } else { 65527 }
 }
 
-struct Identifiers {
+struct Fragments {
+    ipv4_writes: Option<tokio::sync::Mutex<()>>,
     ipv4: AtomicU16,
     ipv6: AtomicU32,
 }
@@ -149,22 +150,37 @@ impl<'a> Iterator for Frames<'a> {
     }
 }
 
-/// Each writer packs its own packets. Only fragment identifiers cross writers.
+/// Writers on an interface share fragment identifiers and IPv4 write ordering.
 #[derive(Clone)]
 pub(crate) struct Encoder {
     mtu: usize,
-    identifiers: Arc<Identifiers>,
+    fragments: Arc<Fragments>,
 }
 
 impl Encoder {
-    pub fn new(mtu: usize) -> Self {
+    pub fn new(mtu: usize, queues: usize) -> Self {
+        debug_assert!(queues > 0);
         debug_assert!((1280..=65535).contains(&mtu));
         Self {
             mtu,
-            identifiers: Arc::new(Identifiers {
+            fragments: Arc::new(Fragments {
+                ipv4_writes: (queues > 1).then(Default::default),
                 ipv4: AtomicU16::new(rand::random()),
                 ipv6: AtomicU32::new(rand::random()),
             }),
+        }
+    }
+
+    /// Linux can discard partial IPv4 reassemblies when other fragments
+    /// from the same source get too far ahead (ipfrag_max_dist). Keep each
+    /// datagram together across queues, including device readiness waits.
+    pub fn ipv4_write_lock(&self, frames: &Frames<'_>) -> Option<&tokio::sync::Mutex<()>> {
+        match frames.plan {
+            FramePlan::Fragments {
+                kind: FragmentKind::Ipv4 { .. },
+                ..
+            } => self.fragments.ipv4_writes.as_ref(),
+            _ => None,
         }
     }
 
@@ -246,7 +262,7 @@ impl Encoder {
             FramePlan::Single { ip, emitted: false }
         } else if let IpRepr::Ipv4(repr) = ip {
             let chunk_size = (self.mtu - 20) / 8 * 8;
-            let id = self.identifiers.ipv4.fetch_add(1, Ordering::Relaxed);
+            let id = self.fragments.ipv4.fetch_add(1, Ordering::Relaxed);
             FramePlan::Fragments {
                 kind: FragmentKind::Ipv4 { repr, id },
                 chunk_size,
@@ -260,7 +276,7 @@ impl Encoder {
             };
             let chunk_size = (self.mtu - 48) / 8 * 8;
             debug_assert!(chunk_size > 0 && chunk_size.is_multiple_of(8));
-            let id = self.identifiers.ipv6.fetch_add(1, Ordering::Relaxed);
+            let id = self.fragments.ipv6.fetch_add(1, Ordering::Relaxed);
             FramePlan::Fragments {
                 kind: FragmentKind::Ipv6 { repr, id },
                 chunk_size,

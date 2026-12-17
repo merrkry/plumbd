@@ -9,15 +9,26 @@ use crate::{
         Decoder, FlowId, FlowKey, IpMeta, Packet, ReassemblyLimits, RouteKey, TcpKey,
         TransportProtocol,
     },
-    stack::{Decision, Handler},
+    stack::{Decision, Handler, QueueOwner},
     tcp::Link,
     transmit::Transmit,
 };
 use ahash::AHashMap as HashMap;
 use plumbd_core::{Context as CoreContext, pool::Pool, queue};
-use std::{collections::BTreeMap, future::poll_fn, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::poll_fn,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Poll, Wake},
+};
 use tcp::TcpEntry;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 use udp::UdpEntry;
 
 pub(crate) const DEFAULT_MAX_TCP_FLOWS: usize = 65_536;
@@ -67,9 +78,9 @@ impl Forwarded {
     pub(crate) fn size(&self) -> usize {
         match &self.packet {
             ForwardedPacket::Connect(_) => 0,
-            ForwardedPacket::Frame(frame) => frame.allocation_size,
+            ForwardedPacket::Frame { frame, .. } => frame.allocation_size,
             ForwardedPacket::LocalTcp(batch) => batch.size(),
-            ForwardedPacket::Reassembled(packet) => packet.storage_size(),
+            ForwardedPacket::Reassembled { packet, .. } => packet.storage_size(),
             ForwardedPacket::Fragments(delivery) => delivery.size(),
         }
     }
@@ -77,8 +88,14 @@ impl Forwarded {
 
 enum ForwardedPacket {
     Connect(crate::sockets::Connect),
-    Frame(crate::Received),
-    Reassembled(Packet<'static>),
+    Frame {
+        frame: crate::Received,
+        queue_owner: Option<QueueOwner>,
+    },
+    Reassembled {
+        packet: Packet<'static>,
+        queue_owner: Option<QueueOwner>,
+    },
     LocalTcp(tcp::Batch),
     Fragments(crate::fragments::Delivery),
 }
@@ -164,6 +181,54 @@ impl BlockedQueue {
     }
 }
 
+// Wake the worker once for a burst of flow events, including UDP handoffs
+// and completions. A late event is checked against the flow generation.
+pub(crate) enum FlowEvent {
+    Ready(FlowId),
+    UdpClosed(FlowKey, u64),
+    UdpTransfer(Box<udp_direct::Transfer>),
+}
+
+pub(crate) struct FlowWake {
+    id: FlowId,
+    sender: mpsc::UnboundedSender<FlowEvent>,
+    queued: AtomicBool,
+}
+
+impl FlowWake {
+    pub(crate) fn new(id: FlowId, sender: mpsc::UnboundedSender<FlowEvent>) -> Self {
+        Self {
+            id,
+            sender,
+            queued: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn schedule(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            let _ = self.sender.send(FlowEvent::Ready(self.id));
+        }
+    }
+
+    pub(crate) fn consume(&self) {
+        // Acquire changes published by wakes coalesced with this event.
+        // A later wake sees false and enqueues another turn. Timers and
+        // capacity notifications never consume a pending ready event.
+        let queued = self.queued.swap(false, Ordering::Acquire);
+        debug_assert!(queued);
+    }
+}
+
+impl Wake for FlowWake {
+    fn wake(self: Arc<Self>) {
+        self.schedule();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.schedule();
+    }
+}
+
 struct Worker {
     id: usize,
     context: IpContext,
@@ -171,16 +236,18 @@ struct Worker {
     limits: FlowLimits,
     tcp: HashMap<TcpKey, TcpEntry>,
     remote: Option<(usize, tcp::Batch)>,
+    transit: crate::forward::Batch,
+    woke_peer: bool,
     half_open_tcp: usize,
+    intercepted_tcp: usize,
     udp: HashMap<FlowKey, UdpEntry>,
-    udp_transfers: mpsc::UnboundedSender<udp_direct::Transfer>,
-    done: mpsc::UnboundedSender<(FlowKey, u64)>,
     output: queue::Sender<Transmit>,
-    ready: mpsc::UnboundedSender<FlowId>,
+    events: mpsc::UnboundedSender<FlowEvent>,
     timers: BTreeMap<(Instant, u64), TcpKey>,
     blocked: BlockedQueue,
     pool: Pool,
     arena: crate::storage::PacketArena,
+    routes: crate::routing::RouteCache,
     generation: u64,
     stopping: bool,
     stats: Statistics,
@@ -242,10 +309,27 @@ impl Worker {
         self.pool.trim();
     }
 
+    fn handle_event(&mut self, event: FlowEvent, now: Instant) -> bool {
+        match event {
+            FlowEvent::Ready(id) => return self.drive(id, now, true),
+            FlowEvent::UdpClosed(flow, generation) => {
+                if self
+                    .udp
+                    .get(&flow)
+                    .is_some_and(|e| e.generation == generation)
+                {
+                    self.remove_udp(&flow);
+                }
+            }
+            FlowEvent::UdpTransfer(transfer) => self.install_udp_transfer(*transfer),
+        }
+        false
+    }
+
     fn drive(&mut self, id: FlowId, now: Instant, from_runnable: bool) -> bool {
         match id {
             FlowId::Tcp(flow, generation) => {
-                self.drive_tcp(flow, generation, now);
+                self.drive_tcp(flow, generation, now, from_runnable);
                 false
             }
             FlowId::Udp(flow, generation) => self.drive_udp(flow, generation, now, from_runnable),
@@ -261,8 +345,13 @@ impl Worker {
         match forwarded.packet {
             ForwardedPacket::Connect(request) => self.open_tcp(request, now),
             ForwardedPacket::LocalTcp(batch) => return self.receive_local(batch, now),
-            ForwardedPacket::Frame(frame) => self.route(frame, decoder, now)?,
-            ForwardedPacket::Reassembled(packet) => self.reassembled(packet, now)?,
+            ForwardedPacket::Frame { frame, queue_owner } => {
+                self.route(frame, queue_owner, decoder, now)?
+            }
+            ForwardedPacket::Reassembled {
+                packet,
+                queue_owner,
+            } => self.reassembled(packet, queue_owner, now)?,
             ForwardedPacket::Fragments(delivery) => self.fragments(delivery, decoder, now)?,
         }
         Ok(1)
@@ -275,48 +364,68 @@ impl Worker {
         now: Instant,
     ) -> std::io::Result<()> {
         self.stats.received_packets += 1;
-        self.stats.received_bytes += frame.bytes.len() as u64;
-        self.route(frame, decoder, now)
+        self.stats.received_bytes += frame.as_slice().len() as u64;
+        self.route(frame, None, decoder, now)
+    }
+
+    pub(super) fn owns_flow(&self, key: RouteKey) -> bool {
+        match key {
+            RouteKey::Flow(TransportProtocol::Tcp, flow) => {
+                self.tcp.contains_key(&TcpKey { flow, local: false })
+                    || self.tcp.contains_key(&TcpKey { flow, local: true })
+            }
+            RouteKey::Flow(TransportProtocol::Udp, flow) => self.udp.contains_key(&flow),
+            RouteKey::Fragment(_) => false,
+        }
     }
 
     fn route(
         &mut self,
         mut frame: crate::Received,
+        mut queue_owner: Option<QueueOwner>,
         decoder: &mut Decoder,
         now: Instant,
     ) -> std::io::Result<()> {
-        let meta = match frame.ip.as_ref() {
-            Some(meta) => meta,
-            None => {
-                let Some(meta) = IpMeta::parse(&frame.bytes) else {
-                    return Ok(());
-                };
-                frame.ip.insert(meta)
-            }
+        if frame.ip.is_none() {
+            frame.ip = IpMeta::parse(frame.as_slice());
+        }
+        let Some(meta) = &frame.ip else {
+            return Ok(());
         };
-        let parsed = meta.bind(&frame.bytes);
-        let key = parsed.route();
+        let key = meta.bind(frame.as_slice()).route();
         // A TCP handshake commits to the selected handler at SYN time.
         if let Some(key @ RouteKey::Flow(..)) = key {
-            let owner = self.context.ingress.link().owner(key);
-            if owner != self.id {
-                self.forward_raw(frame, owner);
-                return Ok(());
-            }
             if self.active(key) {
-                let ingress = &self.context.ingress;
-                if !ingress
-                    .ports
-                    .router
-                    .rejects_interception(ingress.index, &meta.ip)
-                    && let Some(packet) = parsed.decode(decoder, now)
-                {
-                    self.packet(packet, Some(&frame), None, false, now)?;
+                let ingress_index = self.context.ingress.index;
+                let rejected = self.routes.get().rejects_interception(
+                    ingress_index,
+                    meta.ip.src_addr(),
+                    meta.ip.dst_addr(),
+                );
+                if !rejected {
+                    frame.data.make_shared();
+                    let parsed = meta.bind(frame.as_slice());
+                    if let Some(packet) = parsed.decode(decoder, now) {
+                        self.packet(packet, Some(&frame), None, false, queue_owner, now)?;
+                    }
                 }
                 return Ok(());
             }
+            if self.context.ingress.link().is_multi_queue()
+                && queue_owner.is_none()
+                && !self.owns_flow(key)
+                && let Some(owner) = self.context.ingress.link().lookup_owner(key)
+                && owner != self.id
+            {
+                self.forward_raw(frame, owner, None);
+                return Ok(());
+            }
         }
-        let decision = self.context.ingress.lookup(&meta.ip);
+        let decision = self.routes.get().ingress(
+            self.context.ingress.index,
+            meta.ip.src_addr(),
+            meta.ip.dst_addr(),
+        );
         if matches!(decision, Decision::Reject) {
             return Ok(());
         }
@@ -326,10 +435,13 @@ impl Worker {
                 self.raw(frame, &decision);
                 return Ok(());
             }
-            let owner = self.context.ingress.link().owner(RouteKey::Fragment(key));
-            let first_owner = parsed
-                .first_route()
-                .map(|flow| (self.context.ingress.link().owner(flow), flow));
+            let link = self.context.ingress.link();
+            let owner = link.owner(RouteKey::Fragment(key));
+            let parsed = meta.bind(frame.as_slice());
+            let first_owner = parsed.first_route().map(|flow| {
+                let target = link.lookup_owner(flow).unwrap_or_else(|| link.owner(flow));
+                (target, flow)
+            });
             let admit_new = parsed.is_supported_transport();
             if let Some(delivery) =
                 self.shared
@@ -359,16 +471,44 @@ impl Worker {
 
         if !self.needs_transport(&decision) {
             self.raw(frame, &decision);
-        } else if key.is_some()
-            && let Some(packet) = parsed.decode(decoder, now)
-        {
-            let local = matches!(decision, Decision::Local);
-            self.packet(packet, Some(&frame), decision.handler(), local, now)?;
+        } else if let Some(flow_key @ RouteKey::Flow(..)) = key {
+            if self.context.ingress.link().is_multi_queue()
+                && queue_owner.is_none()
+                && !self.owns_flow(flow_key)
+            {
+                let (owner, assigned) = self
+                    .context
+                    .ingress
+                    .link()
+                    .assign_owner(flow_key, Some(self.id));
+                if owner != self.id {
+                    self.forward_raw(frame, owner, assigned);
+                    return Ok(());
+                }
+                queue_owner = assigned;
+            }
+            frame.data.make_shared();
+            let parsed = meta.bind(frame.as_slice());
+            if let Some(packet) = parsed.decode(decoder, now) {
+                let local = matches!(decision, Decision::Local);
+                self.packet(
+                    packet,
+                    Some(&frame),
+                    decision.handler(),
+                    local,
+                    queue_owner,
+                    now,
+                )?;
+            }
         }
         Ok(())
     }
 
     fn active(&self, key: RouteKey) -> bool {
+        // Local dials and listeners never pin a previous interception rule.
+        if self.intercepted_tcp == 0 && self.udp.is_empty() {
+            return false;
+        }
         match key {
             RouteKey::Flow(TransportProtocol::Tcp, flow) => self
                 .tcp
@@ -395,9 +535,27 @@ impl Worker {
         }
         match decision {
             Decision::Forward(index) => {
-                if self.context.ingress.forward(*index, self.id, frame) {
-                    self.stats.forwarded_packets += 1;
-                } else {
+                let segments = frame.tcp_segment_size.or(frame.udp_segment_size);
+                if self.transit.full()
+                    || segments.is_some()
+                    || self.transit.target().is_some_and(|target| target != *index)
+                {
+                    self.flush_transit();
+                }
+                let target = &self.context.ingress.ports.links[*index];
+                if let Some(size) = segments {
+                    if crate::forward::segments(
+                        frame,
+                        size,
+                        target.mtu,
+                        target.output(self.id),
+                        &self.pool,
+                    ) {
+                        self.stats.forwarded_packets += 1;
+                    } else {
+                        self.stats.forwarding_drops += 1;
+                    }
+                } else if !self.transit.push(*index, frame, target.mtu) {
                     self.stats.forwarding_drops += 1;
                 }
             }
@@ -413,6 +571,18 @@ impl Worker {
         }
     }
 
+    fn flush_transit(&mut self) {
+        let Some(index) = self.transit.target() else {
+            return;
+        };
+        let ingress = &self.context.ingress;
+        let target = &ingress.ports.links[index];
+        let (sent, dropped, woke) = self.transit.flush(target.output(self.id));
+        self.stats.forwarded_packets += sent as u64;
+        self.stats.forwarding_drops += dropped as u64;
+        self.woke_peer |= woke && !target.dedicated && !ingress.link().dedicated;
+    }
+
     fn fragments(
         &mut self,
         mut delivery: crate::fragments::Delivery,
@@ -421,7 +591,11 @@ impl Worker {
     ) -> std::io::Result<()> {
         debug_assert_eq!(delivery.owner, self.id);
         if let Some(meta) = &delivery.frame.ip {
-            let decision = self.context.ingress.lookup(&meta.ip);
+            let decision = self.routes.get().ingress(
+                self.context.ingress.index,
+                meta.ip.src_addr(),
+                meta.ip.dst_addr(),
+            );
             if matches!(decision, Decision::Reject)
                 || (!self.active(delivery.flow) && !self.needs_transport(&decision))
             {
@@ -452,17 +626,22 @@ impl Worker {
         now: Instant,
     ) -> std::io::Result<()> {
         let packet =
-            decoder.decode_fragment_with_meta(&frame.bytes, frame.ip.as_ref(), now, binding);
+            decoder.decode_fragment_with_meta(frame.as_slice(), frame.ip.as_ref(), now, binding);
         self.shared.fragments.settle(binding, decoder, now);
         if let Some(packet) = packet {
-            self.reassembled(packet, now)?;
+            self.reassembled(packet, None, now)?;
         }
         Ok(())
     }
 
-    fn forward_raw(&mut self, frame: crate::Received, owner: usize) {
+    fn forward_raw(
+        &mut self,
+        frame: crate::Received,
+        owner: usize,
+        queue_owner: Option<QueueOwner>,
+    ) {
         debug_assert!(owner < self.context.ingress.link().inboxes.len());
-        debug_assert!(frame.bytes.len() <= 65575);
+        debug_assert!(frame.as_slice().len() <= 65575);
         let Ok(entry) =
             self.context.ingress.link().inboxes[owner].try_reserve(frame.allocation_size)
         else {
@@ -470,12 +649,17 @@ impl Worker {
             return;
         };
         entry.send(Forwarded {
-            packet: ForwardedPacket::Frame(frame),
+            packet: ForwardedPacket::Frame { frame, queue_owner },
         });
         self.stats.forwarded_packets += 1;
     }
 
-    fn forward_packet(&mut self, packet: Packet<'_>, owner: usize) {
+    fn forward_packet(
+        &mut self,
+        packet: Packet<'_>,
+        owner: usize,
+        queue_owner: Option<QueueOwner>,
+    ) {
         debug_assert!(owner < self.context.ingress.link().inboxes.len());
         debug_assert!(packet.ip.buffer_len() <= 65575);
         let Ok(entry) =
@@ -486,13 +670,25 @@ impl Worker {
         };
         let packet = packet.into_owned();
         entry.send(Forwarded {
-            packet: ForwardedPacket::Reassembled(packet),
+            packet: ForwardedPacket::Reassembled {
+                packet,
+                queue_owner,
+            },
         });
         self.stats.forwarded_packets += 1;
     }
 
-    fn reassembled(&mut self, packet: Packet<'_>, now: Instant) -> std::io::Result<()> {
-        let decision = self.context.ingress.lookup(&packet.ip);
+    fn reassembled(
+        &mut self,
+        packet: Packet<'_>,
+        queue_owner: Option<QueueOwner>,
+        now: Instant,
+    ) -> std::io::Result<()> {
+        let decision = self.routes.get().ingress(
+            self.context.ingress.index,
+            packet.ip.src_addr(),
+            packet.ip.dst_addr(),
+        );
         // A table swap cannot turn an already reassembled packet back into
         // transit traffic. Only an existing session can consume it in that case.
         if matches!(decision, Decision::Reject) {
@@ -503,7 +699,7 @@ impl Worker {
             return Ok(());
         }
         let local = !active && matches!(decision, Decision::Local);
-        self.packet(packet, None, decision.handler(), local, now)
+        self.packet(packet, None, decision.handler(), local, queue_owner, now)
     }
 
     fn packet(
@@ -512,16 +708,17 @@ impl Worker {
         frame: Option<&crate::Received>,
         handler: Option<Handler>,
         local: bool,
+        queue_owner: Option<QueueOwner>,
         now: Instant,
     ) -> std::io::Result<()> {
         let verified =
             frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
         let processed = match packet.transport() {
             Some(TransportProtocol::Tcp) => {
-                self.handle_tcp(packet, frame, verified, handler, local, now)?
+                self.handle_tcp(packet, frame, verified, handler, local, queue_owner, now)?
             }
             Some(TransportProtocol::Udp) if !self.stopping => {
-                self.handle_udp(packet, frame, verified, handler, now)?
+                self.handle_udp(packet, frame, verified, handler, queue_owner, now)?
             }
             _ => true,
         };
@@ -532,9 +729,37 @@ impl Worker {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-local select! result avoids heap-boxing forwarded packets on the hot path"
+)]
 enum Input {
     Forwarded(Forwarded),
-    Read(crate::Received),
+    ReadBatch(std::io::Result<()>),
+}
+
+// Keep each watch registration across packet batches. The worker holds
+// both senders for its whole lifetime.
+async fn changed<T>(mut updates: watch::Receiver<T>) -> watch::Receiver<T> {
+    let result = updates.changed().await;
+    debug_assert!(result.is_ok());
+    updates
+}
+
+// After waking another task on this runtime, reschedule ourselves immediately.
+// This gives idle workers an opportunity to share the next batch without
+// deferring our wake until the next I/O driver turn.
+async fn yield_to_peer() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 pub(crate) async fn dispatch<R: PacketReceive>(
@@ -548,12 +773,11 @@ pub(crate) async fn dispatch<R: PacketReceive>(
 ) -> std::io::Result<()> {
     let registered = context.ingress.link().capabilities[id].set(link);
     debug_assert!(registered.is_ok());
-    let (done, mut completed) = mpsc::unbounded_channel();
-    let (udp_transfers, mut transfer_events) = mpsc::unbounded_channel();
-    let mut pressure = shared.reassembly.pressure();
-    let (ready, mut runnable) = mpsc::unbounded_channel();
+    let pressure = changed(shared.reassembly.pressure());
+    let (events, mut pending) = mpsc::unbounded_channel();
     let pool = Pool::shared();
     let limits = shared.limits;
+    let routes = crate::routing::RouteCache::new(&context.ingress.ports.router);
     let mut worker = Worker {
         id,
         context,
@@ -561,16 +785,18 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         limits,
         tcp: HashMap::new(),
         remote: None,
+        transit: crate::forward::Batch::default(),
+        woke_peer: false,
         half_open_tcp: 0,
+        intercepted_tcp: 0,
         udp: HashMap::new(),
-        udp_transfers,
-        done,
         output,
-        ready,
+        events,
         timers: BTreeMap::new(),
         blocked: BlockedQueue::default(),
         pool: pool.clone(),
         arena: crate::storage::PacketArena::with_pool(pool),
+        routes,
         generation: 0,
         stopping: false,
         stats: Statistics {
@@ -585,18 +811,36 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     };
     let mut decoder = Decoder::new(shared.reassembly.clone());
     let mut buffer = crate::ReceiveBuffer::new(worker.pool.clone());
+    debug_assert!(R::BATCH_SIZE > 0);
+    let mut rx_frames = Vec::with_capacity(R::BATCH_SIZE);
     let mut turns = 0;
     let mut reported_drained = false;
 
-    let writable = worker.output.clone();
+    // Keep a reservation pending across select turns. A different minimum
+    // replaces the future, dropping its old capacity waiter immediately.
+    let output = worker.output.clone();
+    let writable = output.reserve(0);
+    let mut requested = None;
     let expiry_sleep = tokio::time::sleep_until(Instant::now());
     let tcp_sleep = tokio::time::sleep_until(Instant::now());
-    tokio::pin!(expiry_sleep, tcp_sleep);
+    let updates = changed(worker.routes.subscribe());
+    let admission = worker.context.admission.clone();
+    let stopping = admission.cancelled();
+    let stop = shared.stop.cancelled();
+    tokio::pin!(
+        expiry_sleep,
+        tcp_sleep,
+        stop,
+        stopping,
+        pressure,
+        updates,
+        writable
+    );
     let mut armed_expiry: Option<Instant> = None;
     let mut armed_tcp: Option<Instant> = None;
 
     loop {
-        if worker.stopping && worker.tcp.is_empty() && !reported_drained {
+        if worker.stopping && worker.tcp.is_empty() && inbox.is_empty() && !reported_drained {
             let _ = shared.drained.send(id);
             reported_drained = true;
         }
@@ -620,12 +864,22 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             }
         }
         let blocked = worker.blocked.min_bytes();
+        if blocked != requested {
+            writable.set(output.reserve(blocked.unwrap_or_default()));
+            requested = blocked;
+        }
         let event = tokio::select! {
-            _ = shared.stop.cancelled() => {
+            _ = &mut stop => {
                 worker.abort_all_tcp(Instant::now());
                 return Ok(());
             },
-            Ok(()) = pressure.changed() => {
+            rx = &mut updates => {
+                updates.set(changed(rx));
+                worker.routes.get();
+                continue;
+            }
+            rx = &mut pressure => {
+                pressure.set(changed(rx));
                 let now = Instant::now();
                 for _ in 0..32 {
                     if !shared.reassembly.needs_headroom(now) { break; }
@@ -635,15 +889,9 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 continue;
             },
-            _ = worker.context.admission.cancelled(), if !worker.stopping => {
+            _ = &mut stopping, if !worker.stopping => {
                 buffer.clear();
                 worker.begin_stopping();
-                continue;
-            },
-            Some((flow, generation)) = completed.recv() => {
-                if worker.udp.get(&flow).is_some_and(|e| e.generation == generation) {
-                    worker.remove_udp(&flow);
-                }
                 continue;
             },
             () = &mut expiry_sleep, if armed_expiry.is_some() => {
@@ -651,33 +899,17 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 decoder.expire(Instant::now());
                 continue;
             },
-            Some(transfer) = transfer_events.recv() => {
-                worker.install_udp_transfer(transfer);
-                for _ in 0..31 {
-                    let Ok(next) = transfer_events.try_recv() else {
-                        break;
-                    };
-                    worker.install_udp_transfer(next);
-                }
-                continue;
-            },
-            Some(id) = runnable.recv() => {
+            Some(first) = pending.recv() => {
                 let now = Instant::now();
-                // One UDP receive batch can fill the output queue; yield only
-                // when UDP actually pushed output so outbound-only wakeups stay
-                // batched alongside TCP readiness.
-                if worker.drive(id, now, true) {
-                    tokio::task::yield_now().await;
-                } else {
-                    for _ in 0..31 {
-                        let Ok(next) = runnable.try_recv() else {
-                            break;
-                        };
-                        turns += 1;
-                        if worker.drive(next, now, true) {
-                            tokio::task::yield_now().await;
-                            break;
-                        }
+                let events = std::iter::once(first).chain(std::iter::from_fn(|| pending.try_recv().ok()));
+                for (i, event) in events.take(32).enumerate() {
+                    turns += usize::from(i != 0);
+                    // One UDP burst can fill the output queue. Give TX a turn
+                    // before producing more output from another ready flow.
+                    if worker.handle_event(event, now) {
+                        tokio::task::yield_now().await;
+                        turns = 0;
+                        break;
                     }
                 }
                 continue;
@@ -705,7 +937,8 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 continue;
             },
-            permit = writable.reserve(blocked.unwrap_or(0)), if blocked.is_some() => {
+            permit = &mut writable, if requested.is_some() => {
+                requested = None;
                 drop(permit?);
                 let now = Instant::now();
                 if let Some(id) = worker.pop_blocked() {
@@ -727,15 +960,12 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 continue;
             },
-            event = async {
-                tokio::select! {
-                    Some(forwarded) = inbox.recv() => Ok(Input::Forwarded(forwarded)),
-                    len = poll_fn(|cx| device.poll_frame(cx, &mut buffer)) => len.map(Input::Read),
-                }
-            } => event?,
+            Some(forwarded) = inbox.recv() => Input::Forwarded(forwarded),
+            read = poll_fn(|cx| device.poll_frames(cx, &mut buffer, &mut rx_frames)) => Input::ReadBatch(read),
         };
 
         let now = Instant::now();
+        let before_bytes = worker.stats.received_bytes;
         match event {
             Input::Forwarded(forwarded) => {
                 let mut processed = worker.forwarded(forwarded, &mut decoder, now)?;
@@ -745,23 +975,29 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 turns += processed - 1;
             }
-            Input::Read(frame) => {
-                worker.frame(frame, &mut decoder, now)?;
-                for _ in 0..31 {
-                    let next =
-                        poll_fn(|cx| std::task::Poll::Ready(device.poll_frame(cx, &mut buffer)))
-                            .await;
-                    match next {
-                        std::task::Poll::Ready(frame) => {
-                            worker.frame(frame?, &mut decoder, now)?;
-                            turns += 1;
-                        }
-                        std::task::Poll::Pending => break,
-                    }
+            Input::ReadBatch(result) => {
+                debug_assert!(rx_frames.len() <= R::BATCH_SIZE);
+                turns += rx_frames.len().saturating_sub(1);
+                for frame in rx_frames.drain(..) {
+                    worker.frame(frame, &mut decoder, now)?;
                 }
+                result?;
             }
         }
+        let delta_bytes = worker.stats.received_bytes - before_bytes;
+        if delta_bytes > 0 {
+            worker
+                .context
+                .ingress
+                .link()
+                .record_queue_bytes(worker.id, delta_bytes);
+        }
         // Never wait for another read to deliver the last segment of a burst.
+        worker.flush_transit();
         worker.flush_remote();
+        if std::mem::take(&mut worker.woke_peer) {
+            yield_to_peer().await;
+            turns = 0;
+        }
     }
 }

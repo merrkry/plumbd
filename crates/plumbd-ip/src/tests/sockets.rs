@@ -19,6 +19,63 @@ fn run(stack: IpStack) -> (IpSockets, Running) {
     (stack.sockets(), Running::start(stack))
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_tcp_replays_a_prefix_and_streams_across_receive_windows() -> std::io::Result<()> {
+    let flow = test_flow(false, 443, 8080);
+    let (a, b) = memory::pair(8);
+    // Both stacks own a device. Keep the link up until both have drained
+    // so the first stack to exit cannot signal device EOF to the other.
+    let link = (a.1.clone(), b.1.clone());
+    let (client, left) = run(stack(flow.source, vec![a]));
+    let (server, right) = run(stack(flow.destination, vec![b]));
+    let dialer = client.routed_dialer();
+    let mut listener = server.bind_tcp(flow.destination)?.listen()?;
+    let (mut source, mut first) =
+        tokio::try_join!(dialer.connect(flow.destination), listener.accept())?;
+    let (mut sink, second) = tokio::try_join!(dialer.connect(flow.destination), listener.accept())?;
+
+    source.write_all(b"prefix and tail").await?;
+    let mut sniffed = [0; 6];
+    first.stream.read_exact(&mut sniffed).await?;
+    let counters = plumbd_core::TrafficCounters::new();
+    let relay = first
+        .stream
+        .as_mut()
+        .take_over(
+            &mut Bytes::copy_from_slice(&sniffed),
+            &mut Some(second.stream),
+            &counters,
+        )
+        .unwrap();
+    let payload: Vec<u8> = (0..=255).cycle().take(512 * 1024 + 7).collect();
+    let send = async {
+        source.write_all(&payload).await?;
+        source.shutdown().await?;
+        let mut reply = Vec::new();
+        source.read_to_end(&mut reply).await?;
+        assert_eq!(reply, b"ack");
+        Ok(())
+    };
+    let receive = async {
+        let mut data = Vec::new();
+        sink.read_to_end(&mut data).await?;
+        assert_eq!(data.strip_prefix(b"prefix and tail"), Some(&payload[..]));
+        sink.write_all(b"ack").await?;
+        sink.shutdown().await
+    };
+    tokio::try_join!(relay, send, receive)?;
+    let stats = counters.snapshot();
+    assert_eq!(
+        stats.tx_bytes,
+        (b"prefix and tail".len() + payload.len()) as u64
+    );
+    assert_eq!(stats.rx_bytes, 3);
+    drop((source, sink, listener));
+    tokio::join!(left.drain(), right.drain());
+    drop(link);
+    Ok(())
+}
+
 #[test]
 fn ports_are_scoped_by_stack_address_and_transport() {
     let flow = test_flow(false, 8080, 0);
@@ -85,7 +142,7 @@ async fn assigning_an_address_enables_local_delivery_and_socket_binding() {
     dialer.with_source(local.ip()).unwrap();
     let _listener = sockets.bind_tcp(local).unwrap().listen().unwrap();
     let udp = sockets.bind_udp(local).unwrap();
-    for frame in udp::Encoder::new(1280)
+    for frame in udp::Encoder::new(1280, 1)
         .encode(flow.source, local, b"local")
         .unwrap()
     {
@@ -199,7 +256,7 @@ async fn addressed_udp_keeps_one_local_port_across_peers() {
         assert_eq!(data, b"request");
     }
 
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     for peer in peers.into_iter().rev() {
         for frame in encoder.encode(peer, local, b"reply").unwrap() {
             input.send(frame).await.unwrap();
@@ -235,7 +292,7 @@ async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
     assert!(payload.is_empty());
     assert_eq!(sent.source.ip(), flow.destination.ip());
     assert_eq!(sent.destination, flow.source);
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     for (port, data) in [(54, &b"wrong"[..]), (53, &b""[..]), (53, &b"ok"[..])] {
         let peer = SocketAddr::new(flow.source.ip(), port);
         for packet in encoder.encode(peer, sent.source, data).unwrap() {
@@ -407,7 +464,7 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
     let (sockets, running) = run(IpStack::new(vec![left, right]).unwrap());
     running.router.apply(&routing).unwrap();
     let socket = sockets.bind_udp(flow.destination).unwrap();
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     for packet in encoder
         .encode(flow.source, flow.destination, b"left")
         .unwrap()

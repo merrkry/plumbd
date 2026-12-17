@@ -85,7 +85,7 @@ pub fn dns_handler(
         registration.requests,
         async move |engine::DnsCall { query, request }| {
             if let Some(result) =
-                until_cancelled(callback(DnsQuery(query)), request.cancelled()).await
+                until_cancelled(callback(DnsQuery(query)), || request.cancelled()).await
             {
                 engine::finish_dns(request, result);
             }
@@ -102,7 +102,7 @@ pub fn resolver(
         registration.requests,
         async move |engine::ResolveRequest { host, request }| {
             if let Some(Err(e)) =
-                until_cancelled(callback(host, &request), request.cancelled()).await
+                until_cancelled(callback(host, &request), || request.cancelled()).await
             {
                 // Resolution events carry a diagnostic, not a debug representation
                 // of a guest binding. Preserve the message across nested resolvers.

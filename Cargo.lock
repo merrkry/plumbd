@@ -3025,6 +3025,7 @@ dependencies = [
  "bytes",
  "crossbeam-queue",
  "futures-util",
+ "libc",
  "parking_lot 0.13.0",
  "plumbd-address",
  "proptest",
@@ -3131,8 +3132,8 @@ name = "plumbd-ip"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "blake3",
  "bytes",
- "crossbeam-queue",
  "fearless_simd",
  "futures-util",
  "parking_lot 0.13.0",
@@ -3141,7 +3142,6 @@ dependencies = [
  "proptest",
  "rand 0.10.5",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -3164,6 +3164,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
+ "parking_lot 0.13.0",
  "plumbd-core",
  "plumbd-dns",
  "plumbd-engine",
@@ -3335,6 +3336,7 @@ dependencies = [
  "gotatun-packet",
  "ip_network",
  "ip_network_table",
+ "parking_lot 0.13.0",
  "plumbd-core",
  "plumbd-ip",
  "tokio",

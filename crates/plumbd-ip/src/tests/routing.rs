@@ -203,7 +203,7 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         running.router.apply(&forward(&[(a_id, c_id)])).unwrap();
         input.send(opaque(flow, 32, 20)).await.unwrap();
         assert_eq!(second.recv().await.unwrap(), opaque(flow, 31, 20));
-        let fragments = udp::Encoder::new(1280)
+        let fragments = udp::Encoder::new(1280, 1)
             .encode(flow.source, flow.destination, &[7; 3000])
             .unwrap();
         let mut decoder = Decoder::default();
@@ -256,7 +256,7 @@ async fn local_delivery_uses_stack_addresses_and_isolates_overlapping_stacks() {
     }
     for (i, (running, _peer, _other, mut local)) in stacks.into_iter().enumerate() {
         assert_eq!(
-            local.recv().await.unwrap().bytes,
+            local.recv().await.unwrap().into_bytes(),
             opaque(flow, 32 + i as u8, 8)
         );
         running.drain().await;
@@ -387,7 +387,7 @@ fn forwarding_restores_tcp_and_udp_segments_before_applying_the_mtu() {
             let bytes = if tcp {
                 build_tcp_segment(flow, 123, Some(99), TcpControl::Psh, &payload)
             } else {
-                udp::Encoder::new(4096)
+                udp::Encoder::new(4096, 1)
                     .encode(flow.source, flow.destination, &payload)
                     .unwrap()
                     .remove(0)
@@ -402,12 +402,20 @@ fn forwarding_restores_tcp_and_udp_segments_before_applying_the_mtu() {
             }
             // Three independently allocated segments fit in this queue together.
             let (tx, mut rx) = queue::channel(4096, Transmit::size);
-            assert!(crate::forward::send(frame, 1280, &tx));
+            assert!(crate::forward::segments(
+                frame,
+                std::num::NonZeroU16::new(1000).unwrap(),
+                1280,
+                &tx,
+                &plumbd_core::pool::Pool::default()
+            ));
             for (index, chunk) in payload.chunks(1000).enumerate() {
                 let Transmit::Forwarded { packet: bytes, .. } = rx.try_recv().unwrap() else {
                     panic!("expected IP packet")
                 };
-                let packet = Decoder::default().decode(&bytes, Instant::now()).unwrap();
+                let packet = Decoder::default()
+                    .decode(bytes.as_slice(), Instant::now())
+                    .unwrap();
                 if tcp {
                     let (key, repr) = packet.tcp().unwrap();
                     assert_eq!(key, flow);
@@ -435,7 +443,7 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
             IpStack::new(vec![a, b]).unwrap(),
             Routing::intercept_all(handler.clone() as Handler),
         );
-        let encoder = udp::Encoder::new(1280);
+        let encoder = udp::Encoder::new(1280, 1);
         let first = encoder
             .encode(flow.source, flow.destination, b"hello")
             .unwrap()
@@ -529,26 +537,52 @@ fn full_egress_drops_a_packet_and_recovers_when_capacity_returns() {
         frame
     };
     let (tx, mut rx) = queue::channel(4096, Transmit::size);
-    for _ in 0..3 {
-        assert!(crate::forward::send(frame(), 1280, &tx));
+    let mut batch = crate::forward::Batch::default();
+    for _ in 0..4 {
+        assert!(batch.push(0, frame(), 1280));
     }
-    assert!(!crate::forward::send(frame(), 1280, &tx));
+    assert_eq!(batch.flush(&tx), (3, 1, false));
+    assert_eq!(batch.target(), None);
     assert_eq!(rx.try_recv().unwrap().size(), bytes.len());
-    assert!(crate::forward::send(frame(), 1280, &tx));
+    assert!(batch.push(1, frame(), 1280));
+    assert_eq!(batch.target(), Some(1));
+    assert_eq!(batch.flush(&tx), (1, 0, false));
 }
 
 #[test]
 fn forwarding_a_unique_slice_accounts_for_its_backing_buffer() {
-    let mut buffer = vec![0; 4096];
+    use crate::PacketData;
+    use bytes::{Buf, BytesMut};
+
     let packet = opaque(test_flow(false, 1000, 2000), 2, 1180);
-    let offset = buffer.len() - packet.len();
-    buffer[offset..].copy_from_slice(&packet);
-    let bytes = Bytes::from(buffer).slice(offset..);
-    let mut frame = Received::new(bytes, 4096);
-    frame.ip = IpMeta::parse(&frame.bytes);
-    let (tx, mut rx) = queue::channel(4096, Transmit::size);
-    assert!(crate::forward::send(frame, 1280, &tx));
-    assert_eq!(rx.try_recv().unwrap().size(), 4096);
+    for frozen in [false, true] {
+        let mut buffer = BytesMut::zeroed(4096);
+        buffer.advance(4096 - packet.len());
+        buffer.copy_from_slice(&packet);
+        let ptr = buffer.as_ptr();
+        let data = if frozen {
+            PacketData::Bytes(buffer.freeze())
+        } else {
+            PacketData::Mutable(buffer.into())
+        };
+        let mut frame = Received::from_data(data, 4096);
+        frame.ip = IpMeta::parse(frame.as_slice());
+        let (tx, mut rx) = queue::channel(4096, Transmit::size);
+        let mut batch = crate::forward::Batch::default();
+        assert!(batch.push(0, frame, 1280));
+        assert_eq!(batch.flush(&tx), (1, 0, false));
+        let forwarded = rx.try_recv().unwrap();
+        assert_eq!(forwarded.size(), 4096);
+        let Transmit::Forwarded {
+            packet: PacketData::Mutable(buf),
+            ..
+        } = forwarded
+        else {
+            panic!("expected a writable packet")
+        };
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf[8], packet[8] - 1);
+    }
 }
 
 #[test]

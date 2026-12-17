@@ -18,12 +18,23 @@ pub(crate) fn data(bytes: &[u8]) -> u16 {
     dispatch!(*LEVEL, simd => data_simd(simd, bytes))
 }
 
-pub(crate) fn verify_tcp(packet: &TcpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {
+/// Verify the checksum of a complete TCP segment before applying offload.
+pub fn verify_tcp(packet: &TcpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {
     let bytes = packet.as_ref();
     net_checksum::combine(&[
         net_checksum::pseudo_header(src, dst, IpProtocol::Tcp, bytes.len() as u32),
         data(bytes),
     ]) == 0xffff
+}
+
+/// Recompute the IPv4 header checksum in place for a valid IPv4 header slice.
+#[inline]
+pub(crate) fn fill_ipv4_header(header: &mut [u8]) {
+    debug_assert!(header.len() >= 20 && header.len().is_multiple_of(4));
+    header[10] = 0;
+    header[11] = 0;
+    let sum = !data_scalar(header);
+    header[10..12].copy_from_slice(&sum.to_be_bytes());
 }
 
 pub(crate) fn fill_tcp(packet: &mut TcpPacket<&mut [u8]>, src: &IpAddress, dst: &IpAddress) {
@@ -68,6 +79,34 @@ fn combine_u16(a: u16, b: u16) -> u16 {
     let sum = u32::from(a) + u32::from(b);
     let sum = (sum & 0xffff) + (sum >> 16);
     ((sum & 0xffff) + (sum >> 16)) as u16
+}
+
+pub(crate) fn fill_udp(packet: &mut UdpPacket<&mut [u8]>, src: &IpAddress, dst: &IpAddress) {
+    packet.set_checksum(0);
+    let len = usize::from(packet.len());
+    debug_assert!(len <= packet.as_ref().len());
+    let bytes = &packet.as_ref()[..len];
+    let sum = !net_checksum::combine(&[
+        net_checksum::pseudo_header(src, dst, IpProtocol::Udp, len as u32),
+        data(bytes),
+    ]);
+    packet.set_checksum(if sum == 0 { 0xffff } else { sum });
+}
+
+/// Decrement an IPv4 packet's TTL by 1 and update its header checksum
+/// incrementally per RFC 1624 equation 4 without rescanning the header.
+#[inline]
+pub(crate) fn ipv4_decrement_ttl(packet: &mut [u8]) {
+    debug_assert!(packet.len() >= 20 && packet[8] > 1);
+    let old_word = u16::from_be_bytes([packet[8], packet[9]]);
+    packet[8] -= 1;
+    let new_word = u16::from_be_bytes([packet[8], packet[9]]);
+    let old_csum = u16::from_be_bytes([packet[10], packet[11]]);
+    let sum =
+        (!u32::from(old_csum) & 0xffff) + (!u32::from(old_word) & 0xffff) + u32::from(new_word);
+    let sum = (sum & 0xffff) + (sum >> 16);
+    let new_csum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+    packet[10..12].copy_from_slice(&new_csum.to_be_bytes());
 }
 
 pub(crate) fn verify_udp(packet: &UdpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {
@@ -241,5 +280,71 @@ mod tests {
             fill_tcp_parts(&mut actual, &parts, &src, &dst);
             assert_eq!(actual.checksum(), expected_sum, "splits={splits:?}");
         }
+    }
+
+    #[test]
+    fn ipv4_decrement_ttl_matches_full_header_checksum() {
+        use plumbd_netstack::wire::Ipv4Packet;
+        for ttl in [2u8, 3, 16, 64, 128, 255] {
+            for proto in [6u8, 17, 1, 47, 255] {
+                for ident in [0u16, 1, 0x1234, 0xfffe, 0xffff] {
+                    let mut fast = [
+                        0x45,
+                        0x00,
+                        0x05,
+                        0xdc,
+                        (ident >> 8) as u8,
+                        ident as u8,
+                        0x40,
+                        0x00,
+                        ttl,
+                        proto,
+                        0x00,
+                        0x00,
+                        192,
+                        0,
+                        2,
+                        1,
+                        198,
+                        51,
+                        100,
+                        2,
+                    ];
+                    Ipv4Packet::new_unchecked(&mut fast).fill_checksum();
+                    let mut slow = fast;
+                    ipv4_decrement_ttl(&mut fast);
+                    let mut slow_pkt = Ipv4Packet::new_unchecked(&mut slow);
+                    slow_pkt.set_hop_limit(ttl - 1);
+                    slow_pkt.fill_checksum();
+                    assert_eq!(fast, slow, "ttl={ttl} proto={proto} ident={ident:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_udp_matches_netstack() {
+        let src4 = [192, 0, 2, 10];
+        let dst4 = [198, 51, 100, 20];
+        let src_ip4 = IpAddress::Ipv4(src4.into());
+        let dst_ip4 = IpAddress::Ipv4(dst4.into());
+
+        let mut fast = vec![0u8; 8 + 1379];
+        for (i, b) in fast[8..].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ 0x5a) as u8;
+        }
+        let udp_len = fast.len() as u16;
+        UdpPacket::new_unchecked(&mut fast).set_src_port(12345);
+        UdpPacket::new_unchecked(&mut fast).set_dst_port(53);
+        UdpPacket::new_unchecked(&mut fast).set_len(udp_len);
+        let mut slow = fast.clone();
+        fill_udp(&mut UdpPacket::new_unchecked(&mut fast), &src_ip4, &dst_ip4);
+        UdpPacket::new_unchecked(&mut slow).fill_checksum(&src_ip4, &dst_ip4);
+        assert_eq!(fast, slow);
+        assert!(verify_udp(
+            &UdpPacket::new_unchecked(&fast),
+            &src_ip4,
+            &dst_ip4
+        ));
     }
 }

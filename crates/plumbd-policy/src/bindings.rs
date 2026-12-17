@@ -125,7 +125,7 @@ mod generated {
             "plumbd:policy/types.[method]resolver.abort": store | trappable,
             "plumbd:policy/engine.[method]incoming.sniff": store,
             "plumbd:policy/engine.[method]incoming.cancelled": store | trappable,
-            "plumbd:policy/engine.respond": trappable,
+            "plumbd:policy/engine.respond-batch": trappable,
             "plumbd:policy/engine.shutdown-requested": store,
             "plumbd:policy/engine.send-http": store,
             "plumbd:policy/engine.session-events": store | trappable,

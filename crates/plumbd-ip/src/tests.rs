@@ -542,7 +542,7 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
 
         let flow = test_flow(ipv6, 51000, 5353);
         let payload: Vec<u8> = (0..2600).map(|i| (i % 251) as u8).collect();
-        let encoder = udp::Encoder::new(1280);
+        let encoder = udp::Encoder::new(1280, 1);
         let frags = encoder
             .encode(flow.source, flow.destination, &payload)
             .unwrap();
@@ -586,7 +586,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
     let routes = Routes::new(1, limits.clone());
     let mut decoder = Decoder::new(limits);
     let flow = test_flow(true, 50000, 443);
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     let frags = encoder
         .encode(flow.source, flow.destination, &[0xab; 2500])
         .unwrap();
@@ -615,7 +615,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
     let binding = first.binding.clone();
     assert!(
         decoder
-            .decode_fragment(&first.frame.bytes, now, &binding)
+            .decode_fragment(first.frame.as_slice(), now, &binding)
             .is_none()
     );
     routes.settle(&binding, &decoder, now);
@@ -624,7 +624,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
     let overlap = deliver(frags[0].clone()).unwrap();
     assert!(
         decoder
-            .decode_fragment(&overlap.frame.bytes, now, &overlap.binding)
+            .decode_fragment(overlap.frame.as_slice(), now, &overlap.binding)
             .is_none()
     );
     routes.settle(&overlap.binding, &decoder, now);
