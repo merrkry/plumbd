@@ -10,6 +10,6 @@ Describe only protocol behavior that a peer can observe. Leave out internal crat
 - [Happy Eyeballs](happy-eyeballs.md)
 - [HTTP CONNECT](http.md)
 - [Hysteria 2](hysteria2.md)
+- [IP Stack](ip-stack.md)
 - [SOCKS5](socks5.md)
-- [TUN](tun.md)
 - [WireGuard](wireguard.md)

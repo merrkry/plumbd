@@ -17,6 +17,7 @@ Plumbd is highly experimental. The latest design takes precedence over backward 
 Do not edit any documentation under `docs` without explicit approval from a human maintainer. Report any mismatch between the documentation and the intended design or implementation, and any design decision worth recording.
 
 - [docs/design.md](docs/design.md) must stand on its own. Describe only Plumbd's core concepts and how they relate. Leave readers to infer the capabilities that follow from this model. The document must not reference ADRs, discuss proposal status, or include details specific to an API, programming language, or implementation.
+- [docs/terminology.md](docs/terminology.md): canonical vocabulary, avoided terms, and how Plumbd's terms relate to external conventions.
 - [docs/adr/](docs/adr/README.md): architecture decision records (MADR) for hard-to-reverse trade-offs and explicit non-goals.
 - [docs/conformance/](docs/conformance/README.md): deliberate deviations and interoperability choices relative to external network and protocol specifications.
 

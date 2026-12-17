@@ -38,7 +38,7 @@ Chosen option: "WASI 0.3 with Wasmtime (Cranelift JIT on desktop, Pulley bytecod
 - Good, because runtime memory and binary footprint stay low, and Pulley avoids JIT signal-handler conflicts with Android ART
 - Good, because WASI 0.3's native async component model supports concurrent async networking directly without older WASI's inverted event-loop workarounds
 - Good, because WASI 0.3 is supported on stable Rust since 1.100
-- Good, because the host can offer WASI HTTP without granting [direct network access](../design.md#inbounds-and-outbounds)
+- Good, because the host can offer WASI HTTP without granting [direct network access](../design.md#networking)
 - Good, because WIT keeps cross-language boundary tooling unified and guest languages bring their own standard libraries
 - Bad, because non-Rust WASI 0.3 tooling is still maturing
 - Bad, because policy requires a compilation step and has no runtime `eval`, so code updates replace the component
