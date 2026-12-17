@@ -7,10 +7,11 @@ use crate::{
     reassembly::{Lease, Limits},
 };
 use ahash::AHashMap as HashMap;
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     mem::size_of,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -139,12 +140,16 @@ impl Delivery {
     }
 }
 
+enum EntryState {
+    Pending(Option<Pending>),
+    Bound { owner: usize, flow: RouteKey },
+}
+
 struct Entry {
     binding: Arc<Binding>,
-    owner: Option<(usize, RouteKey)>,
+    state: EntryState,
     transit_ranges: plumbd_netstack::storage::Assembler,
     transit_len: Option<usize>,
-    pending: Option<Pending>,
 }
 
 impl Drop for Entry {
@@ -306,13 +311,7 @@ impl Routes {
 
     fn lock(&self, shard: usize) -> MutexGuard<'_, Shard> {
         debug_assert!(shard < self.shards.len());
-        #[expect(
-            clippy::expect_used,
-            reason = "only internal routing/accounting runs under this shard lock; poisoning is fatal"
-        )]
-        self.shards[shard]
-            .lock()
-            .expect("fragment routing poisoned")
+        self.shards[shard].lock()
     }
 
     pub fn route(
@@ -331,8 +330,42 @@ impl Routes {
             return None;
         }
 
-        if !state.entries.contains_key(&key) {
-            if !admit_new || state.entries.len() >= self.max_entries {
+        if !admit_new {
+            let entry = state.remove_entry(&key)?;
+            let newly_rejected = entry.binding.reject();
+            if state.record_rejected(key, entry.binding.expires, now) {
+                self.changed.notify_one();
+            }
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+            let EntryState::Bound { owner, flow } = entry.state else {
+                return None;
+            };
+            return newly_rejected.then(|| Delivery {
+                owner,
+                flow,
+                binding: entry.binding.clone(),
+                frame: Received::new(bytes::Bytes::new(), 0),
+                pending: None,
+            });
+        }
+
+        if state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.binding.is_rejected())
+        {
+            if let Some(entry) = state.remove_entry(&key)
+                && state.record_rejected(key, entry.binding.expires, now)
+            {
+                self.changed.notify_one();
+            }
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+            return None;
+        }
+
+        let is_new = !state.entries.contains_key(&key);
+        if is_new {
+            if state.entries.len() >= self.max_entries {
                 return None;
             }
             if key.is_ipv6() && state.active_ipv6 + state.rejected.len() >= self.max_ipv6_identities
@@ -352,10 +385,9 @@ impl Routes {
                         rejected: AtomicBool::new(false),
                         _lease: lease,
                     }),
-                    owner: None,
+                    state: EntryState::Pending(None),
                     transit_ranges: plumbd_netstack::storage::Assembler::new(),
                     transit_len: None,
-                    pending: None,
                 },
             );
             debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
@@ -365,82 +397,41 @@ impl Routes {
             }
         }
 
-        if !admit_new {
-            #[expect(
-                clippy::expect_used,
-                reason = "missing-key branch above returns early when !admit_new"
-            )]
-            let entry = state.remove_entry(&key).expect("fragment route entry");
-            let newly_rejected = entry.binding.reject();
-            if state.record_rejected(key, entry.binding.expires, now) {
-                self.changed.notify_one();
-            }
-            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
-            return newly_rejected
-                .then_some(entry.owner)
-                .flatten()
-                .map(|(owner, flow)| Delivery {
-                    owner,
-                    flow,
-                    binding: entry.binding.clone(),
-                    frame: Received::new(bytes::Bytes::new(), 0),
-                    pending: None,
-                });
-        }
-
-        #[expect(
-            clippy::expect_used,
-            reason = "key was found or inserted above under the same shard lock"
-        )]
-        if state
-            .entries
-            .get(&key)
-            .expect("fragment route entry")
-            .binding
-            .is_rejected()
-        {
-            #[expect(
-                clippy::expect_used,
-                reason = "entry presence was checked immediately above under the same lock"
-            )]
-            let entry = state.remove_entry(&key).expect("fragment route entry");
-            if state.record_rejected(key, entry.binding.expires, now) {
-                self.changed.notify_one();
-            }
-            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
-            return None;
-        }
-
-        #[expect(
-            clippy::expect_used,
-            reason = "entry remains present under the same shard lock"
-        )]
-        let entry = state.entries.get_mut(&key).expect("fragment route entry");
-        if entry.owner.is_none() {
-            entry.owner = first_owner;
-        }
-        if let Some((owner, flow)) = entry.owner {
-            return Some(Delivery {
-                owner,
-                flow,
+        let entry = state.entries.get_mut(&key)?;
+        match &mut entry.state {
+            EntryState::Bound { owner, flow } => Some(Delivery {
+                owner: *owner,
+                flow: *flow,
                 binding: entry.binding.clone(),
                 frame,
-                pending: entry.pending.take(),
-            });
-        }
-
-        let pending = match entry.pending.as_mut() {
-            Some(pending) => pending,
-            None => entry.pending.insert(Pending {
-                frames: Vec::new(),
-                retained: 0,
-                lease: self.limits.reserve(0, now)?,
+                pending: None,
             }),
-        };
-        if !pending.push(frame, now) {
-            state.remove_entry(&key);
+            EntryState::Pending(pending_slot) => {
+                if let Some((owner, flow)) = first_owner {
+                    let pending = pending_slot.take();
+                    entry.state = EntryState::Bound { owner, flow };
+                    return Some(Delivery {
+                        owner,
+                        flow,
+                        binding: entry.binding.clone(),
+                        frame,
+                        pending,
+                    });
+                }
+                let pending = match pending_slot.as_mut() {
+                    Some(pending) => pending,
+                    None => pending_slot.insert(Pending {
+                        frames: Vec::new(),
+                        retained: 0,
+                        lease: self.limits.reserve(0, now)?,
+                    }),
+                };
+                if !pending.push(frame, now) {
+                    state.remove_entry(&key);
+                }
+                None
+            }
         }
-        None
     }
 
     // When the ports select transit, keep only the ranges until the last
@@ -518,7 +509,7 @@ impl Routes {
         let key = state
             .entries
             .iter()
-            .filter(|(_, entry)| entry.pending.is_some())
+            .filter(|(_, entry)| matches!(entry.state, EntryState::Pending(Some(_))))
             .min_by_key(|(_, entry)| entry.binding.expires)
             .map(|(key, _)| *key);
         if let Some(key) = key {

@@ -41,10 +41,61 @@ pub async fn serve(
     }))
 }
 
-fn be_u64(bytes: &[u8]) -> u64 {
-    let mut array = [0u8; 8];
-    array.copy_from_slice(bytes);
-    u64::from_be_bytes(array)
+const TCP_HEADER_LEN: usize = 25;
+const OP_UPLOAD: u8 = 0;
+const OP_DOWNLOAD: u8 = 1;
+const OP_DUPLEX: u8 = 2;
+const OP_CLOSE: u8 = 3;
+const ACK_BYTE: u8 = 0xa5;
+const MAX_OP_BYTES: usize = 64 * 1024 * 1024;
+
+struct TcpHeader {
+    direction: Direction,
+    flow: u64,
+    sequence: u64,
+    size: usize,
+}
+
+impl TcpHeader {
+    fn encode(&self) -> [u8; TCP_HEADER_LEN] {
+        let mut header = [0u8; TCP_HEADER_LEN];
+        header[0] = match self.direction {
+            Direction::Upload => OP_UPLOAD,
+            Direction::Download => OP_DOWNLOAD,
+            Direction::Duplex => OP_DUPLEX,
+        };
+        header[1..9].copy_from_slice(&self.flow.to_be_bytes());
+        header[9..17].copy_from_slice(&self.sequence.to_be_bytes());
+        header[17..25].copy_from_slice(&(self.size as u64).to_be_bytes());
+        header
+    }
+
+    fn decode(header: &[u8; TCP_HEADER_LEN]) -> Result<Self> {
+        let direction = match header[0] {
+            OP_UPLOAD => Direction::Upload,
+            OP_DOWNLOAD => Direction::Download,
+            OP_DUPLEX => Direction::Duplex,
+            _ => anyhow::bail!("unknown TCP operation"),
+        };
+        let flow = u64::from_be_bytes(header[1..9].try_into()?);
+        let sequence = u64::from_be_bytes(header[9..17].try_into()?);
+        let size = usize::try_from(u64::from_be_bytes(header[17..25].try_into()?))?;
+        ensure!(size <= MAX_OP_BYTES, "oversized TCP operation");
+        Ok(Self {
+            direction,
+            flow,
+            sequence,
+            size,
+        })
+    }
+
+    fn transfer_sizes(&self) -> (usize, usize) {
+        match self.direction {
+            Direction::Upload => (self.size, 0),
+            Direction::Download => (0, self.size),
+            Direction::Duplex => (self.size, self.size),
+        }
+    }
 }
 
 async fn send(
@@ -87,40 +138,35 @@ async fn respond(stream: TcpStream, seed: u64) -> Result<()> {
     let mut send_buf = vec![0; 65536];
     let mut recv_buf = vec![0; 65536];
     loop {
-        let mut header = [0u8; 25];
-        let n = reader.read(&mut header).await?;
+        let mut raw = [0u8; TCP_HEADER_LEN];
+        let n = reader.read(&mut raw).await?;
         if n == 0 {
             break;
         }
-        if header[0] == 3 {
+        if raw[0] == OP_CLOSE {
             ensure!(n == 1, "unexpected bytes after TCP close opcode");
             break;
         }
-        ensure!(header[0] <= 2, "unknown TCP operation");
-        if n < header.len() {
-            reader.read_exact(&mut header[n..]).await?;
+        if n < raw.len() {
+            reader.read_exact(&mut raw[n..]).await?;
         }
-        let flow = be_u64(&header[1..9]);
-        let sequence = be_u64(&header[9..17]);
-        let size = usize::try_from(be_u64(&header[17..25]))?;
-        ensure!(size <= 64 * 1024 * 1024, "oversized TCP operation");
-        let upload = if header[0] == 1 { 0 } else { size };
-        let download = if header[0] == 0 { 0 } else { size };
+        let header = TcpHeader::decode(&raw)?;
+        let (upload, download) = header.transfer_sizes();
         tokio::try_join!(
             receive(
                 &mut reader,
                 &mut recv_buf,
                 upload,
-                (seed, flow, sequence, 0)
+                (seed, header.flow, header.sequence, 0)
             ),
             send(
                 &mut writer,
                 &mut send_buf,
                 download,
-                (seed, flow, sequence, 1)
+                (seed, header.flow, header.sequence, 1)
             ),
         )?;
-        writer.write_u8(0xa5).await?;
+        writer.write_u8(ACK_BYTE).await?;
     }
     // The client half-close must preserve all data and the server's write half.
     writer.write_all(TRAILER).await?;
@@ -163,9 +209,9 @@ async fn connect(args: &Args, stats: &mut Stats) -> Result<TcpStream> {
     record(&mut stats.connect, started.elapsed())?;
     stats.connections += 1;
     stream.set_nodelay(true)?;
-    let mut banner = vec![0; BANNER.len()];
+    let mut banner = [0u8; BANNER.len()];
     stream.read_exact(&mut banner).await?;
-    ensure!(banner == BANNER, "server-first banner differs");
+    ensure!(banner == *BANNER, "server-first banner differs");
     record(&mut stats.first_response, started.elapsed())?;
     Ok(stream)
 }
@@ -192,27 +238,14 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
                 tokio::time::sleep_until(planned).await;
             }
             let sent = Instant::now();
-            let code = match args.direction {
-                Direction::Upload => 0,
-                Direction::Download => 1,
-                Direction::Duplex => 2,
+            let header = TcpHeader {
+                direction: args.direction,
+                flow,
+                sequence,
+                size,
             };
-            let mut header = [0u8; 25];
-            header[0] = code;
-            header[1..9].copy_from_slice(&flow.to_be_bytes());
-            header[9..17].copy_from_slice(&sequence.to_be_bytes());
-            header[17..25].copy_from_slice(&(size as u64).to_be_bytes());
-            writer.write_all(&header).await?;
-            let upload = if args.direction == Direction::Download {
-                0
-            } else {
-                size
-            };
-            let download = if args.direction == Direction::Upload {
-                0
-            } else {
-                size
-            };
+            writer.write_all(&header.encode()).await?;
+            let (upload, download) = header.transfer_sizes();
             tokio::try_join!(
                 send(
                     &mut writer,
@@ -228,7 +261,7 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
                 ),
             )?;
             ensure!(
-                reader.read_u8().await? == 0xa5,
+                reader.read_u8().await? == ACK_BYTE,
                 "missing transaction acknowledgment"
             );
             record(&mut stats.latency, sent.elapsed())?;
@@ -246,12 +279,14 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
         if args.close_mode == CloseMode::HalfClose {
             writer.shutdown().await?;
         } else {
-            writer.write_u8(3).await?;
+            writer.write_u8(OP_CLOSE).await?;
         }
         trailer.clear();
         reader.read_to_end(&mut trailer).await?;
         ensure!(trailer == TRAILER, "half-close lost trailer or added bytes");
-        writer.shutdown().await?;
+        if args.close_mode != CloseMode::HalfClose {
+            writer.shutdown().await?;
+        }
         if !args.more(sequence, started) {
             break;
         }

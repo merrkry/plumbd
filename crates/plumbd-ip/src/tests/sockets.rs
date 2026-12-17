@@ -662,7 +662,7 @@ async fn local_tcp_reorders_across_interfaces_and_retransmits_on_the_new_route()
             if !repr.payload.is_empty() {
                 let seq = retry.seq_number.0.wrapping_add(4 + data.len() as i32);
                 assert_eq!(repr.seq_number, TcpSeqNumber(seq));
-                data.extend_from_slice(repr.payload);
+                data.extend_from_slice(&repr.payload);
                 let ack = Some(seq.wrapping_add(repr.payload.len() as i32));
                 right[2]
                     .send(build_tcp_segment(reply, 44, ack, TcpControl::None, &[]))

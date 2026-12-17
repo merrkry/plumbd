@@ -13,24 +13,76 @@ use plumbd_netstack::wire::{IpRepr, TcpControl, TcpRepr};
 use std::io;
 use tokio::{sync::oneshot, time::Instant};
 
-enum Pending {
-    Proxy(crate::Handler),
+enum InterceptedPhase {
+    Pending(crate::Handler),
+    Active { _guard: Option<WorkGuard> },
+}
+
+enum LocalPending {
     Listen(Listener),
     Dial(oneshot::Sender<io::Result<plumbd_core::BoxStream>>),
 }
 
+enum TcpRole {
+    Intercepted {
+        _session: crate::fragments::Session,
+        blocked: Option<BlockedToken>,
+        phase: InterceptedPhase,
+    },
+    Local {
+        _owner: TcpOwner,
+        port: Option<TcpSocket>,
+        wait: Option<BoxFuture<'static, io::Result<()>>>,
+        pending: Option<LocalPending>,
+    },
+}
+
 pub(super) struct TcpEntry {
-    _session: Option<crate::fragments::Session>,
-    _owner: Option<TcpOwner>,
     queue_owner: Option<QueueOwner>,
-    wait: Option<BoxFuture<'static, io::Result<()>>>,
     pub connection: tcp::Connection,
     pub generation: u64,
     pub deadline: Option<Instant>,
-    pub blocked: Option<BlockedToken>,
-    pending: Option<Pending>,
-    port: Option<TcpSocket>,
-    pub _tracking: Option<WorkGuard>,
+    role: TcpRole,
+}
+
+impl TcpEntry {
+    pub(super) fn clear_blocked(&mut self) {
+        if let TcpRole::Intercepted { blocked, .. } = &mut self.role {
+            *blocked = None;
+        }
+    }
+
+    fn port(&self) -> Option<&TcpSocket> {
+        match &self.role {
+            TcpRole::Local { port, .. } => port.as_ref(),
+            TcpRole::Intercepted { .. } => None,
+        }
+    }
+
+    fn is_half_open(&self) -> bool {
+        match &self.role {
+            TcpRole::Intercepted { phase, .. } => matches!(phase, InterceptedPhase::Pending(_)),
+            TcpRole::Local { pending, .. } => pending.is_some(),
+        }
+    }
+}
+
+pub(super) struct TcpPacketInput<'a> {
+    pub packet: Packet<'a>,
+    pub frame: Option<&'a crate::Received>,
+    pub verified: bool,
+    pub handler: Option<crate::Handler>,
+    pub local: bool,
+    pub queue_owner: Option<QueueOwner>,
+}
+
+struct SegmentInput<'a> {
+    key: TcpKey,
+    ip: &'a IpRepr,
+    repr: TcpRepr<'a>,
+    backing: Option<&'a Bytes>,
+    handler: Option<crate::Handler>,
+    queue_owner: Option<QueueOwner>,
 }
 
 fn spawn_tcp_handler(
@@ -105,10 +157,10 @@ impl Worker {
     pub(super) fn abort_all_tcp(&mut self, now: Instant) {
         self.clear_udp();
         for (key, mut entry) in self.tcp.drain() {
-            let path =
-                self.context
-                    .ingress
-                    .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
+            let path = self
+                .context
+                .ingress
+                .tcp_path(self.id, key, entry.port(), &mut self.routes);
             entry.connection.set_link(path.link);
             entry
                 .connection
@@ -125,14 +177,16 @@ impl Worker {
             debug_assert!(self.intercepted_tcp > 0);
             self.intercepted_tcp -= 1;
         }
-        if entry.pending.is_some() {
+        if entry.is_half_open() {
             debug_assert!(self.half_open_tcp > 0);
             self.half_open_tcp -= 1;
         }
         if let Some(at) = entry.deadline {
             self.timers.remove(&(at, entry.generation));
         }
-        self.blocked.remove(entry.blocked);
+        if let TcpRole::Intercepted { blocked, .. } = &entry.role {
+            self.blocked.remove(*blocked);
+        }
         Some(entry)
     }
 
@@ -154,18 +208,23 @@ impl Worker {
         if let Some(at) = entry.deadline.take() {
             self.timers.remove(&(at, generation));
         }
-        self.blocked.remove(entry.blocked.take());
-
-        entry.wait = None;
-        let path =
-            self.context
-                .ingress
-                .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
+        match &mut entry.role {
+            TcpRole::Intercepted { blocked, .. } => self.blocked.remove(blocked.take()),
+            TcpRole::Local { wait, .. } => *wait = None,
+        }
+        let path = self
+            .context
+            .ingress
+            .tcp_path(self.id, key, entry.port(), &mut self.routes);
         entry.connection.set_link(path.link);
         if from_runnable {
             entry.connection.consume_ready();
         }
-        if let Some(Pending::Dial(result)) = &mut entry.pending {
+        if let TcpRole::Local {
+            pending: Some(LocalPending::Dial(result)),
+            ..
+        } = &mut entry.role
+        {
             let waker = entry.connection.waker();
             if result
                 .poll_closed(&mut std::task::Context::from_waker(&waker))
@@ -184,24 +243,34 @@ impl Worker {
                 .poll(now, self.stopping, contended, path.output, &mut self.arena);
 
         if let Some(stream) = turn.accepted {
-            debug_assert!(entry.pending.is_some());
+            debug_assert!(entry.is_half_open());
             debug_assert!(self.half_open_tcp > 0);
             self.half_open_tcp -= 1;
-            if let Some(pending) = entry.pending.take()
-                && !matches!(turn.progress, tcp::Progress::Closed)
-            {
-                match pending {
-                    Pending::Proxy(handler) => {
-                        entry._tracking =
-                            spawn_tcp_handler(&self.context, handler, key.flow, stream)
+            let keep = !matches!(turn.progress, tcp::Progress::Closed);
+            match &mut entry.role {
+                TcpRole::Intercepted { phase, .. } => {
+                    if let InterceptedPhase::Pending(handler) =
+                        std::mem::replace(phase, InterceptedPhase::Active { _guard: None })
+                        && keep
+                    {
+                        let tracking = spawn_tcp_handler(&self.context, handler, key.flow, stream);
+                        *phase = InterceptedPhase::Active { _guard: tracking };
                     }
-                    Pending::Listen(listener) => {
-                        if let Some(tx) = listener.upgrade() {
-                            let _ = tx.try_send((Box::pin(stream), key.flow.source));
+                }
+                TcpRole::Local { pending, .. } => {
+                    if let Some(pending) = pending.take()
+                        && keep
+                    {
+                        match pending {
+                            LocalPending::Listen(listener) => {
+                                if let Some(tx) = listener.upgrade() {
+                                    let _ = tx.try_send((Box::pin(stream), key.flow.source));
+                                }
+                            }
+                            LocalPending::Dial(result) => {
+                                let _ = result.send(Ok(Box::pin(stream)));
+                            }
                         }
-                    }
-                    Pending::Dial(result) => {
-                        let _ = result.send(Ok(Box::pin(stream)));
                     }
                 }
             }
@@ -220,35 +289,42 @@ impl Worker {
                 }
             }
             tcp::Progress::Again => entry.connection.wake(),
-            tcp::Progress::Blocked(bytes) if key.local => {
-                let Some(tx) = path.output.cloned() else {
-                    unreachable!()
-                };
-                let router = &self.context.ingress.ports.router;
-                let routed = entry.port.as_ref().and_then(|p| p.bound).is_none();
-                let mut wait = router.writable(
-                    tx,
-                    bytes,
-                    routed.then_some(key.flow.source.ip()),
-                    path.index,
-                );
-                let waker = entry.connection.waker();
-                if wait
-                    .as_mut()
-                    .poll(&mut std::task::Context::from_waker(&waker))
-                    .is_ready()
-                {
-                    entry.connection.wake();
-                } else {
-                    entry.wait = Some(wait);
+            tcp::Progress::Blocked(bytes) => match &mut entry.role {
+                TcpRole::Local { port, wait, .. } => {
+                    let Some(tx) = path.output.cloned() else {
+                        unreachable!()
+                    };
+                    let router = &self.context.ingress.ports.router;
+                    let routed = port.as_ref().and_then(|p| p.bound).is_none();
+                    let mut next_wait = router.writable(
+                        tx,
+                        bytes,
+                        routed.then_some(key.flow.source.ip()),
+                        path.index,
+                    );
+                    let waker = entry.connection.waker();
+                    if next_wait
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(&waker))
+                        .is_ready()
+                    {
+                        entry.connection.wake();
+                    } else {
+                        *wait = Some(next_wait);
+                    }
                 }
-            }
-            tcp::Progress::Blocked(bytes) => {
-                entry.blocked = Some(self.blocked.insert(FlowId::Tcp(key, generation), bytes));
-            }
+                TcpRole::Intercepted { blocked, .. } => {
+                    *blocked = Some(self.blocked.insert(FlowId::Tcp(key, generation), bytes));
+                }
+            },
             tcp::Progress::Closed => {
                 if let Some(entry) = self.remove_tcp(&key)
-                    && let Some(Pending::Dial(result)) = entry.pending
+                    && let TcpRole::Local {
+                        _owner,
+                        port,
+                        pending: Some(LocalPending::Dial(result)),
+                        ..
+                    } = entry.role
                 {
                     let kind = if self.stopping {
                         io::ErrorKind::ConnectionAborted
@@ -258,8 +334,8 @@ impl Worker {
                         io::ErrorKind::ConnectionRefused
                     };
                     // A caller may immediately bind the failed open's source port.
-                    drop(entry._owner);
-                    drop(entry.port);
+                    drop(_owner);
+                    drop(port);
                     let _ = result.send(Err(kind.into()));
                 }
             }
@@ -271,21 +347,15 @@ impl Worker {
             || self.tcp.len() >= self.limits.max_tcp_flows
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot-path TCP worker dispatch passes parsed packet metadata directly"
-    )]
     fn insert_tcp(
         &mut self,
         key: TcpKey,
         connection: tcp::Connection,
         generation: u64,
-        pending: Pending,
-        port: Option<TcpSocket>,
-        owner: Option<TcpOwner>,
+        role: TcpRole,
         queue_owner: Option<QueueOwner>,
     ) {
-        debug_assert_eq!(key.local, owner.is_some());
+        debug_assert_eq!(key.local, matches!(role, TcpRole::Local { .. }));
         debug_assert!(!self.tcp.contains_key(&key));
         self.half_open_tcp += 1;
         self.intercepted_tcp += usize::from(!key.local);
@@ -296,21 +366,11 @@ impl Worker {
         self.tcp.insert(
             key,
             TcpEntry {
-                _session: (!key.local).then(|| {
-                    self.shared
-                        .fragments
-                        .register(crate::TransportProtocol::Tcp, key.flow)
-                }),
-                _owner: owner,
                 queue_owner,
-                wait: None,
                 connection,
                 generation,
                 deadline: None,
-                blocked: None,
-                pending: Some(pending),
-                port,
-                _tracking: None,
+                role,
             },
         );
     }
@@ -335,7 +395,7 @@ impl Worker {
             let _ = result.send(Err(io::ErrorKind::AddrInUse.into()));
             return;
         };
-        let generation = self.next_generation();
+        let generation = self.generation.next();
         let path = self
             .context
             .ingress
@@ -357,9 +417,12 @@ impl Worker {
                     key,
                     connection,
                     generation,
-                    Pending::Dial(result),
-                    Some(port),
-                    Some(owner),
+                    TcpRole::Local {
+                        _owner: owner,
+                        port: Some(port),
+                        wait: None,
+                        pending: Some(LocalPending::Dial(result)),
+                    },
                     queue_owner,
                 );
                 self.drive_tcp(key, generation, now, false);
@@ -370,39 +433,29 @@ impl Worker {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot-path TCP worker dispatch passes parsed packet metadata directly"
-    )]
     pub(super) fn handle_tcp(
         &mut self,
-        packet: Packet<'_>,
-        frame: Option<&crate::Received>,
-        verified: bool,
-        handler: Option<crate::Handler>,
-        local: bool,
-        mut queue_owner: Option<QueueOwner>,
+        input: TcpPacketInput<'_>,
         now: Instant,
     ) -> std::io::Result<bool> {
+        let TcpPacketInput {
+            packet,
+            frame,
+            verified,
+            handler,
+            local,
+            queue_owner,
+        } = input;
         let Some((flow, repr)) = packet.tcp_with_checksum(verified) else {
             return Ok(false);
         };
-        let route_key = RouteKey::tcp(flow);
-        if self.context.ingress.link().is_multi_queue()
-            && queue_owner.is_none()
-            && !self.owns_flow(route_key)
-        {
-            let (owner, assigned) = self
-                .context
-                .ingress
-                .link()
-                .assign_owner(route_key, Some(self.id));
-            if owner != self.id {
+        let queue_owner = match self.claim_queue_owner(RouteKey::tcp(flow), queue_owner) {
+            Ok(owner) => owner,
+            Err((owner, assigned)) => {
                 self.forward_packet(packet, owner, assigned);
                 return Ok(false);
             }
-            queue_owner = assigned;
-        }
+        };
         let key = TcpKey { flow, local };
         let backing = packet
             .owned_bytes()
@@ -418,23 +471,28 @@ impl Worker {
             return Ok(false);
         }
 
-        self.receive_segment(key, &packet.ip, repr, backing, handler, queue_owner, now)
+        self.receive_segment(
+            SegmentInput {
+                key,
+                ip: &packet.ip,
+                repr,
+                backing,
+                handler,
+                queue_owner,
+            },
+            now,
+        )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hot-path TCP worker dispatch passes parsed packet metadata directly"
-    )]
-    fn receive_segment(
-        &mut self,
-        key: TcpKey,
-        ip: &IpRepr,
-        repr: TcpRepr<'_>,
-        backing: Option<&Bytes>,
-        handler: Option<crate::Handler>,
-        mut queue_owner: Option<QueueOwner>,
-        now: Instant,
-    ) -> io::Result<bool> {
+    fn receive_segment(&mut self, input: SegmentInput<'_>, now: Instant) -> io::Result<bool> {
+        let SegmentInput {
+            key,
+            ip,
+            repr,
+            backing,
+            handler,
+            mut queue_owner,
+        } = input;
         // Pin a reused tuple across removal of its old TIME_WAIT entry.
         if repr.control == TcpControl::Syn
             && repr.ack_number.is_none()
@@ -478,86 +536,95 @@ impl Worker {
             }
         }
 
-        let entry = if let Some(entry) = self.tcp.get_mut(&key) {
-            entry
-        } else {
-            let ingress = &self.context.ingress;
-            let owner = if key.local {
-                match ingress.ports.claim_tcp(key.flow, ingress.index) {
-                    Ok(owner) => Some(owner),
-                    Err(index) => {
-                        self.queue_remote(index, key.flow, ip.clone(), repr, backing);
-                        return Ok(false);
-                    }
-                }
-            } else {
-                None
-            };
+        if let Some(entry) = self.tcp.get_mut(&key) {
             let path = self
                 .context
                 .ingress
-                .tcp_path(self.id, key, None, &mut self.routes);
-            let Some(output) = path.output else {
-                return Ok(false);
-            };
-            let pending = if key.local {
+                .tcp_path(self.id, key, entry.port(), &mut self.routes);
+            entry.connection.set_link(path.link);
+            entry.connection.input_owned(
+                ip,
+                &repr,
+                backing.cloned(),
+                now,
+                path.output,
+                &mut self.arena,
+            );
+            return Ok(true);
+        }
+
+        let ingress = &self.context.ingress;
+        let owner = if key.local {
+            match ingress.ports.claim_tcp(key.flow, ingress.index) {
+                Ok(owner) => Some(owner),
+                Err(index) => {
+                    self.queue_remote(index, key.flow, ip.clone(), repr, backing);
+                    return Ok(false);
+                }
+            }
+        } else {
+            None
+        };
+        let path = self
+            .context
+            .ingress
+            .tcp_path(self.id, key, None, &mut self.routes);
+        let Some(output) = path.output else {
+            return Ok(false);
+        };
+        let role = if repr.control == TcpControl::Syn && repr.ack_number.is_none() && !self.stopping
+        {
+            if let Some(owner) = owner {
                 self.context
                     .ingress
                     .ports
                     .listener(key.flow.destination)
-                    .map(Pending::Listen)
+                    .map(|listener| TcpRole::Local {
+                        _owner: owner,
+                        port: None,
+                        wait: None,
+                        pending: Some(LocalPending::Listen(listener)),
+                    })
             } else {
-                handler.map(Pending::Proxy)
-            };
-            let Some(pending) = pending.filter(|_| {
-                repr.control == TcpControl::Syn && repr.ack_number.is_none() && !self.stopping
-            }) else {
-                let _ = tcp::reject(&mut self.arena, output, ip, &repr);
-                return Ok(false);
-            };
-            let link = path.link;
-            if self.at_tcp_limit() {
-                self.stats.capacity_drops += 1;
-                return Ok(false);
+                handler.map(|handler| TcpRole::Intercepted {
+                    _session: self
+                        .shared
+                        .fragments
+                        .register(crate::TransportProtocol::Tcp, key.flow),
+                    blocked: None,
+                    phase: InterceptedPhase::Pending(handler),
+                })
             }
-
-            let generation = self.next_generation();
-            let connection = tcp::Connection::new(
-                key,
-                link,
-                self.events.clone(),
-                generation,
-                self.pool.clone(),
-                tcp::Open::Passive { initial_sequence },
-            )?;
-            self.insert_tcp(
-                key,
-                connection,
-                generation,
-                pending,
-                None,
-                owner,
-                queue_owner,
-            );
-            #[expect(
-                clippy::expect_used,
-                reason = "only this worker mutates its TCP entries"
-            )]
-            self.tcp.get_mut(&key).expect("just inserted TCP entry")
+        } else {
+            None
         };
-        let path =
-            self.context
-                .ingress
-                .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
-        entry.connection.set_link(path.link);
-        entry.connection.input_owned(
+        let Some(role) = role else {
+            let _ = tcp::reject(&mut self.arena, output, ip, &repr);
+            return Ok(false);
+        };
+        if self.at_tcp_limit() {
+            self.stats.capacity_drops += 1;
+            return Ok(false);
+        }
+
+        let generation = self.generation.next();
+        let mut connection = tcp::Connection::new(
+            key,
+            path.link,
+            self.events.clone(),
+            generation,
+            self.pool.clone(),
+            tcp::Open::Passive { initial_sequence },
+        )?;
+        connection.input_owned(
             ip,
             &repr,
             backing.cloned(),
             now,
-            path.output,
+            Some(output),
             &mut self.arena,
         );
+        self.insert_tcp(key, connection, generation, role, queue_owner);
         Ok(true)
     }
 }
@@ -693,10 +760,10 @@ impl Worker {
             .all(|s| s.header.control != TcpControl::Syn)
             && let Some(entry) = self.tcp.get_mut(&key)
         {
-            let path =
-                self.context
-                    .ingress
-                    .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
+            let path = self
+                .context
+                .ingress
+                .tcp_path(self.id, key, entry.port(), &mut self.routes);
             entry.connection.set_link(path.link);
             for segment in batch.segments {
                 entry.connection.input_owned(
@@ -712,12 +779,14 @@ impl Worker {
         } else {
             for segment in batch.segments {
                 if self.receive_segment(
-                    key,
-                    &segment.ip,
-                    segment.repr(),
-                    Some(&segment.payload),
-                    None,
-                    None,
+                    SegmentInput {
+                        key,
+                        ip: &segment.ip,
+                        repr: segment.repr(),
+                        backing: Some(&segment.payload),
+                        handler: None,
+                        queue_owner: None,
+                    },
                     now,
                 )? {
                     self.stats.processed_packets += 1;

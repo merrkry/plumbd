@@ -93,27 +93,12 @@ impl PacketSend for ExternalSender {
         payload: &[T],
     ) -> io::Result<()> {
         let mut stack = [IoSlice::new(&[]); 16];
-        let mut heap = Vec::new();
+        let heap;
         let slices: &[IoSlice<'_>] = if payload.len() < stack.len() {
-            stack[0] = IoSlice::new(header);
-            let mut count = 1;
-            for part in payload {
-                let slice = part.as_ref();
-                if !slice.is_empty() {
-                    stack[count] = IoSlice::new(slice);
-                    count += 1;
-                }
-            }
+            let count = crate::platform::pack_io_slices(&[header], payload, &mut stack);
             &stack[..count]
         } else {
-            heap.reserve(payload.len() + 1);
-            heap.push(IoSlice::new(header));
-            for part in payload {
-                let slice = part.as_ref();
-                if !slice.is_empty() {
-                    heap.push(IoSlice::new(slice));
-                }
-            }
+            heap = crate::platform::pack_io_slices_heap(&[header], payload);
             &heap
         };
 
