@@ -27,12 +27,7 @@ allow = [
   "BSL-1.0",
   "0BSD",
   "CDLA-Permissive-2.0",
-]
-exceptions = [
-  { crate = "dyn-eq", allow = ["MPL-2.0"] },
-  { crate = "gotatun-crypto", allow = ["MPL-2.0"] },
-  { crate = "gotatun-noise", allow = ["MPL-2.0"] },
-  { crate = "gotatun-packet", allow = ["MPL-2.0"] },
+  "MPL-2.0",
 ]
 
 [bans]
