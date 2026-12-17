@@ -30,22 +30,108 @@ fn device(id: u8, peers: Vec<WireGuardPeer>) -> Device {
     Device::new([id; 32], peers, endpoint(id), 1420).unwrap()
 }
 
+#[test]
+fn allowed_ips_use_the_longest_matching_prefix() {
+    // Exercise both the inline list and the radix table with the same
+    // overlapping IPv4 and IPv6 routes.
+    for extra in [0, 32] {
+        let mut broad = peer(2, &["10.0.0.0/8", "fd00::/8"]);
+        for id in 0..extra {
+            broad
+                .allowed_ips
+                .push(IpCidr::new(IpAddr::from([198, 51, 100, id]).into(), 32));
+        }
+        let device = device(1, vec![broad, peer(3, &["10.0.0.1/32", "fd00::1/128"])]);
+        for (ip, owner) in [
+            ("10.0.0.2", Some(0)),
+            ("10.0.0.1", Some(1)),
+            ("192.0.2.1", None),
+            ("fd00::2", Some(0)),
+            ("fd00::1", Some(1)),
+            ("2001:db8::1", None),
+        ] {
+            assert_eq!(device.owner(ip.parse().unwrap()), owner);
+        }
+    }
+}
+
 fn ipv4(src: u8, dst: u8) -> Vec<u8> {
     let mut packet = vec![0; 20];
     packet[0] = 0x45;
     packet[3] = 20;
+    packet[8] = 64;
     packet[12..].copy_from_slice(&[10, 0, 0, src, 10, 0, 0, dst]);
+    fill_checksum(&mut packet);
     packet
+}
+
+fn fill_checksum(packet: &mut [u8]) {
+    let checksum = gotatun_packet::checksum_ipv4_with_skip(&packet[..20]);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+}
+
+#[tokio::test]
+async fn an_idle_interface_answers_a_handshake_without_ip_output() {
+    use tokio::{net::UdpSocket, time};
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let socket: Arc<dyn DatagramSocket> = Arc::new(socket);
+    let transport = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = WireGuardConfig {
+        name: "wg".into(),
+        private_key: [1; 32],
+        mtu: 1420,
+        peers: vec![peer(2, &["10.0.0.2/32"])],
+    };
+    let (interface, control) = bind(config, local, move |_| Ok(socket))
+        .unwrap()
+        .into_parts();
+    let stack = plumbd_ip::IpStack::new(vec![interface]).unwrap();
+    let (admission, drain) = plumbd_core::Context::root();
+    let (work, _cancel) = plumbd_core::Context::root();
+    let run = tokio::spawn(stack.start(admission, work).unwrap());
+    assert_eq!(
+        control.peers().await.unwrap()[0].endpoint,
+        Some(endpoint(2))
+    );
+
+    let mut client = device(2, vec![peer(1, &["10.0.0.1/32"])]);
+    let initiation = client.send(&ipv4(2, 1)).single(endpoint(1));
+    transport.send_to(&initiation, local).await.unwrap();
+    let mut response = [0; 256];
+    let (len, from) = time::timeout(
+        time::Duration::from_secs(5),
+        transport.recv_from(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(from, local);
+    // The authenticated response releases the keepalive and the waiting IP packet.
+    assert_eq!(client.recv(from, &response[..len]).network.len(), 2);
+    assert_eq!(
+        control.peers().await.unwrap()[0].endpoint,
+        Some(transport.local_addr().unwrap())
+    );
+    drain.cancel();
+    run.await.unwrap().unwrap();
+    assert!(matches!(
+        control.peers().await,
+        Err(plumbd_core::CoreError::Closed)
+    ));
 }
 
 #[tokio::test]
 async fn drain_waits_for_a_blocked_send_and_continues_after_a_peer_error() {
-    use std::{future::poll_fn, sync::Mutex, task::ready};
-    use tokio::sync::{Notify, oneshot};
+    use std::{sync::Mutex, task::ready};
+    use tokio::sync::{Notify, mpsc, oneshot};
 
     struct Outer {
         started: Notify,
         release: Mutex<oneshot::Receiver<()>>,
+        inbound: Mutex<mpsc::Receiver<Vec<u8>>>,
+        received: Notify,
         attempts: Mutex<Vec<SocketAddr>>,
     }
 
@@ -56,16 +142,23 @@ async fn drain_waits_for_a_blocked_send_and_continues_after_a_peer_error() {
 
         fn poll_recv_from(
             &self,
-            _: &mut Context<'_>,
-            _: &mut ReadBuf<'_>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<SocketAddr>> {
-            Poll::Pending
+            let packet = ready!(self.inbound.lock().unwrap().poll_recv(cx)).unwrap();
+            buf.put_slice(&packet);
+            self.received.notify_one();
+            Poll::Ready(Ok(endpoint(99)))
         }
 
         fn try_send_to(&self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
-            self.attempts.lock().unwrap().push(peer);
-            if peer == endpoint(2) {
+            let mut attempts = self.attempts.lock().unwrap();
+            let retry = attempts.last() == Some(&peer);
+            attempts.push(peer);
+            if peer == endpoint(3) {
                 Err(io::ErrorKind::PermissionDenied.into())
+            } else if peer == endpoint(4) && !retry {
+                Err(io::ErrorKind::Interrupted.into())
             } else {
                 Ok(bytes.len())
             }
@@ -77,7 +170,7 @@ async fn drain_waits_for_a_blocked_send_and_continues_after_a_peer_error() {
             bytes: &[u8],
             peer: SocketAddr,
         ) -> Poll<io::Result<usize>> {
-            if peer == endpoint(2) {
+            if peer == endpoint(3) {
                 self.started.notify_one();
                 let mut release = self.release.lock().unwrap();
                 ready!(std::pin::Pin::new(&mut *release).poll(cx)).unwrap();
@@ -87,49 +180,77 @@ async fn drain_waits_for_a_blocked_send_and_continues_after_a_peer_error() {
     }
 
     let peers = 2..34;
-    let hub = device(
-        1,
-        peers
+    let config = WireGuardConfig {
+        name: "wg".into(),
+        private_key: [1; 32],
+        mtu: 1420,
+        peers: peers
             .clone()
             .map(|id| peer(id, &[&format!("10.0.0.{id}/32")]))
             .collect(),
-    );
+    };
     let (release, wait) = oneshot::channel();
-    let socket = Outer {
+    let (inbound, receive) = mpsc::channel(1);
+    let socket = Arc::new(Outer {
         started: Notify::new(),
         release: Mutex::new(wait),
+        inbound: Mutex::new(receive),
+        received: Notify::new(),
         attempts: Mutex::default(),
-    };
-    let ((mut rx, tx), link) = plumbd_ip::memory::pair(peers.len());
-    for dst in peers.clone() {
-        tx.send(ipv4(1, dst).into()).await.unwrap();
-    }
+    });
+    let transport: Arc<dyn DatagramSocket> = socket.clone();
+    let (interface, control) = bind(config, endpoint(1), move |_| Ok(transport))
+        .unwrap()
+        .into_parts();
+    let inner = |id| SocketAddr::from(([10, 0, 0, id], 5123));
+    let mut routes = plumbd_ip::Routing::default();
+    routes
+        .add_address(interface.id(), IpCidr::new(inner(1).ip().into(), 24))
+        .unwrap();
+    let stack = plumbd_ip::IpStack::new(vec![interface]).unwrap();
+    stack.router().apply(&routes).unwrap();
+    let tx = stack.sockets().bind_udp(inner(1)).unwrap();
+    let (admission, drain) = plumbd_core::Context::root();
     let (work, _cancel) = plumbd_core::Context::root();
-    let (input, incoming) = tokio::sync::mpsc::channel(1);
-    let mut run = std::pin::pin!(hub.run(&work, &socket, link, &input, incoming));
+    let mut run = tokio::spawn(stack.start(admission, work).unwrap());
+    for dst in peers.clone() {
+        tx.send_to(b"ping", inner(dst)).await.unwrap();
+    }
     tokio::select! {
         _ = socket.started.notified() => {}
-        result = &mut run => panic!("driver exited before the first send: {result:?}"),
+        result = &mut run => panic!("stack exited before the blocked send: {result:?}"),
     }
-    // Close IP output while the first UDP write is still pending.
+    // Both authenticated roaming and control must progress while TX is blocked.
+    let mut client = device(2, vec![peer(1, &["10.0.0.1/32"])]);
+    let initiation = client.send(&ipv4(2, 1)).single(endpoint(1));
+    inbound.send(initiation).await.unwrap();
+    socket.received.notified().await;
+    let snapshot = control.peers().await.unwrap();
+    assert_eq!(snapshot.len(), peers.len());
+    assert_eq!(snapshot[0].endpoint, Some(endpoint(99)));
+    let port = control.0.upgrade().unwrap();
     drop(tx);
-    assert!(rx.recv().await.is_none());
-    poll_fn(|cx| {
-        assert!(run.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    drain.cancel();
+    // Wait until IP ingress really stopped before unblocking the UDP writer.
+    tokio::select! {
+        _ = port.input.closed() => {}
+        result = &mut run => panic!("stack did not drain pending writes: {result:?}"),
+    }
     release.send(()).unwrap();
-    run.await.unwrap();
-    assert_eq!(
-        *socket.attempts.lock().unwrap(),
-        peers.map(endpoint).collect::<Vec<_>>()
-    );
+    run.await.unwrap().unwrap();
+    let mut attempts = socket.attempts.lock().unwrap();
+    assert!(attempts.contains(&endpoint(99)));
+    attempts.retain(|peer| *peer != endpoint(99));
+    let mut expected = peers.map(endpoint).collect::<Vec<_>>();
+    expected.insert(2, endpoint(4));
+    assert_eq!(*attempts, expected);
 }
 
 fn ipv6(src: u8, dst: u8) -> Vec<u8> {
     let mut packet = vec![0; 40];
     packet[0] = 0x60;
+    packet[6] = 59; // No Next Header
+    packet[7] = 64;
     packet[8] = 0xfd;
     packet[23] = src;
     packet[24] = 0xfd;
@@ -144,11 +265,8 @@ struct OutputLog {
 }
 
 impl OutputLog {
-    fn record(&mut self, out: Output) {
-        match out {
-            Output::Network(to, packet) => self.network.push((to, packet.to_vec())),
-            Output::Stack(packet) => self.local.push(packet.to_vec()),
-        }
+    fn record(&mut self, (peer, packet): Datagram) {
+        self.network.push((peer, packet.to_vec()));
     }
 
     fn single(self, expected: SocketAddr) -> Vec<u8> {
@@ -167,13 +285,31 @@ impl OutputLog {
 impl Device {
     fn send(&mut self, packet: &[u8]) -> OutputLog {
         let mut log = OutputLog::default();
-        self.outgoing(Packet::copy_from(packet), |out| log.record(out));
+        let mut out = vec![];
+        self.outgoing(
+            std::iter::once(Packet::copy_from(packet)),
+            &mut vec![],
+            &mut out,
+        );
+        for packet in out {
+            log.record(packet);
+        }
         log
     }
 
     fn recv(&mut self, from: SocketAddr, packet: &[u8]) -> OutputLog {
         let mut log = OutputLog::default();
-        self.incoming(from, Packet::copy_from(packet), |out| log.record(out));
+        let mut local = vec![];
+        self.incoming(
+            std::iter::once((from, Packet::copy_from(packet))),
+            &mut ReceiveBatch::default(),
+            |out| log.record(out),
+            &mut local,
+        );
+        log.local = local
+            .iter()
+            .map(|frame| frame.as_slice().to_vec())
+            .collect();
         log
     }
 }
@@ -193,6 +329,64 @@ fn handshake(client: &mut Device, id: u8, server: &mut Device) {
 }
 
 #[test]
+fn batches_keep_peer_order_and_check_each_decrypted_source() {
+    let mut hub = device(
+        1,
+        vec![peer(2, &["10.0.0.2/32"]), peer(3, &["10.0.0.3/32"])],
+    );
+    let mut a = device(2, vec![peer(1, &["10.0.0.1/32"])]);
+    let mut b = device(3, vec![peer(1, &["10.0.0.1/32"])]);
+    handshake(&mut a, 2, &mut hub);
+    handshake(&mut b, 3, &mut hub);
+
+    let ids = (0..20).map(|_| 2).chain([3, 2, 3]);
+    let mut expected = Vec::new();
+    let mut wire = Vec::new();
+    for (n, id) in ids.clone().enumerate() {
+        let client = if id == 2 { &mut a } else { &mut b };
+        let mut ip = ipv4(id, 1);
+        ip[5] = n as u8;
+        fill_checksum(&mut ip);
+        let packet = client.send(&ip).single(endpoint(1));
+        wire.push((endpoint(id), Packet::copy_from(packet.as_slice())));
+        expected.push(ip);
+        if n == 4 {
+            // A replay, an authenticated but foreign source, and malformed
+            // input must not discard the remainder of the receive batch.
+            wire.push((endpoint(id), Packet::copy_from(packet.as_slice())));
+            let foreign = client.send(&ipv4(3, 1)).single(endpoint(1));
+            wire.push((endpoint(id), Packet::copy_from(foreign.as_slice())));
+            let mut corrupt = ipv4(id, 1);
+            corrupt[10] ^= 1;
+            let invalid = client.send(&corrupt).single(endpoint(1));
+            wire.push((endpoint(id), Packet::copy_from(invalid.as_slice())));
+            wire.push((endpoint(id), Packet::copy_from(&[0_u8; 3][..])));
+        }
+    }
+    let mut received = vec![];
+    hub.incoming(
+        wire.into_iter(),
+        &mut ReceiveBatch::default(),
+        |_| panic!("unexpected reply"),
+        &mut received,
+    );
+    assert_eq!(received.len(), expected.len());
+    for (frame, expected) in received.iter().zip(expected) {
+        assert!(frame.allocation_size >= expected.len() + 32);
+        assert_eq!(frame.ip.as_ref().unwrap().packet_len(), expected.len());
+        assert_eq!(frame.as_slice(), expected);
+    }
+    let mut replies = vec![];
+    hub.outgoing(
+        ids.clone()
+            .map(|id| Packet::copy_from(ipv4(1, id).as_slice())),
+        &mut vec![],
+        &mut replies,
+    );
+    assert!(replies.iter().map(|(to, _)| *to).eq(ids.map(endpoint)));
+}
+
+#[test]
 fn transport_padding_hides_partial_blocks_without_exceeding_the_mtu() {
     let mut hub = device(1, vec![peer(2, &["10.0.0.2/32"])]);
     let mut client = device(2, vec![peer(1, &["10.0.0.1/32"])]);
@@ -201,6 +395,7 @@ fn transport_padding_hides_partial_blocks_without_exceeding_the_mtu() {
         let mut inner = ipv4(2, 1);
         inner.resize(usize::from(len), 1);
         inner[2..4].copy_from_slice(&len.to_be_bytes());
+        fill_checksum(&mut inner);
         let datagram = client.send(&inner).single(endpoint(1));
         assert_eq!(datagram.len(), 32 + padded);
         assert_eq!(hub.recv(endpoint(2), &datagram).local, [inner]);
@@ -216,7 +411,7 @@ fn receiver_indices_follow_overlapping_key_sessions() {
     let delayed = client.send(&inner).single(endpoint(1));
 
     // The client has forgotten the old session, but one packet is in flight.
-    client.peers[0].tunnel.reset();
+    client.peers[0].lock().tunnel.reset();
     handshake(&mut client, 2, &mut hub);
     hub.receivers.prune();
     assert_eq!(
@@ -227,9 +422,9 @@ fn receiver_indices_follow_overlapping_key_sessions() {
     let fresh = client.send(&inner).single(endpoint(1));
     assert_eq!(hub.recv(endpoint(2), &fresh).local, [inner]);
 
-    hub.peers[0].tunnel.reset();
+    hub.peers[0].lock().tunnel.reset();
     hub.receivers.prune();
-    assert!(hub.receivers.owners.is_empty());
+    assert!(hub.receivers.owners.lock().is_empty());
 }
 
 #[test]
@@ -314,9 +509,9 @@ fn unknown_handshakes_and_cookie_challenges_do_not_move_a_peer() {
         Packet::copy_from(cookie.as_slice()).try_into_wg(),
         Ok(WgKind::CookieReply(_))
     ));
-    assert_eq!(hub.peers[0].endpoint, Some(endpoint(2)));
+    assert_eq!(hub.peers[0].lock().endpoint, Some(endpoint(2)));
     a.recv(endpoint(5), &cookie).assert_empty();
-    assert_eq!(a.peers[0].endpoint, Some(endpoint(1)));
+    assert_eq!(a.peers[0].lock().endpoint, Some(endpoint(1)));
 }
 
 #[test]

@@ -1,5 +1,4 @@
 use crate::{Device, Peer, validate_endpoint};
-use gotatun_packet::Packet;
 use plumbd_core::{Context, CoreError, Result};
 use std::{
     net::SocketAddr,
@@ -34,7 +33,6 @@ impl From<&Peer> for WireGuardPeerInfo {
 
 // Serialize policy changes with authenticated roaming on the same task.
 pub(super) enum Input {
-    Datagram(SocketAddr, Packet),
     Peers(oneshot::Sender<Vec<WireGuardPeerInfo>>),
     UpdateEndpoint {
         key: [u8; 32],
@@ -86,13 +84,20 @@ impl WireGuardControl {
 }
 
 impl Device {
-    pub(super) fn update_endpoint(&mut self, key: [u8; 32], endpoint: SocketAddr) -> Result<()> {
+    pub(super) fn peer_snapshots(&self) -> Vec<WireGuardPeerInfo> {
+        self.peers
+            .iter()
+            .map(|peer| WireGuardPeerInfo::from(&*peer.lock()))
+            .collect()
+    }
+
+    pub(super) fn update_endpoint(&self, key: [u8; 32], endpoint: SocketAddr) -> Result<()> {
         let &index = self
             .by_key
             .get(&key)
             .ok_or_else(|| CoreError::InvalidTarget("unknown WireGuard peer".into()))?;
         validate_endpoint(self.local, endpoint).map_err(CoreError::InvalidTarget)?;
-        self.peers[index].endpoint = Some(endpoint);
+        self.peers[index].lock().endpoint = Some(endpoint);
         Ok(())
     }
 }

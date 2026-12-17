@@ -3335,6 +3335,7 @@ dependencies = [
  "gotatun-packet",
  "ip_network",
  "ip_network_table",
+ "parking_lot 0.13.0",
  "plumbd-core",
  "plumbd-ip",
  "tokio",

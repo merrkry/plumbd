@@ -10,13 +10,14 @@ gotatun-noise.workspace = true
 gotatun-packet.workspace = true
 ip_network.workspace = true
 ip_network_table.workspace = true
+parking_lot.workspace = true
 plumbd-core.workspace = true
 plumbd-ip.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 x25519-dalek.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "test-util"] }
+tokio = { workspace = true, features = ["net", "rt"] }
 
 [lints]
 workspace = true
