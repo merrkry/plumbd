@@ -428,8 +428,6 @@ mod test {
                 reno.on_ack(elapsed, n, reno.window(), &RttEstimator::default());
 
                 let cwnd = reno.window();
-                println!("Reno: elapsed = {}, cwnd = {}", elapsed, cwnd);
-
                 assert!(cwnd >= reno.mss);
                 assert!(reno.window() <= remote_window);
             }
@@ -448,13 +446,5 @@ mod test {
             reno.on_rto(now, reno.window());
             assert!(reno.window() >= reno.mss);
         }
-    }
-
-    #[test]
-    fn reno_set_rwnd() {
-        let mut reno = Reno::new();
-        reno.set_remote_window(64 * 1024 * 1024);
-
-        println!("{reno:?}");
     }
 }

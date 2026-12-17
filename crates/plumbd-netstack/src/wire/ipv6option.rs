@@ -1,6 +1,6 @@
 use super::{Error, Result};
 
-use byteorder::{ByteOrder, NetworkEndian};
+use super::be;
 use core::fmt;
 
 enum_with_unknown! {
@@ -287,7 +287,7 @@ impl<'a> Repr<'a> {
             Type::PadN => Ok(Repr::PadN(opt.data_len())),
             Type::RouterAlert => {
                 if opt.data_len() == RouterAlert::DATA_LEN {
-                    let raw = NetworkEndian::read_u16(opt.data());
+                    let raw = be::read_u16(opt.data());
                     Ok(Repr::RouterAlert(RouterAlert::from(raw)))
                 } else {
                     Err(Error)
@@ -327,7 +327,7 @@ impl<'a> Repr<'a> {
             Repr::RouterAlert(router_alert) => {
                 opt.set_option_type(Type::RouterAlert);
                 opt.set_data_len(RouterAlert::DATA_LEN);
-                NetworkEndian::write_u16(opt.data_mut(), router_alert.into());
+                be::write_u16(opt.data_mut(), router_alert.into());
             }
             Repr::Unknown {
                 type_,

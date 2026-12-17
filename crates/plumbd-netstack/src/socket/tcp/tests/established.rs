@@ -357,11 +357,6 @@ fn test_established_send_window_shrink() {
     );
     assert_eq!(s.tx_buffer.len(), 6);
 
-    println!(
-        "local_seq_no={} remote_win_len={} remote_last_seq={}",
-        s.local_seq_no, s.remote_win_len, s.remote_last_seq
-    );
-
     // - Peer doesn't ack them yet
     // - Sends data so we need to reply with an ACK
     // - ...AND and sends a window announcement that SHRINKS the window, so data we've
@@ -377,11 +372,6 @@ fn test_established_send_window_shrink() {
         }
     );
     assert_eq!(s.tx_buffer.len(), 6);
-
-    println!(
-        "local_seq_no={} remote_win_len={} remote_last_seq={}",
-        s.local_seq_no, s.remote_win_len, s.remote_last_seq
-    );
 
     // More data should not get sent since it doesn't fit in the window
     s.send_slice(b"foobar").unwrap();

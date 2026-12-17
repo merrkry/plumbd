@@ -1,7 +1,7 @@
 use super::{Error, Result};
 use core::fmt;
 
-use byteorder::{ByteOrder, NetworkEndian};
+use super::be;
 
 /// A read/write wrapper around an IPv6 Fragment Header.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl<T: AsRef<[u8]>> Header<T> {
     #[inline]
     pub fn frag_offset(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::FR_OF_M]) >> 3
+        be::read_u16(&data[field::FR_OF_M]) >> 3
     }
 
     /// Return more fragment flag field.
@@ -83,7 +83,7 @@ impl<T: AsRef<[u8]>> Header<T> {
     #[inline]
     pub fn ident(&self) -> u32 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u32(&data[field::IDENT])
+        be::read_u32(&data[field::IDENT])
     }
 }
 
@@ -105,7 +105,7 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Header<T> {
         let data = self.buffer.as_mut();
         // Retain the lower order 3 bits
         let raw = ((value & 0x1fff) << 3) | ((data[field::M] & 0x7) as u16);
-        NetworkEndian::write_u16(&mut data[field::FR_OF_M], raw);
+        be::write_u16(&mut data[field::FR_OF_M], raw);
     }
 
     /// Set the more fragments flag field.
@@ -121,7 +121,7 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Header<T> {
     #[inline]
     pub fn set_ident(&mut self, value: u32) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u32(&mut data[field::IDENT], value);
+        be::write_u32(&mut data[field::IDENT], value);
     }
 }
 

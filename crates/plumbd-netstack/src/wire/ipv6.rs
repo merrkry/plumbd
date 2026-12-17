@@ -1,6 +1,6 @@
 #![deny(missing_docs)]
 
-use byteorder::{ByteOrder, NetworkEndian};
+use super::be;
 use core::fmt;
 
 use super::{Error, Result};
@@ -286,21 +286,21 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn traffic_class(&self) -> u8 {
         let data = self.buffer.as_ref();
-        ((NetworkEndian::read_u16(&data[0..2]) & 0x0ff0) >> 4) as u8
+        ((be::read_u16(&data[0..2]) & 0x0ff0) >> 4) as u8
     }
 
     /// Return the flow label field.
     #[inline]
     pub fn flow_label(&self) -> u32 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u24(&data[1..4]) & 0x000fffff
+        be::read_u24(&data[1..4]) & 0x000fffff
     }
 
     /// Return the payload length field.
     #[inline]
     pub fn payload_len(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::LENGTH])
+        be::read_u16(&data[field::LENGTH])
     }
 
     /// Return the payload length added to the known header length.
@@ -380,14 +380,14 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
         let data = self.buffer.as_mut();
         // Retain the lower order 4-bits of the traffic class
         let raw = (((data[1] & 0xf0) as u32) << 16) | (value & 0x0fffff);
-        NetworkEndian::write_u24(&mut data[1..4], raw);
+        be::write_u24(&mut data[1..4], raw);
     }
 
     /// Set the payload length field.
     #[inline]
     pub fn set_payload_len(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::LENGTH], value);
+        be::write_u16(&mut data[field::LENGTH], value);
     }
 
     /// Set the next header field.
@@ -515,17 +515,6 @@ impl fmt::Display for Repr {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
-
-    #[expect(unused, reason = "shared mock IPv6 test constants")]
-    pub(crate) const MOCK_IP_ADDR_1: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-    #[expect(unused, reason = "shared mock IPv6 test constants")]
-    pub(crate) const MOCK_IP_ADDR_2: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
-    #[expect(unused, reason = "shared mock IPv6 test constants")]
-    pub(crate) const MOCK_IP_ADDR_3: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 3);
-    #[expect(unused, reason = "shared mock IPv6 test constants")]
-    pub(crate) const MOCK_IP_ADDR_4: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 4);
-    #[expect(unused, reason = "shared mock IPv6 test constants")]
-    pub(crate) const MOCK_UNSPECIFIED: Address = Address::UNSPECIFIED;
 
     const LINK_LOCAL_ADDR: Address = Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     #[test]

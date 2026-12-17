@@ -5,24 +5,10 @@
 use core::cmp;
 use std::vec::Vec;
 
-use crate::storage::Resettable;
-
-use super::{Empty, Full};
-
 /// A ring buffer.
 ///
-/// This ring buffer implementation provides many ways to interact with it:
-///
-///   * Enqueueing or dequeueing one element from corresponding side of the buffer;
-///   * Enqueueing or dequeueing a slice of elements from corresponding side of the buffer;
-///   * Accessing allocated and unallocated areas directly.
-///
-/// It is also zero-copy; all methods provide references into the buffer's storage.
-/// Note that all references are mutable; it is considered more important to allow
-/// in-place processing than to protect from accidental mutation.
-///
-/// This implementation is suitable for both simple uses such as a FIFO queue
-/// of UDP packets, and advanced ones such as a TCP reassembly buffer.
+/// This ring buffer implementation operates on slices of elements and gives
+/// zero-copy mutable access to allocated and unallocated regions.
 #[derive(Debug)]
 pub struct RingBuffer<T> {
     storage: Vec<T>,
@@ -49,17 +35,6 @@ impl<T> RingBuffer<T> {
     /// Return the maximum number of elements in the ring buffer.
     pub fn capacity(&self) -> usize {
         self.storage.len()
-    }
-
-    /// Clear the ring buffer, and reset every element.
-    pub fn reset(&mut self)
-    where
-        T: Resettable,
-    {
-        self.clear();
-        for elem in self.storage.iter_mut() {
-            elem.reset();
-        }
     }
 
     /// Return the current number of elements in the ring buffer.
@@ -97,70 +72,6 @@ impl<T> RingBuffer<T> {
         } else {
             0
         }
-    }
-
-    /// Shorthand for `(self.read + idx) % self.capacity()` with no
-    /// additional checks to ensure the capacity is not zero.
-    fn get_idx_unchecked(&self, idx: usize) -> usize {
-        (self.read_at + idx) % self.capacity()
-    }
-}
-
-/// This is the "discrete" ring buffer interface: it operates with single elements,
-/// and boundary conditions (empty/full) are errors.
-impl<T> RingBuffer<T> {
-    /// Call `f` with a single buffer element, and enqueue the element if `f`
-    /// returns successfully, or return `Err(Full)` if the buffer is full.
-    pub fn enqueue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Full>
-    where
-        F: FnOnce(&'b mut T) -> Result<R, E>,
-    {
-        if self.is_full() {
-            return Err(Full);
-        }
-
-        let index = self.get_idx_unchecked(self.length);
-        let res = f(&mut self.storage[index]);
-        if res.is_ok() {
-            self.length += 1;
-        }
-        Ok(res)
-    }
-
-    /// Enqueue a single element into the buffer, and return a reference to it,
-    /// or return `Err(Full)` if the buffer is full.
-    ///
-    /// This function is a shortcut for `ring_buf.enqueue_one_with(Ok)`.
-    pub fn enqueue_one(&mut self) -> Result<&mut T, Full> {
-        self.enqueue_one_with(Ok)?
-    }
-
-    /// Call `f` with a single buffer element, and dequeue the element if `f`
-    /// returns successfully, or return `Err(Empty)` if the buffer is empty.
-    pub fn dequeue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Empty>
-    where
-        F: FnOnce(&'b mut T) -> Result<R, E>,
-    {
-        if self.is_empty() {
-            return Err(Empty);
-        }
-
-        let next_at = self.get_idx_unchecked(1);
-        let res = f(&mut self.storage[self.read_at]);
-
-        if res.is_ok() {
-            self.length -= 1;
-            self.read_at = next_at;
-        }
-        Ok(res)
-    }
-
-    /// Dequeue an element from the buffer, and return a reference to it,
-    /// or return `Err(Empty)` if the buffer is empty.
-    ///
-    /// This function is a shortcut for `ring_buf.dequeue_one_with(Ok)`.
-    pub fn dequeue_one(&mut self) -> Result<&mut T, Empty> {
-        self.dequeue_one_with(Ok)?
     }
 }
 
@@ -431,71 +342,6 @@ mod test {
     }
 
     #[test]
-    fn test_buffer_enqueue_dequeue_one_with() {
-        let mut ring = RingBuffer::new(vec![0; 5]);
-        assert_eq!(
-            ring.dequeue_one_with(|_| -> Result::<(), ()> { unreachable!() }),
-            Err(Empty)
-        );
-
-        ring.enqueue_one_with(Ok::<_, ()>).unwrap().unwrap();
-        assert!(!ring.is_empty());
-        assert!(!ring.is_full());
-
-        for i in 1..5 {
-            ring.enqueue_one_with(|e| {
-                let _: () = *e = i;
-                Ok::<_, ()>(())
-            })
-            .unwrap()
-            .unwrap();
-            assert!(!ring.is_empty());
-        }
-        assert!(ring.is_full());
-        assert_eq!(
-            ring.enqueue_one_with(|_| -> Result::<(), ()> { unreachable!() }),
-            Err(Full)
-        );
-
-        for i in 0..5 {
-            assert_eq!(
-                ring.dequeue_one_with(|e| Ok::<_, ()>(*e)).unwrap().unwrap(),
-                i
-            );
-            assert!(!ring.is_full());
-        }
-        assert_eq!(
-            ring.dequeue_one_with(|_| -> Result::<(), ()> { unreachable!() }),
-            Err(Empty)
-        );
-        assert!(ring.is_empty());
-    }
-
-    #[test]
-    fn test_buffer_enqueue_dequeue_one() {
-        let mut ring = RingBuffer::new(vec![0; 5]);
-        assert_eq!(ring.dequeue_one(), Err(Empty));
-
-        ring.enqueue_one().unwrap();
-        assert!(!ring.is_empty());
-        assert!(!ring.is_full());
-
-        for i in 1..5 {
-            *ring.enqueue_one().unwrap() = i;
-            assert!(!ring.is_empty());
-        }
-        assert!(ring.is_full());
-        assert_eq!(ring.enqueue_one(), Err(Full));
-
-        for i in 0..5 {
-            assert_eq!(*ring.dequeue_one().unwrap(), i);
-            assert!(!ring.is_full());
-        }
-        assert_eq!(ring.dequeue_one(), Err(Empty));
-        assert!(ring.is_empty());
-    }
-
-    #[test]
     fn test_buffer_enqueue_many_with() {
         let mut ring = RingBuffer::new(vec![b'.'; 12]);
 
@@ -527,7 +373,7 @@ mod test {
         assert_eq!(&ring.storage[..], b"abcdefgh....");
 
         for _ in 0..4 {
-            *ring.dequeue_one().unwrap() = b'.';
+            ring.dequeue_many(1)[0] = b'.';
         }
         assert_eq!(ring.len(), 4);
         assert_eq!(&ring.storage[..], b"....efgh....");
@@ -549,7 +395,7 @@ mod test {
         assert_eq!(&ring.storage[..], b"abcdefghijkl");
 
         for _ in 0..4 {
-            *ring.dequeue_one().unwrap() = b'.';
+            ring.dequeue_many(1)[0] = b'.';
         }
         assert_eq!(ring.len(), 8);
         assert_eq!(&ring.storage[..], b"abcd....ijkl");
@@ -577,7 +423,7 @@ mod test {
         assert_eq!(&ring.storage[..], b"abcdefgh....");
 
         for _ in 0..4 {
-            *ring.dequeue_one().unwrap() = b'.';
+            ring.dequeue_many(1)[0] = b'.';
         }
         assert_eq!(ring.len(), 4);
         assert_eq!(&ring.storage[..], b"....efgh....");
@@ -778,7 +624,6 @@ mod test {
         assert_eq!(no_capacity.get_allocated(0, 0), &[]);
         no_capacity.dequeue_allocated(0);
         assert_eq!(no_capacity.enqueue_many(0), &[]);
-        assert_eq!(no_capacity.enqueue_one(), Err(Full));
         assert_eq!(no_capacity.contiguous_window(), 0);
     }
 

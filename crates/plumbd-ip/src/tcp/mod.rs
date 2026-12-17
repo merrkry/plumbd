@@ -729,6 +729,6 @@ pub(crate) fn reject(
     if repr.control == TcpControl::Rst {
         return Ok(());
     }
-    let (ip, repr) = tcp::Socket::<tcp::SocketBuffer>::rst_reply(ip, repr);
+    let (ip, repr) = tcp::rst_reply(ip, repr);
     emit::emit(arena, output, ip, repr).map_err(|(error, _)| error)
 }
