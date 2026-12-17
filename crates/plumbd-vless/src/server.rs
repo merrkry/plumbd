@@ -6,7 +6,7 @@ use crate::{
     xhttp,
 };
 use plumbd_core::{
-    BoxStream, Context, InboundHandler, IncomingTcp,
+    BoxStream, Context, InboundHandler, IncomingTcp, box_stream,
     server::{StreamInput, StreamServer},
 };
 use plumbd_proto::{
@@ -14,7 +14,7 @@ use plumbd_proto::{
     uot::{UotServer, XudpServer, serve_length_prefixed},
     with_handshake_timeout,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{fmt, net::SocketAddr, sync::Arc};
 use tokio_rustls::TlsAcceptor;
 
 #[derive(Clone)]
@@ -26,10 +26,31 @@ pub struct VlessServerConfig {
     pub tls: Option<ServerTls>,
     pub xhttp: Option<XhttpConfig>,
 }
+
+impl fmt::Debug for VlessServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VlessServerConfig")
+            .field("id", &"<redacted>")
+            .field("decryption", &"<redacted>")
+            .field("tls", &self.tls)
+            .field("xhttp", &self.xhttp)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerTls {
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
+}
+
+impl fmt::Debug for ServerTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerTls")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 pub struct Prepared {
@@ -68,8 +89,8 @@ impl Prepared {
             config: self.clone(),
             xudp: XudpServer::new(owner),
             sessions: xhttp::server::Sessions::default(),
-            connections: HandshakeLimiter::new(1024, 64),
-            handshakes: HandshakeLimiter::new(1024, 64),
+            connections: HandshakeLimiter::default(),
+            handshakes: HandshakeLimiter::default(),
         }))
     }
 }
@@ -165,7 +186,7 @@ impl StreamServer for Server {
                 return;
             };
             let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-            (crate::boxed(tls), h2)
+            (box_stream(tls), h2)
         } else {
             (input.stream, false)
         };

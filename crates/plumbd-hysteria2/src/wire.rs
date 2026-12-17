@@ -1,13 +1,13 @@
 //! Hysteria 2 wire codecs: QUIC varints (RFC 9000 §16), TCP request/response
 //! framing (`0x401`), UDP datagram fragmentation, and bounded reassembly.
 
-use crate::{Hysteria2Error, Result};
+use crate::{ProtoError, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use plumbd_core::Endpoint;
 use plumbd_proto::authority;
 use rand::RngExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -39,7 +39,7 @@ pub(crate) fn random_padding() -> String {
 /// Encode a QUIC variable-length integer (RFC 9000 §16).
 pub(crate) fn encode_varint(value: u64, out: &mut BytesMut) -> Result<()> {
     if value > MAX_VARINT {
-        return Err(Hysteria2Error::Protocol("varint exceeds 2^62 - 1".into()));
+        return Err(ProtoError::Protocol("varint exceeds 2^62 - 1".into()));
     }
     if value < (1 << 6) {
         out.put_u8(value as u8);
@@ -68,11 +68,11 @@ pub(crate) const fn varint_encoded_len(value: u64) -> usize {
 /// Decode a QUIC variable-length integer from `slice`, accepting non-minimal encodings.
 pub(crate) fn decode_varint(slice: &[u8]) -> Result<(u64, usize)> {
     let Some(&first) = slice.first() else {
-        return Err(Hysteria2Error::Protocol("truncated varint".into()));
+        return Err(ProtoError::Protocol("truncated varint".into()));
     };
     let len = 1usize << (first >> 6);
     if slice.len() < len {
-        return Err(Hysteria2Error::Protocol("truncated varint".into()));
+        return Err(ProtoError::Protocol("truncated varint".into()));
     }
     let mut value = u64::from(first & 0x3f);
     for &b in &slice[1..len] {
@@ -81,26 +81,61 @@ pub(crate) fn decode_varint(slice: &[u8]) -> Result<(u64, usize)> {
     Ok((value, len))
 }
 
-/// Read a QUIC varint from `reader`, also returning the raw consumed wire bytes.
-pub(crate) async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u64, Vec<u8>)> {
+/// Read a QUIC varint from `reader`.
+pub(crate) async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64> {
     let first = reader.read_u8().await?;
     let len = 1usize << (first >> 6);
-    let mut raw = vec![0u8; len];
+    let mut raw = [0u8; 8];
     raw[0] = first;
     if len > 1 {
-        reader.read_exact(&mut raw[1..]).await?;
+        reader.read_exact(&mut raw[1..len]).await?;
     }
-    let (val, _) = decode_varint(&raw)?;
-    Ok((val, raw))
+    let (val, _) = decode_varint(&raw[..len])?;
+    Ok(val)
+}
+
+async fn read_bounded_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    min: usize,
+    max: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let len = usize::try_from(read_varint(reader).await?)
+        .map_err(|_| ProtoError::Protocol(format!("invalid {label} length")))?;
+    if len < min || len > max {
+        return Err(ProtoError::Protocol(format!("{label} length out of range")));
+    }
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut buf).await?;
+    }
+    Ok(buf)
+}
+
+async fn discard_padding<R: AsyncRead + Unpin>(reader: &mut R, label: &str) -> Result<()> {
+    let mut remaining = usize::try_from(read_varint(reader).await?)
+        .map_err(|_| ProtoError::Protocol(format!("invalid {label} padding length")))?;
+    if remaining > MAX_PADDING_LEN {
+        return Err(ProtoError::Protocol(format!(
+            "{label} padding length exceeds {MAX_PADDING_LEN} bytes"
+        )));
+    }
+    let mut scratch = [0u8; 512];
+    while remaining > 0 {
+        let chunk = remaining.min(scratch.len());
+        reader.read_exact(&mut scratch[..chunk]).await?;
+        remaining -= chunk;
+    }
+    Ok(())
 }
 
 /// Encode a Hysteria 2 TCP request: `varint(0x401) | varint(addr.len) | addr | varint(pad.len) | pad`.
 #[cfg(feature = "outbound")]
 pub(crate) fn encode_tcp_request(target: &Endpoint) -> Result<Bytes> {
+    authority::validate(target)?;
     let addr = authority::format(target);
-    authority::parse(&addr)?;
     if addr.len() > MAX_ADDRESS_LEN {
-        return Err(Hysteria2Error::Protocol(
+        return Err(ProtoError::Protocol(
             "TCP address exceeds 2048 bytes".into(),
         ));
     }
@@ -119,32 +154,11 @@ pub(crate) fn encode_tcp_request(target: &Endpoint) -> Result<Bytes> {
 pub(crate) async fn read_tcp_request_body<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Endpoint> {
-    let (addr_len, _) = read_varint(reader).await?;
-    let addr_len = usize::try_from(addr_len)
-        .map_err(|_| Hysteria2Error::Protocol("invalid TCP address length".into()))?;
-    if addr_len == 0 || addr_len > MAX_ADDRESS_LEN {
-        return Err(Hysteria2Error::Protocol(
-            "TCP address length out of range".into(),
-        ));
-    }
-    let mut addr_buf = vec![0u8; addr_len];
-    reader.read_exact(&mut addr_buf).await?;
+    let addr_buf = read_bounded_bytes(reader, 1, MAX_ADDRESS_LEN, "TCP address").await?;
     let addr_str = std::str::from_utf8(&addr_buf)
-        .map_err(|_| Hysteria2Error::Protocol("non-UTF-8 TCP target address".into()))?;
+        .map_err(|_| ProtoError::Protocol("non-UTF-8 TCP target address".into()))?;
     let endpoint = authority::parse(addr_str)?;
-
-    let (pad_len, _) = read_varint(reader).await?;
-    let pad_len = usize::try_from(pad_len)
-        .map_err(|_| Hysteria2Error::Protocol("invalid TCP padding length".into()))?;
-    if pad_len > MAX_PADDING_LEN {
-        return Err(Hysteria2Error::Protocol(
-            "TCP padding length exceeds 4096 bytes".into(),
-        ));
-    }
-    if pad_len > 0 {
-        let mut discard = vec![0u8; pad_len];
-        reader.read_exact(&mut discard).await?;
-    }
+    discard_padding(reader, "TCP").await?;
     Ok(endpoint)
 }
 
@@ -152,9 +166,7 @@ pub(crate) async fn read_tcp_request_body<R: AsyncRead + Unpin>(
 #[cfg(feature = "inbound")]
 pub(crate) fn encode_tcp_response(status: u8, message: &str) -> Result<Bytes> {
     if message.len() > MAX_ADDRESS_LEN {
-        return Err(Hysteria2Error::Protocol(
-            "TCP response message too long".into(),
-        ));
+        return Err(ProtoError::Protocol("TCP response message too long".into()));
     }
     let pad = random_padding();
     let mut buf = BytesMut::with_capacity(16 + message.len() + pad.len());
@@ -170,33 +182,11 @@ pub(crate) fn encode_tcp_response(status: u8, message: &str) -> Result<Bytes> {
 #[cfg(feature = "outbound")]
 pub(crate) async fn read_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
     let status = reader.read_u8().await?;
-    let (msg_len, _) = read_varint(reader).await?;
-    let msg_len = usize::try_from(msg_len)
-        .map_err(|_| Hysteria2Error::Protocol("invalid TCP response message length".into()))?;
-    if msg_len > MAX_ADDRESS_LEN {
-        return Err(Hysteria2Error::Protocol(
-            "TCP response message exceeds 2048 bytes".into(),
-        ));
-    }
-    let mut msg_buf = vec![0u8; msg_len];
-    if msg_len > 0 {
-        reader.read_exact(&mut msg_buf).await?;
-    }
-    let (pad_len, _) = read_varint(reader).await?;
-    let pad_len = usize::try_from(pad_len)
-        .map_err(|_| Hysteria2Error::Protocol("invalid TCP response padding length".into()))?;
-    if pad_len > MAX_PADDING_LEN {
-        return Err(Hysteria2Error::Protocol(
-            "TCP response padding exceeds 4096 bytes".into(),
-        ));
-    }
-    if pad_len > 0 {
-        let mut discard = vec![0u8; pad_len];
-        reader.read_exact(&mut discard).await?;
-    }
+    let msg_buf = read_bounded_bytes(reader, 0, MAX_ADDRESS_LEN, "TCP response message").await?;
+    discard_padding(reader, "TCP response").await?;
     if status != 0 {
         let msg = String::from_utf8_lossy(&msg_buf);
-        return Err(Hysteria2Error::Protocol(format!(
+        return Err(ProtoError::Protocol(format!(
             "Hysteria 2 TCP stream rejected (status {status}): {msg}"
         )));
     }
@@ -216,7 +206,7 @@ pub(crate) struct UdpFragment {
 
 pub(crate) fn decode_udp_fragment(raw: &[u8]) -> Result<UdpFragment> {
     if raw.len() < 9 {
-        return Err(Hysteria2Error::Protocol(
+        return Err(ProtoError::Protocol(
             "truncated Hysteria 2 UDP datagram".into(),
         ));
     }
@@ -225,22 +215,20 @@ pub(crate) fn decode_udp_fragment(raw: &[u8]) -> Result<UdpFragment> {
     let frag_id = raw[6];
     let frag_count = raw[7];
     if frag_count == 0 || (frag_count > 1 && frag_id >= frag_count) {
-        return Err(Hysteria2Error::Protocol(
-            "invalid UDP fragment header".into(),
-        ));
+        return Err(ProtoError::Protocol("invalid UDP fragment header".into()));
     }
     let (addr_len_u64, vlen) = decode_varint(&raw[8..])?;
     let addr_len = usize::try_from(addr_len_u64)
-        .map_err(|_| Hysteria2Error::Protocol("invalid UDP address length".into()))?;
+        .map_err(|_| ProtoError::Protocol("invalid UDP address length".into()))?;
     if addr_len == 0 || addr_len > MAX_ADDRESS_LEN || 8 + vlen + addr_len > raw.len() {
-        return Err(Hysteria2Error::Protocol("UDP address out of bounds".into()));
+        return Err(ProtoError::Protocol("UDP address out of bounds".into()));
     }
     let addr_str = std::str::from_utf8(&raw[8 + vlen..8 + vlen + addr_len])
-        .map_err(|_| Hysteria2Error::Protocol("non-UTF-8 UDP address".into()))?;
+        .map_err(|_| ProtoError::Protocol("non-UTF-8 UDP address".into()))?;
     let destination = authority::parse(addr_str)?;
     let payload = &raw[8 + vlen + addr_len..];
     if payload.len() > MAX_UDP_PAYLOAD {
-        return Err(Hysteria2Error::Protocol(
+        return Err(ProtoError::Protocol(
             "UDP payload exceeds 65507 bytes".into(),
         ));
     }
@@ -266,6 +254,7 @@ pub(crate) fn fragment_udp_datagram(
     if payload.len() > MAX_UDP_PAYLOAD {
         return None;
     }
+    authority::validate(destination).ok()?;
     let addr = authority::format(destination);
     if addr.is_empty() || addr.len() > MAX_ADDRESS_LEN {
         return None;
@@ -341,12 +330,15 @@ impl UdpReassembler {
         let frag_idx = usize::from(frag.frag_id);
         let frag_count = usize::from(frag.frag_count);
 
-        if let Some(existing) = self.pending.get(&sid) {
-            if existing.packet_id == frag.packet_id {
+        if let Entry::Occupied(mut occ) = self.pending.entry(sid) {
+            if occ.get().packet_id == frag.packet_id {
+                let existing = occ.get();
                 if existing.frag_count != frag.frag_count
                     || existing.destination != frag.destination
                 {
-                    self.remove_session(sid);
+                    let removed = occ.remove();
+                    self.buffered_bytes =
+                        self.buffered_bytes.saturating_sub(removed.accounted_bytes);
                     return None;
                 }
                 if existing.frags[frag_idx].is_some() {
@@ -354,11 +346,13 @@ impl UdpReassembler {
                 }
                 let new_payload = existing.payload_bytes.saturating_add(frag.payload.len());
                 if new_payload > MAX_UDP_PAYLOAD {
-                    self.remove_session(sid);
+                    let removed = occ.remove();
+                    self.buffered_bytes =
+                        self.buffered_bytes.saturating_sub(removed.accounted_bytes);
                     return None;
                 }
                 let added = frag.payload.len();
-                let entry = self.pending.get_mut(&sid)?;
+                let entry = occ.get_mut();
                 entry.frags[frag_idx] = Some(frag.payload);
                 entry.received += 1;
                 entry.payload_bytes = new_payload;
@@ -366,7 +360,10 @@ impl UdpReassembler {
                 self.buffered_bytes += added;
 
                 if entry.received == frag_count {
-                    let completed = self.remove_session(sid)?;
+                    let completed = occ.remove();
+                    self.buffered_bytes = self
+                        .buffered_bytes
+                        .saturating_sub(completed.accounted_bytes);
                     let mut assembled = BytesMut::with_capacity(completed.payload_bytes);
                     for chunk in completed.frags.into_iter().flatten() {
                         assembled.put_slice(&chunk);
@@ -378,7 +375,8 @@ impl UdpReassembler {
             }
             // Newer packet_id for the same session supersedes any incomplete older packet,
             // preventing wraparound collisions and bounding per-session buffering to 1 packet.
-            self.remove_session(sid);
+            let removed = occ.remove();
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.accounted_bytes);
         }
 
         let overhead = frag_count.saturating_mul(std::mem::size_of::<Option<Bytes>>());
@@ -414,16 +412,15 @@ impl UdpReassembler {
     }
 
     fn evict_expired(&mut self, now: Instant) {
-        let expired: Vec<u32> = self
-            .pending
-            .iter()
-            .filter_map(|(&sid, entry)| {
-                (now.duration_since(entry.created) >= REASM_TTL).then_some(sid)
-            })
-            .collect();
-        for sid in expired {
-            self.remove_session(sid);
-        }
+        let buffered = &mut self.buffered_bytes;
+        self.pending.retain(|_, entry| {
+            if now.duration_since(entry.created) >= REASM_TTL {
+                *buffered = buffered.saturating_sub(entry.accounted_bytes);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn enforce_limits(&mut self, keep: Option<u32>) {

@@ -1,8 +1,8 @@
-//! Clean-room SIP022/SIP023 TCP stream cipher implementing `AsyncRead`,
-//! `AsyncWrite`, and `ProxyStream` with zero partial-write corruption.
+//! SIP022/SIP023 TCP stream cipher implementing `AsyncRead`, `AsyncWrite`,
+//! and `ProxyStream`.
 
 use crate::{
-    AEAD_TAG_LEN, CipherMethod, MAX_PADDING_LEN, RawKey, Result, Ss2022Error,
+    AEAD_TAG_LEN, CipherMethod, MAX_PADDING_LEN, ProtoError, RawKey, Result,
     crypto::{
         CounterNonce, StreamAead, derive_identity_subkey, derive_session_subkey,
         unix_timestamp_secs, validate_timestamp,
@@ -40,7 +40,14 @@ pub(crate) struct ServerHandshakeResult {
     pub(crate) stream: Ss2022TcpStream,
 }
 
-enum ReadPhase {
+enum Expecting {
+    /// Reading `[AEAD(payload_len: u16 BE)]` (18 bytes).
+    ChunkLen,
+    /// Reading `[AEAD(payload)]` (`len + 16` bytes).
+    Payload(usize),
+}
+
+enum ReadState {
     /// Client waiting for `resp_salt || AEAD(server_fixed_header)`.
     #[cfg(feature = "outbound")]
     ClientRespHeader {
@@ -49,18 +56,18 @@ enum ReadPhase {
         expected_request_salt: [u8; 32],
         salt_len: usize,
     },
-    /// Reading `[AEAD(payload_len: u16 BE)]` (18 bytes).
-    ChunkLen,
-    /// Reading `[AEAD(payload)]` (`len + 16` bytes).
-    Payload(usize),
+    Active {
+        aead: Box<StreamAead>,
+        nonce: CounterNonce,
+        expecting: Expecting,
+    },
     /// Clean EOF reached at a chunk boundary.
     Eof,
     /// Authentication or framing failure latched permanently.
     Failed,
 }
 
-enum WriteHeaderState {
-    Sent,
+enum WriteState {
     #[cfg(feature = "inbound")]
     ServerPending {
         method: CipherMethod,
@@ -68,22 +75,24 @@ enum WriteHeaderState {
         request_salt: [u8; 32],
         salt_len: usize,
     },
+    Active {
+        aead: Box<StreamAead>,
+        nonce: CounterNonce,
+    },
+}
+
+fn auth_failed_io() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, ProtoError::AuthFailed)
 }
 
 /// Authenticated SIP022/SIP023 bidirectional TCP stream.
 pub(crate) struct Ss2022TcpStream {
     inner: BoxStream,
-    // Read side
-    read_phase: ReadPhase,
-    read_aead: Option<StreamAead>,
-    read_nonce: CounterNonce,
+    read_state: ReadState,
     read_wire: Vec<u8>,
     read_plain: Vec<u8>,
     read_plain_pos: usize,
-    // Write side
-    write_header: WriteHeaderState,
-    write_aead: Option<StreamAead>,
-    write_nonce: CounterNonce,
+    write_state: WriteState,
     write_wire: Vec<u8>,
     write_wire_pos: usize,
 }
@@ -117,26 +126,19 @@ impl Ss2022TcpStream {
         rand::rng().fill(&mut var_plain[pad_start..]);
 
         let var_len = u16::try_from(var_plain.len())
-            .map_err(|_| Ss2022Error::Protocol("variable header exceeds u16::MAX".into()))?;
+            .map_err(|_| ProtoError::Protocol("variable header exceeds u16::MAX".into()))?;
 
-        // Fixed-length header (nonce 0).
-        let mut fixed_buf = Vec::with_capacity(CLIENT_FIXED_HDR_PLAIN_LEN + AEAD_TAG_LEN);
-        fixed_buf.push(HEADER_TYPE_CLIENT_STREAM);
-        fixed_buf.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
-        fixed_buf.extend_from_slice(&var_len.to_be_bytes());
-        let n0 = write_nonce.next()?;
-        write_aead.seal_in_place(&n0, &mut fixed_buf)?;
-
-        // Variable-length header (nonce 1).
-        var_plain.reserve(AEAD_TAG_LEN);
-        let n1 = write_nonce.next()?;
-        write_aead.seal_in_place(&n1, &mut var_plain)?;
-
-        // Assemble salt || optional EIH blocks || fixed_hdr || var_hdr into one write.
+        // Assemble salt || optional EIH blocks || fixed_hdr (nonce 0) || var_hdr (nonce 1).
         let all = keys.all_keys();
         let eih_layers = all.len() - 1;
-        let mut wire =
-            Vec::with_capacity(key_len + eih_layers * 16 + fixed_buf.len() + var_plain.len());
+        let mut wire = Vec::with_capacity(
+            key_len
+                + eih_layers * 16
+                + CLIENT_FIXED_HDR_PLAIN_LEN
+                + AEAD_TAG_LEN
+                + var_plain.len()
+                + AEAD_TAG_LEN,
+        );
         wire.extend_from_slice(&salt[..key_len]);
         for i in 0..eih_layers {
             let id_subkey = derive_identity_subkey(method, &all[i], &salt[..key_len]);
@@ -144,28 +146,35 @@ impl Ss2022TcpStream {
             let block = aes_ecb_encrypt_block(method, &id_subkey, next_hash)?;
             wire.extend_from_slice(&block);
         }
-        wire.extend_from_slice(&fixed_buf);
-        wire.extend_from_slice(&var_plain);
+
+        let mut fixed_plain = [0u8; CLIENT_FIXED_HDR_PLAIN_LEN];
+        fixed_plain[0] = HEADER_TYPE_CLIENT_STREAM;
+        fixed_plain[1..9].copy_from_slice(&unix_timestamp_secs().to_be_bytes());
+        fixed_plain[9..11].copy_from_slice(&var_len.to_be_bytes());
+        let n0 = write_nonce.next()?;
+        write_aead.seal_into(&n0, &fixed_plain, &mut wire)?;
+
+        let n1 = write_nonce.next()?;
+        write_aead.seal_into(&n1, &var_plain, &mut wire)?;
 
         inner.write_all(&wire).await?;
         inner.flush().await?;
 
         Ok(Self {
             inner,
-            read_phase: ReadPhase::ClientRespHeader {
+            read_state: ReadState::ClientRespHeader {
                 method,
                 session_key,
                 expected_request_salt: salt,
                 salt_len: key_len,
             },
-            read_aead: None,
-            read_nonce: CounterNonce::new(),
             read_wire: Vec::with_capacity(key_len + 1 + 8 + key_len + 2 + AEAD_TAG_LEN),
             read_plain: Vec::new(),
             read_plain_pos: 0,
-            write_header: WriteHeaderState::Sent,
-            write_aead: Some(write_aead),
-            write_nonce,
+            write_state: WriteState::Active {
+                aead: Box::new(write_aead),
+                nonce: write_nonce,
+            },
             write_wire: Vec::new(),
             write_wire_pos: 0,
         })
@@ -188,12 +197,13 @@ impl Ss2022TcpStream {
         let initial_len = key_len + eih_len + fixed_wire_len;
 
         // Read salt + optional EIH + fixed header together to avoid length-oracle partial reads.
-        let mut head = vec![0u8; initial_len];
-        inner.read_exact(&mut head).await?;
+        let mut head = [0u8; 32 + 16 + CLIENT_FIXED_HDR_PLAIN_LEN + AEAD_TAG_LEN];
+        let head = &mut head[..initial_len];
+        inner.read_exact(head).await?;
 
-        let salt_slice = &head[..key_len];
         let mut request_salt = [0u8; 32];
-        request_salt[..key_len].copy_from_slice(salt_slice);
+        request_salt[..key_len].copy_from_slice(&head[..key_len]);
+        let salt_slice = &request_salt[..key_len];
 
         // Resolve session key (single-user PSK or multi-user EIH lookup).
         let session_key = if users.is_multi_user() {
@@ -203,7 +213,7 @@ impl Ss2022TcpStream {
             let user_hash = aes_ecb_decrypt_block(method, &id_subkey, eih_block)?;
             users
                 .lookup_by_hash(&user_hash)
-                .ok_or(Ss2022Error::AuthFailed)?
+                .ok_or(ProtoError::AuthFailed)?
                 .clone()
         } else {
             outer_psk.clone()
@@ -213,28 +223,27 @@ impl Ss2022TcpStream {
         let read_aead = StreamAead::new(method, &subkey)?;
         let mut read_nonce = CounterNonce::new();
 
-        let mut fixed_buf = head[key_len + eih_len..].to_vec();
         let n0 = read_nonce.next()?;
-        read_aead.open_in_place(&n0, &mut fixed_buf)?;
+        let fixed_buf = read_aead.open_in_place(&n0, &mut head[key_len + eih_len..])?;
 
         if fixed_buf.len() != CLIENT_FIXED_HDR_PLAIN_LEN
             || fixed_buf[0] != HEADER_TYPE_CLIENT_STREAM
         {
-            return Err(Ss2022Error::AuthFailed);
+            return Err(ProtoError::AuthFailed);
         }
         let ts = u64::from_be_bytes(
             fixed_buf[1..9]
                 .try_into()
-                .map_err(|_| Ss2022Error::AuthFailed)?,
+                .map_err(|_| ProtoError::AuthFailed)?,
         );
         validate_timestamp(ts)?;
         if !salt_filter.check_and_insert(salt_slice) {
-            return Err(Ss2022Error::AuthFailed);
+            return Err(ProtoError::AuthFailed);
         }
 
         let var_len = usize::from(u16::from_be_bytes([fixed_buf[9], fixed_buf[10]]));
         if var_len < 7 {
-            return Err(Ss2022Error::Protocol(
+            return Err(ProtoError::Protocol(
                 "variable header too short for target address".into(),
             ));
         }
@@ -242,11 +251,11 @@ impl Ss2022TcpStream {
         let mut var_buf = vec![0u8; var_len + AEAD_TAG_LEN];
         inner.read_exact(&mut var_buf).await?;
         let n1 = read_nonce.next()?;
-        read_aead.open_in_place(&n1, &mut var_buf)?;
+        read_aead.open_vec_in_place(&n1, &mut var_buf)?;
 
         let (destination, addr_len) = socks5_addr::decode(&var_buf)?;
         if var_buf.len() < addr_len + 2 {
-            return Err(Ss2022Error::Protocol(
+            return Err(ProtoError::Protocol(
                 "truncated Shadowsocks 2022 padding length".into(),
             ));
         }
@@ -255,13 +264,13 @@ impl Ss2022TcpStream {
             var_buf[addr_len + 1],
         ]));
         if pad_len > MAX_PADDING_LEN || var_buf.len() < addr_len + 2 + pad_len {
-            return Err(Ss2022Error::Protocol(
+            return Err(ProtoError::Protocol(
                 "invalid Shadowsocks 2022 request padding".into(),
             ));
         }
         let initial_payload = var_buf[addr_len + 2 + pad_len..].to_vec();
         if initial_payload.is_empty() && pad_len == 0 {
-            return Err(Ss2022Error::Protocol(
+            return Err(ProtoError::Protocol(
                 "Shadowsocks 2022 request without payload requires non-zero padding".into(),
             ));
         }
@@ -270,20 +279,20 @@ impl Ss2022TcpStream {
             destination,
             stream: Self {
                 inner,
-                read_phase: ReadPhase::ChunkLen,
-                read_aead: Some(read_aead),
-                read_nonce,
+                read_state: ReadState::Active {
+                    aead: Box::new(read_aead),
+                    nonce: read_nonce,
+                    expecting: Expecting::ChunkLen,
+                },
                 read_wire: Vec::with_capacity(2 + AEAD_TAG_LEN),
                 read_plain: initial_payload,
                 read_plain_pos: 0,
-                write_header: WriteHeaderState::ServerPending {
+                write_state: WriteState::ServerPending {
                     method,
                     session_key,
                     request_salt,
                     salt_len: key_len,
                 },
-                write_aead: None,
-                write_nonce: CounterNonce::new(),
                 write_wire: Vec::new(),
                 write_wire_pos: 0,
             },
@@ -315,9 +324,12 @@ impl Ss2022TcpStream {
 
     fn encrypt_chunk(&mut self, data: &[u8]) -> Result<()> {
         debug_assert!(!data.is_empty() && data.len() <= u16::MAX as usize);
-        match &self.write_header {
+        self.write_wire.clear();
+        self.write_wire_pos = 0;
+
+        match &mut self.write_state {
             #[cfg(feature = "inbound")]
-            WriteHeaderState::ServerPending {
+            WriteState::ServerPending {
                 method,
                 session_key,
                 request_salt,
@@ -329,52 +341,43 @@ impl Ss2022TcpStream {
                 rand::rng().fill(&mut resp_salt[..salt_len]);
                 let subkey = derive_session_subkey(method, session_key, &resp_salt[..salt_len]);
                 let aead = StreamAead::new(method, &subkey)?;
+                let mut nonce = CounterNonce::new();
 
                 // Server fixed response header (nonce 0): type=1 || ts || request_salt || first_chunk_len.
-                let mut hdr = Vec::with_capacity(1 + 8 + salt_len + 2 + AEAD_TAG_LEN);
-                hdr.push(HEADER_TYPE_SERVER_STREAM);
-                hdr.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
-                hdr.extend_from_slice(&request_salt[..salt_len]);
-                hdr.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                let n0 = self.write_nonce.next()?;
-                aead.seal_in_place(&n0, &mut hdr)?;
+                let mut hdr_plain = [0u8; 1 + 8 + 32 + 2];
+                let hdr_len = 1 + 8 + salt_len + 2;
+                hdr_plain[0] = HEADER_TYPE_SERVER_STREAM;
+                hdr_plain[1..9].copy_from_slice(&unix_timestamp_secs().to_be_bytes());
+                hdr_plain[9..9 + salt_len].copy_from_slice(&request_salt[..salt_len]);
+                hdr_plain[9 + salt_len..hdr_len]
+                    .copy_from_slice(&(data.len() as u16).to_be_bytes());
 
-                // First payload chunk (nonce 1).
-                let mut chunk = Vec::with_capacity(data.len() + AEAD_TAG_LEN);
-                chunk.extend_from_slice(data);
-                let n1 = self.write_nonce.next()?;
-                aead.seal_in_place(&n1, &mut chunk)?;
-
-                self.write_wire.clear();
-                self.write_wire_pos = 0;
-                self.write_wire.reserve(salt_len + hdr.len() + chunk.len());
+                self.write_wire
+                    .reserve(salt_len + hdr_len + AEAD_TAG_LEN + data.len() + AEAD_TAG_LEN);
                 self.write_wire.extend_from_slice(&resp_salt[..salt_len]);
-                self.write_wire.extend_from_slice(&hdr);
-                self.write_wire.extend_from_slice(&chunk);
+                let n0 = nonce.next()?;
+                aead.seal_into(&n0, &hdr_plain[..hdr_len], &mut self.write_wire)?;
 
-                self.write_aead = Some(aead);
-                self.write_header = WriteHeaderState::Sent;
+                let n1 = nonce.next()?;
+                aead.seal_into(&n1, data, &mut self.write_wire)?;
+
+                self.write_state = WriteState::Active {
+                    aead: Box::new(aead),
+                    nonce,
+                };
                 Ok(())
             }
-            WriteHeaderState::Sent => {
-                let Some(aead) = self.write_aead.as_ref() else {
-                    return Err(Ss2022Error::Protocol("missing write AEAD state".into()));
-                };
-                let mut len_buf = Vec::with_capacity(2 + AEAD_TAG_LEN);
-                len_buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                let nl = self.write_nonce.next()?;
-                aead.seal_in_place(&nl, &mut len_buf)?;
-
-                let mut payload_buf = Vec::with_capacity(data.len() + AEAD_TAG_LEN);
-                payload_buf.extend_from_slice(data);
-                let np = self.write_nonce.next()?;
-                aead.seal_in_place(&np, &mut payload_buf)?;
-
-                self.write_wire.clear();
-                self.write_wire_pos = 0;
-                self.write_wire.reserve(len_buf.len() + payload_buf.len());
-                self.write_wire.extend_from_slice(&len_buf);
-                self.write_wire.extend_from_slice(&payload_buf);
+            WriteState::Active { aead, nonce } => {
+                self.write_wire
+                    .reserve(2 + AEAD_TAG_LEN + data.len() + AEAD_TAG_LEN);
+                let nl = nonce.next()?;
+                aead.seal_into(
+                    &nl,
+                    &(data.len() as u16).to_be_bytes(),
+                    &mut self.write_wire,
+                )?;
+                let np = nonce.next()?;
+                aead.seal_into(&np, data, &mut self.write_wire)?;
                 Ok(())
             }
         }
@@ -394,17 +397,17 @@ impl Ss2022TcpStream {
             match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => {
-                    self.read_phase = ReadPhase::Failed;
+                    self.read_state = ReadState::Failed;
                     return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
                         if allow_clean_eof_at_zero && self.read_wire.is_empty() {
-                            self.read_phase = ReadPhase::Eof;
+                            self.read_state = ReadState::Eof;
                             return Poll::Ready(Ok(false));
                         }
-                        self.read_phase = ReadPhase::Failed;
+                        self.read_state = ReadState::Failed;
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "truncated Shadowsocks 2022 TCP frame",
@@ -437,152 +440,133 @@ impl AsyncRead for Ss2022TcpStream {
                 return Poll::Ready(Ok(()));
             }
 
-            match &self.read_phase {
-                ReadPhase::Eof => return Poll::Ready(Ok(())),
-                ReadPhase::Failed => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Shadowsocks 2022 stream authentication failed",
-                    )));
-                }
+            let target = match &self.read_state {
+                ReadState::Eof => return Poll::Ready(Ok(())),
+                ReadState::Failed => return Poll::Ready(Err(auth_failed_io())),
                 #[cfg(feature = "outbound")]
-                ReadPhase::ClientRespHeader { salt_len, .. } => {
-                    let salt_len = *salt_len;
-                    let target_len = salt_len + 1 + 8 + salt_len + 2 + AEAD_TAG_LEN;
-                    match self.as_mut().poll_fill_wire(cx, target_len, true) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(false)) => return Poll::Ready(Ok(())),
-                        Poll::Ready(Ok(true)) => {}
-                    }
-                    let ReadPhase::ClientRespHeader {
+                ReadState::ClientRespHeader { salt_len, .. } => {
+                    (*salt_len + 1 + 8 + *salt_len + 2 + AEAD_TAG_LEN, true)
+                }
+                ReadState::Active {
+                    expecting: Expecting::ChunkLen,
+                    ..
+                } => (2 + AEAD_TAG_LEN, true),
+                ReadState::Active {
+                    expecting: Expecting::Payload(payload_len),
+                    ..
+                } => (*payload_len + AEAD_TAG_LEN, false),
+            };
+
+            match self.as_mut().poll_fill_wire(cx, target.0, target.1) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(false)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(true)) => {}
+            }
+
+            let this = self.as_mut().get_mut();
+            match &mut this.read_state {
+                #[cfg(feature = "outbound")]
+                ReadState::ClientRespHeader { .. } => {
+                    let ReadState::ClientRespHeader {
                         method,
                         session_key,
                         expected_request_salt,
                         salt_len,
-                    } = std::mem::replace(&mut self.read_phase, ReadPhase::Failed)
+                    } = std::mem::replace(&mut this.read_state, ReadState::Failed)
                     else {
                         unreachable!()
                     };
-                    let resp_salt = &self.read_wire[..salt_len];
-                    let subkey = derive_session_subkey(method, &session_key, resp_salt);
+                    let subkey =
+                        derive_session_subkey(method, &session_key, &this.read_wire[..salt_len]);
                     let aead = match StreamAead::new(method, &subkey) {
                         Ok(a) => a,
                         Err(err) => return Poll::Ready(Err(io::Error::other(err))),
                     };
-                    let mut hdr = self.read_wire[salt_len..].to_vec();
-                    self.read_wire.clear();
-
-                    let n0 = match self.read_nonce.next() {
+                    let mut nonce = CounterNonce::new();
+                    let n0 = match nonce.next() {
                         Ok(n) => n,
                         Err(err) => return Poll::Ready(Err(io::Error::other(err))),
                     };
-                    if aead.open_in_place(&n0, &mut hdr).is_err() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
-                    }
-                    if hdr.len() != 1 + 8 + salt_len + 2 || hdr[0] != HEADER_TYPE_SERVER_STREAM {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
-                    }
-                    let Ok(ts_bytes) = hdr[1..9].try_into() else {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
+                    let hdr = match aead.open_in_place(&n0, &mut this.read_wire[salt_len..]) {
+                        Ok(hdr) => hdr,
+                        Err(_) => return Poll::Ready(Err(auth_failed_io())),
                     };
-                    let ts = u64::from_be_bytes(ts_bytes);
-                    if validate_timestamp(ts).is_err() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
-                    }
-                    let echoed_salt = &hdr[9..9 + salt_len];
-                    if !bool::from(echoed_salt.ct_eq(&expected_request_salt[..salt_len])) {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
+                    let valid = hdr.len() == 1 + 8 + salt_len + 2
+                        && hdr[0] == HEADER_TYPE_SERVER_STREAM
+                        && hdr[1..9]
+                            .try_into()
+                            .ok()
+                            .is_some_and(|b| validate_timestamp(u64::from_be_bytes(b)).is_ok())
+                        && bool::from(
+                            hdr[9..9 + salt_len].ct_eq(&expected_request_salt[..salt_len]),
+                        );
+                    if !valid {
+                        return Poll::Ready(Err(auth_failed_io()));
                     }
                     let first_len =
                         usize::from(u16::from_be_bytes([hdr[9 + salt_len], hdr[10 + salt_len]]));
-                    self.read_aead = Some(aead);
-                    self.read_phase = if first_len == 0 {
-                        ReadPhase::ChunkLen
-                    } else {
-                        ReadPhase::Payload(first_len)
+                    this.read_wire.clear();
+                    this.read_state = ReadState::Active {
+                        aead: Box::new(aead),
+                        nonce,
+                        expecting: if first_len == 0 {
+                            Expecting::ChunkLen
+                        } else {
+                            Expecting::Payload(first_len)
+                        },
                     };
                 }
-                ReadPhase::ChunkLen => {
-                    let target_len = 2 + AEAD_TAG_LEN;
-                    match self.as_mut().poll_fill_wire(cx, target_len, true) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(false)) => return Poll::Ready(Ok(())),
-                        Poll::Ready(Ok(true)) => {}
-                    }
-                    let mut len_buf = std::mem::take(&mut self.read_wire);
-                    let n = match self.read_nonce.next() {
+                ReadState::Active {
+                    aead,
+                    nonce,
+                    expecting: expecting @ Expecting::ChunkLen,
+                } => {
+                    let n = match nonce.next() {
                         Ok(n) => n,
                         Err(err) => {
-                            self.read_phase = ReadPhase::Failed;
+                            this.read_state = ReadState::Failed;
                             return Poll::Ready(Err(io::Error::other(err)));
                         }
                     };
-                    let Some(aead) = self.read_aead.as_ref() else {
-                        self.read_phase = ReadPhase::Failed;
-                        return Poll::Ready(Err(io::Error::other("missing read AEAD")));
+                    let Ok(plain) = aead.open_in_place(&n, &mut this.read_wire) else {
+                        this.read_state = ReadState::Failed;
+                        return Poll::Ready(Err(auth_failed_io()));
                     };
-                    if aead.open_in_place(&n, &mut len_buf).is_err() || len_buf.len() != 2 {
-                        self.read_phase = ReadPhase::Failed;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
+                    if plain.len() != 2 {
+                        this.read_state = ReadState::Failed;
+                        return Poll::Ready(Err(auth_failed_io()));
                     }
-                    let payload_len = usize::from(u16::from_be_bytes([len_buf[0], len_buf[1]]));
-                    self.read_phase = if payload_len == 0 {
-                        ReadPhase::ChunkLen
+                    let payload_len = usize::from(u16::from_be_bytes([plain[0], plain[1]]));
+                    this.read_wire.clear();
+                    *expecting = if payload_len == 0 {
+                        Expecting::ChunkLen
                     } else {
-                        ReadPhase::Payload(payload_len)
+                        Expecting::Payload(payload_len)
                     };
                 }
-                ReadPhase::Payload(payload_len) => {
-                    let target_len = *payload_len + AEAD_TAG_LEN;
-                    match self.as_mut().poll_fill_wire(cx, target_len, false) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(false)) => return Poll::Ready(Ok(())),
-                        Poll::Ready(Ok(true)) => {}
-                    }
-                    let mut payload = std::mem::take(&mut self.read_wire);
-                    let n = match self.read_nonce.next() {
+                ReadState::Active {
+                    aead,
+                    nonce,
+                    expecting: expecting @ Expecting::Payload(_),
+                } => {
+                    let n = match nonce.next() {
                         Ok(n) => n,
                         Err(err) => {
-                            self.read_phase = ReadPhase::Failed;
+                            this.read_state = ReadState::Failed;
                             return Poll::Ready(Err(io::Error::other(err)));
                         }
                     };
-                    let Some(aead) = self.read_aead.as_ref() else {
-                        self.read_phase = ReadPhase::Failed;
-                        return Poll::Ready(Err(io::Error::other("missing read AEAD")));
-                    };
-                    if aead.open_in_place(&n, &mut payload).is_err() {
-                        self.read_phase = ReadPhase::Failed;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Ss2022Error::AuthFailed,
-                        )));
+                    if aead.open_vec_in_place(&n, &mut this.read_wire).is_err() {
+                        this.read_state = ReadState::Failed;
+                        return Poll::Ready(Err(auth_failed_io()));
                     }
-                    self.read_plain = payload;
-                    self.read_plain_pos = 0;
-                    self.read_phase = ReadPhase::ChunkLen;
+                    std::mem::swap(&mut this.read_plain, &mut this.read_wire);
+                    this.read_wire.clear();
+                    this.read_plain_pos = 0;
+                    *expecting = Expecting::ChunkLen;
                 }
+                ReadState::Eof | ReadState::Failed => unreachable!(),
             }
         }
     }

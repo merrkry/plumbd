@@ -1,9 +1,9 @@
 use super::*;
 use http::{Request, Response};
-use http_body_util::{Empty, Full};
+use http_body_util::Full;
 use hyper::client::conn::http2;
 use hyper_util::rt::TokioIo;
-use plumbd_core::{BoxStream, CancelCause, CoreError};
+use plumbd_core::{BoxStream, CancelCause, CoreError, box_stream};
 use tokio::io::AsyncReadExt;
 
 type Sender = http2::SendRequest<Body>;
@@ -37,6 +37,13 @@ async fn response(
     Ok(res.into_body())
 }
 
+async fn drain_response(mut res: Incoming) -> io::Result<()> {
+    while let Some(frame) = res.frame().await {
+        frame.map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 async fn upload(
     mut sender: Sender,
     base: String,
@@ -46,10 +53,7 @@ async fn upload(
 ) -> Result<()> {
     if mode == XhttpMode::StreamUp {
         let req = request(&base, &id, body(up), true, "POST")?;
-        let mut res = response(sender.send_request(req)).await?;
-        while let Some(frame) = res.frame().await {
-            frame.map_err(io::Error::other)?;
-        }
+        drain_response(response(sender.send_request(req)).await?).await?;
         return Ok(());
     }
     let mut buf = vec![0; CAPACITY];
@@ -62,10 +66,7 @@ async fn upload(
             .map_err(|never| match never {})
             .boxed_unsync();
         let req = request(&base, &format!("{id}/{seq}"), data, false, "POST")?;
-        let mut res = response(sender.send_request(req)).await?;
-        while let Some(frame) = res.frame().await {
-            frame.map_err(io::Error::other)?;
-        }
+        drain_response(response(sender.send_request(req)).await?).await?;
     }
     Ok(())
 }
@@ -86,13 +87,7 @@ pub async fn open(ctx: &Context, io: BoxStream, config: &XhttpConfig) -> Result<
         request(&base, "", body(up), true, "POST")?
     } else {
         let id = uuid::Uuid::new_v4().to_string();
-        let req = request(
-            &base,
-            &id,
-            Empty::new().map_err(|never| match never {}).boxed_unsync(),
-            false,
-            "GET",
-        )?;
+        let req = request(&base, &id, empty_body(), false, "GET")?;
         let tx = sender.clone();
         let mode = config.mode;
         ctx.spawn(async move {
@@ -114,8 +109,5 @@ pub async fn open(ctx: &Context, io: BoxStream, config: &XhttpConfig) -> Result<
         stream: Box::pin(down),
         _cancel: guard,
     };
-    Ok(crate::boxed(tokio::io::join(
-        StreamReader::new(down),
-        writer,
-    )))
+    Ok(box_stream(tokio::io::join(StreamReader::new(down), writer)))
 }

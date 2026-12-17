@@ -7,7 +7,7 @@ pub mod server;
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Frame, Incoming};
 use plumbd_core::Context;
 use plumbd_proto::{ProtoError, Result};
@@ -59,8 +59,19 @@ impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Executo
 }
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
+
+fn empty_body() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
+fn data_frames(
+    reader: DuplexStream,
+) -> impl futures_util::Stream<Item = io::Result<Frame<Bytes>>> + Unpin {
+    ReaderStream::with_capacity(reader, 16384).map_ok(Frame::data)
+}
+
 fn body(reader: DuplexStream) -> Body {
-    StreamBody::new(ReaderStream::with_capacity(reader, 16384).map_ok(Frame::data)).boxed_unsync()
+    StreamBody::new(data_frames(reader)).boxed_unsync()
 }
 #[cfg(feature = "inbound")]
 fn reader(body: Incoming) -> impl tokio::io::AsyncRead + Unpin + Send + 'static {

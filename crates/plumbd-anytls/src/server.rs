@@ -1,7 +1,7 @@
 //! AnyTLS v2 TLS server (`inbound` feature) per `docs/conformance/anytls.md`.
 
 use crate::{
-    AnyTlsError, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
+    HANDSHAKE_TIMEOUT, PaddingScheme, ProtoError, Result,
     frame::{password_hash, verify_auth_preamble},
     session::run_server_session,
 };
@@ -12,9 +12,6 @@ use plumbd_core::{
 use plumbd_proto::{HandshakeLimiter, tls, with_handshake_timeout};
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
-
-const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
-const MAX_HANDSHAKES_PER_IP: usize = 64;
 
 #[derive(Clone)]
 pub struct AnyTlsServerConfig {
@@ -56,7 +53,7 @@ pub struct Server {
 impl Server {
     pub fn new(config: AnyTlsServerConfig) -> Result<Self> {
         if config.password.is_empty() {
-            return Err(AnyTlsError::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "AnyTLS server password must not be empty".into(),
             ));
         }
@@ -65,7 +62,7 @@ impl Server {
             acceptor: TlsAcceptor::from(Arc::new(tls_cfg)),
             expected_hash: password_hash(&config.password),
             scheme: Arc::new(config.padding_scheme),
-            limiter: HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP),
+            limiter: HandshakeLimiter::default(),
         })
     }
 }
@@ -82,14 +79,8 @@ impl StreamServer for Server {
             return;
         };
         let authed = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
-            let mut tls_stream = self
-                .acceptor
-                .accept(input.stream)
-                .await
-                .map_err(plumbd_proto::ProtoError::Io)?;
-            verify_auth_preamble(&mut tls_stream, &self.expected_hash)
-                .await
-                .map_err(|_| plumbd_proto::ProtoError::AuthFailed)?;
+            let mut tls_stream = self.acceptor.accept(input.stream).await?;
+            verify_auth_preamble(&mut tls_stream, &self.expected_hash).await?;
             Ok(tls_stream)
         })
         .await;

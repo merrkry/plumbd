@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use plumbd_core::Endpoint;
+use plumbd_core::{Endpoint, box_stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -25,9 +25,9 @@ async fn request_allows_writes_before_response_and_preserves_coalesced_payload()
         Endpoint::domain("v1.mux.cool", 666),
     ] {
         let (a, b) = duplex(128);
-        let mut client = wire::request(boxed(a), &[7; 16], &target).await?;
+        let mut client = wire::request(box_stream(a), &[7; 16], &target).await?;
         client.write_all(b"ping").await?;
-        let mut server = boxed(b);
+        let mut server = box_stream(b);
         match wire::accept(&mut server, &[7; 16]).await? {
             wire::Command::Tcp(peer) => assert_eq!(peer, target),
             wire::Command::Xudp => assert!(plumbd_proto::uot::Xudp::is_destination(&target)),
@@ -52,7 +52,11 @@ async fn rejects_bad_authentication_flow_and_command_without_response() -> Resul
         let (mut client, server) = duplex(64);
         client.write_all(&header).await?;
         client.shutdown().await?;
-        assert!(wire::accept(&mut boxed(server), &[0; 16]).await.is_err());
+        assert!(
+            wire::accept(&mut box_stream(server), &[0; 16])
+                .await
+                .is_err()
+        );
         assert_eq!(client.read(&mut [0]).await?, 0);
     }
     Ok(())
@@ -64,7 +68,7 @@ async fn native_udp_leaves_datagram_prefix_intact() -> Result<()> {
     let mut request = vec![0; 18];
     request.extend([2, 0, 53, 1, 1, 2, 3, 4, 0, 1, 42]);
     client.write_all(&request).await?;
-    let mut server = boxed(server);
+    let mut server = box_stream(server);
     let wire::Command::Udp(peer) = wire::accept(&mut server, &[0; 16]).await? else {
         panic!("expected UDP")
     };
@@ -88,7 +92,8 @@ fn peers(mode: &str) -> Result<(encryption::Client, encryption::Server)> {
 
 async fn exchange(client: &encryption::Client, server: &encryption::Server) -> Result<()> {
     let (a, b) = duplex(8192);
-    let (mut up, mut down) = tokio::try_join!(client.connect(boxed(a)), server.accept(boxed(b)))?;
+    let (mut up, mut down) =
+        tokio::try_join!(client.connect(box_stream(a)), server.accept(box_stream(b)))?;
     up.write_all(b"first").await?;
     up.flush().await?;
     let mut buf = [0; 5];
@@ -108,7 +113,7 @@ async fn resumed_hello_replays_are_rejected_and_stale_tickets_are_forgotten() ->
     exchange(&client, &server).await?;
     let (a, mut b) = duplex(8192);
     // A resumed connection can write before receiving a single byte.
-    let mut early = futures_util::FutureExt::now_or_never(client.connect(boxed(a)))
+    let mut early = futures_util::FutureExt::now_or_never(client.connect(box_stream(a)))
         .ok_or(ProtoError::AuthFailed)??;
     early.write_all(b"early").await?;
     early.flush().await?;
@@ -119,14 +124,14 @@ async fn resumed_hello_replays_are_rejected_and_stale_tickets_are_forgotten() ->
     a.shutdown().await?;
     let (mut proxy, recipient) = duplex(8192);
     proxy.write_all(&hello).await?;
-    let _accepted = server.accept(boxed(recipient)).await?;
-    assert!(server.accept(boxed(replay)).await.is_err());
+    let _accepted = server.accept(box_stream(recipient)).await?;
+    assert!(server.accept(box_stream(replay)).await.is_err());
     drop(b);
     assert!(early.read_exact(&mut [0; 1]).await.is_err());
     drop(early);
     // Without a cached ticket the next connect needs the server exchange.
     let (fresh, _peer) = duplex(8192);
-    assert!(futures_util::FutureExt::now_or_never(client.connect(boxed(fresh))).is_none());
+    assert!(futures_util::FutureExt::now_or_never(client.connect(box_stream(fresh))).is_none());
     exchange(&client, &server).await?;
     Ok(())
 }
@@ -136,7 +141,7 @@ async fn mismatched_static_keys_fail_before_application_data() -> Result<()> {
     let (client, _) = peers("native")?;
     let (_, server) = peers("native")?;
     let (a, b) = duplex(8192);
-    let (a, b) = tokio::join!(client.connect(boxed(a)), server.accept(boxed(b)));
+    let (a, b) = tokio::join!(client.connect(box_stream(a)), server.accept(box_stream(b)));
     assert!(a.is_err() && b.is_err());
     Ok(())
 }

@@ -1,8 +1,8 @@
 //! AnyTLS v2 7-byte frame codec, settings map codec, and SHA-256 auth preamble.
 
-use crate::{AnyTlsError, Result};
+use crate::{ProtoError, Result};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest};
 #[cfg(feature = "inbound")]
 use std::collections::BTreeMap;
 #[cfg(feature = "inbound")]
@@ -42,9 +42,9 @@ pub(crate) enum Frame {
 }
 
 pub(crate) fn password_hash(password: &str) -> [u8; 32] {
-    let digest = Sha256::digest(password.as_bytes());
+    let hash = digest(&SHA256, password.as_bytes());
     let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
+    out.copy_from_slice(hash.as_ref());
     out
 }
 
@@ -70,7 +70,7 @@ pub(crate) async fn verify_auth_preamble<R: AsyncRead + Unpin>(
     let mut head = [0u8; 34];
     reader.read_exact(&mut head).await?;
     if !bool::from(head[..32].ct_eq(expected_hash)) {
-        return Err(AnyTlsError::AuthFailed);
+        return Err(ProtoError::AuthFailed);
     }
     let pad_len = usize::from(u16::from_be_bytes([head[32], head[33]]));
     discard_exact(reader, pad_len).await?;
@@ -95,10 +95,7 @@ pub(crate) fn encode_frame(frame: &Frame, out: &mut BytesMut) {
     match frame {
         Frame::Waste => {}
         Frame::Syn { sid } => write_raw(out, CMD_SYN, *sid, &[]),
-        Frame::Push { sid, data } => {
-            debug_assert!(data.len() <= u16::MAX as usize);
-            write_raw(out, CMD_PUSH, *sid, data);
-        }
+        Frame::Push { sid, data } => write_raw(out, CMD_PUSH, *sid, data),
         Frame::Fin { sid } => write_raw(out, CMD_FIN, *sid, &[]),
         Frame::Settings(data) => write_raw(out, CMD_SETTINGS, 0, data),
         Frame::Alert(msg) => write_raw(out, CMD_ALERT, 0, msg.as_bytes()),
@@ -115,6 +112,7 @@ pub(crate) fn encode_frame(frame: &Frame, out: &mut BytesMut) {
 }
 
 fn write_raw(out: &mut BytesMut, cmd: u8, sid: u32, payload: &[u8]) {
+    debug_assert!(payload.len() <= u16::MAX as usize);
     let len = payload.len().min(u16::MAX as usize) as u16;
     out.reserve(HEADER_LEN + usize::from(len));
     out.put_u8(cmd);
@@ -163,7 +161,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 if self.buf.is_empty() {
                     return Ok(None);
                 }
-                return Err(AnyTlsError::Io(std::io::Error::new(
+                return Err(ProtoError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "truncated AnyTLS frame",
                 )));
@@ -178,13 +176,13 @@ fn decode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Result<Frame> {
         CMD_WASTE => Ok(Frame::Waste),
         CMD_SYN => {
             if sid == 0 || len != 0 {
-                return Err(AnyTlsError::Protocol("malformed SYN frame".into()));
+                return Err(ProtoError::Protocol("malformed SYN frame".into()));
             }
             Ok(Frame::Syn { sid })
         }
         CMD_PUSH => {
             if sid == 0 {
-                return Err(AnyTlsError::Protocol("PUSH frame with sid=0".into()));
+                return Err(ProtoError::Protocol("PUSH frame with sid=0".into()));
             }
             // Copy into an exact-size allocation so held Push payloads never
             // pin FrameReader's shared read buffer.
@@ -195,28 +193,26 @@ fn decode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Result<Frame> {
         }
         CMD_FIN => {
             if sid == 0 || len != 0 {
-                return Err(AnyTlsError::Protocol("malformed FIN frame".into()));
+                return Err(ProtoError::Protocol("malformed FIN frame".into()));
             }
             Ok(Frame::Fin { sid })
         }
         CMD_SETTINGS => {
             if sid != 0 || len == 0 {
-                return Err(AnyTlsError::Protocol("malformed Settings frame".into()));
+                return Err(ProtoError::Protocol("malformed Settings frame".into()));
             }
             Ok(Frame::Settings(Bytes::copy_from_slice(payload)))
         }
         CMD_ALERT => {
             if sid != 0 {
-                return Err(AnyTlsError::Protocol(
-                    "Alert frame with non-zero sid".into(),
-                ));
+                return Err(ProtoError::Protocol("Alert frame with non-zero sid".into()));
             }
             let msg = String::from_utf8_lossy(payload).into_owned();
             Ok(Frame::Alert(msg))
         }
         CMD_UPDATE_PADDING_SCHEME => {
             if sid != 0 || len == 0 {
-                return Err(AnyTlsError::Protocol(
+                return Err(ProtoError::Protocol(
                     "malformed UpdatePaddingScheme frame".into(),
                 ));
             }
@@ -224,7 +220,7 @@ fn decode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Result<Frame> {
         }
         CMD_SYN_ACK => {
             if sid == 0 {
-                return Err(AnyTlsError::Protocol("SynAck frame with sid=0".into()));
+                return Err(ProtoError::Protocol("SynAck frame with sid=0".into()));
             }
             let error = if len == 0 {
                 None
@@ -235,21 +231,19 @@ fn decode_frame(cmd: u8, sid: u32, payload: &[u8]) -> Result<Frame> {
         }
         CMD_HEART_REQUEST => {
             if sid != 0 || len != 0 {
-                return Err(AnyTlsError::Protocol("malformed HeartRequest frame".into()));
+                return Err(ProtoError::Protocol("malformed HeartRequest frame".into()));
             }
             Ok(Frame::HeartRequest)
         }
         CMD_HEART_RESPONSE => {
             if sid != 0 || len != 0 {
-                return Err(AnyTlsError::Protocol(
-                    "malformed HeartResponse frame".into(),
-                ));
+                return Err(ProtoError::Protocol("malformed HeartResponse frame".into()));
             }
             Ok(Frame::HeartResponse)
         }
         CMD_SERVER_SETTINGS => {
             if sid != 0 || len == 0 {
-                return Err(AnyTlsError::Protocol(
+                return Err(ProtoError::Protocol(
                     "malformed ServerSettings frame".into(),
                 ));
             }
@@ -275,7 +269,7 @@ pub(crate) fn encode_settings(entries: &[(&str, &str)]) -> Bytes {
 #[cfg(feature = "inbound")]
 pub(crate) fn decode_settings(raw: &[u8]) -> Result<BTreeMap<String, String>> {
     let text = std::str::from_utf8(raw)
-        .map_err(|_| AnyTlsError::Protocol("non-UTF-8 settings frame".into()))?;
+        .map_err(|_| ProtoError::Protocol("non-UTF-8 settings frame".into()))?;
     let mut map = BTreeMap::new();
     for line in text.split('\n') {
         if let Some((k, v)) = line.split_once('=') {

@@ -3,8 +3,7 @@
 //! carrier chaining, idle session retirement, and graceful drain.
 
 use crate::{
-    DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, Hysteria2Error, Result,
-    quinn_transport_config,
+    DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, ProtoError, Result, quinn_transport_config,
     salamander::SalamanderSocket,
     tls13_client_config, validate_obfs_password, validate_password,
     wire::{
@@ -24,13 +23,13 @@ use plumbd_core::{
 };
 use plumbd_proto::{
     MAX_IDLE_TIMEOUT,
-    quic::{CarrierUdpSocket, ClosedSignal},
+    quic::{carrier_remote_addr, connect_carrier},
     tls, with_handshake_timeout,
 };
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
@@ -143,33 +142,31 @@ enum DialError {
 }
 
 impl DialError {
-    fn from_hy2(err: &Hysteria2Error) -> Self {
+    fn from_proto(err: &ProtoError) -> Self {
         match err {
-            Hysteria2Error::AuthFailed => Self::AuthFailed,
-            Hysteria2Error::Timeout => Self::Timeout,
-            Hysteria2Error::Core(c) if c.is_closed_or_cancelled() => Self::Closed,
+            ProtoError::AuthFailed => Self::AuthFailed,
+            ProtoError::Timeout => Self::Timeout,
+            ProtoError::Core(c) if c.is_closed_or_cancelled() => Self::Closed,
             other => Self::Protocol(other.to_string()),
         }
     }
 
-    fn to_proto(&self) -> plumbd_proto::ProtoError {
+    fn to_proto(&self) -> ProtoError {
         match self {
-            Self::AuthFailed => plumbd_proto::ProtoError::AuthFailed,
-            Self::Timeout => plumbd_proto::ProtoError::Timeout,
-            Self::Closed | Self::Reset => plumbd_proto::ProtoError::Core(CoreError::Closed),
-            Self::Protocol(msg) => plumbd_proto::ProtoError::Protocol(msg.clone()),
+            Self::AuthFailed => ProtoError::AuthFailed,
+            Self::Timeout => ProtoError::Timeout,
+            Self::Closed | Self::Reset => ProtoError::Core(CoreError::Closed),
+            Self::Protocol(msg) => ProtoError::Protocol(msg.clone()),
         }
     }
 }
 
 enum DialState {
     Pending,
-    Ready {
-        session: Arc<ActiveSession>,
-        /// True when a detached draining session pre-reserved one lease per
-        /// active waiter so early completions cannot retire it before siblings claim.
-        reserved: bool,
-    },
+    Pooled(Arc<ActiveSession>),
+    /// Detached draining session that pre-reserved one lease per active waiter
+    /// so early completions cannot retire it before siblings claim.
+    Detached(Arc<ActiveSession>),
     Failed(DialError),
 }
 
@@ -184,6 +181,23 @@ enum SessionSlot {
         session: Arc<ActiveSession>,
         idle_timer: Option<CancelHandle>,
     },
+}
+
+impl SessionSlot {
+    fn take_ready_if(
+        &mut self,
+        pred: impl FnOnce(&ActiveSession) -> bool,
+    ) -> Option<(Arc<ActiveSession>, Option<CancelHandle>)> {
+        if matches!(self, Self::Ready { session, .. } if pred(session))
+            && let Self::Ready {
+                session,
+                idle_timer,
+            } = std::mem::replace(self, Self::Empty)
+        {
+            return Some((session, idle_timer));
+        }
+        None
+    }
 }
 
 struct StateInner {
@@ -227,7 +241,7 @@ where
     }
 
     fn on_session_idle(self: &Arc<Self>, session: &Arc<ActiveSession>) {
-        let mut to_close = None;
+        let mut to_close: Option<(Arc<ActiveSession>, &[u8])> = None;
         {
             let mut guard = self.state.lock();
             if session.leases.load(Ordering::Acquire) != 0 {
@@ -239,7 +253,12 @@ where
                     guard.slot = SessionSlot::Empty;
                 }
                 session.retired.store(true, Ordering::Release);
-                to_close = Some(session.clone());
+                let reason = if guard.draining {
+                    b"draining".as_slice()
+                } else {
+                    b"closed".as_slice()
+                };
+                to_close = Some((session.clone(), reason));
             } else if let SessionSlot::Ready {
                 session: s,
                 idle_timer,
@@ -254,36 +273,31 @@ where
                 } else {
                     guard.slot = SessionSlot::Empty;
                     session.retired.store(true, Ordering::Release);
-                    to_close = Some(session.clone());
+                    to_close = Some((session.clone(), b"draining"));
                 }
             } else {
                 // Detached session (e.g. evicted by `reset_pools`) finished its last lease.
                 session.retired.store(true, Ordering::Release);
-                to_close = Some(session.clone());
+                to_close = Some((session.clone(), b"detached"));
             }
         }
-        if let Some(s) = to_close {
-            s.close(b"draining");
+        if let Some((s, reason)) = to_close {
+            s.close(reason);
         }
     }
 
     fn retire_if_idle(&self, generation: u64) {
         let to_close = {
             let mut guard = self.state.lock();
-            if let SessionSlot::Ready { session, .. } = &guard.slot
-                && session.generation == generation
-                && session.leases.load(Ordering::Acquire) == 0
-            {
-                let SessionSlot::Ready { session, .. } =
-                    std::mem::replace(&mut guard.slot, SessionSlot::Empty)
-                else {
-                    unreachable!()
-                };
-                session.retired.store(true, Ordering::Release);
-                Some(session)
-            } else {
-                None
-            }
+            guard
+                .slot
+                .take_ready_if(|s| {
+                    s.generation == generation && s.leases.load(Ordering::Acquire) == 0
+                })
+                .map(|(session, _)| {
+                    session.retired.store(true, Ordering::Release);
+                    session
+                })
         };
         if let Some(s) = to_close {
             s.close(b"idle");
@@ -293,23 +307,16 @@ where
     fn evict(&self, generation: u64) {
         let to_close = {
             let mut guard = self.state.lock();
-            if matches!(&guard.slot, SessionSlot::Ready { session, .. } if session.generation == generation)
-            {
-                let SessionSlot::Ready {
-                    session,
-                    idle_timer,
-                } = std::mem::replace(&mut guard.slot, SessionSlot::Empty)
-                else {
-                    unreachable!()
-                };
-                if let Some(t) = idle_timer {
-                    t.cancel_with(CancelCause::Cancelled);
-                }
-                session.retired.store(true, Ordering::Release);
-                Some(session)
-            } else {
-                None
-            }
+            guard
+                .slot
+                .take_ready_if(|s| s.generation == generation)
+                .map(|(session, idle_timer)| {
+                    if let Some(t) = idle_timer {
+                        t.cancel_with(CancelCause::Cancelled);
+                    }
+                    session.retired.store(true, Ordering::Release);
+                    session
+                })
         };
         if let Some(s) = to_close {
             s.close(b"evicted");
@@ -377,27 +384,31 @@ where
                         };
                         let inner = Arc::clone(self);
                         if let Err(cause) = self.owner_ctx.spawn(async move {
+                            enum DialFinish {
+                                Pooled(Arc<ActiveSession>),
+                                DetachedPublished,
+                                Close(Arc<ActiveSession>, &'static [u8], DialError),
+                            }
+
                             let dial_res =
                                 inner.dial_session(generation, sess_ctx, sess_cancel).await;
                             match dial_res {
                                 Ok(session) => {
-                                    let (close_reason, published) = {
+                                    let finish = {
                                         let mut guard = inner.state.lock();
                                         let installed = matches!(
                                             &guard.slot,
                                             SessionSlot::Connecting { generation: g, .. } if *g == generation
                                         );
                                         if !installed {
-                                            (
-                                                Some((
-                                                    b"network reset".as_slice(),
-                                                    if guard.draining {
-                                                        DialError::Closed
-                                                    } else {
-                                                        DialError::Reset
-                                                    },
-                                                )),
-                                                false,
+                                            DialFinish::Close(
+                                                session,
+                                                b"network reset",
+                                                if guard.draining {
+                                                    DialError::Closed
+                                                } else {
+                                                    DialError::Reset
+                                                },
                                             )
                                         } else if guard.draining {
                                             // An already-admitted handle establishing during drain
@@ -407,17 +418,15 @@ where
                                             guard.slot = SessionSlot::Empty;
                                             let waiters = tx.receiver_count();
                                             if waiters == 0 {
-                                                (
-                                                    Some((b"draining".as_slice(), DialError::Closed)),
-                                                    false,
+                                                DialFinish::Close(
+                                                    session,
+                                                    b"draining",
+                                                    DialError::Closed,
                                                 )
                                             } else {
                                                 session.leases.fetch_add(waiters, Ordering::AcqRel);
-                                                let _ = tx.send(DialState::Ready {
-                                                    session: session.clone(),
-                                                    reserved: true,
-                                                });
-                                                (None, true)
+                                                let _ = tx.send(DialState::Detached(session));
+                                                DialFinish::DetachedPublished
                                             }
                                         } else if let Some(idle_timer) =
                                             inner.spawn_idle_timer(generation)
@@ -429,23 +438,25 @@ where
                                                 session: session.clone(),
                                                 idle_timer: Some(idle_timer),
                                             };
-                                            (None, false)
+                                            DialFinish::Pooled(session)
                                         } else {
                                             guard.slot = SessionSlot::Empty;
-                                            (
-                                                Some((b"draining".as_slice(), DialError::Closed)),
-                                                false,
+                                            DialFinish::Close(
+                                                session,
+                                                b"draining",
+                                                DialError::Closed,
                                             )
                                         }
                                     };
-                                    if let Some((reason, dial_err)) = close_reason {
-                                        session.close(reason);
-                                        let _ = tx.send(DialState::Failed(dial_err));
-                                    } else if !published {
-                                        let _ = tx.send(DialState::Ready {
-                                            session,
-                                            reserved: false,
-                                        });
+                                    match finish {
+                                        DialFinish::Pooled(session) => {
+                                            let _ = tx.send(DialState::Pooled(session));
+                                        }
+                                        DialFinish::DetachedPublished => {}
+                                        DialFinish::Close(session, reason, dial_err) => {
+                                            session.close(reason);
+                                            let _ = tx.send(DialState::Failed(dial_err));
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -457,7 +468,7 @@ where
                                         );
                                         if installed {
                                             guard.slot = SessionSlot::Empty;
-                                            DialError::from_hy2(&err)
+                                            DialError::from_proto(&err)
                                         } else if guard.draining {
                                             DialError::Closed
                                         } else {
@@ -473,7 +484,7 @@ where
                             if let Some(s) = stale {
                                 s.close(b"stale");
                             }
-                            return Err(Hysteria2Error::Core(CoreError::Cancelled(cause)));
+                            return Err(ProtoError::Core(CoreError::Cancelled(cause)));
                         }
                         (Action::Wait(rx, false), stale)
                     }
@@ -504,10 +515,7 @@ where
                                     return;
                                 };
                                 let session = match &*rx.borrow() {
-                                    DialState::Ready {
-                                        session,
-                                        reserved: true,
-                                    } => Some(session.clone()),
+                                    DialState::Detached(session) => Some(session.clone()),
                                     _ => None,
                                 };
                                 // Drop `rx` inside `state.lock()` so `tx.receiver_count()`
@@ -532,10 +540,11 @@ where
                     };
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
-                        return Err(Hysteria2Error::Timeout);
+                        return Err(ProtoError::Timeout);
                     }
                     enum WaitOutcome {
-                        Ready(Arc<ActiveSession>, bool),
+                        Pooled(Arc<ActiveSession>),
+                        Detached(Arc<ActiveSession>),
                         Reset,
                     }
                     let outcome = with_handshake_timeout(ctx, remaining, async {
@@ -545,8 +554,11 @@ where
                         loop {
                             match &*rx.borrow() {
                                 DialState::Pending => {}
-                                DialState::Ready { session, reserved } => {
-                                    return Ok(WaitOutcome::Ready(session.clone(), *reserved));
+                                DialState::Pooled(session) => {
+                                    return Ok(WaitOutcome::Pooled(session.clone()));
+                                }
+                                DialState::Detached(session) => {
+                                    return Ok(WaitOutcome::Detached(session.clone()));
                                 }
                                 DialState::Failed(DialError::Reset) => {
                                     return Ok(WaitOutcome::Reset);
@@ -554,81 +566,78 @@ where
                                 DialState::Failed(err) => return Err(err.to_proto()),
                             }
                             if rx.changed().await.is_err() {
-                                return Err(plumbd_proto::ProtoError::Core(CoreError::Closed));
+                                return Err(ProtoError::Core(CoreError::Closed));
                             }
                         }
                     })
                     .await?;
 
-                    let (session, reserved) = match outcome {
-                        WaitOutcome::Ready(sess, res) => (sess, res),
+                    match outcome {
                         WaitOutcome::Reset => {
                             if reset_retries < MAX_RESET_RETRIES && !self.state.lock().draining {
                                 reset_retries += 1;
                                 continue;
                             }
-                            return Err(Hysteria2Error::Core(CoreError::Closed));
+                            return Err(ProtoError::Core(CoreError::Closed));
                         }
-                    };
-
-                    if reserved {
-                        waiter.claimed = true;
-                        let lease = SessionLease {
-                            session,
-                            connector: Arc::downgrade(self),
-                        };
-                        if lease.session.is_alive() {
-                            return Ok((lease, joined));
-                        }
-                        drop(lease);
-                        if reset_retries < MAX_RESET_RETRIES {
-                            reset_retries += 1;
-                            continue;
-                        }
-                        return Err(Hysteria2Error::Core(CoreError::Closed));
-                    }
-
-                    let lease_result = {
-                        let mut guard = self.state.lock();
-                        if guard.draining {
-                            if session.is_alive() {
-                                session.leases.fetch_add(1, Ordering::AcqRel);
-                                Ok(())
-                            } else {
-                                Err(true)
+                        WaitOutcome::Detached(session) => {
+                            waiter.claimed = true;
+                            let lease = SessionLease {
+                                session,
+                                connector: Arc::downgrade(self),
+                            };
+                            if lease.session.is_alive() {
+                                return Ok((lease, joined));
                             }
-                        } else {
-                            match &mut guard.slot {
-                                SessionSlot::Ready {
+                            drop(lease);
+                            if reset_retries < MAX_RESET_RETRIES {
+                                reset_retries += 1;
+                                continue;
+                            }
+                            return Err(ProtoError::Core(CoreError::Closed));
+                        }
+                        WaitOutcome::Pooled(session) => {
+                            let leased = {
+                                let mut guard = self.state.lock();
+                                if guard.draining {
+                                    if session.is_alive() {
+                                        session.leases.fetch_add(1, Ordering::AcqRel);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else if let SessionSlot::Ready {
                                     session: s,
                                     idle_timer,
-                                } if s.generation == session.generation && s.is_alive() => {
+                                } = &mut guard.slot
+                                    && s.generation == session.generation
+                                    && s.is_alive()
+                                {
                                     if let Some(t) = idle_timer.take() {
                                         t.cancel_with(CancelCause::Cancelled);
                                     }
                                     session.leases.fetch_add(1, Ordering::AcqRel);
-                                    Ok(())
+                                    true
+                                } else {
+                                    false
                                 }
-                                _ => Err(true),
+                            };
+                            waiter.claimed = true;
+                            if leased {
+                                return Ok((
+                                    SessionLease {
+                                        session,
+                                        connector: Arc::downgrade(self),
+                                    },
+                                    joined,
+                                ));
                             }
+                            if reset_retries < MAX_RESET_RETRIES {
+                                reset_retries += 1;
+                                continue;
+                            }
+                            return Err(ProtoError::Core(CoreError::Closed));
                         }
-                    };
-                    waiter.claimed = true;
-                    match lease_result {
-                        Ok(()) => {
-                            return Ok((
-                                SessionLease {
-                                    session,
-                                    connector: Arc::downgrade(self),
-                                },
-                                joined,
-                            ));
-                        }
-                        Err(retryable) if retryable && reset_retries < MAX_RESET_RETRIES => {
-                            reset_retries += 1;
-                            continue;
-                        }
-                        Err(_) => return Err(Hysteria2Error::Core(CoreError::Closed)),
                     }
                 }
             }
@@ -649,37 +658,23 @@ where
             let udp_flow = self
                 .carrier
                 .dial_udp(&sess_ctx, &self.server)
-                .await
-                .map_err(plumbd_proto::ProtoError::Core)?
+                .await?
                 .into_datapath(&sess_ctx)
-                .await
-                .map_err(plumbd_proto::ProtoError::Core)?;
+                .await?;
 
-            let quinn_remote = self.quinn_remote;
-
-            let carrier_closed = Arc::new(ClosedSignal::default());
-            let carrier_sock =
-                CarrierUdpSocket::new(udp_flow, quinn_remote, carrier_closed.clone());
-            let abstract_sock: Arc<dyn quinn::AsyncUdpSocket> = match &self.obfs_password {
-                Some(pwd) => Arc::new(SalamanderSocket::wrap(carrier_sock, pwd)),
-                None => Arc::new(carrier_sock),
-            };
-
-            let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
-                None,
-                abstract_sock,
-                Arc::new(quinn::TokioRuntime),
+            let obfs_password = self.obfs_password.as_deref();
+            let (endpoint, connection, carrier_closed) = connect_carrier(
+                &sess_ctx,
+                udp_flow,
+                self.quinn_remote,
+                &self.sni,
+                self.quinn_cfg.clone(),
+                move |sock| match obfs_password {
+                    Some(pwd) => Arc::new(SalamanderSocket::wrap(sock, pwd)),
+                    None => Arc::new(sock),
+                },
             )
-            .map_err(plumbd_proto::ProtoError::Io)?;
-            endpoint.set_default_client_config(self.quinn_cfg.clone());
-
-            let connecting = endpoint.connect(quinn_remote, &self.sni).map_err(|err| {
-                plumbd_proto::ProtoError::InvalidConfig(format!("Hysteria 2 connect: {err}"))
-            })?;
-            let connection = connecting
-                .await
-                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
+            .await?;
 
             // Watch both carrier closure and peer QUIC closure so dead QUIC sessions
             // are evicted promptly instead of staying parked in the pool.
@@ -706,12 +701,12 @@ where
                         })
                         .await;
                 })
-                .map_err(|c| plumbd_proto::ProtoError::Core(CoreError::Cancelled(c)))?;
+                .map_err(CoreError::Cancelled)?;
 
             let (mut h3_driver, mut h3_sender) =
                 h3::client::new(h3_quinn::Connection::new(connection.clone()))
                     .await
-                    .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
+                    .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
 
             // Keep `h3_sender` clone alive in the driver task until session cancellation so
             // `h3` does not send HTTP/3 `GOAWAY`.
@@ -724,7 +719,7 @@ where
                         .run(std::future::poll_fn(|cx| h3_driver.poll_close(cx)))
                         .await;
                 })
-                .map_err(|c| plumbd_proto::ProtoError::Core(CoreError::Cancelled(c)))?;
+                .map_err(CoreError::Cancelled)?;
 
             let req = http::Request::builder()
                 .method(http::Method::POST)
@@ -733,14 +728,12 @@ where
                 .header("Hysteria-CC-RX", "0")
                 .header("Hysteria-Padding", random_padding())
                 .body(())
-                .map_err(|err| {
-                    plumbd_proto::ProtoError::Protocol(format!("build auth request: {err}"))
-                })?;
+                .map_err(|err| ProtoError::Protocol(format!("build auth request: {err}")))?;
 
             let mut req_stream = h3_sender
                 .send_request(req)
                 .await
-                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
+                .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
             if let Err(err) = req_stream.finish().await {
                 // RFC 9114 §4.1: ignore early H3_NO_ERROR termination when server already replied.
                 if !matches!(
@@ -750,18 +743,18 @@ where
                         ..
                     }
                 ) {
-                    return Err(plumbd_proto::ProtoError::Io(io::Error::other(err)));
+                    return Err(ProtoError::Io(io::Error::other(err)));
                 }
             }
             let auth_resp = req_stream
                 .recv_response()
                 .await
-                .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
+                .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
 
             if auth_resp.status().as_u16() != 233 {
                 connection.close(0u32.into(), b"auth failed");
                 endpoint.close(0u32.into(), b"auth failed");
-                return Err(plumbd_proto::ProtoError::AuthFailed);
+                return Err(ProtoError::AuthFailed);
             }
 
             let udp_header_ok = auth_resp
@@ -884,26 +877,19 @@ where
         validate_password(&config.password)?;
         validate_obfs_password(config.obfs_password.as_deref())?;
         if config.idle_session_timeout.is_zero() {
-            return Err(Hysteria2Error::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "Hysteria 2 idle_session_timeout must be positive".into(),
             ));
         }
         let server_endpoint: Endpoint = config.server.clone().into();
         let sni = tls::server_name_str(config.server_name.as_deref(), &server_endpoint)?;
-        // For domain server targets, provide Quinn an RFC 5737 stand-in IP while
-        // `CarrierUdpSocket` preserves the real carrier `UdpFlow`.
-        let quinn_remote = match server_endpoint {
-            Endpoint::Ip(addr) => addr,
-            Endpoint::Domain { port, .. } => {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port)
-            }
-        };
+        let quinn_remote = carrier_remote_addr(&server_endpoint);
 
         let tls_cfg = tls13_client_config(config.ca_pem.as_deref())?;
         let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls_cfg))
-            .map_err(|err| Hysteria2Error::InvalidConfig(format!("Hysteria 2 QUIC TLS: {err}")))?;
+            .map_err(|err| ProtoError::InvalidConfig(format!("Hysteria 2 QUIC TLS: {err}")))?;
         let mut quinn_cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
-        quinn_cfg.transport_config(quinn_transport_config());
+        quinn_cfg.transport_config(quinn_transport_config(256, 32 * 1024 * 1024));
 
         Ok(Self {
             inner: Arc::new(ConnectorInner {
@@ -949,16 +935,16 @@ where
                         inner.acquire(&dial_ctx).await.map_err(CoreError::from)?;
                     let gen_id = lease.session.generation;
                     let opened = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
-                        let (mut send, mut recv) =
-                            lease.session.connection.open_bi().await.map_err(|err| {
-                                plumbd_proto::ProtoError::Io(io::Error::other(err))
-                            })?;
+                        let (mut send, mut recv) = lease
+                            .session
+                            .connection
+                            .open_bi()
+                            .await
+                            .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
                         send.write_all(&req_wire)
                             .await
-                            .map_err(|err| plumbd_proto::ProtoError::Io(io::Error::other(err)))?;
-                        read_tcp_response(&mut recv)
-                            .await
-                            .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))?;
+                            .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
+                        read_tcp_response(&mut recv).await?;
                         Ok((send, recv))
                     })
                     .await;
@@ -1089,28 +1075,18 @@ where
         let to_close = {
             let mut guard = self.inner.state.lock();
             guard.draining = true;
-            if let SessionSlot::Ready {
-                session,
-                idle_timer,
-            } = &mut guard.slot
+            if let SessionSlot::Ready { idle_timer, .. } = &mut guard.slot
+                && let Some(t) = idle_timer.take()
             {
-                if let Some(t) = idle_timer.take() {
-                    t.cancel_with(CancelCause::Draining);
-                }
-                if session.leases.load(Ordering::Acquire) == 0 {
-                    let SessionSlot::Ready { session, .. } =
-                        std::mem::replace(&mut guard.slot, SessionSlot::Empty)
-                    else {
-                        unreachable!()
-                    };
-                    session.retired.store(true, Ordering::Release);
-                    Some(session)
-                } else {
-                    None
-                }
-            } else {
-                None
+                t.cancel_with(CancelCause::Draining);
             }
+            guard
+                .slot
+                .take_ready_if(|s| s.leases.load(Ordering::Acquire) == 0)
+                .map(|(session, _)| {
+                    session.retired.store(true, Ordering::Release);
+                    session
+                })
         };
         if let Some(s) = to_close {
             s.close(b"draining");

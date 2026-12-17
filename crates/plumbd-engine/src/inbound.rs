@@ -157,7 +157,7 @@ impl Server {
             Protocol::AnyTls { config } => {
                 use plumbd_proto::uot::{SingUotV2, UotServer};
                 let server = Arc::new(
-                    plumbd_anytls::server::Server::new(config).map_err(crate::map_anytls_error)?,
+                    plumbd_anytls::server::Server::new(config).map_err(crate::map_proto_error)?,
                 );
                 Self {
                     transports: Transports::Tcp,
@@ -172,7 +172,7 @@ impl Server {
             #[cfg(feature = "ss2022-inbound")]
             Protocol::Shadowsocks2022 { config } => {
                 use plumbd_ss2022::server::{Server, UdpService};
-                let server = Arc::new(Server::new(config).map_err(crate::map_ss2022_error)?);
+                let server = Arc::new(Server::new(config).map_err(crate::map_proto_error)?);
                 Self {
                     transports: Transports::Both,
                     attach: Arc::new(move |source| {
@@ -187,7 +187,7 @@ impl Server {
             Protocol::Hysteria2 { config } => {
                 let server = Arc::new(
                     plumbd_hysteria2::server::Server::new(config)
-                        .map_err(crate::map_hysteria2_error)?,
+                        .map_err(crate::map_proto_error)?,
                 );
                 Self {
                     transports: Transports::Udp,
@@ -310,16 +310,14 @@ fn start_udp(
                 };
                 service.clone()
             })
-            .map_err(crate::map_ss2022_error)
+            .map_err(crate::map_proto_error)
         }
         #[cfg(feature = "hysteria2-inbound")]
         Service::Hysteria2(server, _) => {
             let DatagramInput::Native(socket) = socket else {
                 return Err(incompatible());
             };
-            let endpoint = server
-                .endpoint(socket)
-                .map_err(crate::map_hysteria2_error)?;
+            let endpoint = server.endpoint(socket).map_err(crate::map_proto_error)?;
             plumbd_hysteria2::server::serve(endpoint, graceful, move || {
                 let current = selection.read();
                 let Service::Hysteria2(server, handler) = current.as_ref() else {
@@ -327,7 +325,7 @@ fn start_udp(
                 };
                 (server.clone(), handler.clone())
             })
-            .map_err(crate::map_hysteria2_error)
+            .map_err(crate::map_proto_error)
         }
         #[cfg(any(
             feature = "http-inbound",

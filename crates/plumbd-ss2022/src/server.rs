@@ -1,7 +1,7 @@
 //! Shadowsocks 2022 server (TCP + UDP listener) gated behind the `inbound` feature.
 
 use crate::{
-    CipherMethod, HANDSHAKE_TIMEOUT, RawKey, Result, Ss2022Error,
+    CipherMethod, HANDSHAKE_TIMEOUT, ProtoError, RawKey, Result,
     crypto::user_key_hash,
     tcp::Ss2022TcpStream,
     udp::{decode_client_udp_packet, encode_server_udp_packet},
@@ -21,8 +21,6 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{sync::mpsc, time::Instant};
 
-const MAX_CONCURRENT_HANDSHAKES: usize = 1024;
-const MAX_HANDSHAKES_PER_IP: usize = 64;
 const MAX_UDP_ASSOCIATIONS: usize = 4096;
 const MAX_FLOWS_PER_ASSOCIATION: usize = 256;
 const MIN_REPLAY_RETENTION: Duration = Duration::from_secs(60);
@@ -84,7 +82,7 @@ pub(crate) struct UserDirectory {
 impl UserDirectory {
     fn build(method: CipherMethod, users: &[UserPsk]) -> Result<Self> {
         if !users.is_empty() && !method.supports_eih() {
-            return Err(Ss2022Error::InvalidConfig(format!(
+            return Err(ProtoError::InvalidConfig(format!(
                 "{} does not support multi-user EIH",
                 method.as_str()
             )));
@@ -94,7 +92,7 @@ impl UserDirectory {
             let key = RawKey::from_base64(method, &user.password)?;
             let hash = user_key_hash(&key);
             if by_hash.insert(hash, key).is_some() {
-                return Err(Ss2022Error::InvalidConfig(format!(
+                return Err(ProtoError::InvalidConfig(format!(
                     "duplicate user PSK hash for '{}'",
                     user.name
                 )));
@@ -161,7 +159,7 @@ pub struct Server {
 impl Server {
     pub fn new(config: ServerConfig) -> Result<Self> {
         if config.udp_idle_timeout.is_zero() {
-            return Err(Ss2022Error::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "Shadowsocks 2022 UDP idle timeout must be positive".into(),
             ));
         }
@@ -170,7 +168,7 @@ impl Server {
             outer_psk: RawKey::from_base64(config.method, &config.password)?,
             users: UserDirectory::build(config.method, &config.users)?,
             salt_filter: SaltFilter::new(),
-            limiter: HandshakeLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_IP),
+            limiter: HandshakeLimiter::default(),
             retention: config
                 .udp_idle_timeout
                 .clamp(MIN_REPLAY_RETENTION, MAX_IDLE_TIMEOUT),
@@ -193,17 +191,17 @@ impl StreamServer for Server {
         let Some(permit) = self.limiter.try_acquire(input.peer.map(|addr| addr.ip())) else {
             return;
         };
-        let handshake = with_handshake_timeout(admission, HANDSHAKE_TIMEOUT, async {
+        let handshake = with_handshake_timeout(
+            admission,
+            HANDSHAKE_TIMEOUT,
             Ss2022TcpStream::accept_server(
                 input.stream,
                 self.method,
                 &self.outer_psk,
                 &self.users,
                 &self.salt_filter,
-            )
-            .await
-            .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))
-        })
+            ),
+        )
         .await;
         drop(permit);
         if let Ok(accepted) = handshake {
@@ -491,7 +489,7 @@ pub fn serve_udp(
                 }
             }
         })
-        .map_err(|_| Ss2022Error::Core(CoreError::Closed))?;
+        .map_err(|_| ProtoError::Core(CoreError::Closed))?;
     Ok(())
 }
 
@@ -792,14 +790,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(n > 0);
-        // Replay exact same packet: server must silently drop it.
-        sock.send_to(&raw_pkt, addr).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), sock.recv_from(&mut rbuf))
-                .await
-                .is_err()
-        );
+        let first =
+            crate::udp::decode_server_udp_packet(method, keys.session_key(), &rbuf[..n]).unwrap();
+        assert_eq!(first.payload, b"udp:127.0.0.1:53:once"[..]);
 
         // User Bob reusing Alice's exact client_session_id with a high packet_id must NOT
         // poison Alice's replay window or hijack Alice's return address.
@@ -819,8 +812,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(bn > 0);
+        let bob_reply =
+            crate::udp::decode_server_udp_packet(method, bob_keys.session_key(), &rbuf[..bn])
+                .unwrap();
+        assert_eq!(bob_reply.payload, b"udp:127.0.0.1:53:bob"[..]);
 
+        // Send a replayed packet #1 immediately followed by a fresh packet #2 on Alice's socket;
+        // the server must drop the replay so the next reply carries "alice-2", not "once".
         let alice_pkt2 = crate::udp::encode_client_udp_packet(
             method,
             &keys,
@@ -830,12 +828,15 @@ mod tests {
             b"alice-2",
         )
         .unwrap();
+        sock.send_to(&raw_pkt, addr).await.unwrap();
         sock.send_to(&alice_pkt2, addr).await.unwrap();
         let (an, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
             .await
             .unwrap()
             .unwrap();
-        assert!(an > 0);
+        let alice_reply =
+            crate::udp::decode_server_udp_packet(method, keys.session_key(), &rbuf[..an]).unwrap();
+        assert_eq!(alice_reply.payload, b"udp:127.0.0.1:53:alice-2"[..]);
 
         assert_eq!(
             graceful.drain(Some(Duration::from_secs(2))).await,

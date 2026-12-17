@@ -23,7 +23,6 @@ quinn.workspace = true
 rand.workspace = true
 rustls.workspace = true
 subtle = { workspace = true, optional = true }
-thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 
 [dev-dependencies]

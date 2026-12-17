@@ -83,6 +83,19 @@ impl Cipher {
         Ok(buf)
     }
 
+    fn seal_into(&mut self, data: &[u8], aad: &[u8], dst: &mut BytesMut) -> io::Result<()> {
+        let nonce = self.next()?;
+        let start = dst.len();
+        dst.reserve(data.len() + 16);
+        dst.extend_from_slice(data);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut dst[start..])
+            .map_err(|_| invalid())?;
+        dst.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
     pub fn open<'a>(&mut self, data: &'a mut [u8], aad: &[u8]) -> io::Result<&'a mut [u8]> {
         let nonce = self.next()?;
         self.key
@@ -106,8 +119,16 @@ impl Cipher {
     }
 }
 
+enum Stage {
+    Header,
+    Body { header: [u8; 5], len: usize },
+}
+
 enum Receive {
-    Ready(Cipher),
+    Ready {
+        cipher: Cipher,
+        stage: Stage,
+    },
     #[cfg(feature = "outbound")]
     AwaitRandom {
         key: Zeroizing<Vec<u8>>,
@@ -128,7 +149,6 @@ pub(super) fn resume(
         Records {
             send,
             recv: Receive::AwaitRandom { key, masked },
-            header: None,
             attempt: Some(attempt),
         },
     )
@@ -139,7 +159,6 @@ struct Records {
     recv: Receive,
     #[cfg(feature = "outbound")]
     attempt: Option<super::client::Attempt>,
-    header: Option<[u8; 5]>,
 }
 
 pub(super) fn wrap(io: BoxStream, send: Cipher, recv: Cipher) -> BoxStream {
@@ -147,8 +166,10 @@ pub(super) fn wrap(io: BoxStream, send: Cipher, recv: Cipher) -> BoxStream {
         io,
         Records {
             send,
-            recv: Receive::Ready(recv),
-            header: None,
+            recv: Receive::Ready {
+                cipher: recv,
+                stage: Stage::Header,
+            },
             #[cfg(feature = "outbound")]
             attempt: None,
         },
@@ -156,7 +177,7 @@ pub(super) fn wrap(io: BoxStream, send: Cipher, recv: Cipher) -> BoxStream {
 }
 
 fn stream(io: BoxStream, records: Records) -> BoxStream {
-    crate::boxed(SinkWriter::new(StreamReader::new(Framed::new(io, records))))
+    plumbd_core::box_stream(SinkWriter::new(StreamReader::new(Framed::new(io, records))))
 }
 
 impl Encoder<&[u8]> for Records {
@@ -164,11 +185,12 @@ impl Encoder<&[u8]> for Records {
     fn encode(&mut self, data: &[u8], dst: &mut BytesMut) -> io::Result<()> {
         for block in data.chunks(8192) {
             let [hi, lo] = ((block.len() + 16) as u16).to_be_bytes();
-            let mut header = [23, 3, 3, hi, lo];
-            let encrypted = self.send.seal(block, &header)?;
-            self.send.header(&mut header);
-            dst.extend_from_slice(&header);
-            dst.extend_from_slice(&encrypted);
+            let aad = [23, 3, 3, hi, lo];
+            let mut masked_header = aad;
+            self.send.header(&mut masked_header);
+            dst.reserve(5 + block.len() + 16);
+            dst.extend_from_slice(&masked_header);
+            self.send.seal_into(block, &aad, dst)?;
         }
         Ok(())
     }
@@ -179,47 +201,55 @@ impl Decoder for Records {
     type Error = io::Error;
     fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<Bytes>> {
         // The resumed request must be writable before the server replies.
-        #[cfg(feature = "outbound")]
-        if let Receive::AwaitRandom { key, masked } = &self.recv {
-            if src.len() < 16 {
-                return Ok(None);
+        let (cipher, stage) = loop {
+            match &mut self.recv {
+                #[cfg(feature = "outbound")]
+                Receive::AwaitRandom { key, masked } => {
+                    if src.len() < 16 {
+                        return Ok(None);
+                    }
+                    let mut random = [0; 16];
+                    src.copy_to_slice(&mut random);
+                    let mut cipher = Cipher::new(&random, key, &aead::AES_256_GCM)?;
+                    if *masked {
+                        cipher.mask_header(key, &random);
+                    }
+                    self.recv = Receive::Ready {
+                        cipher,
+                        stage: Stage::Header,
+                    };
+                }
+                Receive::Ready { cipher, stage } => break (cipher, stage),
             }
-            let mut random = [0; 16];
-            src.copy_to_slice(&mut random);
-            let mut cipher = Cipher::new(&random, key, &aead::AES_256_GCM)?;
-            if *masked {
-                cipher.mask_header(key, &random);
-            }
-            self.recv = Receive::Ready(cipher);
-        }
-        let recv = match &mut self.recv {
-            Receive::Ready(cipher) => cipher,
-            #[cfg(feature = "outbound")]
-            Receive::AwaitRandom { .. } => return Err(invalid()),
         };
-        if self.header.is_none() {
-            if src.len() < 5 {
-                return Ok(None);
+        let (header, len) = loop {
+            match *stage {
+                Stage::Header => {
+                    if src.len() < 5 {
+                        return Ok(None);
+                    }
+                    let mut header = [0; 5];
+                    src.copy_to_slice(&mut header);
+                    cipher.header(&mut header);
+                    let [23, 3, 3, hi, lo] = header else {
+                        return Err(invalid());
+                    };
+                    let len = usize::from(u16::from_be_bytes([hi, lo]));
+                    if !(17..=16640).contains(&len) {
+                        return Err(invalid());
+                    }
+                    *stage = Stage::Body { header, len };
+                }
+                Stage::Body { header, len } => break (header, len),
             }
-            let mut header = [0; 5];
-            src.copy_to_slice(&mut header);
-            recv.header(&mut header);
-            self.header = Some(header);
-        }
-        let Some(header @ [23, 3, 3, hi, lo]) = self.header else {
-            return Err(invalid());
         };
-        let len = usize::from(u16::from_be_bytes([hi, lo]));
-        if !(17..=16640).contains(&len) {
-            return Err(invalid());
-        }
         if src.len() < len {
             src.reserve(len - src.len());
             return Ok(None);
         }
-        self.header = None;
+        *stage = Stage::Header;
         let mut frame = src.split_to(len);
-        recv.open(&mut frame, &header)?;
+        cipher.open(&mut frame, &header)?;
         #[cfg(feature = "outbound")]
         if let Some(mut attempt) = self.attempt.take() {
             attempt.authenticated = true;
@@ -229,7 +259,14 @@ impl Decoder for Records {
     }
     fn decode_eof(&mut self, src: &mut BytesMut) -> io::Result<Option<Bytes>> {
         let frame = self.decode(src)?;
-        if frame.is_none() && (!src.is_empty() || self.header.is_some()) {
+        let mid_frame = matches!(
+            self.recv,
+            Receive::Ready {
+                stage: Stage::Body { .. },
+                ..
+            }
+        );
+        if frame.is_none() && (!src.is_empty() || mid_frame) {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(frame)
@@ -243,8 +280,10 @@ mod tests {
         let cipher = || Cipher::new(&[0xff; 32], &[7; 96], &aead::AES_256_GCM);
         Ok(Records {
             send: cipher()?,
-            recv: Receive::Ready(cipher()?),
-            header: None,
+            recv: Receive::Ready {
+                cipher: cipher()?,
+                stage: Stage::Header,
+            },
             #[cfg(feature = "outbound")]
             attempt: None,
         })

@@ -98,27 +98,21 @@ impl<S: AsyncUdpSocket> AsyncUdpSocket for SalamanderSocket<S> {
         // Salamander never uses GSO segmentation; each datagram gets a fresh salt.
         let mut scratch = self.send_scratch.lock();
         let stride = transmit.segment_size.unwrap_or(transmit.contents.len());
-        if stride == 0 {
-            obfuscate_into(&self.password, transmit.contents, &mut scratch);
-            let obfs = Transmit {
+        let send_one = |chunk: &[u8], scratch: &mut Vec<u8>| {
+            obfuscate_into(&self.password, chunk, scratch);
+            self.inner.try_send(&Transmit {
                 destination: transmit.destination,
                 ecn: transmit.ecn,
-                contents: &scratch,
+                contents: scratch,
                 segment_size: None,
                 src_ip: transmit.src_ip,
-            };
-            return self.inner.try_send(&obfs);
+            })
+        };
+        if stride == 0 {
+            return send_one(transmit.contents, &mut scratch);
         }
         for chunk in transmit.contents.chunks(stride) {
-            obfuscate_into(&self.password, chunk, &mut scratch);
-            let obfs = Transmit {
-                destination: transmit.destination,
-                ecn: transmit.ecn,
-                contents: &scratch,
-                segment_size: None,
-                src_ip: transmit.src_ip,
-            };
-            self.inner.try_send(&obfs)?;
+            send_one(chunk, &mut scratch)?;
         }
         Ok(())
     }

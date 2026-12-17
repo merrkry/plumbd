@@ -49,20 +49,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aes-gcm"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
-dependencies = [
- "aead 0.6.1",
- "aes",
- "cipher 0.5.2",
- "ctr",
- "ctutils",
- "ghash",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -760,7 +746,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_derive",
- "sha2 0.10.9",
+ "sha2",
  "smallvec",
  "target-lexicon",
  "wasmtime-internal-core",
@@ -1517,15 +1503,6 @@ dependencies = [
  "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "ghash"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
-dependencies = [
- "polyval",
 ]
 
 [[package]]
@@ -2999,9 +2976,8 @@ dependencies = [
  "plumbd-proto",
  "rand 0.10.5",
  "rcgen",
- "sha2 0.11.3",
+ "ring",
  "subtle",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -3114,7 +3090,6 @@ dependencies = [
  "rcgen",
  "rustls",
  "subtle",
- "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -3220,7 +3195,6 @@ name = "plumbd-ss2022"
 version = "0.1.0"
 dependencies = [
  "aes",
- "aes-gcm",
  "ahash",
  "base64 0.23.1",
  "blake3",
@@ -3230,10 +3204,11 @@ dependencies = [
  "plumbd-core",
  "plumbd-proto",
  "rand 0.10.5",
+ "ring",
  "subtle",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3348,17 +3323,6 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
- "cpufeatures 0.3.2",
- "universal-hash 0.6.1",
-]
-
-[[package]]
-name = "polyval"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
-dependencies = [
- "cpubits",
  "cpufeatures 0.3.2",
  "universal-hash 0.6.1",
 ]
@@ -4124,17 +4088,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.2",
- "digest 0.11.3",
 ]
 
 [[package]]

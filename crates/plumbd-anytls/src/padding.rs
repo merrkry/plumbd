@@ -1,12 +1,12 @@
 //! AnyTLS v2 padding scheme parser and packet shaper (`docs/conformance/anytls.md`).
 
-#[cfg(any(feature = "inbound", feature = "outbound"))]
-use crate::FRAME_HEADER_LEN as HEADER_LEN;
-use crate::{AnyTlsError, Result};
+#[cfg(feature = "outbound")]
+use crate::frame::{CMD_WASTE, HEADER_LEN};
+use crate::{ProtoError, Result};
 use md5::{Digest, Md5};
 use rand::RngExt;
 use std::collections::BTreeMap;
-#[cfg(any(feature = "inbound", feature = "outbound"))]
+#[cfg(feature = "outbound")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const MAX_STOP: u32 = 64;
@@ -49,12 +49,12 @@ impl Default for PaddingScheme {
 impl PaddingScheme {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         if raw.len() > u16::MAX as usize {
-            return Err(AnyTlsError::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "padding scheme exceeds 65535 bytes".into(),
             ));
         }
         let text = std::str::from_utf8(raw)
-            .map_err(|_| AnyTlsError::InvalidConfig("padding scheme must be valid UTF-8".into()))?;
+            .map_err(|_| ProtoError::InvalidConfig("padding scheme must be valid UTF-8".into()))?;
 
         let mut stop: Option<u32> = None;
         let mut packets: BTreeMap<u32, Vec<Segment>> = BTreeMap::new();
@@ -65,7 +65,7 @@ impl PaddingScheme {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
-                return Err(AnyTlsError::InvalidConfig(format!(
+                return Err(ProtoError::InvalidConfig(format!(
                     "malformed padding scheme line '{line}'"
                 )));
             };
@@ -73,10 +73,10 @@ impl PaddingScheme {
             let val = v.trim();
             if key == "stop" {
                 let parsed: u32 = val.parse().map_err(|_| {
-                    AnyTlsError::InvalidConfig(format!("invalid stop value '{val}'"))
+                    ProtoError::InvalidConfig(format!("invalid stop value '{val}'"))
                 })?;
                 if parsed > MAX_STOP {
-                    return Err(AnyTlsError::InvalidConfig(format!(
+                    return Err(ProtoError::InvalidConfig(format!(
                         "padding scheme stop={parsed} exceeds {MAX_STOP}"
                     )));
                 }
@@ -84,50 +84,50 @@ impl PaddingScheme {
                 continue;
             }
             let packet_idx: u32 = key.parse().map_err(|_| {
-                AnyTlsError::InvalidConfig(format!("invalid padding packet key '{key}'"))
+                ProtoError::InvalidConfig(format!("invalid padding packet key '{key}'"))
             })?;
             let mut segments = Vec::new();
             let mut max_total = 0usize;
             for part in val.split(',') {
                 let token = part.trim();
                 if token.is_empty() {
-                    return Err(AnyTlsError::InvalidConfig(format!(
+                    return Err(ProtoError::InvalidConfig(format!(
                         "empty segment in packet {packet_idx}"
                     )));
                 }
                 if segments.len() >= MAX_SEGMENTS_PER_PACKET {
-                    return Err(AnyTlsError::InvalidConfig(format!(
+                    return Err(ProtoError::InvalidConfig(format!(
                         "packet {packet_idx} exceeds {MAX_SEGMENTS_PER_PACKET} segments"
                     )));
                 }
                 if token == "c" {
                     if packet_idx == 0 {
-                        return Err(AnyTlsError::InvalidConfig(
+                        return Err(ProtoError::InvalidConfig(
                             "check segment 'c' is forbidden on packet 0".into(),
                         ));
                     }
                     segments.push(Segment::Check);
                 } else {
                     let Some((a_str, b_str)) = token.split_once('-') else {
-                        return Err(AnyTlsError::InvalidConfig(format!(
+                        return Err(ProtoError::InvalidConfig(format!(
                             "invalid padding segment '{token}'"
                         )));
                     };
                     let a: u16 = a_str.trim().parse().map_err(|_| {
-                        AnyTlsError::InvalidConfig(format!("invalid padding bound '{a_str}'"))
+                        ProtoError::InvalidConfig(format!("invalid padding bound '{a_str}'"))
                     })?;
                     let b: u16 = b_str.trim().parse().map_err(|_| {
-                        AnyTlsError::InvalidConfig(format!("invalid padding bound '{b_str}'"))
+                        ProtoError::InvalidConfig(format!("invalid padding bound '{b_str}'"))
                     })?;
                     if a == 0 || b == 0 {
-                        return Err(AnyTlsError::InvalidConfig(
+                        return Err(ProtoError::InvalidConfig(
                             "padding bounds must be positive".into(),
                         ));
                     }
                     let (min, max) = (a.min(b), a.max(b));
                     max_total = max_total.saturating_add(usize::from(max));
                     if max_total > MAX_PACKET_PADDING_BYTES {
-                        return Err(AnyTlsError::InvalidConfig(format!(
+                        return Err(ProtoError::InvalidConfig(format!(
                             "packet {packet_idx} total max padding exceeds {MAX_PACKET_PADDING_BYTES}"
                         )));
                     }
@@ -138,7 +138,7 @@ impl PaddingScheme {
         }
 
         let Some(stop) = stop else {
-            return Err(AnyTlsError::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "padding scheme missing required 'stop' key".into(),
             ));
         };
@@ -192,7 +192,7 @@ impl PaddingScheme {
 /// following `docs/conformance/anytls.md`:
 /// - When `payload` is exhausted, a `Record` writes a `Waste` frame with payload
 ///   length `size` (`7 + size` bytes total on the wire).
-#[cfg(any(feature = "inbound", feature = "outbound"))]
+#[cfg(feature = "outbound")]
 pub(crate) async fn write_shaped_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     mut payload: &[u8],
@@ -250,9 +250,9 @@ pub(crate) async fn write_shaped_packet<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[cfg(any(feature = "inbound", feature = "outbound"))]
+#[cfg(feature = "outbound")]
 fn append_waste_frame(out: &mut Vec<u8>, len: u16) {
-    out.push(0); // cmd = Waste
+    out.push(CMD_WASTE);
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&len.to_be_bytes());
     out.resize(out.len() + usize::from(len), 0);

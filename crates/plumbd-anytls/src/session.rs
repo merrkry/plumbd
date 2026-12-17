@@ -2,13 +2,12 @@
 
 #[cfg(feature = "inbound")]
 use crate::frame::decode_settings;
-#[cfg(feature = "outbound")]
-use crate::{AnyTlsError, Result, frame::write_auth_preamble};
 use crate::{
     HANDSHAKE_TIMEOUT, PaddingScheme,
     frame::{Frame, FrameReader, encode_frame, encode_settings},
-    padding::write_shaped_packet,
 };
+#[cfg(feature = "outbound")]
+use crate::{ProtoError, Result, frame::write_auth_preamble, padding::write_shaped_packet};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use plumbd_core::{CancelCause, CancelHandle, Context, ProxyStream};
@@ -29,9 +28,11 @@ use std::{
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
+#[cfg(feature = "outbound")]
+use tokio::sync::watch;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::Instant,
 };
 
@@ -99,8 +100,48 @@ struct SessionShared {
 }
 
 impl SessionShared {
+    fn new(
+        writes_tx: mpsc::Sender<WriteItem>,
+        fin_tx: mpsc::UnboundedSender<u32>,
+        session_cancel: CancelHandle,
+        on_became_idle: Option<Box<dyn Fn() + Send + Sync>>,
+        on_closed: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            tables: Mutex::new(SessionTables {
+                streams: HashMap::new(),
+                unacked: HashMap::new(),
+            }),
+            writes_tx,
+            fin_tx,
+            state_notify: Arc::new(Notify::new()),
+            on_became_idle: Mutex::new(on_became_idle),
+            on_closed: Mutex::new(on_closed),
+            session_cancel,
+        })
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    fn update_tables(&self, update: impl FnOnce(&mut SessionTables) -> bool) -> bool {
+        let (changed, became_idle) = {
+            let mut tables = self.tables.lock();
+            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+            let changed = update(&mut tables);
+            let became_idle =
+                changed && was_busy && tables.streams.is_empty() && tables.unacked.is_empty();
+            (changed, became_idle)
+        };
+        if changed {
+            self.state_notify.notify_waiters();
+        }
+        if became_idle {
+            self.fire_idle();
+        }
+        changed
     }
 
     fn close_all(&self, err_msg: Option<&str>) {
@@ -170,33 +211,19 @@ impl SessionShared {
     }
 
     fn on_remote_fin(&self, sid: u32) {
-        let (unacked_removed, became_idle) = {
-            let mut tables = self.tables.lock();
-            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+        self.update_tables(|tables| {
             let unacked_removed = tables.unacked.remove(&sid).is_some();
             if let Some(entry) = tables.streams.get(&sid) {
                 entry.remote_closed.store(true, Ordering::Release);
                 let _ = entry.tx.send(StreamEvent::Eof);
             }
-            let became_idle = unacked_removed
-                && was_busy
-                && tables.streams.is_empty()
-                && tables.unacked.is_empty();
-            (unacked_removed, became_idle)
-        };
-        if unacked_removed {
-            self.state_notify.notify_waiters();
-        }
-        if became_idle {
-            self.fire_idle();
-        }
+            unacked_removed
+        });
     }
 
     #[cfg(feature = "outbound")]
     fn on_client_synack(&self, sid: u32, error: Option<String>) {
-        let (unacked_removed, became_idle) = {
-            let mut tables = self.tables.lock();
-            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+        self.update_tables(|tables| {
             let unacked_removed = tables.unacked.remove(&sid).is_some();
             if let Some(err_msg) = error
                 && let Some(entry) = tables.streams.get(&sid)
@@ -205,25 +232,13 @@ impl SessionShared {
                 // session cannot return to the pool while the stream handle lives.
                 let _ = entry.tx.send(StreamEvent::Error(err_msg));
             }
-            let became_idle = unacked_removed
-                && was_busy
-                && tables.streams.is_empty()
-                && tables.unacked.is_empty();
-            (unacked_removed, became_idle)
-        };
-        if unacked_removed {
-            self.state_notify.notify_waiters();
-        }
-        if became_idle {
-            self.fire_idle();
-        }
+            unacked_removed
+        });
     }
 
     #[cfg(feature = "outbound")]
     fn on_client_push(&self, sid: u32, data: Bytes, permit: OwnedSemaphorePermit) {
-        let (unacked_removed, became_idle) = {
-            let mut tables = self.tables.lock();
-            let was_busy = !tables.streams.is_empty() || !tables.unacked.is_empty();
+        self.update_tables(|tables| {
             let unacked_removed = tables.unacked.remove(&sid).is_some();
             if let Some(entry) = tables.streams.get(&sid)
                 && !entry.local_closed
@@ -231,18 +246,8 @@ impl SessionShared {
             {
                 let _ = entry.tx.send(StreamEvent::Data(data, permit));
             }
-            let became_idle = unacked_removed
-                && was_busy
-                && tables.streams.is_empty()
-                && tables.unacked.is_empty();
-            (unacked_removed, became_idle)
-        };
-        if unacked_removed {
-            self.state_notify.notify_waiters();
-        }
-        if became_idle {
-            self.fire_idle();
-        }
+            unacked_removed
+        });
     }
 
     fn fire_idle(&self) {
@@ -255,23 +260,86 @@ impl SessionShared {
     }
 }
 
+enum ReadState {
+    Open {
+        buf: Option<(Bytes, usize, OwnedSemaphorePermit)>,
+    },
+    Eof,
+    Error(String),
+}
+
+enum WriteState {
+    Open { reserve: Option<ReserveFuture> },
+    Flushing(oneshot::Receiver<()>),
+    Closed,
+}
+
 /// Logical multiplexed stream over an AnyTLS v2 session.
 pub(crate) struct LogicalStream {
     sid: u32,
     shared: Arc<SessionShared>,
     remote_closed: Arc<AtomicBool>,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
-    read_buf: Option<(Bytes, usize, OwnedSemaphorePermit)>,
-    read_eof: bool,
-    read_err: Option<String>,
-    pending_reserve: Option<ReserveFuture>,
-    pending_flush: Option<oneshot::Receiver<()>>,
-    fin_sent: bool,
+    read: ReadState,
+    write: WriteState,
+}
+
+impl LogicalStream {
+    fn new(
+        sid: u32,
+        shared: Arc<SessionShared>,
+        remote_closed: Arc<AtomicBool>,
+        rx: mpsc::UnboundedReceiver<StreamEvent>,
+    ) -> Self {
+        Self {
+            sid,
+            shared,
+            remote_closed,
+            rx,
+            read: ReadState::Open { buf: None },
+            write: WriteState::Open { reserve: None },
+        }
+    }
+
+    fn poll_reserve_permit(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<mpsc::OwnedPermit<WriteItem>, ()>> {
+        let WriteState::Open { reserve } = &mut self.write else {
+            return Poll::Ready(Err(()));
+        };
+        if let Some(mut fut) = reserve.take() {
+            return match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    *reserve = Some(fut);
+                    Poll::Pending
+                }
+                ready => ready,
+            };
+        }
+        match self.shared.writes_tx.clone().try_reserve_owned() {
+            Ok(permit) => Poll::Ready(Ok(permit)),
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(())),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let tx = self.shared.writes_tx.clone();
+                let mut fut: ReserveFuture =
+                    Box::pin(async move { tx.reserve_owned().await.map_err(|_| ()) });
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        *reserve = Some(fut);
+                        Poll::Pending
+                    }
+                    ready => ready,
+                }
+            }
+        }
+    }
 }
 
 impl Drop for LogicalStream {
     fn drop(&mut self) {
-        let send_fin = !self.fin_sent && !self.remote_closed.load(Ordering::Acquire);
+        let fin_sent = !matches!(self.write, WriteState::Open { .. });
+        let send_fin = !fin_sent && !self.remote_closed.load(Ordering::Acquire);
         self.shared.on_local_stream_drop(self.sid, send_fin);
     }
 }
@@ -286,36 +354,37 @@ impl AsyncRead for LogicalStream {
             return Poll::Ready(Ok(()));
         }
         loop {
-            if let Some((data, pos, permit)) = self.read_buf.take() {
-                let avail = &data[pos..];
-                let to_copy = avail.len().min(buf.remaining());
-                buf.put_slice(&avail[..to_copy]);
-                let new_pos = pos + to_copy;
-                if new_pos < data.len() {
-                    self.read_buf = Some((data, new_pos, permit));
+            match &mut self.read {
+                ReadState::Error(err) => return Poll::Ready(Err(io::Error::other(err.clone()))),
+                ReadState::Eof => return Poll::Ready(Ok(())),
+                ReadState::Open { buf: buffered } => {
+                    if let Some((data, pos, permit)) = buffered.take() {
+                        let avail = &data[pos..];
+                        let to_copy = avail.len().min(buf.remaining());
+                        buf.put_slice(&avail[..to_copy]);
+                        let new_pos = pos + to_copy;
+                        if new_pos < data.len() {
+                            *buffered = Some((data, new_pos, permit));
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                // `permit` drops automatically once the entire chunk is consumed!
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(err) = self.read_err.as_ref() {
-                return Poll::Ready(Err(io::Error::other(err.clone())));
-            }
-            if self.read_eof {
-                return Poll::Ready(Ok(()));
             }
             match self.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) | Poll::Ready(Some(StreamEvent::Eof)) => {
-                    self.read_eof = true;
+                    self.read = ReadState::Eof;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Some(StreamEvent::Error(msg))) => {
-                    self.read_err = Some(msg.clone());
+                    self.read = ReadState::Error(msg.clone());
                     return Poll::Ready(Err(io::Error::other(msg)));
                 }
                 Poll::Ready(Some(StreamEvent::Data(data, permit))) => {
                     if !data.is_empty() {
-                        self.read_buf = Some((data, 0, permit));
+                        self.read = ReadState::Open {
+                            buf: Some((data, 0, permit)),
+                        };
                     }
                 }
             }
@@ -332,54 +401,24 @@ impl AsyncWrite for LogicalStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.fin_sent || self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
+        if !matches!(self.write, WriteState::Open { .. })
+            || self.remote_closed.load(Ordering::Acquire)
+            || self.shared.is_closed()
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "AnyTLS stream closed",
             )));
         }
 
-        let permit = if let Some(mut fut) = self.pending_reserve.take() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    self.pending_reserve = Some(fut);
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(p)) => p,
-                Poll::Ready(Err(())) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "AnyTLS session write channel closed",
-                    )));
-                }
-            }
-        } else {
-            match self.shared.writes_tx.clone().try_reserve_owned() {
-                Ok(p) => p,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "AnyTLS session closed",
-                    )));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    let tx = self.shared.writes_tx.clone();
-                    let mut fut: ReserveFuture =
-                        Box::pin(async move { tx.reserve_owned().await.map_err(|_| ()) });
-                    match fut.as_mut().poll(cx) {
-                        Poll::Pending => {
-                            self.pending_reserve = Some(fut);
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Ok(p)) => p,
-                        Poll::Ready(Err(())) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "AnyTLS session closed",
-                            )));
-                        }
-                    }
-                }
+        let permit = match self.poll_reserve_permit(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(p)) => p,
+            Poll::Ready(Err(())) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "AnyTLS session closed",
+                )));
             }
         };
 
@@ -402,75 +441,43 @@ impl AsyncWrite for LogicalStream {
     /// reader without waiting for a peer `FIN`; the entry stays registered until
     /// the handle drops.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        if self.fin_sent {
-            if let Some(rx) = self.pending_flush.as_mut() {
-                return match Pin::new(rx).poll(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(_) => {
-                        self.pending_flush = None;
-                        self.shared.on_local_stream_shutdown(self.sid);
-                        Poll::Ready(Ok(()))
-                    }
-                };
-            }
-            return Poll::Ready(Ok(()));
-        }
-
-        if self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
-            self.fin_sent = true;
-            self.shared.on_local_stream_shutdown(self.sid);
-            return Poll::Ready(Ok(()));
-        }
-
-        let permit = if let Some(mut fut) = self.pending_reserve.take() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => {
-                    self.pending_reserve = Some(fut);
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(p)) => p,
-                Poll::Ready(Err(())) => {
-                    self.fin_sent = true;
-                    self.shared.on_local_stream_shutdown(self.sid);
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        } else {
-            match self.shared.writes_tx.clone().try_reserve_owned() {
-                Ok(p) => p,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.fin_sent = true;
-                    self.shared.on_local_stream_shutdown(self.sid);
-                    return Poll::Ready(Ok(()));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    let tx = self.shared.writes_tx.clone();
-                    let mut fut: ReserveFuture =
-                        Box::pin(async move { tx.reserve_owned().await.map_err(|_| ()) });
-                    match fut.as_mut().poll(cx) {
-                        Poll::Pending => {
-                            self.pending_reserve = Some(fut);
-                            return Poll::Pending;
+        loop {
+            match &mut self.write {
+                WriteState::Closed => return Poll::Ready(Ok(())),
+                WriteState::Flushing(rx) => {
+                    return match Pin::new(rx).poll(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(_) => {
+                            self.write = WriteState::Closed;
+                            self.shared.on_local_stream_shutdown(self.sid);
+                            Poll::Ready(Ok(()))
                         }
+                    };
+                }
+                WriteState::Open { .. } => {
+                    if self.remote_closed.load(Ordering::Acquire) || self.shared.is_closed() {
+                        self.write = WriteState::Closed;
+                        self.shared.on_local_stream_shutdown(self.sid);
+                        return Poll::Ready(Ok(()));
+                    }
+                    let permit = match self.poll_reserve_permit(cx) {
+                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(p)) => p,
                         Poll::Ready(Err(())) => {
-                            self.fin_sent = true;
+                            self.write = WriteState::Closed;
                             self.shared.on_local_stream_shutdown(self.sid);
                             return Poll::Ready(Ok(()));
                         }
-                    }
+                    };
+                    let (tx, rx) = oneshot::channel();
+                    permit.send(WriteItem::FinAndFlush {
+                        sid: self.sid,
+                        flushed: tx,
+                    });
+                    self.write = WriteState::Flushing(rx);
                 }
             }
-        };
-
-        let (tx, rx) = oneshot::channel();
-        permit.send(WriteItem::FinAndFlush {
-            sid: self.sid,
-            flushed: tx,
-        });
-        self.fin_sent = true;
-        self.pending_flush = Some(rx);
-        self.poll_shutdown(cx)
+        }
     }
 }
 
@@ -517,29 +524,23 @@ impl ClientSession {
         let (fin_tx, fin_rx) = mpsc::unbounded_channel::<u32>();
         let (sess_ctx, sess_cancel) = owner_ctx.child();
 
-        let shared = Arc::new(SessionShared {
-            closed: AtomicBool::new(false),
-            tables: Mutex::new(SessionTables {
-                streams: HashMap::new(),
-                unacked: HashMap::new(),
-            }),
+        let shared = SessionShared::new(
             writes_tx,
             fin_tx,
-            state_notify: Arc::new(Notify::new()),
-            on_became_idle: Mutex::new(Some(Box::new(on_idle))),
-            on_closed: Mutex::new(Some(Box::new(on_closed))),
-            session_cancel: sess_cancel.clone(),
-        });
+            sess_cancel.clone(),
+            Some(Box::new(on_idle)),
+            Some(Box::new(on_closed)),
+        );
 
         let recv_budget = Arc::new(Semaphore::new(RECEIVE_BUDGET_BYTES));
 
         // Writer task with client padding shaping for packets 1..stop.
         let w_shared = shared.clone();
         let w_ctx = sess_ctx.clone();
-        let w_scheme = scheme_rx.clone();
+        let w_shaper = Shaper::new(scheme_rx.clone());
         sess_ctx
             .spawn(async move {
-                let err = run_writer(&w_ctx, writer, writes_rx, ctrl_rx, fin_rx, Some(w_scheme))
+                let err = run_writer(&w_ctx, writer, writes_rx, ctrl_rx, fin_rx, Some(w_shaper))
                     .await
                     .err();
                 w_shared.close_all(err.as_deref());
@@ -585,12 +586,12 @@ impl ClientSession {
     pub(crate) async fn open(self: &Arc<Self>, target: &Endpoint) -> Result<LogicalStream> {
         let _open_guard = self.open_lock.lock().await;
         if self.is_closed() {
-            return Err(AnyTlsError::Core(CoreError::Closed));
+            return Err(ProtoError::Core(CoreError::Closed));
         }
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
         if sid == 0 || sid == u32::MAX {
             self.close();
-            return Err(AnyTlsError::Core(CoreError::Closed));
+            return Err(ProtoError::Core(CoreError::Closed));
         }
 
         let mut addr_bytes = Vec::with_capacity(64);
@@ -601,7 +602,7 @@ impl ClientSession {
         {
             let mut tables = self.shared.tables.lock();
             if self.is_closed() {
-                return Err(AnyTlsError::Core(CoreError::Closed));
+                return Err(ProtoError::Core(CoreError::Closed));
             }
             tables.streams.insert(
                 sid,
@@ -644,21 +645,15 @@ impl ClientSession {
                 tables.unacked.remove(&sid);
             }
             self.shared.state_notify.notify_waiters();
-            return Err(AnyTlsError::Core(CoreError::Closed));
+            return Err(ProtoError::Core(CoreError::Closed));
         }
 
-        Ok(LogicalStream {
+        Ok(LogicalStream::new(
             sid,
-            shared: self.shared.clone(),
+            self.shared.clone(),
             remote_closed,
             rx,
-            read_buf: None,
-            read_eof: false,
-            read_err: None,
-            pending_reserve: None,
-            pending_flush: None,
-            fin_sent: false,
-        })
+        ))
     }
 }
 
@@ -744,16 +739,49 @@ async fn run_client_reader<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(feature = "outbound")]
+struct Shaper {
+    packet_no: u32,
+    scheme_rx: watch::Receiver<Arc<PaddingScheme>>,
+}
+
+#[cfg(feature = "outbound")]
+impl Shaper {
+    fn new(scheme_rx: watch::Receiver<Arc<PaddingScheme>>) -> Self {
+        Self {
+            packet_no: 1,
+            scheme_rx,
+        }
+    }
+
+    async fn write<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        payload: &[u8],
+    ) -> io::Result<bool> {
+        let scheme = self.scheme_rx.borrow().clone();
+        if self.packet_no < scheme.stop() {
+            write_shaped_packet(writer, payload, &scheme, self.packet_no).await?;
+            self.packet_no += 1;
+            Ok(self.packet_no < scheme.stop())
+        } else {
+            writer.write_all(payload).await?;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(not(feature = "outbound"))]
+enum Shaper {}
+
 async fn run_writer<W: AsyncWrite + Unpin>(
     ctx: &Context,
     mut writer: W,
     mut writes_rx: mpsc::Receiver<WriteItem>,
     mut ctrl_rx: mpsc::Receiver<CtrlItem>,
     mut fin_rx: mpsc::UnboundedReceiver<u32>,
-    client_scheme: Option<watch::Receiver<Arc<PaddingScheme>>>,
+    mut shaper: Option<Shaper>,
 ) -> std::result::Result<(), String> {
-    let mut packet_no: u32 = 1;
-    let mut shaping_active = client_scheme.is_some();
     let mut pending_flushes: Vec<oneshot::Sender<()>> = Vec::new();
     let mut deferred_fins: VecDeque<u32> = VecDeque::new();
     let mut ctrl_buf = BytesMut::new();
@@ -802,31 +830,26 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         // Drain up to WRITE_BATCH_MAX data items first. Overflow drop-FINs from
         // `fin_rx` are appended to `data_buf` only after `writes_rx` is completely
         // empty, so a FIN never overtakes earlier Settings/SYN/PUSH frames.
-        #[cfg_attr(
-            not(feature = "outbound"),
-            expect(
-                unused_mut,
-                reason = "only outbound Batch frames set batched_single_packet"
-            )
-        )]
-        let mut batched_single_packet = false;
-        let mut writes_empty = false;
-        if let Some(item) = first {
-            match item {
-                #[cfg(feature = "outbound")]
-                WriteItem::Batch(frames) => {
-                    for f in &frames {
-                        encode_frame(f, &mut data_buf);
-                    }
-                    batched_single_packet = true;
+        let batched_single_packet = match first {
+            #[cfg(feature = "outbound")]
+            Some(WriteItem::Batch(frames)) => {
+                for f in &frames {
+                    encode_frame(f, &mut data_buf);
                 }
-                WriteItem::Frame(f) => encode_frame(&f, &mut data_buf),
-                WriteItem::FinAndFlush { sid, flushed } => {
-                    encode_frame(&Frame::Fin { sid }, &mut data_buf);
-                    pending_flushes.push(flushed);
-                }
+                true
             }
-        }
+            Some(WriteItem::Frame(f)) => {
+                encode_frame(&f, &mut data_buf);
+                false
+            }
+            Some(WriteItem::FinAndFlush { sid, flushed }) => {
+                encode_frame(&Frame::Fin { sid }, &mut data_buf);
+                pending_flushes.push(flushed);
+                false
+            }
+            None => false,
+        };
+        let mut writes_empty = false;
 
         if !batched_single_packet {
             for _ in 1..WRITE_BATCH_MAX {
@@ -878,28 +901,29 @@ async fn run_writer<W: AsyncWrite + Unpin>(
             }
         }
 
-        let mut combined = BytesMut::with_capacity(ctrl_buf.len() + data_buf.len());
-        combined.extend_from_slice(&ctrl_buf);
-        combined.extend_from_slice(&data_buf);
-        if combined.is_empty() {
-            continue;
-        }
+        let payload: &[u8] = match (ctrl_buf.is_empty(), data_buf.is_empty()) {
+            (true, true) => continue,
+            (false, true) => &ctrl_buf,
+            (true, false) => &data_buf,
+            (false, false) => {
+                ctrl_buf.extend_from_slice(&data_buf);
+                &ctrl_buf
+            }
+        };
 
         let write_fut = async {
-            if shaping_active && let Some(scheme_rx) = &client_scheme {
-                let scheme = scheme_rx.borrow().clone();
-                if packet_no < scheme.stop() {
-                    write_shaped_packet(&mut writer, &combined, &scheme, packet_no).await?;
-                    packet_no += 1;
-                    if packet_no >= scheme.stop() {
-                        shaping_active = false;
-                    }
-                } else {
-                    shaping_active = false;
-                    writer.write_all(&combined).await?;
+            #[cfg(feature = "outbound")]
+            if let Some(active) = shaper.as_mut() {
+                if !active.write(&mut writer, payload).await? {
+                    shaper = None;
                 }
             } else {
-                writer.write_all(&combined).await?;
+                writer.write_all(payload).await?;
+            }
+            #[cfg(not(feature = "outbound"))]
+            {
+                let _ = &mut shaper;
+                writer.write_all(payload).await?;
             }
             writer.flush().await
         };
@@ -956,19 +980,7 @@ pub(crate) async fn run_server_session<S>(
     let (fin_tx, fin_rx) = mpsc::unbounded_channel::<u32>();
     let (inner_ctx, inner_cancel) = session_ctx.child();
 
-    let shared = Arc::new(SessionShared {
-        closed: AtomicBool::new(false),
-        tables: Mutex::new(SessionTables {
-            streams: HashMap::new(),
-            unacked: HashMap::new(),
-        }),
-        writes_tx,
-        fin_tx,
-        state_notify: Arc::new(Notify::new()),
-        on_became_idle: Mutex::new(None),
-        on_closed: Mutex::new(None),
-        session_cancel: inner_cancel.clone(),
-    });
+    let shared = SessionShared::new(writes_tx, fin_tx, inner_cancel.clone(), None, None);
 
     // Start unpadded server writer task.
     let w_shared = shared.clone();
@@ -1168,18 +1180,7 @@ pub(crate) async fn run_server_session<S>(
                     break Some("AnyTLS control channel closed".into());
                 }
 
-                let mut stream = LogicalStream {
-                    sid,
-                    shared: shared.clone(),
-                    remote_closed,
-                    rx,
-                    read_buf: None,
-                    read_eof: false,
-                    read_err: None,
-                    pending_reserve: None,
-                    pending_flush: None,
-                    fin_sent: false,
-                };
+                let mut stream = LogicalStream::new(sid, shared.clone(), remote_closed, rx);
                 let handler = handler.clone();
                 let s_ctx = inner_ctx.clone();
                 let _ = inner_ctx.spawn(async move {
@@ -1235,24 +1236,40 @@ mod tests {
     #[cfg(feature = "outbound")]
     mod outbound_tests {
         use super::*;
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, DuplexStream};
 
-        #[tokio::test(start_paused = true)]
-        async fn synack_watchdog_fires_on_silent_server() {
-            let (ctx, _cancel) = Context::root();
-            let (client_io, _silent_server) = tokio::io::duplex(64 * 1024);
+        async fn connect_duplex(
+            ctx: &Context,
+            on_idle: impl Fn() + Send + Sync + 'static,
+        ) -> (Arc<ClientSession>, DuplexStream) {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
             let sess = ClientSession::connect(
-                &ctx,
+                ctx,
                 client_io,
                 &[0u8; 32],
                 scheme_tx,
                 scheme_rx,
-                || {},
+                on_idle,
                 || {},
             )
             .await
             .unwrap();
+            (sess, server_io)
+        }
+
+        async fn consume_auth_preamble(server_io: &mut DuplexStream) {
+            let mut header = [0u8; 34];
+            server_io.read_exact(&mut header).await.unwrap();
+            let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
+            let mut pad = vec![0u8; pad_len];
+            server_io.read_exact(&mut pad).await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn synack_watchdog_fires_on_silent_server() {
+            let (ctx, _cancel) = Context::root();
+            let (sess, _silent_server) = connect_duplex(&ctx, || {}).await;
 
             let mut stream = sess
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
@@ -1276,19 +1293,7 @@ mod tests {
         #[tokio::test]
         async fn notify_mid_frame_does_not_desync_reader() {
             let (ctx, _cancel) = Context::root();
-            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
-            let sess = ClientSession::connect(
-                &ctx,
-                client_io,
-                &[0u8; 32],
-                scheme_tx,
-                scheme_rx,
-                || {},
-                || {},
-            )
-            .await
-            .unwrap();
+            let (sess, mut server_io) = connect_duplex(&ctx, || {}).await;
 
             let mut s1 = sess
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
@@ -1371,23 +1376,10 @@ mod tests {
         #[tokio::test]
         async fn drop_triggered_fin_follows_settings_and_queued_push() {
             let (ctx, _cancel) = Context::root();
-            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
-            let sess = ClientSession::connect(
-                &ctx,
-                client_io,
-                &[0u8; 32],
-                scheme_tx,
-                scheme_rx,
-                || {},
-                || {},
-            )
-            .await
-            .unwrap();
+            let (sess, mut server_io) = connect_duplex(&ctx, || {}).await;
 
-            // Open stream 1, write payload, flush, and immediately drop without yielding.
-            // Also fill writes_tx or race the writer so drop-FIN must never jump ahead of
-            // Settings, Syn, or Push.
+            // Open stream 1, queue payload, and drop immediately so the drop-triggered
+            // FIN must stay ordered behind Settings, Syn, and Push.
             let mut s1 = sess
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
                 .await
@@ -1396,12 +1388,7 @@ mod tests {
             s1.flush().await.unwrap();
             drop(s1);
 
-            // Consume auth preamble (32-byte hash + 2-byte pad len + padding).
-            let mut header = [0u8; 34];
-            server_io.read_exact(&mut header).await.unwrap();
-            let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
-            let mut pad = vec![0u8; pad_len];
-            server_io.read_exact(&mut pad).await.unwrap();
+            consume_auth_preamble(&mut server_io).await;
 
             let mut reader = FrameReader::new(server_io);
             let mut seen = Vec::new();
@@ -1452,36 +1439,19 @@ mod tests {
         #[tokio::test]
         async fn remote_fin_does_not_fire_idle_until_handle_drops() {
             let (ctx, _cancel) = Context::root();
-            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
             let idle_count = Arc::new(AtomicU32::new(0));
             let idle_counter = idle_count.clone();
-
-            let sess = ClientSession::connect(
-                &ctx,
-                client_io,
-                &[0u8; 32],
-                scheme_tx,
-                scheme_rx,
-                move || {
-                    idle_counter.fetch_add(1, Ordering::AcqRel);
-                },
-                || {},
-            )
-            .await
-            .unwrap();
+            let (sess, mut server_io) = connect_duplex(&ctx, move || {
+                idle_counter.fetch_add(1, Ordering::AcqRel);
+            })
+            .await;
 
             let mut s1 = sess
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
                 .await
                 .unwrap();
 
-            // Drain client auth preamble and reply with SynAck + Push + Fin.
-            let mut header = [0u8; 34];
-            server_io.read_exact(&mut header).await.unwrap();
-            let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
-            let mut pad = vec![0u8; pad_len];
-            server_io.read_exact(&mut pad).await.unwrap();
+            consume_auth_preamble(&mut server_io).await;
 
             let mut reply = BytesMut::new();
             encode_frame(
@@ -1520,38 +1490,23 @@ mod tests {
         async fn concurrent_drop_and_synack_fires_idle_once() {
             for _ in 0..200 {
                 let (ctx, _cancel) = Context::root();
-                let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-                let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
                 let idle_count = Arc::new(AtomicU32::new(0));
                 let idle_counter = idle_count.clone();
                 let idle_notify = Arc::new(Notify::new());
                 let idle_wake = idle_notify.clone();
 
-                let sess = ClientSession::connect(
-                    &ctx,
-                    client_io,
-                    &[0u8; 32],
-                    scheme_tx,
-                    scheme_rx,
-                    move || {
-                        idle_counter.fetch_add(1, Ordering::AcqRel);
-                        idle_wake.notify_waiters();
-                    },
-                    || {},
-                )
-                .await
-                .unwrap();
+                let (sess, mut server_io) = connect_duplex(&ctx, move || {
+                    idle_counter.fetch_add(1, Ordering::AcqRel);
+                    idle_wake.notify_waiters();
+                })
+                .await;
 
                 let s1 = sess
                     .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
                     .await
                     .unwrap();
 
-                let mut header = [0u8; 34];
-                server_io.read_exact(&mut header).await.unwrap();
-                let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
-                let mut pad = vec![0u8; pad_len];
-                server_io.read_exact(&mut pad).await.unwrap();
+                consume_auth_preamble(&mut server_io).await;
 
                 let mut reply = BytesMut::new();
                 encode_frame(

@@ -38,7 +38,7 @@ pub async fn request(mut io: BoxStream, id: &[u8; 16], target: &Endpoint) -> Res
         Ok(ReaderStream::new(reader))
     })
     .try_flatten();
-    Ok(crate::boxed(tokio::io::join(
+    Ok(plumbd_core::box_stream(tokio::io::join(
         StreamReader::new(Box::pin(response)),
         writer,
     )))

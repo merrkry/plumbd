@@ -1,9 +1,7 @@
-//! SIP022/SIP023 UDP packet codec and client `Ss2022Connector` (`Connector`).
+//! SIP022/SIP023 UDP packet codec.
 
-#[cfg(feature = "outbound")]
-use crate::crypto::user_key_hash;
 use crate::{
-    AEAD_TAG_LEN, CipherMethod, MAX_PADDING_LEN, RawKey, Result, Ss2022Error,
+    AEAD_TAG_LEN, CipherMethod, MAX_PADDING_LEN, ProtoError, RawKey, Result,
     crypto::{
         StreamAead, aes_ecb_decrypt_block, aes_ecb_encrypt_block, derive_session_subkey,
         unix_timestamp_secs, validate_timestamp, xchacha_open_in_place, xchacha_seal_in_place,
@@ -11,27 +9,15 @@ use crate::{
     window::PACKET_LIMIT,
 };
 #[cfg(feature = "outbound")]
-use crate::{HANDSHAKE_TIMEOUT, KeyChain, tcp::Ss2022TcpStream, window::PacketWindowFilter};
+use crate::{KeyChain, crypto::user_key_hash};
 use bytes::Bytes;
 use plumbd_core::Endpoint;
-#[cfg(feature = "outbound")]
-use plumbd_core::{
-    AnyDialer, BoxStream, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport, TcpConn,
-    TcpDialer, Transport, UdpConn, UdpDialer,
-    udp_mapping::{UdpMappings, relay::Relay},
-};
 use plumbd_proto::socks5_addr;
-#[cfg(feature = "outbound")]
-use plumbd_proto::with_handshake_timeout;
 use rand::RngExt;
-#[cfg(feature = "outbound")]
-use std::sync::Arc;
 
 const HEADER_TYPE_CLIENT_PACKET: u8 = 0;
 const HEADER_TYPE_SERVER_PACKET: u8 = 1;
 const MAX_UDP_WIRE: usize = 65_507;
-#[cfg(feature = "outbound")]
-const MAX_SERVER_WINDOWS: usize = 64;
 
 /// Decoded SIP022/SIP023 client UDP packet (server side).
 #[cfg(feature = "inbound")]
@@ -53,6 +39,204 @@ pub(crate) struct DecodedServerPacket {
     pub(crate) payload: Bytes,
 }
 
+fn encode_udp_body(
+    header_type: u8,
+    ts: u64,
+    reply_client_session_id: Option<u64>,
+    endpoint: &Endpoint,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let pad_len: usize = if payload.is_empty() {
+        rand::rng().random_range(1..=64)
+    } else {
+        0
+    };
+    out.push(header_type);
+    out.extend_from_slice(&ts.to_be_bytes());
+    if let Some(cid) = reply_client_session_id {
+        out.extend_from_slice(&cid.to_be_bytes());
+    }
+    out.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    if pad_len > 0 {
+        let start = out.len();
+        out.resize(start + pad_len, 0);
+        rand::rng().fill(&mut out[start..]);
+    }
+    socks5_addr::encode(endpoint, out)?;
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+struct UdpEncodeParams<'a> {
+    method: CipherMethod,
+    outer_key: &'a RawKey,
+    session_key: &'a RawKey,
+    eih_keys: &'a [RawKey],
+    header_type: u8,
+    session_id: u64,
+    packet_id: u64,
+    reply_client_session_id: Option<u64>,
+    endpoint: &'a Endpoint,
+    payload: &'a [u8],
+}
+
+fn encode_udp_packet(params: UdpEncodeParams<'_>) -> Result<Bytes> {
+    let UdpEncodeParams {
+        method,
+        outer_key,
+        session_key,
+        eih_keys,
+        header_type,
+        session_id,
+        packet_id,
+        reply_client_session_id,
+        endpoint,
+        payload,
+    } = params;
+    if packet_id >= PACKET_LIMIT {
+        return Err(ProtoError::Protocol(
+            "UDP packet counter reached PACKET_LIMIT".into(),
+        ));
+    }
+    let ts = unix_timestamp_secs();
+
+    let wire = match method {
+        CipherMethod::Aes128Gcm | CipherMethod::Aes256Gcm => {
+            let mut sep_hdr = [0u8; 16];
+            sep_hdr[..8].copy_from_slice(&session_id.to_be_bytes());
+            sep_hdr[8..16].copy_from_slice(&packet_id.to_be_bytes());
+            let enc_sep_hdr = aes_ecb_encrypt_block(method, outer_key, sep_hdr)?;
+
+            let mut body =
+                Vec::with_capacity(1 + 8 + 8 + 2 + 64 + 64 + payload.len() + AEAD_TAG_LEN);
+            encode_udp_body(
+                header_type,
+                ts,
+                reply_client_session_id,
+                endpoint,
+                payload,
+                &mut body,
+            )?;
+
+            let subkey = derive_session_subkey(method, session_key, &sep_hdr[..8]);
+            let aead = StreamAead::new(method, &subkey)?;
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&sep_hdr[4..16]);
+            aead.seal_in_place(&nonce, &mut body)?;
+
+            let eih_layers = eih_keys.len().saturating_sub(1);
+            let total = 16 + eih_layers * 16 + body.len();
+            if total > MAX_UDP_WIRE {
+                return Err(ProtoError::Protocol(
+                    "encoded Shadowsocks 2022 UDP packet exceeds 65507 bytes".into(),
+                ));
+            }
+            let mut wire = Vec::with_capacity(total);
+            wire.extend_from_slice(&enc_sep_hdr);
+            #[cfg(feature = "outbound")]
+            for i in 0..eih_layers {
+                let mut xored = user_key_hash(&eih_keys[i + 1]);
+                for (b, s) in xored.iter_mut().zip(&sep_hdr) {
+                    *b ^= *s;
+                }
+                let eih_block = aes_ecb_encrypt_block(method, &eih_keys[i], xored)?;
+                wire.extend_from_slice(&eih_block);
+            }
+            #[cfg(not(feature = "outbound"))]
+            debug_assert_eq!(eih_layers, 0);
+            wire.extend_from_slice(&body);
+            wire
+        }
+        CipherMethod::ChaCha20Poly1305 => {
+            let mut nonce = [0u8; 24];
+            rand::rng().fill(&mut nonce);
+            let mut body =
+                Vec::with_capacity(16 + 1 + 8 + 8 + 2 + 64 + 64 + payload.len() + AEAD_TAG_LEN);
+            body.extend_from_slice(&session_id.to_be_bytes());
+            body.extend_from_slice(&packet_id.to_be_bytes());
+            encode_udp_body(
+                header_type,
+                ts,
+                reply_client_session_id,
+                endpoint,
+                payload,
+                &mut body,
+            )?;
+            xchacha_seal_in_place(session_key, &nonce, &mut body)?;
+
+            let total = 24 + body.len();
+            if total > MAX_UDP_WIRE {
+                return Err(ProtoError::Protocol(
+                    "encoded Shadowsocks 2022 UDP packet exceeds 65507 bytes".into(),
+                ));
+            }
+            let mut wire = Vec::with_capacity(total);
+            wire.extend_from_slice(&nonce);
+            wire.extend_from_slice(&body);
+            wire
+        }
+    };
+    Ok(Bytes::from(wire))
+}
+
+fn decode_udp_body(
+    body: &[u8],
+    expected_type: u8,
+    has_reply_client_session_id: bool,
+) -> Result<(Option<u64>, Endpoint, Bytes)> {
+    let fixed = 1 + 8 + if has_reply_client_session_id { 8 } else { 0 } + 2;
+    if body.len() < fixed || body[0] != expected_type {
+        return Err(ProtoError::AuthFailed);
+    }
+    let ts = u64::from_be_bytes(body[1..9].try_into().map_err(|_| ProtoError::AuthFailed)?);
+    validate_timestamp(ts)?;
+    let (reply_cid, pad_offset) = if has_reply_client_session_id {
+        let cid = u64::from_be_bytes(body[9..17].try_into().map_err(|_| ProtoError::AuthFailed)?);
+        (Some(cid), 17)
+    } else {
+        (None, 9)
+    };
+    let pad_len = usize::from(u16::from_be_bytes([body[pad_offset], body[pad_offset + 1]]));
+    let addr_start = pad_offset + 2 + pad_len;
+    if pad_len > MAX_PADDING_LEN || body.len() < addr_start {
+        return Err(ProtoError::AuthFailed);
+    }
+    let after_pad = &body[addr_start..];
+    let (endpoint, addr_len) = socks5_addr::decode(after_pad)?;
+    let payload = Bytes::copy_from_slice(&after_pad[addr_len..]);
+    Ok((reply_cid, endpoint, payload))
+}
+
+fn split_sep_header(bytes: &[u8]) -> Result<(u64, u64)> {
+    let sid = u64::from_be_bytes(bytes[..8].try_into().map_err(|_| ProtoError::AuthFailed)?);
+    let pid = u64::from_be_bytes(
+        bytes[8..16]
+            .try_into()
+            .map_err(|_| ProtoError::AuthFailed)?,
+    );
+    Ok((sid, pid))
+}
+
+fn decrypt_xchacha_udp(
+    key: &RawKey,
+    wire: &[u8],
+    min_body_len: usize,
+) -> Result<(u64, u64, Vec<u8>)> {
+    if wire.len() < 24 + 16 + min_body_len + AEAD_TAG_LEN {
+        return Err(ProtoError::AuthFailed);
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&wire[..24]);
+    let mut body = wire[24..].to_vec();
+    xchacha_open_in_place(key, &nonce, &mut body)?;
+    if body.len() < 16 {
+        return Err(ProtoError::AuthFailed);
+    }
+    let (sid, pid) = split_sep_header(&body)?;
+    Ok((sid, pid, body))
+}
+
 #[cfg(feature = "outbound")]
 pub(crate) fn encode_client_udp_packet(
     method: CipherMethod,
@@ -62,97 +246,18 @@ pub(crate) fn encode_client_udp_packet(
     target: &Endpoint,
     payload: &[u8],
 ) -> Result<Bytes> {
-    if packet_id >= PACKET_LIMIT {
-        return Err(Ss2022Error::Protocol(
-            "UDP packet counter reached PACKET_LIMIT".into(),
-        ));
-    }
-    let ts = unix_timestamp_secs();
-    let pad_len: usize = if payload.is_empty() {
-        rand::rng().random_range(1..=64)
-    } else {
-        0
-    };
-
-    match method {
-        CipherMethod::Aes128Gcm | CipherMethod::Aes256Gcm => {
-            let mut sep_hdr = [0u8; 16];
-            sep_hdr[..8].copy_from_slice(&client_session_id.to_be_bytes());
-            sep_hdr[8..16].copy_from_slice(&packet_id.to_be_bytes());
-
-            let enc_sep_hdr = aes_ecb_encrypt_block(method, keys.outer_key(), sep_hdr)?;
-
-            let mut body =
-                Vec::with_capacity(1 + 8 + 2 + pad_len + 64 + payload.len() + AEAD_TAG_LEN);
-            body.push(HEADER_TYPE_CLIENT_PACKET);
-            body.extend_from_slice(&ts.to_be_bytes());
-            body.extend_from_slice(&(pad_len as u16).to_be_bytes());
-            if pad_len > 0 {
-                let start = body.len();
-                body.resize(start + pad_len, 0);
-                rand::rng().fill(&mut body[start..]);
-            }
-            socks5_addr::encode(target, &mut body)?;
-            body.extend_from_slice(payload);
-
-            let subkey = derive_session_subkey(method, keys.session_key(), &sep_hdr[..8]);
-            let aead = StreamAead::new(method, &subkey)?;
-            let mut nonce = [0u8; 12];
-            nonce.copy_from_slice(&sep_hdr[4..16]);
-            aead.seal_in_place(&nonce, &mut body)?;
-
-            let all = keys.all_keys();
-            let eih_layers = all.len() - 1;
-            let total = 16 + eih_layers * 16 + body.len();
-            if total > MAX_UDP_WIRE {
-                return Err(Ss2022Error::Protocol(
-                    "encoded Shadowsocks 2022 UDP packet exceeds 65507 bytes".into(),
-                ));
-            }
-            let mut wire = Vec::with_capacity(total);
-            wire.extend_from_slice(&enc_sep_hdr);
-            for i in 0..eih_layers {
-                let mut xored = user_key_hash(&all[i + 1]);
-                for (b, s) in xored.iter_mut().zip(&sep_hdr) {
-                    *b ^= *s;
-                }
-                let eih_block = aes_ecb_encrypt_block(method, &all[i], xored)?;
-                wire.extend_from_slice(&eih_block);
-            }
-            wire.extend_from_slice(&body);
-            Ok(Bytes::from(wire))
-        }
-        CipherMethod::ChaCha20Poly1305 => {
-            let mut nonce = [0u8; 24];
-            rand::rng().fill(&mut nonce);
-            let mut body =
-                Vec::with_capacity(8 + 8 + 1 + 8 + 2 + pad_len + 64 + payload.len() + AEAD_TAG_LEN);
-            body.extend_from_slice(&client_session_id.to_be_bytes());
-            body.extend_from_slice(&packet_id.to_be_bytes());
-            body.push(HEADER_TYPE_CLIENT_PACKET);
-            body.extend_from_slice(&ts.to_be_bytes());
-            body.extend_from_slice(&(pad_len as u16).to_be_bytes());
-            if pad_len > 0 {
-                let start = body.len();
-                body.resize(start + pad_len, 0);
-                rand::rng().fill(&mut body[start..]);
-            }
-            socks5_addr::encode(target, &mut body)?;
-            body.extend_from_slice(payload);
-            xchacha_seal_in_place(keys.session_key(), &nonce, &mut body)?;
-
-            let total = 24 + body.len();
-            if total > MAX_UDP_WIRE {
-                return Err(Ss2022Error::Protocol(
-                    "encoded Shadowsocks 2022 UDP packet exceeds 65507 bytes".into(),
-                ));
-            }
-            let mut wire = Vec::with_capacity(total);
-            wire.extend_from_slice(&nonce);
-            wire.extend_from_slice(&body);
-            Ok(Bytes::from(wire))
-        }
-    }
+    encode_udp_packet(UdpEncodeParams {
+        method,
+        outer_key: keys.outer_key(),
+        session_key: keys.session_key(),
+        eih_keys: keys.all_keys(),
+        header_type: HEADER_TYPE_CLIENT_PACKET,
+        session_id: client_session_id,
+        packet_id,
+        reply_client_session_id: None,
+        endpoint: target,
+        payload,
+    })
 }
 
 #[cfg(feature = "outbound")]
@@ -161,85 +266,36 @@ pub(crate) fn decode_server_udp_packet(
     session_key: &RawKey,
     wire: &[u8],
 ) -> Result<DecodedServerPacket> {
-    match method {
+    let (server_session_id, packet_id, body, offset) = match method {
         CipherMethod::Aes128Gcm | CipherMethod::Aes256Gcm => {
             if wire.len() < 16 + 1 + 8 + 8 + 2 + AEAD_TAG_LEN {
-                return Err(Ss2022Error::AuthFailed);
+                return Err(ProtoError::AuthFailed);
             }
             let mut enc_hdr = [0u8; 16];
             enc_hdr.copy_from_slice(&wire[..16]);
             let sep_hdr = aes_ecb_decrypt_block(method, session_key, enc_hdr)?;
-            let server_session_id = u64::from_be_bytes(
-                sep_hdr[..8]
-                    .try_into()
-                    .map_err(|_| Ss2022Error::AuthFailed)?,
-            );
-            let packet_id = u64::from_be_bytes(
-                sep_hdr[8..16]
-                    .try_into()
-                    .map_err(|_| Ss2022Error::AuthFailed)?,
-            );
-
+            let (server_session_id, packet_id) = split_sep_header(&sep_hdr)?;
             let subkey = derive_session_subkey(method, session_key, &sep_hdr[..8]);
             let aead = StreamAead::new(method, &subkey)?;
             let mut nonce = [0u8; 12];
             nonce.copy_from_slice(&sep_hdr[4..16]);
             let mut body = wire[16..].to_vec();
-            aead.open_in_place(&nonce, &mut body)?;
-
-            parse_server_udp_body(&body, server_session_id, packet_id)
+            aead.open_vec_in_place(&nonce, &mut body)?;
+            (server_session_id, packet_id, body, 0)
         }
         CipherMethod::ChaCha20Poly1305 => {
-            if wire.len() < 24 + 8 + 8 + 1 + 8 + 8 + 2 + AEAD_TAG_LEN {
-                return Err(Ss2022Error::AuthFailed);
-            }
-            let mut nonce = [0u8; 24];
-            nonce.copy_from_slice(&wire[..24]);
-            let mut body = wire[24..].to_vec();
-            xchacha_open_in_place(session_key, &nonce, &mut body)?;
-            if body.len() < 16 {
-                return Err(Ss2022Error::AuthFailed);
-            }
-            let server_session_id =
-                u64::from_be_bytes(body[..8].try_into().map_err(|_| Ss2022Error::AuthFailed)?);
-            let packet_id = u64::from_be_bytes(
-                body[8..16]
-                    .try_into()
-                    .map_err(|_| Ss2022Error::AuthFailed)?,
-            );
-            parse_server_udp_body(&body[16..], server_session_id, packet_id)
+            let (server_session_id, packet_id, body) =
+                decrypt_xchacha_udp(session_key, wire, 1 + 8 + 8 + 2)?;
+            (server_session_id, packet_id, body, 16)
         }
-    }
-}
-
-#[cfg(feature = "outbound")]
-fn parse_server_udp_body(
-    body: &[u8],
-    server_session_id: u64,
-    packet_id: u64,
-) -> Result<DecodedServerPacket> {
-    if body.len() < 1 + 8 + 8 + 2 || body[0] != HEADER_TYPE_SERVER_PACKET {
-        return Err(Ss2022Error::AuthFailed);
-    }
-    let ts = u64::from_be_bytes(body[1..9].try_into().map_err(|_| Ss2022Error::AuthFailed)?);
-    validate_timestamp(ts)?;
-    let client_session_id = u64::from_be_bytes(
-        body[9..17]
-            .try_into()
-            .map_err(|_| Ss2022Error::AuthFailed)?,
-    );
-    let pad_len = usize::from(u16::from_be_bytes([body[17], body[18]]));
-    if pad_len > MAX_PADDING_LEN || body.len() < 19 + pad_len {
-        return Err(Ss2022Error::AuthFailed);
-    }
-    let after_pad = &body[19 + pad_len..];
-    let (source, addr_len) = socks5_addr::decode(after_pad)?;
-    let payload = Bytes::copy_from_slice(&after_pad[addr_len..]);
+    };
+    let (client_session_id, source, payload) =
+        decode_udp_body(&body[offset..], HEADER_TYPE_SERVER_PACKET, true)?;
     Ok(DecodedServerPacket {
         source,
         server_session_id,
         packet_id,
-        client_session_id,
+        client_session_id: client_session_id.ok_or(ProtoError::AuthFailed)?,
         payload,
     })
 }
@@ -251,25 +307,16 @@ pub(crate) fn decode_client_udp_packet(
     users: &crate::server::UserDirectory,
     wire: &[u8],
 ) -> Result<DecodedClientPacket> {
-    match method {
+    let (session_key, client_session_id, packet_id, body, offset) = match method {
         CipherMethod::Aes128Gcm | CipherMethod::Aes256Gcm => {
             let eih_len = if users.is_multi_user() { 16 } else { 0 };
             if wire.len() < 16 + eih_len + 1 + 8 + 2 + AEAD_TAG_LEN {
-                return Err(Ss2022Error::AuthFailed);
+                return Err(ProtoError::AuthFailed);
             }
             let mut enc_hdr = [0u8; 16];
             enc_hdr.copy_from_slice(&wire[..16]);
             let sep_hdr = aes_ecb_decrypt_block(method, outer_psk, enc_hdr)?;
-            let client_session_id = u64::from_be_bytes(
-                sep_hdr[..8]
-                    .try_into()
-                    .map_err(|_| Ss2022Error::AuthFailed)?,
-            );
-            let packet_id = u64::from_be_bytes(
-                sep_hdr[8..16]
-                    .try_into()
-                    .map_err(|_| Ss2022Error::AuthFailed)?,
-            );
+            let (client_session_id, packet_id) = split_sep_header(&sep_hdr)?;
 
             let session_key = if users.is_multi_user() {
                 let mut eih_enc = [0u8; 16];
@@ -280,7 +327,7 @@ pub(crate) fn decode_client_udp_packet(
                 }
                 users
                     .lookup_by_hash(&xored)
-                    .ok_or(Ss2022Error::AuthFailed)?
+                    .ok_or(ProtoError::AuthFailed)?
                     .clone()
             } else {
                 outer_psk.clone()
@@ -291,52 +338,17 @@ pub(crate) fn decode_client_udp_packet(
             let mut nonce = [0u8; 12];
             nonce.copy_from_slice(&sep_hdr[4..16]);
             let mut body = wire[16 + eih_len..].to_vec();
-            aead.open_in_place(&nonce, &mut body)?;
-
-            parse_client_udp_body(&body, session_key, client_session_id, packet_id)
+            aead.open_vec_in_place(&nonce, &mut body)?;
+            (session_key, client_session_id, packet_id, body, 0)
         }
         CipherMethod::ChaCha20Poly1305 => {
-            if wire.len() < 24 + 8 + 8 + 1 + 8 + 2 + AEAD_TAG_LEN {
-                return Err(Ss2022Error::AuthFailed);
-            }
-            let mut nonce = [0u8; 24];
-            nonce.copy_from_slice(&wire[..24]);
-            let mut body = wire[24..].to_vec();
-            xchacha_open_in_place(outer_psk, &nonce, &mut body)?;
-            if body.len() < 16 {
-                return Err(Ss2022Error::AuthFailed);
-            }
-            let client_session_id =
-                u64::from_be_bytes(body[..8].try_into().map_err(|_| Ss2022Error::AuthFailed)?);
-            let packet_id = u64::from_be_bytes(
-                body[8..16]
-                    .try_into()
-                    .map_err(|_| Ss2022Error::AuthFailed)?,
-            );
-            parse_client_udp_body(&body[16..], outer_psk.clone(), client_session_id, packet_id)
+            let (client_session_id, packet_id, body) =
+                decrypt_xchacha_udp(outer_psk, wire, 1 + 8 + 2)?;
+            (outer_psk.clone(), client_session_id, packet_id, body, 16)
         }
-    }
-}
-
-#[cfg(feature = "inbound")]
-fn parse_client_udp_body(
-    body: &[u8],
-    session_key: RawKey,
-    client_session_id: u64,
-    packet_id: u64,
-) -> Result<DecodedClientPacket> {
-    if body.len() < 1 + 8 + 2 || body[0] != HEADER_TYPE_CLIENT_PACKET {
-        return Err(Ss2022Error::AuthFailed);
-    }
-    let ts = u64::from_be_bytes(body[1..9].try_into().map_err(|_| Ss2022Error::AuthFailed)?);
-    validate_timestamp(ts)?;
-    let pad_len = usize::from(u16::from_be_bytes([body[9], body[10]]));
-    if pad_len > MAX_PADDING_LEN || body.len() < 11 + pad_len {
-        return Err(Ss2022Error::AuthFailed);
-    }
-    let after_pad = &body[11 + pad_len..];
-    let (destination, addr_len) = socks5_addr::decode(after_pad)?;
-    let payload = Bytes::copy_from_slice(&after_pad[addr_len..]);
+    };
+    let (_, destination, payload) =
+        decode_udp_body(&body[offset..], HEADER_TYPE_CLIENT_PACKET, false)?;
     Ok(DecodedClientPacket {
         session_key,
         client_session_id,
@@ -356,509 +368,16 @@ pub(crate) fn encode_server_udp_packet(
     source: &Endpoint,
     payload: &[u8],
 ) -> Result<Bytes> {
-    if packet_id >= PACKET_LIMIT {
-        return Err(Ss2022Error::Protocol(
-            "server UDP packet counter reached PACKET_LIMIT".into(),
-        ));
-    }
-    let ts = unix_timestamp_secs();
-    let pad_len: usize = if payload.is_empty() {
-        rand::rng().random_range(1..=64)
-    } else {
-        0
-    };
-
-    match method {
-        CipherMethod::Aes128Gcm | CipherMethod::Aes256Gcm => {
-            let mut sep_hdr = [0u8; 16];
-            sep_hdr[..8].copy_from_slice(&server_session_id.to_be_bytes());
-            sep_hdr[8..16].copy_from_slice(&packet_id.to_be_bytes());
-            let enc_sep_hdr = aes_ecb_encrypt_block(method, session_key, sep_hdr)?;
-
-            let mut body =
-                Vec::with_capacity(1 + 8 + 8 + 2 + pad_len + 64 + payload.len() + AEAD_TAG_LEN);
-            body.push(HEADER_TYPE_SERVER_PACKET);
-            body.extend_from_slice(&ts.to_be_bytes());
-            body.extend_from_slice(&client_session_id.to_be_bytes());
-            body.extend_from_slice(&(pad_len as u16).to_be_bytes());
-            if pad_len > 0 {
-                let start = body.len();
-                body.resize(start + pad_len, 0);
-                rand::rng().fill(&mut body[start..]);
-            }
-            socks5_addr::encode(source, &mut body)?;
-            body.extend_from_slice(payload);
-
-            let subkey = derive_session_subkey(method, session_key, &sep_hdr[..8]);
-            let aead = StreamAead::new(method, &subkey)?;
-            let mut nonce = [0u8; 12];
-            nonce.copy_from_slice(&sep_hdr[4..16]);
-            aead.seal_in_place(&nonce, &mut body)?;
-
-            let total = 16 + body.len();
-            if total > MAX_UDP_WIRE {
-                return Err(Ss2022Error::Protocol(
-                    "encoded Shadowsocks 2022 server UDP packet exceeds 65507 bytes".into(),
-                ));
-            }
-            let mut wire = Vec::with_capacity(total);
-            wire.extend_from_slice(&enc_sep_hdr);
-            wire.extend_from_slice(&body);
-            Ok(Bytes::from(wire))
-        }
-        CipherMethod::ChaCha20Poly1305 => {
-            let mut nonce = [0u8; 24];
-            rand::rng().fill(&mut nonce);
-            let mut body = Vec::with_capacity(
-                8 + 8 + 1 + 8 + 8 + 2 + pad_len + 64 + payload.len() + AEAD_TAG_LEN,
-            );
-            body.extend_from_slice(&server_session_id.to_be_bytes());
-            body.extend_from_slice(&packet_id.to_be_bytes());
-            body.push(HEADER_TYPE_SERVER_PACKET);
-            body.extend_from_slice(&ts.to_be_bytes());
-            body.extend_from_slice(&client_session_id.to_be_bytes());
-            body.extend_from_slice(&(pad_len as u16).to_be_bytes());
-            if pad_len > 0 {
-                let start = body.len();
-                body.resize(start + pad_len, 0);
-                rand::rng().fill(&mut body[start..]);
-            }
-            socks5_addr::encode(source, &mut body)?;
-            body.extend_from_slice(payload);
-            xchacha_seal_in_place(session_key, &nonce, &mut body)?;
-
-            let total = 24 + body.len();
-            if total > MAX_UDP_WIRE {
-                return Err(Ss2022Error::Protocol(
-                    "encoded Shadowsocks 2022 server UDP packet exceeds 65507 bytes".into(),
-                ));
-            }
-            let mut wire = Vec::with_capacity(total);
-            wire.extend_from_slice(&nonce);
-            wire.extend_from_slice(&body);
-            Ok(Bytes::from(wire))
-        }
-    }
-}
-
-/// MRU table of server UDP session replay windows (bounded to 64 active server sessions).
-#[cfg(feature = "outbound")]
-struct ServerWindows {
-    entries: Vec<(u64, PacketWindowFilter)>,
-}
-
-#[cfg(feature = "outbound")]
-impl ServerWindows {
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    fn check_and_record(&mut self, server_session_id: u64, packet_id: u64) -> bool {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(sid, _)| *sid == server_session_id)
-        {
-            let entry = self.entries.remove(pos);
-            self.entries.insert(0, entry);
-            return self.entries[0].1.check_and_record(packet_id);
-        }
-        let mut filter = PacketWindowFilter::new();
-        if !filter.check_and_record(packet_id) {
-            return false;
-        }
-        if self.entries.len() >= MAX_SERVER_WINDOWS {
-            self.entries.pop();
-        }
-        self.entries.insert(0, (server_session_id, filter));
-        true
-    }
-}
-
-#[cfg(feature = "outbound")]
-struct Ss2022Inner<S, T, U> {
-    server: S,
-    method: CipherMethod,
-    keys: KeyChain,
-    tcp_carrier: T,
-    udp_carrier: U,
-    mappings: Arc<UdpMappings<Relay>>,
-}
-
-/// Shadowsocks 2022 outbound supporting generic TCP and/or UDP carriers.
-#[cfg(feature = "outbound")]
-pub struct Ss2022Connector<S, T, U = NoTransport> {
-    inner: Arc<Ss2022Inner<S, T, U>>,
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T, U> Clone for Ss2022Connector<S, T, U> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, D> Ss2022Connector<S, Transport<D>, Transport<D>>
-where
-    D: Clone,
-{
-    pub fn new(server: S, method: CipherMethod, password: &str, carrier: D) -> Result<Self> {
-        Self::with_transports(server, method, password, carrier.clone(), carrier)
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T> Ss2022Connector<S, Transport<T>, NoTransport> {
-    pub fn tcp_only(
-        server: S,
-        method: CipherMethod,
-        password: &str,
-        tcp_carrier: T,
-    ) -> Result<Self> {
-        Self::build(
-            server,
-            method,
-            password,
-            Transport(tcp_carrier),
-            NoTransport,
-        )
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, U> Ss2022Connector<S, NoTransport, Transport<U>> {
-    pub fn udp_only(
-        server: S,
-        method: CipherMethod,
-        password: &str,
-        udp_carrier: U,
-    ) -> Result<Self> {
-        Self::build(
-            server,
-            method,
-            password,
-            NoTransport,
-            Transport(udp_carrier),
-        )
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T, U> Ss2022Connector<S, Transport<T>, Transport<U>> {
-    pub fn with_transports(
-        server: S,
-        method: CipherMethod,
-        password: &str,
-        tcp_carrier: T,
-        udp_carrier: U,
-    ) -> Result<Self> {
-        Self::build(
-            server,
-            method,
-            password,
-            Transport(tcp_carrier),
-            Transport(udp_carrier),
-        )
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T, U> Ss2022Connector<S, T, U> {
-    fn build(
-        server: S,
-        method: CipherMethod,
-        password: &str,
-        tcp_carrier: T,
-        udp_carrier: U,
-    ) -> Result<Self> {
-        let keys = KeyChain::parse(method, password)?;
-        Ok(Self {
-            inner: Arc::new(Ss2022Inner {
-                server,
-                method,
-                keys,
-                tcp_carrier,
-                udp_carrier,
-                mappings: Arc::default(),
-            }),
-        })
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T, U> Ss2022Connector<S, Transport<T>, U>
-where
-    S: Send + Sync + 'static,
-    T: TcpDialer<S> + 'static,
-    U: Send + Sync + 'static,
-{
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
-        socks5_addr::encoded_len(&target)
-            .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
-        let inner = self.inner.clone();
-        let remote_addr = target.as_ip();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone()),
-            remote_addr,
-        };
-        Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
-            Box::pin(async move {
-                let mut carrier_conn = inner
-                    .tcp_carrier
-                    .0
-                    .dial_tcp(&conn_ctx, &inner.server)
-                    .await?;
-                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
-                let carrier_stream = carrier_conn.into_datapath(&conn_ctx).await?;
-                let ss_stream = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
-                    Ss2022TcpStream::connect_client(
-                        carrier_stream,
-                        inner.method,
-                        &inner.keys,
-                        &target,
-                    )
-                    .await
-                    .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))
-                })
-                .await
-                .map_err(CoreError::from)?;
-                Ok((Box::pin(ss_stream) as BoxStream, remote_addr))
-            })
-        }))
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T, U> Ss2022Connector<S, T, Transport<U>>
-where
-    S: Send + Sync + 'static,
-    T: Send + Sync + 'static,
-    U: UdpDialer<S> + 'static,
-{
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
-        socks5_addr::encoded_len(&target)
-            .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
-        let inner = self.inner.clone();
-        Ok(self
-            .inner
-            .mappings
-            .dial(target, move |flow_ctx, mut uploads, replies| async move {
-                let carrier_flow = inner
-                    .udp_carrier
-                    .0
-                    .dial_udp(&flow_ctx, &inner.server)
-                    .await?
-                    .into_datapath(&flow_ctx)
-                    .await?;
-                let (carrier_tx, mut carrier_rx) = carrier_flow.split();
-                let client_session_id: u64 = rand::rng().random();
-                let keys = inner.keys.clone();
-                let method = inner.method;
-                Ok(async move {
-                    let up = async {
-                        let mut packet_id: u64 = 1;
-                        while let Some((target, payload)) = uploads.recv().await {
-                            if packet_id >= PACKET_LIMIT {
-                                break;
-                            }
-                            let Ok(wire) = encode_client_udp_packet(
-                                method,
-                                &keys,
-                                client_session_id,
-                                packet_id,
-                                &target,
-                                &payload,
-                            ) else {
-                                continue;
-                            };
-                            packet_id = packet_id.saturating_add(1);
-                            if carrier_tx.send(wire).await.is_err() {
-                                break;
-                            }
-                            uploads.sent(payload.len());
-                        }
-                    };
-                    let down = async {
-                        let mut windows = ServerWindows::new();
-                        while let Some(wire) = carrier_rx.recv().await {
-                            let Ok(decoded) =
-                                decode_server_udp_packet(method, keys.session_key(), &wire)
-                            else {
-                                continue;
-                            };
-                            if decoded.client_session_id != client_session_id {
-                                continue;
-                            }
-                            if !windows
-                                .check_and_record(decoded.server_session_id, decoded.packet_id)
-                            {
-                                continue;
-                            }
-                            replies.deliver(decoded.source, decoded.payload).await;
-                        }
-                    };
-                    tokio::select! {
-                        () = up => {}
-                        () = down => {}
-                    }
-                })
-            }))
-    }
-}
-
-#[cfg(feature = "outbound")]
-plumbd_core::impl_endpoint_dialers!(
-    tcp for [S, T, U] Ss2022Connector<S, Transport<T>, U>
-    where [S: Send + Sync + 'static, T: TcpDialer<S> + 'static, U: Send + Sync + 'static]
-    via dial_tcp_endpoint
-);
-
-#[cfg(feature = "outbound")]
-plumbd_core::impl_endpoint_dialers!(
-    udp for [S, T, U] Ss2022Connector<S, T, Transport<U>>
-    where [S: Send + Sync + 'static, T: Send + Sync + 'static, U: UdpDialer<S> + 'static]
-    via dial_udp_endpoint
-);
-
-#[cfg(feature = "outbound")]
-impl<S, T, U> AnyDialer for Ss2022Connector<S, Transport<T>, Transport<U>>
-where
-    S: Send + Sync + 'static,
-    T: TcpDialer<S> + 'static,
-    U: UdpDialer<S> + 'static,
-{
-    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
-        Some(self)
-    }
-
-    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
-        Some(self.inner.mappings.clone())
-    }
-
-    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
-        Some(self)
-    }
-
-    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
-        Some(self)
-    }
-
-    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
-        Some(self)
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, T> AnyDialer for Ss2022Connector<S, Transport<T>, NoTransport>
-where
-    S: Send + Sync + 'static,
-    T: TcpDialer<S> + 'static,
-{
-    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<std::net::SocketAddr>> {
-        Some(self)
-    }
-
-    fn as_domain_tcp(&self) -> Option<&dyn TcpDialer<DomainEndpoint>> {
-        Some(self)
-    }
-}
-
-#[cfg(feature = "outbound")]
-impl<S, U> AnyDialer for Ss2022Connector<S, NoTransport, Transport<U>>
-where
-    S: Send + Sync + 'static,
-    U: UdpDialer<S> + 'static,
-{
-    fn connection_pool(&self) -> Option<Arc<dyn plumbd_core::ConnectionPool>> {
-        Some(self.inner.mappings.clone())
-    }
-
-    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<std::net::SocketAddr>> {
-        Some(self)
-    }
-
-    fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
-        Some(self)
-    }
-}
-
-#[cfg(all(test, feature = "outbound"))]
-mod outbound_tests {
-    use super::*;
-    use plumbd_core::BoxFuture;
-    use std::net::SocketAddr;
-
-    #[derive(Clone, Copy)]
-    struct TypedOnlyCarrier;
-
-    impl TcpDialer<SocketAddr> for TypedOnlyCarrier {
-        fn dial_tcp<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _target: &'a SocketAddr,
-        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
-            Box::pin(async { Err(CoreError::Closed) })
-        }
-    }
-
-    impl UdpDialer<SocketAddr> for TypedOnlyCarrier {
-        fn dial_udp<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            _target: &'a SocketAddr,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
-            Box::pin(async { Err(CoreError::Closed) })
-        }
-    }
-
-    #[test]
-    fn ss2022_connector_erases_typed_only_carriers_to_any_dialer() {
-        let server: SocketAddr = "127.0.0.1:8388".parse().unwrap();
-        let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
-        let both =
-            Ss2022Connector::new(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier).unwrap();
-        let tcp_only =
-            Ss2022Connector::tcp_only(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier)
-                .unwrap();
-        let udp_only =
-            Ss2022Connector::udp_only(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier)
-                .unwrap();
-
-        let both_any: &dyn AnyDialer = &both;
-        let tcp_any: &dyn AnyDialer = &tcp_only;
-        let udp_any: &dyn AnyDialer = &udp_only;
-        assert!(both_any.as_domain_tcp().is_some() && both_any.as_domain_udp().is_some());
-        assert!(tcp_any.as_domain_tcp().is_some() && tcp_any.as_domain_udp().is_none());
-        assert!(udp_any.as_domain_tcp().is_none() && udp_any.as_domain_udp().is_some());
-    }
-
-    #[tokio::test]
-    async fn ss2022_connector_rejects_oversized_domain_target_immediately() {
-        let server: SocketAddr = "127.0.0.1:8388".parse().unwrap();
-        let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
-        let conn =
-            Ss2022Connector::new(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier).unwrap();
-        let (root, _cancel) = Context::root();
-        let oversized = DomainEndpoint::new("a".repeat(256), 443);
-        assert!(matches!(
-            conn.dial_tcp(&root, &oversized).await,
-            Err(CoreError::InvalidTarget(_))
-        ));
-        assert!(matches!(
-            conn.dial_udp(&root, &oversized).await,
-            Err(CoreError::InvalidTarget(_))
-        ));
-    }
+    encode_udp_packet(UdpEncodeParams {
+        method,
+        outer_key: session_key,
+        session_key,
+        eih_keys: &[],
+        header_type: HEADER_TYPE_SERVER_PACKET,
+        session_id: server_session_id,
+        packet_id,
+        reply_client_session_id: Some(client_session_id),
+        endpoint: source,
+        payload,
+    })
 }

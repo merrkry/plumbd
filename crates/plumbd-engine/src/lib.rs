@@ -67,8 +67,6 @@ pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
 #[cfg(feature = "anytls-outbound")]
 use plumbd_anytls::AnyTlsConnector;
-#[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
-use plumbd_anytls::AnyTlsError;
 use plumbd_core::{
     AnyDialer, BoxFuture, CancelCause, CancelHandle, Context, CoreError, DomainEndpoint, Endpoint,
     Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome, TcpConn,
@@ -77,8 +75,6 @@ use plumbd_core::{
 use plumbd_dns::{DnsClient, DnsError};
 #[cfg(feature = "hysteria2-outbound")]
 use plumbd_hysteria2::Hysteria2Connector;
-#[cfg(any(feature = "hysteria2-inbound", feature = "hysteria2-outbound"))]
-use plumbd_hysteria2::Hysteria2Error;
 use plumbd_proto::happy_eyeballs::ResolveDialer;
 #[cfg(feature = "http-outbound")]
 use plumbd_proto::http::HttpConnector;
@@ -87,8 +83,6 @@ use plumbd_proto::http::HttpConnector;
 use plumbd_proto::socks5::Socks5Connector;
 #[cfg(feature = "ss2022-outbound")]
 use plumbd_ss2022::Ss2022Connector;
-#[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
-use plumbd_ss2022::Ss2022Error;
 use resources::{Registry, Tier};
 use sessions::SessionRegistry;
 use std::{
@@ -471,33 +465,32 @@ impl DnsClientHandle {
     }
 }
 
-macro_rules! impl_protocol_error_map {
-    ($fn_name:ident, $err_ty:path) => {
-        pub(crate) fn $fn_name(error: $err_ty) -> EngineError {
-            type E = $err_ty;
-            match error {
-                E::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-                E::Core(c) => EngineError::Core(c),
-                E::Io(io) => EngineError::Core(CoreError::Io(io)),
-                other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-            }
-        }
-    };
-}
-
 #[cfg(any(
     feature = "socks5-inbound",
+    feature = "ss2022-inbound",
+    feature = "ss2022-outbound",
     feature = "vless-inbound",
-    feature = "vless-outbound"
+    feature = "vless-outbound",
+    feature = "anytls-inbound",
+    feature = "anytls-outbound",
+    feature = "hysteria2-inbound",
+    feature = "hysteria2-outbound",
 ))]
-impl_protocol_error_map!(map_proto_error, plumbd_proto::ProtoError);
-impl_protocol_error_map!(map_dns_error, DnsError);
-#[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
-impl_protocol_error_map!(map_ss2022_error, Ss2022Error);
-#[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
-impl_protocol_error_map!(map_anytls_error, AnyTlsError);
-#[cfg(any(feature = "hysteria2-inbound", feature = "hysteria2-outbound"))]
-impl_protocol_error_map!(map_hysteria2_error, Hysteria2Error);
+pub(crate) fn map_proto_error(error: plumbd_proto::ProtoError) -> EngineError {
+    match error {
+        plumbd_proto::ProtoError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        other => EngineError::Core(CoreError::from(other)),
+    }
+}
+
+pub(crate) fn map_dns_error(error: DnsError) -> EngineError {
+    match error {
+        DnsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        DnsError::Core(c) => EngineError::Core(c),
+        DnsError::Io(io) => EngineError::Core(CoreError::Io(io)),
+        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
 
 impl Outbound {
     pub async fn dial_tcp(&self, ctx: &Context, destination: &Endpoint) -> Result<TcpConn> {
@@ -626,15 +619,15 @@ impl EngineInner {
                 ) {
                     (Ok(()), Ok(())) => Arc::new(
                         Ss2022Connector::new(server, method, &password, bound)
-                            .map_err(map_ss2022_error)?,
+                            .map_err(map_proto_error)?,
                     ),
                     (Ok(()), Err(_)) => Arc::new(
                         Ss2022Connector::tcp_only(server, method, &password, bound)
-                            .map_err(map_ss2022_error)?,
+                            .map_err(map_proto_error)?,
                     ),
                     (Err(_), Ok(())) => Arc::new(
                         Ss2022Connector::udp_only(server, method, &password, bound)
-                            .map_err(map_ss2022_error)?,
+                            .map_err(map_proto_error)?,
                     ),
                     (Err(err), Err(_)) => return Err(EngineError::Core(err)),
                 }
@@ -657,7 +650,7 @@ impl EngineInner {
                 (&bound as &dyn AnyDialer).require_tcp(&config.server)?;
                 Arc::new(
                     AnyTlsConnector::new(config, bound, graceful.work().clone())
-                        .map_err(map_anytls_error)?
+                        .map_err(map_proto_error)?
                         .with_uot(SingUotV2),
                 )
             }
@@ -667,7 +660,7 @@ impl EngineInner {
                 (&bound as &dyn AnyDialer).require_udp(&config.server)?;
                 Arc::new(
                     Hysteria2Connector::new(config, bound, graceful.work().clone())
-                        .map_err(map_hysteria2_error)?,
+                        .map_err(map_proto_error)?,
                 )
             }
             OutboundSpec::Custom { dialer } => {
