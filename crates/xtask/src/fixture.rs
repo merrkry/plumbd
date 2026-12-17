@@ -50,7 +50,7 @@ fn parse_tun_address(raw: &str) -> std::result::Result<TunAddress, String> {
     Ok(TunAddress { address, prefix })
 }
 
-async fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option<Inbound>)> {
+fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option<Inbound>)> {
     let config = TunConfig {
         name: args.name,
         mtu: args.mtu,
@@ -60,7 +60,7 @@ async fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option
     };
     #[cfg(target_os = "linux")]
     if let Ok(path) = std::env::var("PLUMBD_TEST_WG_PATH") {
-        return wireguard::start(engine, config, &path).await;
+        return wireguard::start(engine, config, &path);
     }
     let system = engine.system().outbound()?;
     let outbound = match args.via_socks5 {
@@ -128,15 +128,7 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
 
         let timeout = Duration::from_secs(args.shutdown_timeout);
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
-        let _resources = tokio::select! {
-            biased;
-            () = &mut shutdown_signal => {
-                engine.abort().await;
-                tracing::info!(event = "engine_stopped", "fixture stopped during startup");
-                return Ok(());
-            }
-            result = start(&engine, args) => result.context("start native TUN fixture")?,
-        };
+        let _resources = start(&engine, args).context("start native TUN fixture")?;
         shutdown_signal.await;
         tracing::info!(event = "engine_stopping", "fixture stopping");
         let outcome = engine.drain(Some(timeout)).await;

@@ -217,7 +217,10 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
             probe(label, path, path)
         });
     }
-    let (engine, _inbound, socks, policy) = rt.block_on(start_in_process_socks5(None))?;
+    let (engine, _inbound, socks, policy) = {
+        let _enter = rt.enter();
+        start_in_process_socks5(None)?
+    };
     let relay = ClientPath::Socks5(socks);
     probe("SOCKS5 → System", relay, relay)?;
     for (label, via) in [
@@ -266,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn alternate_peer_keeps_mapping_after_target_expires() -> Result<()> {
-        let (engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let (engine, _inbound, addr, _) = start_in_process_socks5(None)?;
         let client = ClientPath::Socks5(addr).open().await?;
         let a = UdpSocket::bind("127.0.0.1:0").await?;
         let d = UdpSocket::bind("127.0.0.2:0").await?;
@@ -303,7 +306,7 @@ mod tests {
             tokio::time::resume();
         }
 
-        let (engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let (engine, _inbound, addr, _) = start_in_process_socks5(None)?;
         let path = ClientPath::Socks5(addr);
         let client = path.open().await?;
         let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -347,8 +350,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_targets_share_socks5_until_control_closes() -> Result<()> {
-        let (server, _listener, upstream, _) = start_in_process_socks5(None).await?;
-        let (edge, _inbound, addr, _) = start_in_process_socks5(Some(upstream)).await?;
+        let (server, _listener, upstream, _) = start_in_process_socks5(None)?;
+        let (edge, _inbound, addr, _) = start_in_process_socks5(Some(upstream))?;
         let client = ClientPath::Socks5(addr).open().await?;
         let a = UdpSocket::bind("127.0.0.1:0").await?;
         let b = UdpSocket::bind("127.0.0.2:0").await?;
@@ -437,7 +440,7 @@ mod tests {
             UdpSocket::bind("127.0.0.2:0").await?,
             UdpSocket::bind("127.0.0.2:0").await?,
         ];
-        let (_engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let (_engine, _inbound, addr, _) = start_in_process_socks5(None)?;
         let path = ClientPath::Socks5(addr);
         let clients = [path.open().await?, path.open().await?];
         exercise(&clients, &peers, actions).await

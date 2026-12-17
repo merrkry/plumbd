@@ -456,7 +456,7 @@ impl UdpHandler for StaticForwardPolicy {
 
 /// Start an in-process Rust `Engine` serving an unauthenticated SOCKS5 inbound
 /// forwarded directly over System or through another SOCKS5 server.
-pub(crate) async fn start_in_process_socks5(
+pub(crate) fn start_in_process_socks5(
     via: Option<SocketAddr>,
 ) -> Result<(
     Arc<Engine>,
@@ -485,10 +485,7 @@ pub(crate) async fn start_in_process_socks5(
         },
         Handlers::shared(policy.clone()),
     )?;
-    let inbound = engine
-        .system()
-        .listen("127.0.0.1:0".parse()?, server)
-        .await?;
+    let inbound = engine.system().listen("127.0.0.1:0".parse()?, server)?;
     let addr = inbound.local_addr()?;
     Ok((engine, inbound, addr, policy))
 }
@@ -506,8 +503,10 @@ fn run_generic_relay_test(
         .enable_all()
         .build()?;
 
-    let (socks_engine, _socks_inbound, socks_addr, socks_policy) =
-        rt.block_on(start_in_process_socks5(None))?;
+    let (socks_engine, _socks_inbound, socks_addr, socks_policy) = {
+        let _enter = rt.enter();
+        start_in_process_socks5(None)?
+    };
 
     let mut daemon = PlumbdDaemon::spawn_tun(
         artifacts,

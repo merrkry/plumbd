@@ -923,8 +923,8 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     ) -> Result<Resource<TcpSocket>, types::EngineError> {
         let source = accessor.with(|mut store| Source::get(store.get(), source))?;
         let tcp = match source {
-            Source::System(engine) => engine.system().bind_tcp(address.into()).await,
-            Source::Stack(stack) => stack.bind_tcp(address.into()).await,
+            Source::System(engine) => engine.system().bind_tcp(address.into()),
+            Source::Stack(stack) => stack.bind_tcp(address.into()),
         }
         .map_err(map_engine_error)?;
         accessor.with(|mut store| store.get().push(tcp))
@@ -937,8 +937,8 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     ) -> Result<Resource<HostUdpSocket>, types::EngineError> {
         let source = accessor.with(|mut store| Source::get(store.get(), source))?;
         let udp = match source {
-            Source::System(engine) => engine.system().bind_udp(address.into()).await,
-            Source::Stack(stack) => stack.bind_udp(address.into()).await,
+            Source::System(engine) => engine.system().bind_udp(address.into()),
+            Source::Stack(stack) => stack.bind_udp(address.into()),
         }
         .map_err(map_engine_error)?;
         accessor.with(|mut store| store.get().push(Arc::new(udp)))
@@ -951,8 +951,8 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     ) -> Result<Resource<TcpUdpSockets>, types::EngineError> {
         let source = accessor.with(|mut store| Source::get(store.get(), source))?;
         let sockets = match source {
-            Source::System(engine) => engine.system().bind_both(address.into()).await,
-            Source::Stack(stack) => stack.bind_both(address.into()).await,
+            Source::System(engine) => engine.system().bind_both(address.into()),
+            Source::Stack(stack) => stack.bind_both(address.into()),
         }
         .map_err(map_engine_error)?;
         accessor.with(|mut store| store.get().push(sockets))

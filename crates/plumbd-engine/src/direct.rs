@@ -1,4 +1,4 @@
-use crate::{DatagramSocket, EngineError, Result, proto::EngineInboundHandler};
+use crate::{DatagramSocket, EngineError, Result, dispatch::EngineInboundHandler};
 use bytes::Bytes;
 use plumbd_core::{CancelCause, CancelHandle, Endpoint, ExpiringTable, Graceful, UdpFlow, queue};
 use std::{net::SocketAddr, sync::Arc, time::Duration};

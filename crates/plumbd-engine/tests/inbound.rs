@@ -219,10 +219,9 @@ async fn switch_protocol_on_bound_port_mid_handshake() {
     let tcp = engine
         .system()
         .bind_tcp("127.0.0.1:0".parse().unwrap())
-        .await
         .unwrap();
     let addr = tcp.local_addr();
-    assert!(engine.system().bind_tcp(addr).await.is_err());
+    assert!(engine.system().bind_tcp(addr).is_err());
     let inbound = tcp.into_inbound().unwrap();
     assert_eq!(inbound.local_addr().unwrap(), addr);
     assert_eq!(
@@ -269,8 +268,8 @@ async fn switch_protocol_on_bound_port_mid_handshake() {
     assert_eq!(client.read_u16().await.unwrap(), 0x0502);
     inbound.drain(None).await;
     assert!(inbound.serve(socks()).is_err());
-    let rebound = engine.system().bind_tcp(addr).await.unwrap();
-    assert!(engine.system().bind_tcp(addr).await.is_err());
+    let rebound = engine.system().bind_tcp(addr).unwrap();
+    assert!(engine.system().bind_tcp(addr).is_err());
     drop(rebound);
     let _rebound = TcpListener::bind(addr).await.unwrap();
 }

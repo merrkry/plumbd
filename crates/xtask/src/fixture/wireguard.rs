@@ -14,7 +14,7 @@ fn cidr(prefix: &str) -> Result<IpCidr> {
     Ok(IpCidr::new(prefix.address.into(), prefix.prefix))
 }
 
-async fn link(engine: &Engine, mtu: u16, side: &str, id: u8) -> Result<WireGuard> {
+fn link(engine: &Engine, mtu: u16, side: &str, id: u8) -> Result<WireGuard> {
     let public_key = env::var(format!("WG_{side}_KEY"))?
         .split(',')
         .map(str::parse)
@@ -24,8 +24,7 @@ async fn link(engine: &Engine, mtu: u16, side: &str, id: u8) -> Result<WireGuard
         .context("invalid test peer key")?;
     let socket = engine
         .system()
-        .bind_udp((Ipv4Addr::LOCALHOST, 18000 + u16::from(id)).into())
-        .await?;
+        .bind_udp((Ipv4Addr::LOCALHOST, 18000 + u16::from(id)).into())?;
     Ok(engine.create_wireguard(
         WireGuardConfig {
             name: side.into(),
@@ -47,7 +46,7 @@ async fn link(engine: &Engine, mtu: u16, side: &str, id: u8) -> Result<WireGuard
     )?)
 }
 
-pub(super) async fn start(
+pub(super) fn start(
     engine: &Engine,
     config: TunConfig,
     path: &str,
@@ -57,12 +56,10 @@ pub(super) async fn start(
         "WireGuard fixture requires an isolated namespace"
     );
     let mut builder = engine.ip_stack();
-    let remote = builder.attach(link(engine, config.mtu, "REMOTE", 1).await?)?;
+    let remote = builder.attach(link(engine, config.mtu, "REMOTE", 1)?)?;
     let addresses = config.addresses.clone();
     let client = match path {
-        "between" => builder
-            .attach(link(engine, config.mtu, "CLIENT", 2).await?)?
-            .id(),
+        "between" => builder.attach(link(engine, config.mtu, "CLIENT", 2)?)?.id(),
         "forward" | "proxy" => builder.attach(engine.create_tun(config)?)?.id(),
         _ => anyhow::bail!("unknown WireGuard path {path}"),
     };
@@ -99,7 +96,7 @@ pub(super) async fn start(
             },
             Forward::new(stack.outbound()?),
         )?;
-        Some(stack.listen("192.0.2.1:18888".parse()?, server).await?)
+        Some(stack.listen("192.0.2.1:18888".parse()?, server)?)
     } else {
         None
     };

@@ -156,10 +156,7 @@ fn linux_peer(
 
 async fn exercise(wg: &Path) -> Result<()> {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let udp = engine
-        .system()
-        .bind_udp((Ipv4Addr::LOCALHOST, 0).into())
-        .await?;
+    let udp = engine.system().bind_udp((Ipv4Addr::LOCALHOST, 0).into())?;
     let key = StaticSecret::random();
     let public = PublicKey::from(&key);
     let a = linux_peer(wg, "peer-a", 1, &public, udp.local_addr())?;
@@ -238,7 +235,7 @@ async fn exercise(wg: &Path) -> Result<()> {
 
     // B starts its own handshake while A's two connections are active.
     let second = UdpSocket::bind(inner(2, 2)).await?;
-    let passive = stack.bind_udp(inner(2, 1)).await?;
+    let passive = stack.bind_udp(inner(2, 1))?;
     second.send_to(b"before", passive.local_addr()).await?;
     let (n, sender) = passive.recv_from(&mut data).await?;
     ensure!(sender == second.local_addr()? && &data[..n] == b"before");

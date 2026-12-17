@@ -28,9 +28,9 @@ async fn a_live_udp_transport_delays_only_its_own_network() {
     let other = stack(&peer, b, remote);
     let (link, _wire) = memory::pair(8);
     let independent = stack(&engine, link, local);
-    let socket = underlay.bind_udp(local).await.unwrap();
+    let socket = underlay.bind_udp(local).unwrap();
     let addr = socket.local_addr();
-    let remote = other.bind_udp(remote).await.unwrap();
+    let remote = other.bind_udp(remote).unwrap();
     let destination = remote.local_addr();
 
     let (release, wait) = oneshot::channel();

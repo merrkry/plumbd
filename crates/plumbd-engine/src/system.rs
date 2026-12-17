@@ -424,11 +424,7 @@ async fn dial_tcp_socket(
     ctx: &Context,
     addr: SocketAddr,
 ) -> Result<TcpStream> {
-    let domain = match addr {
-        SocketAddr::V4(_) => Domain::IPV4,
-        SocketAddr::V6(_) => Domain::IPV6,
-    };
-    let raw = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    let raw = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     raw.set_nonblocking(true)?;
     raw.set_tcp_nodelay(true)?;
     platform.configure_socket(&raw, hints)?;
@@ -447,15 +443,11 @@ fn bind_udp_socket(
     hints: &SocketHints,
     addr: SocketAddr,
 ) -> Result<UdpSocket> {
-    let domain = match addr {
-        SocketAddr::V4(_) => Domain::IPV4,
-        SocketAddr::V6(_) => Domain::IPV6,
-    };
     let bind_addr: SocketAddr = match addr {
         SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
         SocketAddr::V6(_) => ([0; 16], 0).into(),
     };
-    let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let raw = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     raw.set_nonblocking(true)?;
     if addr.is_ipv6() && addr.ip().to_canonical().is_ipv6() {
         raw.set_only_v6(true)?;

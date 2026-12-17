@@ -1,24 +1,57 @@
 use crate::{
-    DnsTarget, EngineError, OutboundId, Outcome, Result, SessionInfo,
+    DnsTarget, EngineError, HandlerBinding, Handlers, OutboundId, Outcome, Result, SessionInfo,
+    SessionOrigin,
     handler::Session,
-    proto::EngineInboundHandler,
-    resources::{cancel_on_drop_guard, link_cancel},
-    sessions::SessionGuard,
+    sessions::{SessionGuard, SessionRegistry},
 };
 use plumbd_core::{
-    CancelGuard, Context, CoreError, Endpoint, IncomingTcp, TrafficCounters, TransportProtocol,
-    UdpFlow, WorkGuard, context::CancelOnDrop, relay_tcp_boxed, relay_udp_flow,
+    BoxFuture, CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, CoreError, Endpoint,
+    Graceful, InboundHandler, IncomingTcp, TrafficCounters, TransportProtocol, UdpFlow, WorkGuard,
+    relay_tcp_boxed, relay_udp_flow,
 };
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 use tracing::Instrument;
+
+/// Unified [`InboundHandler`] shared by TUN and every socket protocol inbound.
+#[derive(Clone)]
+pub(crate) struct EngineInboundHandler {
+    pub(crate) sessions: Arc<SessionRegistry>,
+    pub(crate) origin: Option<SessionOrigin>,
+    pub(crate) handlers: HandlerBinding,
+    pub(crate) graceful: Graceful,
+}
+
+impl InboundHandler for EngineInboundHandler {
+    fn handle_tcp(&self, ctx: &Context, request: IncomingTcp) -> BoxFuture<'static, ()> {
+        let handler = self.clone();
+        let ctx = ctx.clone();
+        Box::pin(async move { handler.handle_tcp_session(&ctx, request).await })
+    }
+
+    fn handle_udp(
+        &self,
+        ctx: &Context,
+        source: Option<SocketAddr>,
+        destination: Endpoint,
+        flow: UdpFlow,
+    ) -> BoxFuture<'static, ()> {
+        let handler = self.clone();
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            handler
+                .handle_udp_flow_session(&ctx, source, destination, flow)
+                .await
+        })
+    }
+}
 
 struct Active {
     info: SessionInfo,
     counters: Arc<TrafficCounters>,
     ctx: Context,
     registration: SessionGuard,
-    cancel: plumbd_core::CancelHandle,
+    cancel: CancelHandle,
     _cancel: CancelOnDrop,
 }
 
@@ -33,7 +66,7 @@ impl Active {
     }
 
     fn link_peer(&self, lease: Option<&Context>) -> Option<CancelGuard> {
-        lease.map(|peer| link_cancel(peer, self.cancel.clone()))
+        lease.map(|peer| peer.link_cancel(self.cancel.clone()))
     }
 }
 
@@ -71,7 +104,7 @@ impl EngineInboundHandler {
             ctx,
             registration,
             cancel: cancel.clone(),
-            _cancel: cancel_on_drop_guard(cancel),
+            _cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
         }
     }
 
@@ -84,11 +117,38 @@ impl EngineInboundHandler {
         let (admission, cancel) = graceful.admission().child();
         Ok(DnsSession {
             admission,
-            _inbound: link_cancel(self.graceful.admission(), cancel),
-            _link: link_cancel(graceful.work(), session.cancel.clone()),
+            _inbound: self.graceful.admission().link_cancel(cancel),
+            _link: graceful.work().link_cancel(session.cancel.clone()),
             responder: Arc::new(Responder::new(Arc::new(target))),
             _work: work,
         })
+    }
+
+    async fn route<C, O, F>(
+        &self,
+        session: &Active,
+        incoming: &mut C,
+        invoke: F,
+    ) -> Result<Outcome<O>>
+    where
+        F: for<'a> FnOnce(
+            &'a Handlers,
+            Session<'a, C>,
+        ) -> Result<BoxFuture<'a, Result<Outcome<O>>>>,
+    {
+        let (call, cancel) = session.ctx.child();
+        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (handlers, resource) = self.handlers.acquire(&call)?;
+        let call = resource.as_ref().map_or(&call, |r| &r.ctx);
+        let fut = invoke(
+            &handlers,
+            Session {
+                ctx: call,
+                info: &session.info,
+                incoming,
+            },
+        )?;
+        call.run(fut).await.map_err(CoreError::Cancelled)?
     }
 
     pub(crate) async fn handle_tcp_session(&self, parent: &Context, incoming: IncomingTcp) {
@@ -110,18 +170,10 @@ impl EngineInboundHandler {
         session: &Active,
         incoming: &mut IncomingTcp,
     ) -> Result<Outcome<plumbd_core::TcpConn>> {
-        let ctx = &session.ctx;
-        let (call, cancel) = ctx.child();
-        let _guard = cancel_on_drop_guard(cancel);
-        let (handlers, resource) = self.handlers.acquire(&call)?;
-        let call = resource.as_ref().map_or(&call, |r| &r.ctx);
-        call.run(handlers.tcp()?.handle_tcp(Session {
-            ctx: call,
-            info: &session.info,
-            incoming,
-        }))
+        self.route(session, incoming, |handlers, sess| {
+            Ok(handlers.tcp()?.handle_tcp(sess))
+        })
         .await
-        .map_err(CoreError::Cancelled)?
     }
 
     async fn tcp(&self, session: &Active, mut incoming: IncomingTcp) -> Result<()> {
@@ -181,18 +233,10 @@ impl EngineInboundHandler {
         session: &Active,
         flow: &mut UdpFlow,
     ) -> Result<Outcome<plumbd_core::UdpConn>> {
-        let ctx = &session.ctx;
-        let (call, cancel) = ctx.child();
-        let _guard = cancel_on_drop_guard(cancel);
-        let (handlers, resource) = self.handlers.acquire(&call)?;
-        let call = resource.as_ref().map_or(&call, |r| &r.ctx);
-        call.run(handlers.udp()?.handle_udp(Session {
-            ctx: call,
-            info: &session.info,
-            incoming: flow,
-        }))
+        self.route(session, flow, |handlers, sess| {
+            Ok(handlers.udp()?.handle_udp(sess))
+        })
         .await
-        .map_err(CoreError::Cancelled)?
     }
 
     async fn udp(&self, session: &Active, mut flow: UdpFlow) -> Result<()> {
@@ -219,7 +263,7 @@ impl EngineInboundHandler {
                         };
                         session.counters.add_tx(query.len() as u64, 1);
                         let (query_ctx, cancel) = ctx.child();
-                        let _guard = cancel_on_drop_guard(cancel);
+                        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
                         if let Some(reply) = dns.responder.respond(&query_ctx, &query, false).await {
                             let len = reply.len();
                             if flow.send(reply.into()).await.is_err() { break; }
@@ -239,7 +283,7 @@ impl crate::Engine {
     pub async fn handle_tcp(
         &self,
         ctx: &Context,
-        handlers: impl Into<crate::HandlerBinding>,
+        handlers: impl Into<HandlerBinding>,
         incoming: &mut IncomingTcp,
     ) -> Result<Outcome<plumbd_core::TcpConn>> {
         let call = self.internal_call(ctx)?;
@@ -257,7 +301,7 @@ impl crate::Engine {
     pub async fn handle_udp(
         &self,
         ctx: &Context,
-        handlers: impl Into<crate::HandlerBinding>,
+        handlers: impl Into<HandlerBinding>,
         source: Option<SocketAddr>,
         destination: Endpoint,
         flow: &mut UdpFlow,
@@ -268,7 +312,7 @@ impl crate::Engine {
         handler.route_udp(&session, flow).await
     }
 
-    fn internal_handler(&self, handlers: crate::HandlerBinding) -> EngineInboundHandler {
+    fn internal_handler(&self, handlers: HandlerBinding) -> EngineInboundHandler {
         EngineInboundHandler {
             sessions: self.inner.sessions.clone(),
             origin: None,

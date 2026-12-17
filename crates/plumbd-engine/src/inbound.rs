@@ -3,7 +3,7 @@
 use crate::{
     DatagramSocket, DnsTarget, Engine, EngineError, EngineInner, EnginePhase, HandlerBinding,
     Inbound, InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports, direct,
-    proto::EngineInboundHandler,
+    dispatch::EngineInboundHandler,
     resources::Call,
     socket::{BoundTcp, DatagramInput},
 };
@@ -47,29 +47,75 @@ impl Source {
     }
 }
 
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "socks5-inbound",
+    feature = "vless-inbound",
+    feature = "anytls-inbound"
+))]
+trait DynStreamService: Send + Sync {
+    fn serve<'a>(
+        &'a self,
+        ctx: &'a Context,
+        admission: &'a Context,
+        input: StreamInput,
+    ) -> plumbd_core::BoxFuture<'a, ()>;
+}
+
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "socks5-inbound",
+    feature = "vless-inbound",
+    feature = "anytls-inbound"
+))]
+struct BoundStream<S> {
+    server: Arc<S>,
+    handler: Arc<dyn plumbd_core::InboundHandler>,
+}
+
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "socks5-inbound",
+    feature = "vless-inbound",
+    feature = "anytls-inbound"
+))]
+impl<S: StreamServer + Send + Sync> DynStreamService for BoundStream<S> {
+    fn serve<'a>(
+        &'a self,
+        ctx: &'a Context,
+        admission: &'a Context,
+        input: StreamInput,
+    ) -> plumbd_core::BoxFuture<'a, ()> {
+        Box::pin(
+            self.server
+                .serve(ctx, admission, input, self.handler.clone()),
+        )
+    }
+}
+
+#[cfg(any(
+    feature = "http-inbound",
+    feature = "socks5-inbound",
+    feature = "vless-inbound",
+    feature = "anytls-inbound"
+))]
+fn stream_service<S: StreamServer + Send + Sync + 'static>(
+    server: Arc<S>,
+    handler: Arc<dyn plumbd_core::InboundHandler>,
+) -> Service {
+    Service::Stream(Arc::new(BoundStream { server, handler }))
+}
+
 enum Service {
     Direct(Arc<EngineInboundHandler>, Endpoint, Duration),
     Dns(Arc<listener::Server>),
-    #[cfg(feature = "http-inbound")]
-    Http(
-        Arc<plumbd_proto::http::server::Server>,
-        Arc<EngineInboundHandler>,
-    ),
-    #[cfg(feature = "socks5-inbound")]
-    Socks5(
-        Arc<plumbd_proto::socks5::server::Server>,
-        Arc<EngineInboundHandler>,
-    ),
-    #[cfg(feature = "vless-inbound")]
-    Vless(
-        plumbd_vless::server::Server,
-        Arc<dyn plumbd_core::InboundHandler>,
-    ),
-    #[cfg(feature = "anytls-inbound")]
-    AnyTls(
-        Arc<plumbd_anytls::server::Server>,
-        Arc<dyn plumbd_core::InboundHandler>,
-    ),
+    #[cfg(any(
+        feature = "http-inbound",
+        feature = "socks5-inbound",
+        feature = "vless-inbound",
+        feature = "anytls-inbound"
+    ))]
+    Stream(Arc<dyn DynStreamService>),
     #[cfg(feature = "ss2022-inbound")]
     Shadowsocks2022(Arc<plumbd_ss2022::server::UdpService>),
     #[cfg(feature = "hysteria2-inbound")]
@@ -114,7 +160,7 @@ impl Server {
                 Self {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
-                        Ok(Service::Http(server.clone(), prepare(source)?))
+                        Ok(stream_service(server.clone(), prepare(source)?))
                     }),
                 }
             }
@@ -134,7 +180,7 @@ impl Server {
                 Self {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
-                        Ok(Service::Socks5(server.clone(), prepare(source)?))
+                        Ok(stream_service(server.clone(), prepare(source)?))
                     }),
                 }
             }
@@ -146,8 +192,8 @@ impl Server {
                 Self {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
-                        Ok(Service::Vless(
-                            prepared.attach(source.graceful.work()),
+                        Ok(stream_service(
+                            Arc::new(prepared.attach(source.graceful.work())),
                             prepare(source)?,
                         ))
                     }),
@@ -162,7 +208,7 @@ impl Server {
                 Self {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
-                        Ok(Service::AnyTls(
+                        Ok(stream_service(
                             server.clone(),
                             SingUotV2.wrap(prepare(source)?),
                         ))
@@ -236,22 +282,13 @@ impl Service {
                     .await
             }
             Self::Dns(server) => server.serve(ctx, admission, input.stream).await,
-            #[cfg(feature = "http-inbound")]
-            Self::Http(server, handler) => {
-                server.serve(ctx, admission, input, handler.clone()).await
-            }
-            #[cfg(feature = "socks5-inbound")]
-            Self::Socks5(server, handler) => {
-                server.serve(ctx, admission, input, handler.clone()).await
-            }
-            #[cfg(feature = "vless-inbound")]
-            Self::Vless(server, handler) => {
-                server.serve(ctx, admission, input, handler.clone()).await
-            }
-            #[cfg(feature = "anytls-inbound")]
-            Self::AnyTls(server, handler) => {
-                server.serve(ctx, admission, input, handler.clone()).await
-            }
+            #[cfg(any(
+                feature = "http-inbound",
+                feature = "socks5-inbound",
+                feature = "vless-inbound",
+                feature = "anytls-inbound"
+            ))]
+            Self::Stream(service) => service.serve(ctx, admission, input).await,
             #[cfg(feature = "ss2022-inbound")]
             Self::Shadowsocks2022(service) => {
                 service
@@ -333,7 +370,7 @@ fn start_udp(
             feature = "anytls-inbound",
             feature = "vless-inbound"
         ))]
-        _ => Err(incompatible()),
+        Service::Stream(_) => Err(incompatible()),
     }
 }
 
@@ -349,10 +386,82 @@ pub(crate) enum BoundInput {
     Both(BoundTcp, DatagramInput),
 }
 
+impl BoundInput {
+    fn transports(&self) -> Transports {
+        match self {
+            Self::Tcp(_) => Transports::Tcp,
+            Self::Udp(_) => Transports::Udp,
+            Self::Both(..) => Transports::Both,
+        }
+    }
+
+    fn supports(&self, service: &Service) -> bool {
+        #[cfg(feature = "hysteria2-inbound")]
+        if matches!(service, Service::Hysteria2(..)) {
+            return matches!(self, Self::Udp(DatagramInput::Native(_)));
+        }
+        let _ = service;
+        true
+    }
+}
+
 enum State {
     Bound(BoundInput),
     Serving(Selection),
     Closed,
+}
+
+impl State {
+    fn serve(
+        &mut self,
+        next: Arc<Service>,
+        graceful: &Graceful,
+        has_udp: bool,
+    ) -> Result<Option<Arc<Service>>> {
+        match self {
+            Self::Serving(selection) => {
+                if has_udp && !selection.read().compatible_udp(&next) {
+                    return Err(incompatible());
+                }
+                Ok(Some(std::mem::replace(&mut *selection.write(), next)))
+            }
+            Self::Closed => Err(EngineError::Closed),
+            Self::Bound(input) => {
+                if !input.supports(&next) {
+                    return Err(incompatible());
+                }
+                if !graceful.is_admitting() {
+                    return Err(EngineError::Closed);
+                }
+                let Self::Bound(input) = std::mem::replace(self, Self::Closed) else {
+                    unreachable!()
+                };
+                let (tcp, udp) = match input {
+                    BoundInput::Tcp(tcp) => (Some(tcp), None),
+                    BoundInput::Udp(udp) => (None, Some(udp)),
+                    BoundInput::Both(tcp, udp) => (Some(tcp), Some(udp)),
+                };
+                let tcp = tcp
+                    .map(BoundTcp::listen)
+                    .transpose()
+                    .map_err(CoreError::Io)?;
+                let selection = Arc::new(RwLock::new(next.clone()));
+                if let Some(tcp) = tcp {
+                    let current = selection.clone();
+                    accept_tcp(tcp, graceful, move |ctx, admission, input| {
+                        let service = current.read().clone();
+                        async move { service.stream(&ctx, &admission, input).await }
+                    })
+                    .map_err(|_| EngineError::Closed)?;
+                }
+                if let Some(socket) = udp {
+                    start_udp(socket, graceful, &next, selection.clone())?;
+                }
+                *self = Self::Serving(selection);
+                Ok(None)
+            }
+        }
+    }
 }
 
 pub struct Listener {
@@ -379,51 +488,11 @@ impl Inbound {
             return Err(incompatible());
         }
         let next = Arc::new((server.attach)(&listener.source)?);
-        let mut state = listener.state.lock();
-        match &*state {
-            State::Serving(selection) => {
-                if server.transports.udp() && !selection.read().compatible_udp(&next) {
-                    return Err(incompatible());
-                }
-                let old = std::mem::replace(&mut *selection.write(), next);
-                drop(state);
-                drop(old);
-                return Ok(());
-            }
-            #[cfg(feature = "hysteria2-inbound")]
-            State::Bound(BoundInput::Udp(DatagramInput::Supplied(_)))
-                if matches!(&*next, Service::Hysteria2(..)) =>
-            {
-                return Err(incompatible());
-            }
-            State::Bound(_) => {}
-            State::Closed => return Err(incompatible()),
-        }
-        let State::Bound(input) = std::mem::replace(&mut *state, State::Closed) else {
-            unreachable!()
-        };
-        let (tcp, udp) = match input {
-            BoundInput::Tcp(tcp) => (Some(tcp), None),
-            BoundInput::Udp(udp) => (None, Some(udp)),
-            BoundInput::Both(tcp, udp) => (Some(tcp), Some(udp)),
-        };
-        let tcp = tcp
-            .map(BoundTcp::listen)
-            .transpose()
-            .map_err(CoreError::Io)?;
-        let selection = Arc::new(RwLock::new(next.clone()));
-        if let Some(socket) = udp {
-            start_udp(socket, graceful, &next, selection.clone())?;
-        }
-        if let Some(tcp) = tcp {
-            let current = selection.clone();
-            accept_tcp(tcp, graceful, move |ctx, admission, input| {
-                let service = current.read().clone();
-                async move { service.stream(&ctx, &admission, input).await }
-            })
-            .map_err(|_| EngineError::Closed)?;
-        }
-        *state = State::Serving(selection);
+        let replaced = listener
+            .state
+            .lock()
+            .serve(next, graceful, server.transports.udp())?;
+        drop(replaced);
         Ok(())
     }
 }
@@ -470,23 +539,17 @@ impl EngineInner {
         input: BoundInput,
         stack: Option<&Graceful>,
     ) -> Result<Inbound> {
-        let id = self.registry.alloc_inbound_id()?;
-        let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
-        let listener = Listener {
+        let transports = input.transports();
+        self.registry.inbound(stack, |id, graceful| Listener {
             address,
             source: Source {
                 sessions: self.sessions.clone(),
                 id: Some(id),
-                graceful: graceful.clone(),
+                graceful,
             },
-            transports: match &input {
-                BoundInput::Tcp(_) => Transports::Tcp,
-                BoundInput::Udp(_) => Transports::Udp,
-                BoundInput::Both(..) => Transports::Both,
-            },
+            transports,
             state: Mutex::new(State::Bound(input)),
-        };
-        self.registry.commit_inbound(id, graceful, listener, stack)
+        })
     }
 }
 
