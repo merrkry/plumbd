@@ -31,11 +31,11 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "test-util"] }
 tokio-rustls.workspace = true
 
 [lints]

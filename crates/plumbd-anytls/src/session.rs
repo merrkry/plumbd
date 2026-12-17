@@ -1231,201 +1231,181 @@ pub(crate) async fn run_server_session<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
 
-    #[tokio::test(start_paused = true)]
-    async fn synack_watchdog_fires_on_silent_server() {
-        let (ctx, _cancel) = Context::root();
-        let (client_io, _silent_server) = tokio::io::duplex(64 * 1024);
-        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
-        let sess = ClientSession::connect(
-            &ctx,
-            client_io,
-            &[0u8; 32],
-            scheme_tx,
-            scheme_rx,
-            || {},
-            || {},
-        )
-        .await
-        .unwrap();
+    #[cfg(feature = "outbound")]
+    mod outbound_tests {
+        use super::*;
+        use tokio::io::AsyncReadExt;
 
-        let mut stream = sess
-            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+        #[tokio::test(start_paused = true)]
+        async fn synack_watchdog_fires_on_silent_server() {
+            let (ctx, _cancel) = Context::root();
+            let (client_io, _silent_server) = tokio::io::duplex(64 * 1024);
+            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+            let sess = ClientSession::connect(
+                &ctx,
+                client_io,
+                &[0u8; 32],
+                scheme_tx,
+                scheme_rx,
+                || {},
+                || {},
+            )
             .await
             .unwrap();
 
-        let read_fut = tokio::spawn(async move {
-            let mut buf = [0u8; 16];
-            stream.read(&mut buf).await
-        });
-
-        tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_millis(10)).await;
-        let err = read_fut.await.unwrap().unwrap_err();
-        assert!(
-            err.to_string().contains("SYNACK timed out"),
-            "unexpected error: {err}"
-        );
-        assert!(sess.is_closed());
-    }
-
-    #[tokio::test]
-    async fn notify_mid_frame_does_not_desync_reader() {
-        let (ctx, _cancel) = Context::root();
-        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
-        let sess = ClientSession::connect(
-            &ctx,
-            client_io,
-            &[0u8; 32],
-            scheme_tx,
-            scheme_rx,
-            || {},
-            || {},
-        )
-        .await
-        .unwrap();
-
-        let mut s1 = sess
-            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
-            .await
-            .unwrap();
-
-        // Build a 100-byte Push for stream 1 whose tail contains an encoded Push for stream 2.
-        let mut fake_s2 = BytesMut::new();
-        encode_frame(
-            &Frame::Push {
-                sid: 2,
-                data: Bytes::from_static(b"INJECTED-BY-STREAM-1-PAYLOAD-0123456789abc"),
-            },
-            &mut fake_s2,
-        );
-        let mut s1_payload = vec![b'A'; 100 - fake_s2.len()];
-        s1_payload.extend_from_slice(&fake_s2);
-        assert_eq!(s1_payload.len(), 100);
-
-        let mut wire = BytesMut::new();
-        encode_frame(
-            &Frame::SynAck {
-                sid: 1,
-                error: None,
-            },
-            &mut wire,
-        );
-        encode_frame(
-            &Frame::Push {
-                sid: 1,
-                data: Bytes::from(s1_payload.clone()),
-            },
-            &mut wire,
-        );
-
-        // Deliver SynAck + first part of stream 1 Push, pausing right before `fake_s2`.
-        let split_at = wire.len() - fake_s2.len();
-        server_io.write_all(&wire[..split_at]).await.unwrap();
-        server_io.flush().await.unwrap();
-        tokio::task::yield_now().await;
-
-        // Open stream 2 (fires `state_notify` mid-frame!).
-        let mut s2 = sess
-            .open(&Endpoint::Ip("127.0.0.1:81".parse().unwrap()))
-            .await
-            .unwrap();
-        tokio::task::yield_now().await;
-
-        // Deliver the remaining bytes of stream 1 Push plus a real Push + Fin for stream 2.
-        let mut tail = BytesMut::new();
-        tail.extend_from_slice(&wire[split_at..]);
-        encode_frame(
-            &Frame::SynAck {
-                sid: 2,
-                error: None,
-            },
-            &mut tail,
-        );
-        encode_frame(
-            &Frame::Push {
-                sid: 2,
-                data: Bytes::from_static(b"legit-s2"),
-            },
-            &mut tail,
-        );
-        encode_frame(&Frame::Fin { sid: 2 }, &mut tail);
-        server_io.write_all(&tail).await.unwrap();
-        server_io.flush().await.unwrap();
-
-        // Stream 1 receives its full 100 bytes intact; stream 2 receives ONLY "legit-s2".
-        let mut got_s1 = vec![0u8; 100];
-        s1.read_exact(&mut got_s1).await.unwrap();
-        assert_eq!(got_s1, s1_payload);
-
-        let mut got_s2 = Vec::new();
-        s2.read_to_end(&mut got_s2).await.unwrap();
-        assert_eq!(got_s2, b"legit-s2");
-    }
-
-    #[tokio::test]
-    async fn drop_triggered_fin_follows_settings_and_queued_push() {
-        let (ctx, _cancel) = Context::root();
-        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
-        let sess = ClientSession::connect(
-            &ctx,
-            client_io,
-            &[0u8; 32],
-            scheme_tx,
-            scheme_rx,
-            || {},
-            || {},
-        )
-        .await
-        .unwrap();
-
-        // Open stream 1, write payload, flush, and immediately drop without yielding.
-        // Also fill writes_tx or race the writer so drop-FIN must never jump ahead of
-        // Settings, Syn, or Push.
-        let mut s1 = sess
-            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
-            .await
-            .unwrap();
-        s1.write_all(b"payload-before-drop").await.unwrap();
-        s1.flush().await.unwrap();
-        drop(s1);
-
-        // Consume auth preamble (32-byte hash + 2-byte pad len + padding).
-        let mut header = [0u8; 34];
-        server_io.read_exact(&mut header).await.unwrap();
-        let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
-        let mut pad = vec![0u8; pad_len];
-        server_io.read_exact(&mut pad).await.unwrap();
-
-        let mut reader = FrameReader::new(server_io);
-        let mut seen = Vec::new();
-        while seen.len() < 4 {
-            let frame = tokio::time::timeout(Duration::from_secs(2), reader.read_next())
+            let mut stream = sess
+                .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
                 .await
-                .unwrap()
-                .unwrap()
                 .unwrap();
-            match frame {
-                Frame::Waste => continue,
-                other => seen.push(other),
-            }
+
+            let read_fut = tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                stream.read(&mut buf).await
+            });
+
+            tokio::time::advance(HANDSHAKE_TIMEOUT + Duration::from_millis(10)).await;
+            let err = read_fut.await.unwrap().unwrap_err();
+            assert!(
+                err.to_string().contains("SYNACK timed out"),
+                "unexpected error: {err}"
+            );
+            assert!(sess.is_closed());
         }
 
-        assert!(matches!(seen[0], Frame::Settings(_)), "got {seen:?}");
-        assert!(matches!(seen[1], Frame::Syn { sid: 1 }), "got {seen:?}");
-        let mut pushed = Vec::new();
-        for f in &seen[2..] {
-            match f {
-                Frame::Push { sid: 1, data } => pushed.extend_from_slice(data),
-                Frame::Fin { sid: 1 } => break,
-                other => panic!("unexpected frame before Fin: {other:?}"),
-            }
+        #[tokio::test]
+        async fn notify_mid_frame_does_not_desync_reader() {
+            let (ctx, _cancel) = Context::root();
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+            let sess = ClientSession::connect(
+                &ctx,
+                client_io,
+                &[0u8; 32],
+                scheme_tx,
+                scheme_rx,
+                || {},
+                || {},
+            )
+            .await
+            .unwrap();
+
+            let mut s1 = sess
+                .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+                .await
+                .unwrap();
+
+            // Build a 100-byte Push for stream 1 whose tail contains an encoded Push for stream 2.
+            let mut fake_s2 = BytesMut::new();
+            encode_frame(
+                &Frame::Push {
+                    sid: 2,
+                    data: Bytes::from_static(b"INJECTED-BY-STREAM-1-PAYLOAD-0123456789abc"),
+                },
+                &mut fake_s2,
+            );
+            let mut s1_payload = vec![b'A'; 100 - fake_s2.len()];
+            s1_payload.extend_from_slice(&fake_s2);
+            assert_eq!(s1_payload.len(), 100);
+
+            let mut wire = BytesMut::new();
+            encode_frame(
+                &Frame::SynAck {
+                    sid: 1,
+                    error: None,
+                },
+                &mut wire,
+            );
+            encode_frame(
+                &Frame::Push {
+                    sid: 1,
+                    data: Bytes::from(s1_payload.clone()),
+                },
+                &mut wire,
+            );
+
+            // Deliver SynAck + first part of stream 1 Push, pausing right before `fake_s2`.
+            let split_at = wire.len() - fake_s2.len();
+            server_io.write_all(&wire[..split_at]).await.unwrap();
+            server_io.flush().await.unwrap();
+            tokio::task::yield_now().await;
+
+            // Open stream 2 (fires `state_notify` mid-frame!).
+            let mut s2 = sess
+                .open(&Endpoint::Ip("127.0.0.1:81".parse().unwrap()))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+
+            // Deliver the remaining bytes of stream 1 Push plus a real Push + Fin for stream 2.
+            let mut tail = BytesMut::new();
+            tail.extend_from_slice(&wire[split_at..]);
+            encode_frame(
+                &Frame::SynAck {
+                    sid: 2,
+                    error: None,
+                },
+                &mut tail,
+            );
+            encode_frame(
+                &Frame::Push {
+                    sid: 2,
+                    data: Bytes::from_static(b"legit-s2"),
+                },
+                &mut tail,
+            );
+            encode_frame(&Frame::Fin { sid: 2 }, &mut tail);
+            server_io.write_all(&tail).await.unwrap();
+            server_io.flush().await.unwrap();
+
+            // Stream 1 receives its full 100 bytes intact; stream 2 receives ONLY "legit-s2".
+            let mut got_s1 = vec![0u8; 100];
+            s1.read_exact(&mut got_s1).await.unwrap();
+            assert_eq!(got_s1, s1_payload);
+
+            let mut got_s2 = Vec::new();
+            s2.read_to_end(&mut got_s2).await.unwrap();
+            assert_eq!(got_s2, b"legit-s2");
         }
-        // If addr and payload arrived in separate Push frames, read until Fin.
-        if !matches!(seen.last(), Some(Frame::Fin { sid: 1 })) {
-            loop {
+
+        #[tokio::test]
+        async fn drop_triggered_fin_follows_settings_and_queued_push() {
+            let (ctx, _cancel) = Context::root();
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+            let sess = ClientSession::connect(
+                &ctx,
+                client_io,
+                &[0u8; 32],
+                scheme_tx,
+                scheme_rx,
+                || {},
+                || {},
+            )
+            .await
+            .unwrap();
+
+            // Open stream 1, write payload, flush, and immediately drop without yielding.
+            // Also fill writes_tx or race the writer so drop-FIN must never jump ahead of
+            // Settings, Syn, or Push.
+            let mut s1 = sess
+                .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
+                .await
+                .unwrap();
+            s1.write_all(b"payload-before-drop").await.unwrap();
+            s1.flush().await.unwrap();
+            drop(s1);
+
+            // Consume auth preamble (32-byte hash + 2-byte pad len + padding).
+            let mut header = [0u8; 34];
+            server_io.read_exact(&mut header).await.unwrap();
+            let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
+            let mut pad = vec![0u8; pad_len];
+            server_io.read_exact(&mut pad).await.unwrap();
+
+            let mut reader = FrameReader::new(server_io);
+            let mut seen = Vec::new();
+            while seen.len() < 4 {
                 let frame = tokio::time::timeout(Duration::from_secs(2), reader.read_next())
                     .await
                     .unwrap()
@@ -1433,95 +1413,49 @@ mod tests {
                     .unwrap();
                 match frame {
                     Frame::Waste => continue,
-                    Frame::Push { sid: 1, data } => pushed.extend_from_slice(&data),
-                    Frame::Fin { sid: 1 } => break,
-                    other => panic!("unexpected frame: {other:?}"),
+                    other => seen.push(other),
                 }
             }
+
+            assert!(matches!(seen[0], Frame::Settings(_)), "got {seen:?}");
+            assert!(matches!(seen[1], Frame::Syn { sid: 1 }), "got {seen:?}");
+            let mut pushed = Vec::new();
+            for f in &seen[2..] {
+                match f {
+                    Frame::Push { sid: 1, data } => pushed.extend_from_slice(data),
+                    Frame::Fin { sid: 1 } => break,
+                    other => panic!("unexpected frame before Fin: {other:?}"),
+                }
+            }
+            // If addr and payload arrived in separate Push frames, read until Fin.
+            if !matches!(seen.last(), Some(Frame::Fin { sid: 1 })) {
+                loop {
+                    let frame = tokio::time::timeout(Duration::from_secs(2), reader.read_next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    match frame {
+                        Frame::Waste => continue,
+                        Frame::Push { sid: 1, data } => pushed.extend_from_slice(&data),
+                        Frame::Fin { sid: 1 } => break,
+                        other => panic!("unexpected frame: {other:?}"),
+                    }
+                }
+            }
+            assert!(
+                pushed.ends_with(b"payload-before-drop"),
+                "payload truncated before Fin: {pushed:?}"
+            );
         }
-        assert!(
-            pushed.ends_with(b"payload-before-drop"),
-            "payload truncated before Fin: {pushed:?}"
-        );
-    }
 
-    #[tokio::test]
-    async fn remote_fin_does_not_fire_idle_until_handle_drops() {
-        let (ctx, _cancel) = Context::root();
-        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
-        let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
-        let idle_count = Arc::new(AtomicU32::new(0));
-        let idle_counter = idle_count.clone();
-
-        let sess = ClientSession::connect(
-            &ctx,
-            client_io,
-            &[0u8; 32],
-            scheme_tx,
-            scheme_rx,
-            move || {
-                idle_counter.fetch_add(1, Ordering::AcqRel);
-            },
-            || {},
-        )
-        .await
-        .unwrap();
-
-        let mut s1 = sess
-            .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
-            .await
-            .unwrap();
-
-        // Drain client auth preamble and reply with SynAck + Push + Fin.
-        let mut header = [0u8; 34];
-        server_io.read_exact(&mut header).await.unwrap();
-        let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
-        let mut pad = vec![0u8; pad_len];
-        server_io.read_exact(&mut pad).await.unwrap();
-
-        let mut reply = BytesMut::new();
-        encode_frame(
-            &Frame::SynAck {
-                sid: 1,
-                error: None,
-            },
-            &mut reply,
-        );
-        encode_frame(
-            &Frame::Push {
-                sid: 1,
-                data: Bytes::from_static(b"hi"),
-            },
-            &mut reply,
-        );
-        encode_frame(&Frame::Fin { sid: 1 }, &mut reply);
-        server_io.write_all(&reply).await.unwrap();
-        server_io.flush().await.unwrap();
-
-        let mut data = Vec::new();
-        s1.read_to_end(&mut data).await.unwrap();
-        assert_eq!(data, b"hi");
-        // Stream handle is still alive, so the session must not report idle yet.
-        assert_eq!(idle_count.load(Ordering::Acquire), 0);
-
-        // Calling shutdown on a remotely closed handle must also not fire idle early.
-        s1.shutdown().await.unwrap();
-        assert_eq!(idle_count.load(Ordering::Acquire), 0);
-
-        drop(s1);
-        assert_eq!(idle_count.load(Ordering::Acquire), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_drop_and_synack_fires_idle_once() {
-        for _ in 0..200 {
+        #[tokio::test]
+        async fn remote_fin_does_not_fire_idle_until_handle_drops() {
             let (ctx, _cancel) = Context::root();
             let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
             let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
             let idle_count = Arc::new(AtomicU32::new(0));
             let idle_counter = idle_count.clone();
-            let idle_notify = Arc::new(Notify::new());
-            let idle_wake = idle_notify.clone();
 
             let sess = ClientSession::connect(
                 &ctx,
@@ -1531,18 +1465,18 @@ mod tests {
                 scheme_rx,
                 move || {
                     idle_counter.fetch_add(1, Ordering::AcqRel);
-                    idle_wake.notify_waiters();
                 },
                 || {},
             )
             .await
             .unwrap();
 
-            let s1 = sess
+            let mut s1 = sess
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
                 .await
                 .unwrap();
 
+            // Drain client auth preamble and reply with SynAck + Push + Fin.
             let mut header = [0u8; 34];
             server_io.read_exact(&mut header).await.unwrap();
             let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
@@ -1557,32 +1491,103 @@ mod tests {
                 },
                 &mut reply,
             );
-
-            let drop_task = tokio::spawn(async move {
-                drop(s1);
-            });
+            encode_frame(
+                &Frame::Push {
+                    sid: 1,
+                    data: Bytes::from_static(b"hi"),
+                },
+                &mut reply,
+            );
+            encode_frame(&Frame::Fin { sid: 1 }, &mut reply);
             server_io.write_all(&reply).await.unwrap();
             server_io.flush().await.unwrap();
-            drop_task.await.unwrap();
 
-            let notified = idle_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if idle_count.load(Ordering::Acquire) == 0 {
-                tokio::time::timeout(Duration::from_secs(2), notified)
+            let mut data = Vec::new();
+            s1.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"hi");
+            // Stream handle is still alive, so the session must not report idle yet.
+            assert_eq!(idle_count.load(Ordering::Acquire), 0);
+
+            // Calling shutdown on a remotely closed handle must also not fire idle early.
+            s1.shutdown().await.unwrap();
+            assert_eq!(idle_count.load(Ordering::Acquire), 0);
+
+            drop(s1);
+            assert_eq!(idle_count.load(Ordering::Acquire), 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_drop_and_synack_fires_idle_once() {
+            for _ in 0..200 {
+                let (ctx, _cancel) = Context::root();
+                let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+                let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
+                let idle_count = Arc::new(AtomicU32::new(0));
+                let idle_counter = idle_count.clone();
+                let idle_notify = Arc::new(Notify::new());
+                let idle_wake = idle_notify.clone();
+
+                let sess = ClientSession::connect(
+                    &ctx,
+                    client_io,
+                    &[0u8; 32],
+                    scheme_tx,
+                    scheme_rx,
+                    move || {
+                        idle_counter.fetch_add(1, Ordering::AcqRel);
+                        idle_wake.notify_waiters();
+                    },
+                    || {},
+                )
+                .await
+                .unwrap();
+
+                let s1 = sess
+                    .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
                     .await
                     .unwrap();
+
+                let mut header = [0u8; 34];
+                server_io.read_exact(&mut header).await.unwrap();
+                let pad_len = usize::from(u16::from_be_bytes([header[32], header[33]]));
+                let mut pad = vec![0u8; pad_len];
+                server_io.read_exact(&mut pad).await.unwrap();
+
+                let mut reply = BytesMut::new();
+                encode_frame(
+                    &Frame::SynAck {
+                        sid: 1,
+                        error: None,
+                    },
+                    &mut reply,
+                );
+
+                let drop_task = tokio::spawn(async move {
+                    drop(s1);
+                });
+                server_io.write_all(&reply).await.unwrap();
+                server_io.flush().await.unwrap();
+                drop_task.await.unwrap();
+
+                let notified = idle_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if idle_count.load(Ordering::Acquire) == 0 {
+                    tokio::time::timeout(Duration::from_secs(2), notified)
+                        .await
+                        .unwrap();
+                }
+                tokio::task::yield_now().await;
+                assert_eq!(idle_count.load(Ordering::Acquire), 1);
+                sess.close();
             }
-            tokio::task::yield_now().await;
-            assert_eq!(idle_count.load(Ordering::Acquire), 1);
-            sess.close();
         }
     }
 
     #[cfg(feature = "inbound")]
     #[tokio::test]
     async fn server_enforces_max_streams_after_client_fin() {
-        use plumbd_core::{BoxFuture, UdpFlow};
+        use plumbd_core::{BoxFuture, Endpoint, UdpFlow};
         use std::sync::atomic::AtomicUsize;
 
         struct HoldHandler {

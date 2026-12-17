@@ -16,15 +16,14 @@ plumbd-core.workspace = true
 plumbd-proto = { workspace = true, default-features = false, features = ["quinn"] }
 quinn.workspace = true
 rand.workspace = true
-rustls.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 tokio-rustls.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 rcgen.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "test-util"] }
 
 [lints]
 workspace = true

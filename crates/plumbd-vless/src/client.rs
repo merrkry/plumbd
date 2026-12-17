@@ -3,9 +3,8 @@ use plumbd_core::{
     AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint, TcpConn, TcpDialer,
 };
 use plumbd_proto::{HANDSHAKE_TIMEOUT, ProtoError, Result, tls, with_handshake_timeout};
-use rustls_pki_types::ServerName;
 use std::{net::SocketAddr, sync::Arc};
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 
 #[derive(Clone)]
 pub struct VlessClientConfig {

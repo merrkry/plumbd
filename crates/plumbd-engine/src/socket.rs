@@ -462,5 +462,5 @@ mod transport;
 #[cfg(feature = "tailscale")]
 pub use transport::TailscaleDataPlane;
 
-#[cfg(all(test, feature = "wireguard"))]
+#[cfg(all(test, any(feature = "wireguard", feature = "tailscale")))]
 mod tests;

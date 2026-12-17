@@ -5,16 +5,16 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64 = "0.23.1"
+base64.workspace = true
 futures-util = { workspace = true, features = ["io"] }
 getrandom.workspace = true
 ipnet.workspace = true
-plumbd-address = { path = "../../crates/plumbd-address" }
+plumbd-address.workspace = true
 postcard.workspace = true
-serde = { workspace = true, features = ["derive"] }
-sha2 = "0.11.3"
+serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-url = "2.5.9"
+url.workspace = true
 wit-bindgen.workspace = true
 
 [lints]

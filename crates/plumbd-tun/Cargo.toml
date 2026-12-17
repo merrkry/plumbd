@@ -10,12 +10,13 @@ plumbd-ip.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs"] }
 tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bytes.workspace = true
 plumbd-netstack.workspace = true
+rustix = { workspace = true, features = ["net"] }
 tracing.workspace = true
 tun-rs = { workspace = true, features = ["async"] }
 

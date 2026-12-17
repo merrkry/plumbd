@@ -611,7 +611,10 @@ struct MuxConnection {
 
 pub(crate) struct StreamPool {
     server: Endpoint,
-    tls: Option<(TlsConnector, rustls::pki_types::ServerName<'static>)>,
+    tls: Option<(
+        TlsConnector,
+        tokio_rustls::rustls::pki_types::ServerName<'static>,
+    )>,
     carrier: Arc<dyn AnyDialer>,
     pool: Arc<SingleFlight<MuxConnection>>,
 }
@@ -619,7 +622,10 @@ pub(crate) struct StreamPool {
 impl StreamPool {
     fn new(
         server: Endpoint,
-        tls: Option<(TlsConnector, rustls::pki_types::ServerName<'static>)>,
+        tls: Option<(
+            TlsConnector,
+            tokio_rustls::rustls::pki_types::ServerName<'static>,
+        )>,
         carrier: Arc<dyn AnyDialer>,
         owner_ctx: Context,
     ) -> Self {
@@ -871,7 +877,7 @@ impl DohConn {
 
 pub(crate) struct DohTransport {
     server: Endpoint,
-    sni: rustls::pki_types::ServerName<'static>,
+    sni: tokio_rustls::rustls::pki_types::ServerName<'static>,
     authority: String,
     path: String,
     tls: TlsConnector,

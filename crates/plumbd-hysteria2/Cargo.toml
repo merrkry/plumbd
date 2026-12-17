@@ -6,15 +6,15 @@ version.workspace = true
 
 [features]
 default = []
-outbound = ["dep:blake2", "dep:h3", "dep:h3-quinn"]
-inbound = ["dep:blake2", "dep:futures-util", "dep:h3", "dep:h3-quinn", "dep:subtle"]
+outbound = []
+inbound = ["dep:futures-util", "dep:subtle", "tokio/net"]
 
 [dependencies]
-blake2 = { workspace = true, optional = true }
+blake2.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true, optional = true }
-h3 = { workspace = true, optional = true }
-h3-quinn = { workspace = true, optional = true }
+h3.workspace = true
+h3-quinn.workspace = true
 http.workspace = true
 parking_lot.workspace = true
 plumbd-core.workspace = true
@@ -24,11 +24,11 @@ rand.workspace = true
 rustls.workspace = true
 subtle = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 
 [dev-dependencies]
 rcgen.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

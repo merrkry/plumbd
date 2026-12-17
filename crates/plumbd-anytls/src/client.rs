@@ -69,7 +69,7 @@ struct PoolState {
 
 struct AnyTlsInner<S, D> {
     server: S,
-    sni: rustls::pki_types::ServerName<'static>,
+    sni: tokio_rustls::rustls::pki_types::ServerName<'static>,
     tls: TlsConnector,
     password_hash: [u8; 32],
     idle_timeout: Duration,
