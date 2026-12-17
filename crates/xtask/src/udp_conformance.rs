@@ -5,8 +5,8 @@ mod client;
 
 use crate::netns::{
     CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME, TunArtifacts,
-    TunPath, build_e2e_artifacts, configure_isolated_network, configure_tun_routes,
-    in_isolated_netns, reexec_in_isolated_netns, run_cmd, wait_tun_removed, wait_tun_up,
+    TunDaemonConfig, TunPath, build_e2e_artifacts, configure_isolated_network, in_isolated_netns,
+    reexec_in_isolated_netns, run_cmd,
 };
 use crate::tun_test::start_in_process_socks5;
 use anyhow::{Result, ensure};
@@ -217,7 +217,10 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
             probe(label, path, path)
         });
     }
-    let (engine, _inbound, socks, policy) = rt.block_on(start_in_process_socks5(None))?;
+    let (engine, _inbound, socks, policy) = {
+        let _enter = rt.enter();
+        start_in_process_socks5(None)?
+    };
     let relay = ClientPath::Socks5(socks);
     probe("SOCKS5 → System", relay, relay)?;
     for (label, via) in [
@@ -225,19 +228,14 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
         ("TUN → SOCKS5 → System", Some(socks)),
     ] {
         let before = policy.routed_count();
-        let mut daemon = PlumbdDaemon::spawn_tun(
+        let mut daemon = PlumbdDaemon::start_tun(
             &artifacts,
-            RunnerMode::Wasi,
-            TUN_NAME,
-            1500,
-            via.map_or(TunPath::System, TunPath::Socks5),
-            10,
-            "warn,plumbd=info",
-            None,
+            &TunDaemonConfig {
+                path: via.map_or(TunPath::System, TunPath::Socks5),
+                rust_log: "warn,plumbd=info",
+                ..TunDaemonConfig::new(RunnerMode::Wasi, 1500)
+            },
         )?;
-        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-        wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-        configure_tun_routes(TUN_NAME)?;
         probe(
             label,
             ClientPath::Socket(CLIENT_V4),
@@ -247,8 +245,7 @@ pub fn run(root: &Path, l7: bool, sing_box: Option<&Path>) -> Result<()> {
             (policy.routed_count() > before) == via.is_some(),
             "unexpected SOCKS5 routing for {label}"
         );
-        daemon.stop_graceful(Duration::from_secs(15))?;
-        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+        daemon.stop_tun(TUN_NAME, Duration::from_secs(15))?;
     }
     ensure!(
         rt.block_on(engine.drain(Some(IO_TIMEOUT))) == plumbd_core::ShutdownOutcome::Drained,
@@ -266,7 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn alternate_peer_keeps_mapping_after_target_expires() -> Result<()> {
-        let (engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let (engine, _inbound, addr, _) = start_in_process_socks5(None)?;
         let client = ClientPath::Socks5(addr).open().await?;
         let a = UdpSocket::bind("127.0.0.1:0").await?;
         let d = UdpSocket::bind("127.0.0.2:0").await?;
@@ -303,7 +300,7 @@ mod tests {
             tokio::time::resume();
         }
 
-        let (engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let (engine, _inbound, addr, _) = start_in_process_socks5(None)?;
         let path = ClientPath::Socks5(addr);
         let client = path.open().await?;
         let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -347,8 +344,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_targets_share_socks5_until_control_closes() -> Result<()> {
-        let (server, _listener, upstream, _) = start_in_process_socks5(None).await?;
-        let (edge, _inbound, addr, _) = start_in_process_socks5(Some(upstream)).await?;
+        let (server, _listener, upstream, _) = start_in_process_socks5(None)?;
+        let (edge, _inbound, addr, _) = start_in_process_socks5(Some(upstream))?;
         let client = ClientPath::Socks5(addr).open().await?;
         let a = UdpSocket::bind("127.0.0.1:0").await?;
         let b = UdpSocket::bind("127.0.0.2:0").await?;
@@ -437,7 +434,7 @@ mod tests {
             UdpSocket::bind("127.0.0.2:0").await?,
             UdpSocket::bind("127.0.0.2:0").await?,
         ];
-        let (_engine, _inbound, addr, _) = start_in_process_socks5(None).await?;
+        let (_engine, _inbound, addr, _) = start_in_process_socks5(None)?;
         let path = ClientPath::Socks5(addr);
         let clients = [path.open().await?, path.open().await?];
         exercise(&clients, &peers, actions).await

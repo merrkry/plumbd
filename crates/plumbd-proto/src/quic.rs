@@ -1,9 +1,10 @@
 //! Shared `quinn::AsyncUdpSocket` adapter bridging [`plumbd_core::UdpFlow`]
 //! carriers into QUIC clients (used by DoQ and Hysteria 2).
 
+use crate::{ProtoError, Result};
 use bytes::Bytes;
 use parking_lot::Mutex;
-use plumbd_core::{UdpFlow, UdpFlowReceiver, UdpFlowSender};
+use plumbd_core::{Context, CoreError, Endpoint, UdpFlow, UdpFlowReceiver, UdpFlowSender};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
@@ -174,4 +175,54 @@ impl AsyncUdpSocket for CarrierUdpSocket {
     fn max_receive_segments(&self) -> usize {
         1
     }
+}
+
+/// Synthetic remote `SocketAddr` for Quinn when the UDP carrier routes a domain endpoint.
+pub fn carrier_remote_addr(server: &Endpoint) -> SocketAddr {
+    match server {
+        Endpoint::Ip(addr) => *addr,
+        Endpoint::Domain { port, .. } => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port),
+    }
+}
+
+/// Build a Quinn client endpoint over a [`UdpFlow`] carrier and complete the QUIC handshake.
+/// Closes the endpoint if handshake fails or `ctx` is cancelled.
+pub async fn connect_carrier(
+    ctx: &Context,
+    flow: UdpFlow,
+    remote_addr: SocketAddr,
+    sni: &str,
+    client_cfg: quinn::ClientConfig,
+    wrap: impl FnOnce(CarrierUdpSocket) -> Arc<dyn AsyncUdpSocket>,
+) -> Result<(quinn::Endpoint, quinn::Connection, Arc<ClosedSignal>)> {
+    struct CloseOnDrop(Option<quinn::Endpoint>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            if let Some(ep) = self.0.take() {
+                ep.close(0u32.into(), b"cancelled");
+            }
+        }
+    }
+
+    let on_closed = Arc::new(ClosedSignal::default());
+    let socket = wrap(CarrierUdpSocket::new(flow, remote_addr, on_closed.clone()));
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    endpoint.set_default_client_config(client_cfg);
+    let mut cleanup = CloseOnDrop(Some(endpoint.clone()));
+
+    let connecting = endpoint
+        .connect(remote_addr, sni)
+        .map_err(|err| ProtoError::InvalidConfig(format!("QUIC connect: {err}")))?;
+    let connection = ctx
+        .run(connecting)
+        .await
+        .map_err(CoreError::Cancelled)?
+        .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
+    cleanup.0 = None;
+    Ok((endpoint, connection, on_closed))
 }

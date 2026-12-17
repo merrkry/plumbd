@@ -68,7 +68,7 @@ wasmtime-wasi-http.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 
 [lints]
 workspace = true

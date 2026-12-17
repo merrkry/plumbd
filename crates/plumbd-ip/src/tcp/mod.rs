@@ -224,10 +224,31 @@ pub(crate) enum Open {
     },
 }
 
+enum Attachment {
+    Handshaking,
+    Stream,
+    Direct(direct::Direct),
+    DirectClosed,
+}
+
+impl Attachment {
+    fn is_admitted(&self) -> bool {
+        !matches!(self, Self::Handshaking)
+    }
+
+    fn is_handed_over(&self) -> bool {
+        matches!(self, Self::Direct(_) | Self::DirectClosed)
+    }
+
+    fn is_direct_active(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+}
+
 pub(crate) struct Connection {
     socket: tcp::Socket<Storage>,
     shared: Arc<Shared>,
-    admitted: bool,
+    attachment: Attachment,
     host: Host,
     checksum_offload: bool,
     epoch: Instant,
@@ -236,8 +257,6 @@ pub(crate) struct Connection {
     tx_capacity: Capacity,
     tx_wake_pending: bool,
     closed_normally: bool,
-    direct: Option<direct::Direct>,
-    handed_over: bool,
 }
 
 pub(crate) enum Progress {
@@ -318,7 +337,7 @@ impl Connection {
         Ok(Self {
             socket,
             shared,
-            admitted: false,
+            attachment: Attachment::Handshaking,
             host,
             checksum_offload: link.checksum_offload,
             epoch: Instant::now(),
@@ -327,8 +346,6 @@ impl Connection {
             tx_capacity: Capacity::new(INITIAL),
             tx_wake_pending: false,
             closed_normally: false,
-            direct: None,
-            handed_over: false,
         })
     }
 
@@ -341,7 +358,7 @@ impl Connection {
     }
 
     pub fn handshake_expired(&self, now: Instant) -> bool {
-        !self.admitted && now >= self.epoch + HANDSHAKE_TIMEOUT
+        !self.attachment.is_admitted() && now >= self.epoch + HANDSHAKE_TIMEOUT
     }
 
     pub fn is_time_wait(&self) -> bool {
@@ -366,7 +383,9 @@ impl Connection {
         output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) {
-        if let Some(direct) = self.direct.take() {
+        if let Attachment::Direct(direct) =
+            std::mem::replace(&mut self.attachment, Attachment::DirectClosed)
+        {
             direct.finish(Err(reset_error()));
         }
         if matches!(
@@ -396,10 +415,12 @@ impl Connection {
     }
 
     pub fn reuse_sequence(&self, ip: &IpRepr, repr: &TcpRepr<'_>) -> Option<TcpSeqNumber> {
-        if self.direct.is_some()
-            || !self.admitted
-            || (!self.handed_over && !self.shared.eof.load(Ordering::Acquire))
-        {
+        let reusable = match &self.attachment {
+            Attachment::Handshaking | Attachment::Direct(_) => false,
+            Attachment::Stream => self.shared.eof.load(Ordering::Acquire),
+            Attachment::DirectClosed => true,
+        };
+        if !reusable {
             return None;
         }
         self.socket.time_wait_reuse(ip, repr)
@@ -498,33 +519,30 @@ impl Connection {
     ) -> Turn {
         self.refresh(now);
         if self.shared.abort.load(Ordering::Acquire)
-            || (!self.admitted && stopping)
+            || (!self.attachment.is_admitted() && stopping)
             || self.handshake_expired(now)
         {
             self.socket.abort();
         }
-        if !self.handed_over
+        if !self.attachment.is_handed_over()
             && self.shared.has_attachment.load(Ordering::Acquire)
             && let Some(attachment) = self.shared.attachment.lock().take()
         {
             self.shared.has_attachment.store(false, Ordering::Release);
-            self.handed_over = true;
             self.tx_wake_pending = false;
             let waker = std::task::Waker::from(self.shared.clone());
-            self.direct = Some(direct::Direct::new(attachment, waker));
+            self.attachment = Attachment::Direct(direct::Direct::new(attachment, waker));
         }
-        if let Some(direct) = &mut self.direct {
+        if let Attachment::Direct(direct) = &mut self.attachment {
             let result = if self.socket.state() == State::Closed && !self.closed_normally {
                 Err(reset_error())
             } else {
                 direct.poll(&mut self.socket, &self.shared)
             };
-            if !matches!(result, Ok(false)) {
-                #[expect(
-                    clippy::expect_used,
-                    reason = "direct state remains installed throughout its synchronous poll"
-                )]
-                let direct = self.direct.take().expect("active direct transfer");
+            if !matches!(result, Ok(false))
+                && let Attachment::Direct(direct) =
+                    std::mem::replace(&mut self.attachment, Attachment::DirectClosed)
+            {
                 if result.is_err() {
                     self.socket.abort();
                 }
@@ -532,10 +550,10 @@ impl Connection {
             }
         }
         let mut accepted = None;
-        if !self.handed_over {
+        if !self.attachment.is_handed_over() {
             if matches!(self.socket.state(), State::Established | State::CloseWait) {
-                if !self.admitted {
-                    self.admitted = true;
+                if !self.attachment.is_admitted() {
+                    self.attachment = Attachment::Stream;
                     accepted = Some(Stream::new(self.shared.clone()));
                 }
                 for _ in 0..32 {
@@ -578,7 +596,7 @@ impl Connection {
                 });
                 self.shared.reader.wake();
             }
-            if self.admitted
+            if self.attachment.is_admitted()
                 && !self.socket.may_recv()
                 && (self.socket.state() != State::Closed || self.closed_normally)
             {
@@ -639,7 +657,9 @@ impl Connection {
             // During drain we can skip the TIME_WAIT interval once the final
             // ACK is queued. A full transmit queue still needs a retry.
             if self.socket.state() == State::Closed
-                || (stopping && self.socket.state() == State::TimeWait && self.direct.is_none())
+                || (stopping
+                    && self.socket.state() == State::TimeWait
+                    && !self.attachment.is_direct_active())
             {
                 return Turn {
                     progress: Progress::Closed,
@@ -657,14 +677,16 @@ impl Connection {
                 };
             }
         }
-        if !self.handed_over && (self.socket.can_recv() || !self.shared.outgoing.is_empty()) {
+        if !self.attachment.is_handed_over()
+            && (self.socket.can_recv() || !self.shared.outgoing.is_empty())
+        {
             return Turn {
                 progress: Progress::Again,
                 accepted,
             };
         }
         if self.socket.state() == State::TimeWait
-            && self.direct.is_none()
+            && !self.attachment.is_direct_active()
             && !self.socket.can_recv()
             && self.shared.outgoing.is_empty()
         {
@@ -691,7 +713,7 @@ impl Connection {
             }
             PollAt::Ingress => None,
         };
-        let deadline = if !self.admitted {
+        let deadline = if !self.attachment.is_admitted() {
             Some(deadline.map_or(self.epoch + HANDSHAKE_TIMEOUT, |at| {
                 at.min(self.epoch + HANDSHAKE_TIMEOUT)
             }))
@@ -729,6 +751,6 @@ pub(crate) fn reject(
     if repr.control == TcpControl::Rst {
         return Ok(());
     }
-    let (ip, repr) = tcp::Socket::<tcp::SocketBuffer>::rst_reply(ip, repr);
+    let (ip, repr) = tcp::rst_reply(ip, repr);
     emit::emit(arena, output, ip, repr).map_err(|(error, _)| error)
 }

@@ -1,8 +1,3 @@
-#![allow(
-    unused,
-    reason = "complete IPv6 extension header codec retained from smoltcp"
-)]
-
 use super::IpProtocol;
 use super::{Error, Result};
 

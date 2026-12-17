@@ -16,8 +16,7 @@ pub enum Version {
 impl Version {
     /// Return the version of an IP packet stored in the provided buffer.
     ///
-    /// This function never returns `Ok(IpVersion::Unspecified)`; instead,
-    /// unknown versions result in `Err(Error)`.
+    /// Unknown versions result in `Err(Error)`.
     pub const fn of_packet(data: &[u8]) -> Result<Version> {
         match data[0] >> 4 {
             4 => Ok(Version::Ipv4),
@@ -532,8 +531,7 @@ impl Repr {
     /// Protocol version 4 or Internet Protocol version 6 packet. Delegates the parsing to the
     /// specific Internet Protocol parsing function. Includes [ChecksumCapabilities] to handle
     /// Internet Protocol version 4 parsing.
-    /// Returns `Err(Error)` if the packet does not include a valid IPv4 or IPv6 packet, or if the
-    /// specific Internet Protocol version feature is not enabled for the supplied packet
+    /// Returns `Err(Error)` if the packet does not include a valid IPv4 or IPv6 packet.
     pub fn parse<T: AsRef<[u8]> + ?Sized>(
         packet: &Packet<&T>,
         checksum_caps: &ChecksumCapabilities,
@@ -640,7 +638,7 @@ impl Repr {
 }
 
 pub mod checksum {
-    use byteorder::{ByteOrder, NetworkEndian};
+    use crate::wire::be;
 
     use super::*;
 
@@ -700,7 +698,7 @@ pub mod checksum {
     ) -> u16 {
         let mut proto_len = [0u8; 4];
         proto_len[1] = next_header.into();
-        NetworkEndian::write_u16(&mut proto_len[2..4], length as u16);
+        be::write_u16(&mut proto_len[2..4], length as u16);
 
         combine(&[
             data(&src_addr.octets()),
@@ -717,7 +715,7 @@ pub mod checksum {
     ) -> u16 {
         let mut proto_len = [0u8; 4];
         proto_len[1] = next_header.into();
-        NetworkEndian::write_u16(&mut proto_len[2..4], length as u16);
+        be::write_u16(&mut proto_len[2..4], length as u16);
 
         combine(&[
             data(&src_addr.octets()),
@@ -746,11 +744,8 @@ pub mod checksum {
 
 #[cfg(test)]
 pub(crate) mod test {
-    #![expect(unused, reason = "test helper imports")]
-
     use super::*;
-    use crate::wire::{IpAddress, IpCidr, IpProtocol, IpRepr};
-    use crate::wire::{Ipv4Address, Ipv4Repr};
+    use crate::wire::{IpAddress, IpRepr, Ipv4Address};
 
     #[test]
     fn to_prefix_len_ipv4() {

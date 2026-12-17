@@ -1,11 +1,11 @@
 use crate::{XhttpConfig, encryption, user_id, wire, xhttp};
 use plumbd_core::{
     AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint, TcpConn, TcpDialer,
+    box_stream,
 };
 use plumbd_proto::{HANDSHAKE_TIMEOUT, ProtoError, Result, tls, with_handshake_timeout};
-use rustls_pki_types::ServerName;
-use std::{net::SocketAddr, sync::Arc};
-use tokio_rustls::TlsConnector;
+use std::{fmt, net::SocketAddr, sync::Arc};
+use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 
 #[derive(Clone)]
 pub struct VlessClientConfig {
@@ -17,6 +17,19 @@ pub struct VlessClientConfig {
     pub ca_pem: Option<Vec<u8>>,
     /// None selects raw VLESS over TLS.
     pub xhttp: Option<XhttpConfig>,
+}
+
+impl fmt::Debug for VlessClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VlessClientConfig")
+            .field("server", &self.server)
+            .field("id", &"<redacted>")
+            .field("encryption", &"<redacted>")
+            .field("server_name", &self.server_name)
+            .field("ca_pem_len", &self.ca_pem.as_ref().map(Vec::len))
+            .field("xhttp", &self.xhttp)
+            .finish()
+    }
 }
 
 struct Client<D> {
@@ -32,6 +45,12 @@ struct Client<D> {
 /// Authenticated streams over a TCP carrier. Compose with `.with_uot(Xudp)`
 /// to expose VLESS UDP via Single XUDP.
 pub struct VlessConnector<D>(Arc<Client<D>>);
+
+impl<D> Clone for VlessConnector<D> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
     pub fn new(mut config: VlessClientConfig, carrier: D) -> Result<Self> {
@@ -78,9 +97,9 @@ impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
                         if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
                             return Err(ProtoError::Protocol("XHTTP requires HTTP/2 ALPN".into()));
                         }
-                        xhttp::client::open(&conn, crate::boxed(tls), http).await?
+                        xhttp::client::open(&conn, box_stream(tls), http).await?
                     } else {
-                        crate::boxed(tls)
+                        box_stream(tls)
                     };
                     let io = match &client.encryption {
                         Some(encryption) => encryption.connect(io).await?,

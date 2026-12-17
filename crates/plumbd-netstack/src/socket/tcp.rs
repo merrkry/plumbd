@@ -3,12 +3,10 @@
 // Consult RFC 7414 when implementing a new feature.
 
 use core::fmt::Display;
-use core::task::Waker;
 use core::{fmt, mem};
 
 use crate::phy::PacketMeta;
 use crate::socket::PollAt;
-use crate::socket::WakerRegistration;
 
 mod storage;
 use crate::storage::{Assembler, RingBuffer};
@@ -570,9 +568,6 @@ pub struct Socket<B = SocketBuffer> {
 
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
-
-    rx_waker: WakerRegistration,
-    tx_waker: WakerRegistration,
 }
 
 const DEFAULT_MSS: usize = 536;
@@ -594,8 +589,7 @@ impl Socket {
 }
 
 impl<B: Buffer> Socket<B> {
-    /// Create a socket with application-supplied storage. Buffer contracts are
-    /// identical for standalone driving and Interface-based driving.
+    /// Create a socket with application-supplied storage.
     pub fn with_buffers(rx_buffer: B, tx_buffer: B) -> Self {
         let rx_capacity = rx_buffer.capacity();
 
@@ -656,9 +650,6 @@ impl<B: Buffer> Socket<B> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
-
-            rx_waker: WakerRegistration::new(),
-            tx_waker: WakerRegistration::new(),
         }
     }
 
@@ -696,39 +687,6 @@ impl<B: Buffer> Socket<B> {
 
             AnyController::Cubic(_) => CongestionControl::Cubic,
         }
-    }
-
-    /// Register a waker for receive operations.
-    ///
-    /// The waker is woken on state changes that might affect the return value
-    /// of `recv` method calls, such as receiving data, or the socket closing.
-    ///
-    /// Notes:
-    ///
-    /// - Only one waker can be registered at a time. If another waker was previously registered,
-    ///   it is overwritten and will no longer be woken.
-    /// - The Waker is woken only once. Once woken, you must register it again to receive more wakes.
-    /// - "Spurious wakes" are allowed: a wake doesn't guarantee the result of `recv` has
-    ///   necessarily changed.
-    pub fn register_recv_waker(&mut self, waker: &Waker) {
-        self.rx_waker.register(waker)
-    }
-
-    /// Register a waker for send operations.
-    ///
-    /// The waker is woken on state changes that might affect the return value
-    /// of `send` method calls, such as space becoming available in the transmit
-    /// buffer, or the socket closing.
-    ///
-    /// Notes:
-    ///
-    /// - Only one waker can be registered at a time. If another waker was previously registered,
-    ///   it is overwritten and will no longer be woken.
-    /// - The Waker is woken only once. Once woken, you must register it again to receive more wakes.
-    /// - "Spurious wakes" are allowed: a wake doesn't guarantee the result of `send` has
-    ///   necessarily changed.
-    pub fn register_send_waker(&mut self, waker: &Waker) {
-        self.tx_waker.register(waker)
     }
 
     /// Return the timeout duration.
@@ -1028,11 +986,6 @@ impl<B: Buffer> Socket<B> {
         self.recovery_seq = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
-
-        {
-            self.rx_waker.wake();
-            self.tx_waker.wake();
-        }
     }
 
     /// Start listening on the given endpoint.
@@ -1509,59 +1462,10 @@ impl<B: Buffer> Socket<B> {
         if state == State::TimeWait {
             self.ack_delay_timer = AckDelayTimer::Immediate;
         }
-
-        {
-            // Wake all tasks waiting. Even if we haven't received/sent data, this
-            // is needed because return values of functions may change depending on the state.
-            // For example, a pending read has to fail with an error if the socket is closed.
-            self.rx_waker.wake();
-            self.tx_waker.wake();
-        }
-    }
-
-    pub(crate) fn reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
-        let reply_repr = TcpRepr {
-            src_port: repr.dst_port,
-            dst_port: repr.src_port,
-            control: TcpControl::None,
-            seq_number: TcpSeqNumber(0),
-            ack_number: None,
-            window_len: 0,
-            window_scale: None,
-            max_seg_size: None,
-            sack_permitted: false,
-            sack_ranges: [None, None, None],
-            timestamp: None,
-            payload: &[],
-        };
-        let ip_reply_repr = IpRepr::new(
-            ip_repr.dst_addr(),
-            ip_repr.src_addr(),
-            IpProtocol::Tcp,
-            reply_repr.buffer_len(),
-            64,
-        );
-        (ip_reply_repr, reply_repr)
-    }
-
-    pub fn rst_reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
-        debug_assert!(repr.control != TcpControl::Rst);
-
-        let (ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
-
-        // See https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/ for explanation
-        // of why we sometimes send an RST and sometimes an RST|ACK
-        reply_repr.control = TcpControl::Rst;
-        reply_repr.seq_number = repr.ack_number.unwrap_or_default();
-        if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
-            reply_repr.ack_number = Some(repr.seq_number + repr.segment_len());
-        }
-
-        (ip_reply_repr, reply_repr)
     }
 
     fn ack_reply(&mut self, ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
-        let (mut ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
+        let (mut ip_reply_repr, mut reply_repr) = reply(ip_repr, repr);
         reply_repr.timestamp = repr
             .timestamp
             .and_then(|tcp_ts| tcp_ts.generate_reply(self.tsval_generator));
@@ -1746,7 +1650,7 @@ impl<B: Buffer> Socket<B> {
             (State::SynSent, TcpControl::Syn, Some(ack_number)) => {
                 if ack_number != self.local_seq_no + 1 {
                     net_debug!("unacceptable SYN|ACK in response to initial SYN");
-                    return Some(Self::rst_reply(ip_repr, repr));
+                    return Some(rst_reply(ip_repr, repr));
                 }
             }
             // TCP simultaneous open.
@@ -1769,7 +1673,7 @@ impl<B: Buffer> Socket<B> {
                 net_debug!(
                     "expecting a SYN|ACK, received an ACK with the wrong ack_number, sending RST."
                 );
-                return Some(Self::rst_reply(ip_repr, repr));
+                return Some(rst_reply(ip_repr, repr));
             }
             // Anything else in the SYN-SENT state is invalid.
             (State::SynSent, _, _) => {
@@ -1785,7 +1689,7 @@ impl<B: Buffer> Socket<B> {
             (State::SynReceived, _, Some(ack_number)) => {
                 if ack_number != self.local_seq_no + 1 {
                     net_debug!("unacceptable ACK in response to SYN|ACK");
-                    return Some(Self::rst_reply(ip_repr, repr));
+                    return Some(rst_reply(ip_repr, repr));
                 }
             }
             // Every acknowledgement must be for transmitted but unacknowledged data.
@@ -2222,9 +2126,6 @@ impl<B: Buffer> Socket<B> {
                 self.tx_buffer.len() - ack_len
             );
             self.tx_buffer.dequeue_allocated(ack_len);
-
-            // There's new room available in tx_buffer, wake the waiting task if any.
-            self.tx_waker.wake();
         }
 
         if let Some(ack_number) = repr.ack_number {
@@ -2426,9 +2327,6 @@ impl<B: Buffer> Socket<B> {
                     _ => {}
                 }
             }
-
-            // There's new data in rx_buffer, notify waiting task if any.
-            self.rx_waker.wake();
         }
 
         if !self.assembler.is_empty() {
@@ -3079,10 +2977,6 @@ impl<B: Buffer> Socket<B> {
         if self.state == State::Closed {
             // When aborting a connection, forget about it after sending a single RST packet.
             self.tuple = None;
-            {
-                // Wake tx now so that async users can wait for the RST to be sent
-                self.tx_waker.wake();
-            }
         }
 
         Ok(())
@@ -3143,8 +3037,46 @@ impl<B: Buffer> fmt::Write for Socket<B> {
     }
 }
 
-// TODO: TCP should work for all features. For now, we only test with the IP feature. We could do
-// it for other features as well with rstest, however, this means we have to modify a lot of the
-// tests in here, which I didn't had the time for at the moment.
+pub(crate) fn reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
+    let reply_repr = TcpRepr {
+        src_port: repr.dst_port,
+        dst_port: repr.src_port,
+        control: TcpControl::None,
+        seq_number: TcpSeqNumber(0),
+        ack_number: None,
+        window_len: 0,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let ip_reply_repr = IpRepr::new(
+        ip_repr.dst_addr(),
+        ip_repr.src_addr(),
+        IpProtocol::Tcp,
+        reply_repr.buffer_len(),
+        64,
+    );
+    (ip_reply_repr, reply_repr)
+}
+
+pub fn rst_reply(ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
+    debug_assert!(repr.control != TcpControl::Rst);
+
+    let (ip_reply_repr, mut reply_repr) = reply(ip_repr, repr);
+
+    // See https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/ for explanation
+    // of why we sometimes send an RST and sometimes an RST|ACK
+    reply_repr.control = TcpControl::Rst;
+    reply_repr.seq_number = repr.ack_number.unwrap_or_default();
+    if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
+        reply_repr.ack_number = Some(repr.seq_number + repr.segment_len());
+    }
+
+    (ip_reply_repr, reply_repr)
+}
+
 #[cfg(test)]
 mod tests;

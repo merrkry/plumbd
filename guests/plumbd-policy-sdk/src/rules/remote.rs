@@ -105,12 +105,14 @@ impl<'a> Remote<'a> {
         &self,
         parse: impl AsyncFnOnce(&Blob) -> std::result::Result<T, LoadError>,
     ) -> Result<T> {
-        let (response, _) = self.send(None).await?;
+        let FetchResponse::Body { response, .. } = self.send(None).await? else {
+            return Err(FetchError::Status(304));
+        };
         let data = Blob::from_response(response, self.limit).await?;
         Ok(parse(&data).await?)
     }
 
-    async fn send(&self, previous: Option<&Validators>) -> Result<(Response, [u8; 32])> {
+    async fn send(&self, previous: Option<&Validators>) -> Result<FetchResponse> {
         let mut url = self.url.clone();
         for _ in 0..=5 {
             let scheme = if url.scheme() == "https" {
@@ -144,8 +146,10 @@ impl<'a> Remote<'a> {
                 None => http_client::send(request).await?,
             };
             match response.get_status_code() {
-                200 => return Ok((response, target)),
-                304 if validator.is_some() => return Ok((response, target)),
+                200 => return Ok(FetchResponse::Body { response, target }),
+                304 if validator.is_some() => {
+                    return Ok(FetchResponse::NotModified { response, target });
+                }
                 301 | 302 | 303 | 307 | 308 => {
                     let locations = response.get_headers().get("location");
                     let next = locations
@@ -165,6 +169,17 @@ impl<'a> Remote<'a> {
     }
 }
 
+enum FetchResponse {
+    NotModified {
+        response: Response,
+        target: [u8; 32],
+    },
+    Body {
+        response: Response,
+        target: [u8; 32],
+    },
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Version {
     checked: SystemTime,
@@ -179,6 +194,27 @@ struct Validators {
 }
 
 impl Validators {
+    fn from_response(target: [u8; 32], response: &Response) -> Self {
+        let headers = response.get_headers();
+        Self {
+            target,
+            etag: headers.get("etag").into_iter().next(),
+            modified: headers.get("last-modified").into_iter().next(),
+        }
+    }
+
+    fn into_non_empty(self) -> Option<Self> {
+        (self.etag.is_some() || self.modified.is_some()).then_some(self)
+    }
+
+    fn merge_previous(mut self, previous: Option<&Self>) -> Option<Self> {
+        if let Some(old) = previous {
+            self.etag = self.etag.or_else(|| old.etag.clone());
+            self.modified = self.modified.or_else(|| old.modified.clone());
+        }
+        self.into_non_empty()
+    }
+
     fn validator(&self) -> Option<(&'static str, &[u8])> {
         self.etag
             .as_deref()
@@ -235,8 +271,9 @@ where
         if let Some(value) = self.try_restore(request.limit).await? {
             return Ok(value);
         }
-        self.version = None;
-        self.refresh(request).await?.ok_or(FetchError::Status(304))
+        self.fetch(request, false)
+            .await?
+            .ok_or(FetchError::Status(304))
     }
 
     /// Try the cache before setting up networking or obtaining credentials.
@@ -272,28 +309,30 @@ where
     /// Check immediately. A 304 yields `None`. On error keep serving the
     /// previous value. Cancellation may race a cache write.
     pub async fn refresh(&mut self, request: &Remote<'_>) -> Result<Option<T>> {
-        let previous = self.version.as_ref().and_then(|v| v.http.as_ref());
-        let (response, target) = request.send(previous).await?;
-        let headers = response.get_headers();
-        let mut validators = Validators {
-            target,
-            etag: headers.get("etag").into_iter().next(),
-            modified: headers.get("last-modified").into_iter().next(),
-        };
-        if response.get_status_code() == 304 {
-            response.read_body(0).await?;
-            if let Some(old) = previous {
-                validators.etag = validators.etag.or_else(|| old.etag.clone());
-                validators.modified = validators.modified.or_else(|| old.modified.clone());
+        self.fetch(request, true).await
+    }
+
+    async fn fetch(&mut self, request: &Remote<'_>, conditional: bool) -> Result<Option<T>> {
+        let previous = conditional
+            .then(|| self.version.as_ref().and_then(|v| v.http.as_ref()))
+            .flatten();
+        match request.send(previous).await? {
+            FetchResponse::NotModified { response, target } => {
+                let validators =
+                    Validators::from_response(target, &response).merge_previous(previous);
+                response.read_body(0).await?;
+                self.version = Some(Version {
+                    checked: SystemTime::now(),
+                    http: validators,
+                });
+                Ok(None)
             }
-            self.version = Some(Version {
-                checked: SystemTime::now(),
-                http: Some(validators),
-            });
-            return Ok(None);
+            FetchResponse::Body { response, target } => {
+                let validators = Validators::from_response(target, &response).into_non_empty();
+                let data = Blob::from_response(response, request.limit).await?;
+                self.replace(&data, validators).await.map(Some)
+            }
         }
-        let data = Blob::from_response(response, request.limit).await?;
-        self.replace(&data, Some(validators)).await.map(Some)
     }
 
     async fn replace(&mut self, data: &Blob, http: Option<Validators>) -> Result<T> {

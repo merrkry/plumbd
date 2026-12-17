@@ -29,26 +29,17 @@ use tokio::{
 use tracing::Instrument;
 
 /// Why a [`Context`] was cancelled.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CancelCause {
+    #[error("cancelled")]
     Cancelled,
+    #[error("deadline exceeded")]
     DeadlineExceeded,
+    #[error("draining")]
     Draining,
+    #[error("aborted")]
     Aborted,
 }
-
-impl fmt::Display for CancelCause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("cancelled"),
-            Self::DeadlineExceeded => f.write_str("deadline exceeded"),
-            Self::Draining => f.write_str("draining"),
-            Self::Aborted => f.write_str("aborted"),
-        }
-    }
-}
-
-impl std::error::Error for CancelCause {}
 
 type IdleCallback = Box<dyn FnOnce() + Send>;
 type CancelCallback = Box<dyn FnOnce(CancelCause) + Send>;
@@ -86,17 +77,30 @@ struct ContextNode {
 }
 
 impl ContextNode {
-    fn root() -> Arc<Self> {
+    fn new(
+        parent: Option<(Arc<Self>, u64)>,
+        extra_trackers: Box<[Arc<Self>]>,
+        cancelled: Option<CancelCause>,
+    ) -> Arc<Self> {
+        let is_cancelled = cancelled.is_some();
+        let state = match cancelled {
+            Some(cause) => CancelState::Cancelled(cause),
+            None => CancelState::active(),
+        };
         Arc::new(Self {
-            parent: None,
-            extra_trackers: Box::new([]),
-            cancelled: AtomicBool::new(false),
-            state: Mutex::new(CancelState::active()),
+            parent,
+            extra_trackers,
+            cancelled: AtomicBool::new(is_cancelled),
+            state: Mutex::new(state),
             cancel_notify: Notify::new(),
             active_work: AtomicUsize::new(0),
             idle_notify: Notify::new(),
             idle_callbacks: OnceLock::new(),
         })
+    }
+
+    fn root() -> Arc<Self> {
+        Self::new(None, Box::new([]), None)
     }
 
     fn new_child(parent: &Arc<Self>, added_trackers: &[Arc<ContextNode>]) -> Arc<Self> {
@@ -111,45 +115,22 @@ impl ContextNode {
         let extra_trackers = combined.into_boxed_slice();
 
         if let Some(cause) = Self::chain_cause(parent) {
-            return Arc::new(Self {
-                parent: Some((parent.clone(), 0)),
-                extra_trackers,
-                cancelled: AtomicBool::new(true),
-                state: Mutex::new(CancelState::Cancelled(cause)),
-                cancel_notify: Notify::new(),
-                active_work: AtomicUsize::new(0),
-                idle_notify: Notify::new(),
-                idle_callbacks: OnceLock::new(),
-            });
+            return Self::new(Some((parent.clone(), 0)), extra_trackers, Some(cause));
         }
 
         let mut parent_state = parent.state.lock();
         match &mut *parent_state {
-            CancelState::Cancelled(cause) => Arc::new(Self {
-                parent: Some((parent.clone(), 0)),
+            CancelState::Cancelled(cause) => Self::new(
+                Some((parent.clone(), 0)),
                 extra_trackers,
-                cancelled: AtomicBool::new(true),
-                state: Mutex::new(CancelState::Cancelled(cause.clone())),
-                cancel_notify: Notify::new(),
-                active_work: AtomicUsize::new(0),
-                idle_notify: Notify::new(),
-                idle_callbacks: OnceLock::new(),
-            }),
+                Some(cause.clone()),
+            ),
             CancelState::Active {
                 next_key, children, ..
             } => {
                 let key = *next_key;
                 *next_key = next_key.wrapping_add(1).max(1);
-                let child = Arc::new(Self {
-                    parent: Some((parent.clone(), key)),
-                    extra_trackers,
-                    cancelled: AtomicBool::new(false),
-                    state: Mutex::new(CancelState::active()),
-                    cancel_notify: Notify::new(),
-                    active_work: AtomicUsize::new(0),
-                    idle_notify: Notify::new(),
-                    idle_callbacks: OnceLock::new(),
-                });
+                let child = Self::new(Some((parent.clone(), key)), extra_trackers, None);
                 children.insert(key, Arc::downgrade(&child));
                 child
             }
@@ -158,16 +139,11 @@ impl ContextNode {
 
     fn new_cancelled_child(parent: &Arc<Self>, fallback_cause: CancelCause) -> Arc<Self> {
         let cause = Self::chain_cause(parent).unwrap_or(fallback_cause);
-        Arc::new(Self {
-            parent: Some((parent.clone(), 0)),
-            extra_trackers: parent.extra_trackers.clone(),
-            cancelled: AtomicBool::new(true),
-            state: Mutex::new(CancelState::Cancelled(cause)),
-            cancel_notify: Notify::new(),
-            active_work: AtomicUsize::new(0),
-            idle_notify: Notify::new(),
-            idle_callbacks: OnceLock::new(),
-        })
+        Self::new(
+            Some((parent.clone(), 0)),
+            parent.extra_trackers.clone(),
+            Some(cause),
+        )
     }
 
     fn is_chain_cancelled(&self) -> bool {
@@ -574,6 +550,12 @@ impl Context {
         CancelGuard { registration: None }
     }
 
+    /// Forward cancellation of this context to `target`, returning a guard that
+    /// unregisters the link when dropped.
+    pub fn link_cancel(&self, target: CancelHandle) -> CancelGuard {
+        self.after_cancel(move |cause| target.cancel_with(cause))
+    }
+
     pub fn track(&self) -> Result<WorkGuard, CancelCause> {
         self.node.for_each_tracked(|node| {
             node.active_work.fetch_add(1, Ordering::SeqCst);
@@ -787,8 +769,9 @@ impl ShutdownController {
                             let work = drain_work();
                             tokio::pin!(work);
 
+                            let mut watch_open = true;
                             loop {
-                                let current_deadline = *deadline_rx.borrow();
+                                let current_deadline = *deadline_rx.borrow_and_update();
                                 let sleep_deadline = async {
                                     match current_deadline {
                                         Some(at) => tokio::time::sleep_until(at).await,
@@ -802,13 +785,9 @@ impl ShutdownController {
                                         break escalate_ctx.cause();
                                     }
                                     () = sleep_deadline => break Some(CancelCause::DeadlineExceeded),
-                                    changed = deadline_rx.changed() => {
+                                    changed = deadline_rx.changed(), if watch_open => {
                                         if changed.is_err() {
-                                            tokio::select! {
-                                                biased;
-                                                cause = escalate_ctx.cancelled() => break Some(cause),
-                                                () = &mut work => break escalate_ctx.cause(),
-                                            }
+                                            watch_open = false;
                                         }
                                     }
                                 }
@@ -1032,38 +1011,23 @@ impl<T: Send> SharedSlot<T> {
     }
 
     fn run_checked_out<R>(&self, mut value: Box<SlotValue<T>>, op: impl FnOnce(&mut T) -> R) -> R {
-        struct UnwindClose<'a, T: Send> {
-            slot: &'a SharedSlot<T>,
-            armed: bool,
-        }
-        impl<T: Send> Drop for UnwindClose<'_, T> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.slot.close(None);
-                }
-            }
-        }
-        let mut guard = UnwindClose {
-            slot: self,
-            armed: true,
-        };
+        let mut guard = UnwindClose::new(self);
         let result = op(&mut value.io);
-        guard.armed = false;
+        guard.disarm();
         self.put(value);
         result
     }
 
     fn poll_checked_out<R>(
         &self,
-        is_reader: bool,
+        waker_slot: WakerSlot,
         cx: &mut TaskContext<'_>,
         op: impl FnOnce(&mut T, &mut TaskContext<'_>) -> Poll<io::Result<R>>,
         on_closed: impl FnOnce(Option<&CancelCause>) -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
-        let waker = if is_reader {
-            &self.reader
-        } else {
-            &self.writer
+        let waker = match waker_slot {
+            WakerSlot::Read => &self.reader,
+            WakerSlot::Write => &self.writer,
         };
         let value = match self.take() {
             Some(value) => value,
@@ -1095,6 +1059,35 @@ impl<T: Send> SharedSlot<T> {
             }
         }
         poll
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WakerSlot {
+    Read,
+    Write,
+}
+
+struct UnwindClose<'a, T: Send> {
+    slot: &'a SharedSlot<T>,
+    armed: bool,
+}
+
+impl<'a, T: Send> UnwindClose<'a, T> {
+    fn new(slot: &'a SharedSlot<T>) -> Self {
+        Self { slot, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T: Send> Drop for UnwindClose<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.close(None);
+        }
     }
 }
 
@@ -1157,7 +1150,7 @@ impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.slot.poll_checked_out(
-            true,
+            WakerSlot::Read,
             cx,
             |io, cx| Pin::new(io).poll_read(cx, buf),
             |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
@@ -1172,7 +1165,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_write(cx, buf),
             |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
@@ -1185,7 +1178,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_write_vectored(cx, bufs),
             |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
@@ -1198,7 +1191,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_flush(cx),
             |_| Err(io::ErrorKind::BrokenPipe.into()),
@@ -1207,7 +1200,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_shutdown(cx),
             |_| Err(io::ErrorKind::BrokenPipe.into()),
@@ -1218,7 +1211,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
 impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
     fn poll_direct(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_direct(cx),
             |_| Ok(false),
@@ -1249,7 +1242,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
 
             fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
                 let poll = self.slot.poll_checked_out(
-                    true,
+                    WakerSlot::Read,
                     cx,
                     |(fut, _io), cx| fut.as_mut().poll(cx),
                     |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
@@ -1261,29 +1254,11 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             }
         }
 
-        struct UnwindClose<'a, T: Send> {
-            slot: &'a SharedSlot<T>,
-            armed: bool,
-        }
-        impl<T: Send> Drop for UnwindClose<'_, T> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.slot.close(None);
-                }
-            }
-        }
-
         let this = self.get_mut();
-        let mut close_on_unwind = UnwindClose {
-            slot: &this.slot,
-            armed: true,
-        };
-        let Some(mut value) = this.slot.take() else {
-            close_on_unwind.armed = false;
-            return None;
-        };
+        let mut value = this.slot.take()?;
+        let mut close_on_unwind = UnwindClose::new(&this.slot);
         let fut = Pin::new(&mut value.io).take_over(prefix, peer, counters);
-        close_on_unwind.armed = false;
+        close_on_unwind.disarm();
         let Some(fut) = fut else {
             this.slot.put(value);
             return None;
@@ -1305,7 +1280,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
         buffer: &mut crate::ChunkBuffer,
     ) -> Poll<io::Result<bytes::Bytes>> {
         self.slot.poll_checked_out(
-            true,
+            WakerSlot::Read,
             cx,
             |io, cx| Pin::new(io).poll_read_chunk(cx, buffer),
             |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
@@ -1318,7 +1293,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
         bytes: &mut bytes::Bytes,
     ) -> Poll<io::Result<usize>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_write_chunk(cx, bytes),
             |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
@@ -1367,8 +1342,12 @@ impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedPacketIo<T> {
         cx: &mut TaskContext<'_>,
         out: &mut Vec<bytes::Bytes>,
     ) -> Poll<io::Result<usize>> {
-        self.slot
-            .poll_checked_out(true, cx, |io, cx| io.poll_recv(cx, out), |_| Ok(0))
+        self.slot.poll_checked_out(
+            WakerSlot::Read,
+            cx,
+            |io, cx| io.poll_recv(cx, out),
+            |_| Ok(0),
+        )
     }
 
     fn poll_send(
@@ -1377,7 +1356,7 @@ impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedPacketIo<T> {
         packets: &[bytes::Bytes],
     ) -> Poll<io::Result<usize>> {
         self.slot.poll_checked_out(
-            false,
+            WakerSlot::Write,
             cx,
             |io, cx| io.poll_send(cx, packets),
             |_| Err(io::ErrorKind::BrokenPipe.into()),
@@ -1682,5 +1661,43 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_controller_keeps_drain_deadline_after_drop() {
+        let controller = Arc::new(ShutdownController::new());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+
+        let runner = controller.clone();
+        let task = tokio::spawn(async move {
+            runner
+                .run(
+                    Some(Duration::from_secs(5)),
+                    false,
+                    move || async move {
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                    },
+                    move |cause| async move {
+                        let _ = aborted_tx.send(cause);
+                    },
+                    move |outcome| {
+                        let _ = completed_tx.send(outcome);
+                    },
+                )
+                .await
+        });
+
+        started_rx.await.unwrap();
+        // Drop the caller future and controller handle while teardown is still draining.
+        task.abort();
+        let _ = task.await;
+        drop(controller);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(aborted_rx.await.unwrap(), CancelCause::DeadlineExceeded);
+        assert_eq!(completed_rx.await.unwrap(), ShutdownOutcome::Aborted);
     }
 }

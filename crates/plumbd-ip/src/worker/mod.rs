@@ -229,6 +229,26 @@ impl Wake for FlowWake {
     }
 }
 
+#[derive(Default)]
+struct Generation(u64);
+
+impl Generation {
+    fn next(&mut self) -> u64 {
+        debug_assert_ne!(self.0, u64::MAX, "IP connection generation exhausted");
+        #[expect(
+            clippy::expect_used,
+            reason = "generation IDs must never wrap while old completions may still be queued"
+        )]
+        {
+            self.0 = self
+                .0
+                .checked_add(1)
+                .expect("IP connection generation exhausted");
+        }
+        self.0
+    }
+}
+
 struct Worker {
     id: usize,
     context: IpContext,
@@ -248,31 +268,12 @@ struct Worker {
     pool: Pool,
     arena: crate::storage::PacketArena,
     routes: crate::routing::RouteCache,
-    generation: u64,
+    generation: Generation,
     stopping: bool,
     stats: Statistics,
 }
 
 impl Worker {
-    fn next_generation(&mut self) -> u64 {
-        debug_assert_ne!(
-            self.generation,
-            u64::MAX,
-            "IP connection generation exhausted"
-        );
-        #[expect(
-            clippy::expect_used,
-            reason = "generation IDs must never wrap while old completions may still be queued"
-        )]
-        {
-            self.generation = self
-                .generation
-                .checked_add(1)
-                .expect("IP connection generation exhausted");
-        }
-        self.generation
-    }
-
     fn pop_blocked(&mut self) -> Option<FlowId> {
         let id = self.blocked.pop_ready(&self.output)?;
         match id {
@@ -282,7 +283,7 @@ impl Worker {
                     .get_mut(&flow)
                     .filter(|e| e.generation == generation)
                 {
-                    entry.blocked = None;
+                    entry.clear_blocked();
                 }
             }
             FlowId::Udp(flow, generation) => {
@@ -296,6 +297,28 @@ impl Worker {
             }
         }
         Some(id)
+    }
+
+    pub(super) fn claim_queue_owner(
+        &self,
+        route_key: RouteKey,
+        queue_owner: Option<QueueOwner>,
+    ) -> Result<Option<QueueOwner>, (usize, Option<QueueOwner>)> {
+        if self.context.ingress.link().is_multi_queue()
+            && queue_owner.is_none()
+            && !self.owns_flow(route_key)
+        {
+            let (owner, assigned) = self
+                .context
+                .ingress
+                .link()
+                .assign_owner(route_key, Some(self.id));
+            if owner != self.id {
+                return Err((owner, assigned));
+            }
+            return Ok(assigned);
+        }
+        Ok(queue_owner)
     }
 
     fn begin_stopping(&mut self) {
@@ -472,21 +495,13 @@ impl Worker {
         if !self.needs_transport(&decision) {
             self.raw(frame, &decision);
         } else if let Some(flow_key @ RouteKey::Flow(..)) = key {
-            if self.context.ingress.link().is_multi_queue()
-                && queue_owner.is_none()
-                && !self.owns_flow(flow_key)
-            {
-                let (owner, assigned) = self
-                    .context
-                    .ingress
-                    .link()
-                    .assign_owner(flow_key, Some(self.id));
-                if owner != self.id {
+            queue_owner = match self.claim_queue_owner(flow_key, queue_owner) {
+                Ok(owner) => owner,
+                Err((owner, assigned)) => {
                     self.forward_raw(frame, owner, assigned);
                     return Ok(());
                 }
-                queue_owner = assigned;
-            }
+            };
             frame.data.make_shared();
             let parsed = meta.bind(frame.as_slice());
             if let Some(packet) = parsed.decode(decoder, now) {
@@ -714,9 +729,17 @@ impl Worker {
         let verified =
             frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
         let processed = match packet.transport() {
-            Some(TransportProtocol::Tcp) => {
-                self.handle_tcp(packet, frame, verified, handler, local, queue_owner, now)?
-            }
+            Some(TransportProtocol::Tcp) => self.handle_tcp(
+                tcp::TcpPacketInput {
+                    packet,
+                    frame,
+                    verified,
+                    handler,
+                    local,
+                    queue_owner,
+                },
+                now,
+            )?,
             Some(TransportProtocol::Udp) if !self.stopping => {
                 self.handle_udp(packet, frame, verified, handler, queue_owner, now)?
             }
@@ -762,6 +785,41 @@ async fn yield_to_peer() {
     .await;
 }
 
+struct ArmedSleep {
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    armed: Option<Instant>,
+}
+
+impl ArmedSleep {
+    fn new() -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep_until(Instant::now())),
+            armed: None,
+        }
+    }
+
+    fn arm(&mut self, next: Option<Instant>) {
+        if next != self.armed {
+            self.armed = next;
+            if let Some(at) = next {
+                self.sleep.as_mut().reset(at);
+            }
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed.is_some()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    async fn wait(&mut self) {
+        self.sleep.as_mut().await;
+    }
+}
+
 pub(crate) async fn dispatch<R: PacketReceive>(
     id: usize,
     mut device: R,
@@ -797,7 +855,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         pool: pool.clone(),
         arena: crate::storage::PacketArena::with_pool(pool),
         routes,
-        generation: 0,
+        generation: Generation::default(),
         stopping: false,
         stats: Statistics {
             queue: id,
@@ -821,23 +879,13 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     let output = worker.output.clone();
     let writable = output.reserve(0);
     let mut requested = None;
-    let expiry_sleep = tokio::time::sleep_until(Instant::now());
-    let tcp_sleep = tokio::time::sleep_until(Instant::now());
+    let mut expiry_sleep = ArmedSleep::new();
+    let mut tcp_sleep = ArmedSleep::new();
     let updates = changed(worker.routes.subscribe());
     let admission = worker.context.admission.clone();
     let stopping = admission.cancelled();
     let stop = shared.stop.cancelled();
-    tokio::pin!(
-        expiry_sleep,
-        tcp_sleep,
-        stop,
-        stopping,
-        pressure,
-        updates,
-        writable
-    );
-    let mut armed_expiry: Option<Instant> = None;
-    let mut armed_tcp: Option<Instant> = None;
+    tokio::pin!(stop, stopping, pressure, updates, writable);
 
     loop {
         if worker.stopping && worker.tcp.is_empty() && inbox.is_empty() && !reported_drained {
@@ -849,20 +897,8 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             tokio::task::yield_now().await;
             turns = 0;
         }
-        let expiry = decoder.deadline();
-        if expiry != armed_expiry {
-            armed_expiry = expiry;
-            if let Some(at) = expiry {
-                expiry_sleep.as_mut().reset(at);
-            }
-        }
-        let tcp_deadline = worker.timers.first_key_value().map(|(&(at, _), _)| at);
-        if tcp_deadline != armed_tcp {
-            armed_tcp = tcp_deadline;
-            if let Some(at) = tcp_deadline {
-                tcp_sleep.as_mut().reset(at);
-            }
-        }
+        expiry_sleep.arm(decoder.deadline());
+        tcp_sleep.arm(worker.timers.first_key_value().map(|(&(at, _), _)| at));
         let blocked = worker.blocked.min_bytes();
         if blocked != requested {
             writable.set(output.reserve(blocked.unwrap_or_default()));
@@ -894,8 +930,8 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 worker.begin_stopping();
                 continue;
             },
-            () = &mut expiry_sleep, if armed_expiry.is_some() => {
-                armed_expiry = None;
+            () = expiry_sleep.wait(), if expiry_sleep.is_armed() => {
+                expiry_sleep.disarm();
                 decoder.expire(Instant::now());
                 continue;
             },
@@ -914,24 +950,17 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 continue;
             },
-            () = &mut tcp_sleep, if armed_tcp.is_some() => {
-                armed_tcp = None;
+            () = tcp_sleep.wait(), if tcp_sleep.is_armed() => {
+                tcp_sleep.disarm();
                 let now = Instant::now();
                 for _ in 0..32 {
-                    let Some((&(at, _), _)) = worker.timers.first_key_value() else {
+                    let Some(entry) = worker.timers.first_entry() else {
                         break;
                     };
-                    if at > now {
+                    if entry.key().0 > now {
                         break;
                     }
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "first_key_value just confirmed the timer map is non-empty"
-                    )]
-                    let ((_, generation), flow) = worker
-                        .timers
-                        .pop_first()
-                        .expect("expired TCP timer disappeared");
+                    let ((_, generation), flow) = entry.remove_entry();
                     worker.drive(FlowId::Tcp(flow, generation), now, false);
                     turns += 1;
                 }

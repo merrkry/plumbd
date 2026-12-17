@@ -6,7 +6,6 @@ publish.workspace = true
 license = "0BSD"
 
 [dependencies]
-byteorder.workspace = true
 tracing.workspace = true
 
 [lints]

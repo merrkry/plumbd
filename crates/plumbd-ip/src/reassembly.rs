@@ -1,8 +1,9 @@
 //! Shared accounting for incomplete IP datagrams. Successful assemblies teach
 //! the working set; expiry and malformed traffic cannot inflate its allowance.
 
+use parking_lot::{Mutex, MutexGuard};
 use plumbd_core::queue::{Capacity, INITIAL_BYTES};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
 const DEFAULT_BYTES: usize = 4 * INITIAL_BYTES;
@@ -48,11 +49,7 @@ impl Limits {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        #[expect(
-            clippy::expect_used,
-            reason = "only accounting runs under this lock; poisoning invalidates shared totals"
-        )]
-        self.0.state.lock().expect("reassembly accounting poisoned")
+        self.0.state.lock()
     }
 
     pub fn reserve(&self, bytes: usize, now: Instant) -> Option<Lease> {

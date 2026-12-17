@@ -9,6 +9,46 @@ mod linux;
 #[cfg(unix)]
 mod unix_fd;
 
+#[cfg(unix)]
+pub(crate) fn pack_io_slices<'a, const N: usize, T: AsRef<[u8]>>(
+    prefix: &[&'a [u8]],
+    payload: &'a [T],
+    stack: &mut [std::io::IoSlice<'a>; N],
+) -> usize {
+    debug_assert!(prefix.len() + payload.len() <= N);
+    let mut count = 0;
+    for &part in prefix {
+        stack[count] = std::io::IoSlice::new(part);
+        count += 1;
+    }
+    for part in payload {
+        let slice = part.as_ref();
+        if !slice.is_empty() {
+            stack[count] = std::io::IoSlice::new(slice);
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(unix)]
+pub(crate) fn pack_io_slices_heap<'a, T: AsRef<[u8]>>(
+    prefix: &[&'a [u8]],
+    payload: &'a [T],
+) -> Vec<std::io::IoSlice<'a>> {
+    let mut heap = Vec::with_capacity(prefix.len() + payload.len());
+    for &part in prefix {
+        heap.push(std::io::IoSlice::new(part));
+    }
+    for part in payload {
+        let slice = part.as_ref();
+        if !slice.is_empty() {
+            heap.push(std::io::IoSlice::new(slice));
+        }
+    }
+    heap
+}
+
 pub(crate) fn validate_config(options: &TunConfig) -> Result<()> {
     validate_runtime_params(
         usize::from(options.mtu),

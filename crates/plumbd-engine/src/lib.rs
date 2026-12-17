@@ -5,7 +5,6 @@ mod dispatch;
 mod handler;
 mod inbound;
 mod ip;
-mod proto;
 mod resources;
 mod sessions;
 mod socket;
@@ -67,8 +66,6 @@ pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
 
 #[cfg(feature = "anytls-outbound")]
 use plumbd_anytls::AnyTlsConnector;
-#[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
-use plumbd_anytls::AnyTlsError;
 use plumbd_core::{
     AnyDialer, BoxFuture, CancelCause, CancelHandle, Context, CoreError, DomainEndpoint, Endpoint,
     Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome, TcpConn,
@@ -77,8 +74,6 @@ use plumbd_core::{
 use plumbd_dns::{DnsClient, DnsError};
 #[cfg(feature = "hysteria2-outbound")]
 use plumbd_hysteria2::Hysteria2Connector;
-#[cfg(any(feature = "hysteria2-inbound", feature = "hysteria2-outbound"))]
-use plumbd_hysteria2::Hysteria2Error;
 use plumbd_proto::happy_eyeballs::ResolveDialer;
 #[cfg(feature = "http-outbound")]
 use plumbd_proto::http::HttpConnector;
@@ -87,8 +82,6 @@ use plumbd_proto::http::HttpConnector;
 use plumbd_proto::socks5::Socks5Connector;
 #[cfg(feature = "ss2022-outbound")]
 use plumbd_ss2022::Ss2022Connector;
-#[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
-use plumbd_ss2022::Ss2022Error;
 use resources::{Registry, Tier};
 use sessions::SessionRegistry;
 use std::{
@@ -122,6 +115,17 @@ pub enum EnginePhase {
     Draining,
     Aborting,
     Stopped,
+}
+
+impl EnginePhase {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Running => 0,
+            Self::Draining => 1,
+            Self::Aborting => 2,
+            Self::Stopped => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -320,6 +324,61 @@ impl BoundOutbound {
             _ => CoreError::Closed,
         }
     }
+
+    #[cfg(any(
+        feature = "http-outbound",
+        feature = "socks5-outbound",
+        feature = "ss2022-outbound",
+        feature = "vless-outbound",
+        feature = "anytls-outbound",
+    ))]
+    fn require_tcp(&self, target: &Endpoint) -> plumbd_core::Result<()> {
+        <dyn AnyDialer>::require_tcp(self, target)
+    }
+
+    #[cfg(any(feature = "ss2022-outbound", feature = "hysteria2-outbound"))]
+    fn require_udp(&self, target: &Endpoint) -> plumbd_core::Result<()> {
+        <dyn AnyDialer>::require_udp(self, target)
+    }
+}
+
+impl DnsTarget {
+    pub(crate) fn graceful(&self) -> &Graceful {
+        match self {
+            Self::Forward(client) => client.graceful(),
+            Self::Handler(handler) => handler.graceful(),
+        }
+    }
+}
+
+impl plumbd_dns::DnsHandler for DnsTarget {
+    fn handle<'a>(
+        &'a self,
+        ctx: &'a Context,
+        query: plumbd_dns::Message,
+    ) -> BoxFuture<'a, plumbd_dns::Result<plumbd_dns::DnsHandlerResult>> {
+        Box::pin(async move {
+            let closed = |_| DnsError::Core(CoreError::Closed);
+            match self {
+                Self::Forward(client) => {
+                    let (client, call) = client.call(ctx).map_err(closed)?;
+                    let reply = call
+                        .ctx
+                        .run(client.exchange_message(&call.ctx, query))
+                        .await
+                        .map_err(CoreError::Cancelled)??;
+                    Ok(plumbd_dns::DnsHandlerResult::Reply(reply))
+                }
+                Self::Handler(handler) => {
+                    let (handler, call) = handler.call(ctx).map_err(closed)?;
+                    call.ctx
+                        .run(handler.handle(&call.ctx, query))
+                        .await
+                        .map_err(CoreError::Cancelled)?
+                }
+            }
+        })
+    }
 }
 
 impl TcpDialer<Endpoint> for BoundOutbound {
@@ -471,33 +530,32 @@ impl DnsClientHandle {
     }
 }
 
-macro_rules! impl_protocol_error_map {
-    ($fn_name:ident, $err_ty:path) => {
-        pub(crate) fn $fn_name(error: $err_ty) -> EngineError {
-            type E = $err_ty;
-            match error {
-                E::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
-                E::Core(c) => EngineError::Core(c),
-                E::Io(io) => EngineError::Core(CoreError::Io(io)),
-                other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
-            }
-        }
-    };
-}
-
 #[cfg(any(
     feature = "socks5-inbound",
+    feature = "ss2022-inbound",
+    feature = "ss2022-outbound",
     feature = "vless-inbound",
-    feature = "vless-outbound"
+    feature = "vless-outbound",
+    feature = "anytls-inbound",
+    feature = "anytls-outbound",
+    feature = "hysteria2-inbound",
+    feature = "hysteria2-outbound",
 ))]
-impl_protocol_error_map!(map_proto_error, plumbd_proto::ProtoError);
-impl_protocol_error_map!(map_dns_error, DnsError);
-#[cfg(any(feature = "ss2022-inbound", feature = "ss2022-outbound"))]
-impl_protocol_error_map!(map_ss2022_error, Ss2022Error);
-#[cfg(any(feature = "anytls-inbound", feature = "anytls-outbound"))]
-impl_protocol_error_map!(map_anytls_error, AnyTlsError);
-#[cfg(any(feature = "hysteria2-inbound", feature = "hysteria2-outbound"))]
-impl_protocol_error_map!(map_hysteria2_error, Hysteria2Error);
+pub(crate) fn map_proto_error(error: plumbd_proto::ProtoError) -> EngineError {
+    match error {
+        plumbd_proto::ProtoError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        other => EngineError::Core(CoreError::from(other)),
+    }
+}
+
+pub(crate) fn map_dns_error(error: DnsError) -> EngineError {
+    match error {
+        DnsError::InvalidConfig(msg) => EngineError::InvalidConfig(msg),
+        DnsError::Core(c) => EngineError::Core(c),
+        DnsError::Io(io) => EngineError::Core(CoreError::Io(io)),
+        other => EngineError::Core(CoreError::Io(std::io::Error::other(other.to_string()))),
+    }
+}
 
 impl Outbound {
     pub async fn dial_tcp(&self, ctx: &Context, destination: &Endpoint) -> Result<TcpConn> {
@@ -589,7 +647,7 @@ impl EngineInner {
                 carrier,
             } => {
                 let bound = carrier.bound(DialScope::Carrier)?;
-                (&bound as &dyn AnyDialer).require_tcp(&server)?;
+                bound.require_tcp(&server)?;
                 Arc::new(HttpConnector::new(server, bound, credentials))
             }
             #[cfg(feature = "socks5-outbound")]
@@ -599,7 +657,7 @@ impl EngineInner {
                 carrier,
             } => {
                 let bound = carrier.bound(DialScope::Carrier)?;
-                (&bound as &dyn AnyDialer).require_tcp(&server)?;
+                bound.require_tcp(&server)?;
                 if bound.caps.ip_udp {
                     Arc::new(Socks5Connector::with_endpoint_udp(
                         server,
@@ -619,22 +677,18 @@ impl EngineInner {
                 carrier,
             } => {
                 let bound = carrier.bound(DialScope::Carrier)?;
-                let any_bound: &dyn AnyDialer = &bound;
-                match (
-                    any_bound.require_tcp(&server),
-                    any_bound.require_udp(&server),
-                ) {
+                match (bound.require_tcp(&server), bound.require_udp(&server)) {
                     (Ok(()), Ok(())) => Arc::new(
                         Ss2022Connector::new(server, method, &password, bound)
-                            .map_err(map_ss2022_error)?,
+                            .map_err(map_proto_error)?,
                     ),
                     (Ok(()), Err(_)) => Arc::new(
                         Ss2022Connector::tcp_only(server, method, &password, bound)
-                            .map_err(map_ss2022_error)?,
+                            .map_err(map_proto_error)?,
                     ),
                     (Err(_), Ok(())) => Arc::new(
                         Ss2022Connector::udp_only(server, method, &password, bound)
-                            .map_err(map_ss2022_error)?,
+                            .map_err(map_proto_error)?,
                     ),
                     (Err(err), Err(_)) => return Err(EngineError::Core(err)),
                 }
@@ -643,7 +697,7 @@ impl EngineInner {
             OutboundSpec::Vless { config, carrier } => {
                 use plumbd_proto::uot::{UotExt, Xudp};
                 let bound = carrier.bound(DialScope::Carrier)?;
-                (&bound as &dyn AnyDialer).require_tcp(&config.server)?;
+                bound.require_tcp(&config.server)?;
                 Arc::new(
                     plumbd_vless::VlessConnector::new(config, bound)
                         .map_err(map_proto_error)?
@@ -654,20 +708,20 @@ impl EngineInner {
             OutboundSpec::AnyTls { config, carrier } => {
                 use plumbd_proto::uot::{SingUotV2, UotExt};
                 let bound = carrier.bound(DialScope::Carrier)?;
-                (&bound as &dyn AnyDialer).require_tcp(&config.server)?;
+                bound.require_tcp(&config.server)?;
                 Arc::new(
                     AnyTlsConnector::new(config, bound, graceful.work().clone())
-                        .map_err(map_anytls_error)?
+                        .map_err(map_proto_error)?
                         .with_uot(SingUotV2),
                 )
             }
             #[cfg(feature = "hysteria2-outbound")]
             OutboundSpec::Hysteria2 { config, carrier } => {
                 let bound = carrier.bound(DialScope::Carrier)?;
-                (&bound as &dyn AnyDialer).require_udp(&config.server)?;
+                bound.require_udp(&config.server)?;
                 Arc::new(
                     Hysteria2Connector::new(config, bound, graceful.work().clone())
-                        .map_err(map_hysteria2_error)?,
+                        .map_err(map_proto_error)?,
                 )
             }
             OutboundSpec::Custom { dialer } => {
@@ -692,31 +746,28 @@ impl EngineInner {
         );
     }
 
+    fn advance_phase(&self, target: EnginePhase) {
+        self.phase.send_if_modified(|current| {
+            if target.rank() > current.rank() {
+                *current = target;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     async fn shutdown(
         self: &Arc<Self>,
         timeout: Option<Duration>,
         immediate_abort: bool,
     ) -> ShutdownOutcome {
         self.registry.stop_accepting();
-        if immediate_abort {
-            self.phase.send_if_modified(|p| {
-                if *p != EnginePhase::Stopped && *p != EnginePhase::Aborting {
-                    *p = EnginePhase::Aborting;
-                    true
-                } else {
-                    false
-                }
-            });
+        self.advance_phase(if immediate_abort {
+            EnginePhase::Aborting
         } else {
-            self.phase.send_if_modified(|p| {
-                if *p == EnginePhase::Running {
-                    *p = EnginePhase::Draining;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+            EnginePhase::Draining
+        });
 
         let drain_engine = self.clone();
         let abort_engine = self.clone();
@@ -731,13 +782,13 @@ impl EngineInner {
                     drain_engine.registry.drain_services().await;
                 },
                 move |cause| async move {
-                    abort_engine.phase.send_replace(EnginePhase::Aborting);
+                    abort_engine.advance_phase(EnginePhase::Aborting);
                     abort_engine.root_cancel.cancel_with(cause);
                     abort_engine.root.wait().await;
                     abort_engine.registry.release_all_on_abort();
                 },
                 move |_| {
-                    complete_engine.phase.send_replace(EnginePhase::Stopped);
+                    complete_engine.advance_phase(EnginePhase::Stopped);
                 },
             )
             .await

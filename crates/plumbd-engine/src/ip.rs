@@ -1,7 +1,7 @@
 use crate::{
     Engine, EngineError, EngineInner, InterfaceId, IpAction, IpInterface, IpStackId, Outbound,
     Result, Routing, SessionOrigin, Tier, Transports,
-    proto::EngineInboundHandler,
+    dispatch::EngineInboundHandler,
     resources::{Handle, WeakHandle},
     sessions::SessionRegistry,
 };

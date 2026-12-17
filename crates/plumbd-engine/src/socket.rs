@@ -340,13 +340,13 @@ macro_rules! socket_helpers {
     () => {
         /// Port zero selects one port for both transports. A failed UDP bind
         /// releases the TCP reservation before returning.
-        pub async fn bind_both(&self, address: SocketAddr) -> Result<TcpUdpSockets> {
+        pub fn bind_both(&self, address: SocketAddr) -> Result<TcpUdpSockets> {
             // An ephemeral TCP port can be taken on UDP. Retry only that
             // collision and keep the search bounded if UDP ports run out.
             let mut retries = if address.port() == 0 { 7 } else { 0 };
             loop {
-                let tcp = self.bind_tcp(address).await?;
-                let udp = match self.bind_udp(tcp.local_addr()).await {
+                let tcp = self.bind_tcp(address)?;
+                let udp = match self.bind_udp(tcp.local_addr()) {
                     Err(EngineError::Core(CoreError::Io(e)))
                         if e.kind() == io::ErrorKind::AddrInUse && retries > 0 =>
                     {
@@ -364,11 +364,11 @@ macro_rules! socket_helpers {
         }
 
         /// Bind the transports required by the server and start serving.
-        pub async fn listen(&self, address: SocketAddr, server: Server) -> Result<Inbound> {
+        pub fn listen(&self, address: SocketAddr, server: Server) -> Result<Inbound> {
             let inbound = match server.transports() {
-                Transports::Tcp => self.bind_tcp(address).await?.into_inbound()?,
-                Transports::Udp => self.bind_udp(address).await?.into_inbound()?,
-                Transports::Both => self.bind_both(address).await?.into_inbound()?,
+                Transports::Tcp => self.bind_tcp(address)?.into_inbound()?,
+                Transports::Udp => self.bind_udp(address)?.into_inbound()?,
+                Transports::Both => self.bind_both(address)?.into_inbound()?,
             };
             inbound.serve(server)?;
             Ok(inbound)
@@ -378,8 +378,7 @@ macro_rules! socket_helpers {
 
 impl System<'_> {
     /// Reserve a host TCP port without listening or starting a connection.
-    #[expect(clippy::unused_async, reason = "uniform socket binding operations")]
-    pub async fn bind_tcp(&self, address: SocketAddr) -> Result<TcpSocket> {
+    pub fn bind_tcp(&self, address: SocketAddr) -> Result<TcpSocket> {
         let socket = self.bind_socket(address, socket2::Type::STREAM)?;
         let socket = net::TcpSocket::from_std_stream(socket.into());
         let local = socket.local_addr().map_err(CoreError::Io)?;
@@ -387,8 +386,7 @@ impl System<'_> {
     }
 
     /// Bind a host UDP socket that can send to and receive from any peer.
-    #[expect(clippy::unused_async, reason = "uniform socket binding operations")]
-    pub async fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+    pub fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
         let socket = self.bind_socket(address, socket2::Type::DGRAM)?;
         let socket = net::UdpSocket::from_std(socket.into()).map_err(CoreError::Io)?;
         let local = socket.local_addr().map_err(CoreError::Io)?;
@@ -426,8 +424,7 @@ impl System<'_> {
 
 impl IpStack {
     /// Reserve a TCP port on a local address without starting a handshake.
-    #[expect(clippy::unused_async, reason = "uniform socket binding operations")]
-    pub async fn bind_tcp(&self, address: SocketAddr) -> Result<TcpSocket> {
+    pub fn bind_tcp(&self, address: SocketAddr) -> Result<TcpSocket> {
         let stack = self.get()?;
         let socket = stack.sockets.bind_tcp(address).map_err(CoreError::Io)?;
         Socket::new(
@@ -440,8 +437,7 @@ impl IpStack {
     }
 
     /// Bind an addressed UDP socket. Each send follows the stack's current routes.
-    #[expect(clippy::unused_async, reason = "uniform socket binding operations")]
-    pub async fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+    pub fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
         let stack = self.get()?;
         let socket = stack.sockets.bind_udp(address).map_err(CoreError::Io)?;
         let local = socket.local_addr().map_err(CoreError::Io)?;
@@ -462,5 +458,5 @@ mod transport;
 #[cfg(feature = "tailscale")]
 pub use transport::TailscaleDataPlane;
 
-#[cfg(all(test, feature = "wireguard"))]
+#[cfg(all(test, any(feature = "wireguard", feature = "tailscale")))]
 mod tests;

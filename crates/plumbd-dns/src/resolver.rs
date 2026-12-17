@@ -43,38 +43,6 @@ impl DnsResolver {
             })
             .collect())
     }
-
-    /// Resolve `host` to IP addresses via concurrent AAAA and A queries (ordered
-    /// for Happy Eyeballs), or return an IP literal directly without network I/O.
-    pub async fn resolve_ips(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-        let fqdn = parse_fqdn(host)?;
-        let (res_aaaa, res_a) = tokio::join!(
-            self.query_family(ctx, fqdn.clone(), RecordType::AAAA),
-            self.query_family(ctx, fqdn, RecordType::A),
-        );
-
-        let mut ips = Vec::new();
-        let mut first_err = None;
-        for res in [res_aaaa, res_a] {
-            match res {
-                Ok(batch) => ips.extend(batch),
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if ips.is_empty()
-            && let Some(err) = first_err
-        {
-            return Err(err);
-        }
-        Ok(plumbd_proto::happy_eyeballs::order_addresses(ips))
-    }
 }
 
 impl Resolver for DnsResolver {

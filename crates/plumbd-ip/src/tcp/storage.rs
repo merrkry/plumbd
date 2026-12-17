@@ -116,15 +116,11 @@ impl RxStorage {
     }
 
     fn promote_contiguous(&mut self) {
-        while let Some((&start, _)) = self.blocks.first_key_value() {
-            if start != self.contiguous_end {
+        while let Some(entry) = self.blocks.first_entry() {
+            if *entry.key() != self.contiguous_end {
                 break;
             }
-            #[expect(
-                clippy::expect_used,
-                reason = "first_key_value confirmed this entry exists"
-            )]
-            let block = self.blocks.pop_first().expect("contiguous OOO block").1;
+            let block = entry.remove();
             let len = block.len();
             if let Some(back) = self.contiguous.back_mut()
                 && back.len() + len <= COALESCE_MAX
@@ -253,36 +249,24 @@ impl RxStorage {
                 (prev_key, prev.len())
             });
         if let Some((prev_key, prev_len)) = prev_merged {
-            if self
-                .blocks
-                .get(&end)
-                .is_some_and(|next| prev_len + next.len() <= COALESCE_MAX)
+            if let std::collections::btree_map::Entry::Occupied(next) = self.blocks.entry(end)
+                && prev_len + next.get().len() <= COALESCE_MAX
             {
-                #[expect(
-                    clippy::expect_used,
-                    reason = "get(&end) confirmed the adjacent block is present"
-                )]
-                let next = self.blocks.remove(&end).expect("adjacent RX block");
-                #[expect(
-                    clippy::expect_used,
-                    reason = "prev_key was just updated and not removed"
-                )]
-                self.blocks
-                    .get_mut(&prev_key)
-                    .expect("preceding RX block")
-                    .append(next.as_slice());
+                let next = next.remove();
+                if let Some(prev) = self.blocks.get_mut(&prev_key) {
+                    prev.append(next.as_slice());
+                } else {
+                    debug_assert!(false, "preceding RX block disappeared");
+                }
             }
             return;
         }
 
-        if self.blocks.get(&end).is_some_and(|next| {
-            data.len() + next.len() <= COALESCE_MAX && (small_input || next.is_small())
-        }) {
-            #[expect(
-                clippy::expect_used,
-                reason = "get(&end) confirmed the adjacent block is present"
-            )]
-            let next = self.blocks.remove(&end).expect("adjacent RX block");
+        if let std::collections::btree_map::Entry::Occupied(next) = self.blocks.entry(end)
+            && data.len() + next.get().len() <= COALESCE_MAX
+            && (small_input || next.get().is_small())
+        {
+            let next = next.remove();
             let total = data.len() + next.len();
             let cap = total.max(256).next_power_of_two().min(COALESCE_MAX);
             let mut merged = BytesMut::with_capacity(cap);
@@ -339,21 +323,14 @@ impl RxStorage {
         debug_assert!(count <= self.length);
         let mut remaining = count;
         while remaining > 0 {
-            #[expect(
-                clippy::expect_used,
-                reason = "count <= self.length and contiguous covers head..head+length"
-            )]
-            let front = self.contiguous.front().expect("TCP RX block missing");
-            if front.len() <= remaining {
-                remaining -= front.len();
-                self.contiguous.pop_front();
+            let Some(block) = self.contiguous.pop_front() else {
+                debug_assert!(false, "TCP RX block missing");
+                break;
+            };
+            if block.len() <= remaining {
+                remaining -= block.len();
             } else {
-                #[expect(clippy::expect_used, reason = "front was just inspected above")]
-                let bytes = self
-                    .contiguous
-                    .pop_front()
-                    .expect("TCP RX block missing")
-                    .into_bytes();
+                let bytes = block.into_bytes();
                 self.contiguous
                     .push_front(RxBlock::Frozen(bytes.slice(remaining..)));
                 remaining = 0;

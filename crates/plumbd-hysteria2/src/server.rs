@@ -1,9 +1,9 @@
-//! Hysteria 2 QUIC/HTTP3 server (`inbound` feature) per `docs/conformance/hysteria2.md`.
+//! Hysteria 2 QUIC/HTTP3 server (`inbound` feature).
 
 use crate::{
-    DEFAULT_UDP_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT, Hysteria2Error, Result,
+    DEFAULT_UDP_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT, ProtoError, Result,
     http3::{DemuxConnection, DemuxStream},
-    quinn_server_transport_config,
+    quinn_transport_config,
     salamander::{NativeUdpSocket, SalamanderSocket},
     tls13_server_config, validate_obfs_password, validate_password,
     wire::{
@@ -33,8 +33,6 @@ use tokio::{
     time::Instant,
 };
 
-const MAX_CONNECTIONS: usize = 1024;
-const MAX_CONNECTIONS_PER_IP: usize = 64;
 const MAX_CONCURRENT_H3_REQUESTS: usize = 16;
 const TCP_ADMISSION_BUFFER: usize = 256;
 const MAX_SERVER_UDP_FLOWS: usize = 4096;
@@ -108,18 +106,17 @@ impl Server {
         validate_password(&config.password)?;
         validate_obfs_password(config.obfs_password.as_deref())?;
         if config.udp_idle_timeout.is_zero() {
-            return Err(Hysteria2Error::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "Hysteria 2 server udp_idle_timeout must be positive".into(),
             ));
         }
 
         let tls_cfg = tls13_server_config(&config.cert_pem, &config.key_pem)?;
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
-            .map_err(|err| {
-                Hysteria2Error::InvalidConfig(format!("Hysteria 2 server TLS: {err}"))
-            })?;
+            .map_err(|err| ProtoError::InvalidConfig(format!("Hysteria 2 server TLS: {err}")))?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        server_cfg.transport_config(quinn_server_transport_config());
+        // Conservative pre-auth limits; raised once Hysteria 2 authentication succeeds.
+        server_cfg.transport_config(quinn_transport_config(8, 512 * 1024));
 
         Ok(Self {
             tls: Arc::new(server_cfg),
@@ -168,7 +165,7 @@ pub fn serve(
 ) -> Result<()> {
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
-    let limiter = HandshakeLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
+    let limiter = HandshakeLimiter::default();
 
     work.clone()
         .spawn_unaborted(async move {
@@ -204,9 +201,9 @@ pub fn serve(
                     let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
                     let Ok(connection) =
                         with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
-                            connecting.await.map_err(|err| {
-                                plumbd_proto::ProtoError::Io(std::io::Error::other(err))
-                            })
+                            connecting
+                                .await
+                                .map_err(|err| ProtoError::Io(std::io::Error::other(err)))
                         })
                         .await
                     else {
@@ -225,7 +222,7 @@ pub fn serve(
                 });
             }
         })
-        .map_err(|_| Hysteria2Error::Core(CoreError::Closed))?;
+        .map_err(|_| ProtoError::Core(CoreError::Closed))?;
 
     Ok(())
 }
@@ -339,11 +336,11 @@ async fn serve_connection(
             let _ = tcp_ctx.spawn(async move {
                 let _guard = guard;
                 let mut stream = stream;
-                let Ok(destination) = with_handshake_timeout(&s_ctx, HANDSHAKE_TIMEOUT, async {
-                    read_tcp_request_body(&mut stream)
-                        .await
-                        .map_err(|err| plumbd_proto::ProtoError::Core(CoreError::from(err)))
-                })
+                let Ok(destination) = with_handshake_timeout(
+                    &s_ctx,
+                    HANDSHAKE_TIMEOUT,
+                    read_tcp_request_body(&mut stream),
+                )
                 .await
                 else {
                     return;
@@ -479,11 +476,7 @@ async fn serve_connection(
                     .header("Hysteria-Padding", random_padding())
                     .body(())
                 {
-                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                        let _ = stream.send_response(resp).await;
-                        let _ = stream.finish().await;
-                    })
-                    .await;
+                    send_h3_response(&mut stream, resp).await;
                 }
             } else {
                 // Masquerade as an ordinary web server on wrong password or path.
@@ -492,15 +485,22 @@ async fn serve_connection(
                     .header("content-length", "0")
                     .body(())
                 {
-                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                        let _ = stream.send_response(resp).await;
-                        let _ = stream.finish().await;
-                    })
-                    .await;
+                    send_h3_response(&mut stream, resp).await;
                 }
             }
         });
     }
+}
+
+async fn send_h3_response<S: h3::quic::BidiStream<Bytes>>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    resp: http::Response<()>,
+) {
+    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let _ = stream.send_response(resp).await;
+        let _ = stream.finish().await;
+    })
+    .await;
 }
 
 async fn serve_udp_datagrams(
@@ -521,17 +521,12 @@ async fn serve_udp_datagrams(
     let (event_tx, mut event_rx) = mpsc::channel::<UdpServerEvent>(256);
     let mut next_gen: u64 = 0;
 
-    loop {
-        if conn_ctx.is_cancelled() || admission.is_cancelled() {
-            let cause = if conn_ctx.is_cancelled() {
-                CancelCause::Aborted
-            } else {
-                CancelCause::Draining
-            };
-            for (_, f) in flows.drain_all() {
-                f.cancel.cancel_with(cause.clone());
-            }
-            break;
+    let exit_cause = loop {
+        if conn_ctx.is_cancelled() {
+            break CancelCause::Aborted;
+        }
+        if admission.is_cancelled() {
+            break CancelCause::Draining;
         }
 
         let next_expiry = flows.next_expiry();
@@ -543,18 +538,8 @@ async fn serve_udp_datagrams(
         };
 
         tokio::select! {
-            _ = conn_ctx.cancelled() => {
-                for (_, f) in flows.drain_all() {
-                    f.cancel.cancel_with(CancelCause::Aborted);
-                }
-                break;
-            }
-            _ = admission.cancelled() => {
-                for (_, f) in flows.drain_all() {
-                    f.cancel.cancel_with(CancelCause::Draining);
-                }
-                break;
-            }
+            _ = conn_ctx.cancelled() => break CancelCause::Aborted,
+            _ = admission.cancelled() => break CancelCause::Draining,
             () = sleep_expiry => {
                 for (_, f) in flows.evict_expired(Instant::now()) {
                     f.cancel.cancel_with(CancelCause::DeadlineExceeded);
@@ -590,7 +575,7 @@ async fn serve_udp_datagrams(
             }
             dgram = connection.read_datagram() => {
                 let Ok(raw) = dgram else {
-                    break;
+                    break CancelCause::Cancelled;
                 };
                 if !authenticated.load(Ordering::Acquire) {
                     continue;
@@ -686,12 +671,23 @@ async fn serve_udp_datagrams(
                 });
             }
         }
+    };
+    for (_, f) in flows.drain_all() {
+        f.cancel.cancel_with(exit_cause.clone());
     }
 }
 
 #[cfg(test)]
 #[cfg(feature = "outbound")]
 mod tests {
+    use super::*;
+    use crate::{Hysteria2ClientConfig, Hysteria2Connector};
+    use plumbd_core::{
+        BoxFuture, ConnMeta, ConnectionPool, DomainEndpoint, ShutdownOutcome, TcpDialer, UdpConn,
+        UdpDialer,
+    };
+    use tokio::io::AsyncReadExt;
+
     async fn listen(addr: &str, config: Hysteria2ServerConfig, graceful: &Graceful) -> SocketAddr {
         let server = Arc::new(Server::new(config).unwrap());
         let socket = tokio::net::UdpSocket::bind(addr).await.unwrap();
@@ -702,13 +698,58 @@ mod tests {
         .unwrap();
         addr
     }
-    use super::*;
-    use crate::{Hysteria2ClientConfig, Hysteria2Connector};
-    use plumbd_core::ConnectionPool;
-    use plumbd_core::{
-        BoxFuture, ConnMeta, DomainEndpoint, ShutdownOutcome, TcpDialer, UdpConn, UdpDialer,
-    };
-    use tokio::io::AsyncReadExt;
+
+    async fn bridge_udp_socket(
+        ctx: &Context,
+        remote: SocketAddr,
+        on_drop: Option<Arc<Notify>>,
+    ) -> plumbd_core::Result<UdpConn> {
+        struct NotifyOnDrop(Option<Arc<Notify>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(notify) = &self.0 {
+                    notify.notify_one();
+                }
+            }
+        }
+
+        let bind = if remote.is_ipv6() {
+            "[::1]:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let sock = Arc::new(tokio::net::UdpSocket::bind(bind).await?);
+        sock.connect(remote).await?;
+        let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
+        let (tx, mut rx) = drv.split();
+        let s1 = Arc::clone(&sock);
+        ctx.spawn(async move {
+            let _notify = NotifyOnDrop(on_drop);
+            let up = async {
+                while let Some(pkt) = rx.recv().await {
+                    if s1.send(&pkt).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let down = async {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok(n) = sock.recv(&mut buf).await {
+                    if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { () = up => {} () = down => {} }
+        })?;
+        Ok(UdpConn::established(
+            app,
+            ConnMeta {
+                remote_addr: Some(remote),
+                ..ConnMeta::default()
+            },
+        ))
+    }
 
     struct DirectUdpCarrier;
     impl UdpDialer<SocketAddr> for DirectUdpCarrier {
@@ -717,38 +758,7 @@ mod tests {
             ctx: &'a Context,
             &addr: &'a SocketAddr,
         ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
-            Box::pin(async move {
-                let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
-                sock.connect(addr).await?;
-                let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
-                let (tx, mut rx) = drv.split();
-                let s1 = sock.clone();
-                ctx.spawn(async move {
-                    let up = async {
-                        while let Some(pkt) = rx.recv().await {
-                            if s1.send(&pkt).await.is_err() {
-                                break;
-                            }
-                        }
-                    };
-                    let down = async {
-                        let mut buf = vec![0u8; 65_536];
-                        while let Ok(n) = sock.recv(&mut buf).await {
-                            if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::select! { () = up => {} () = down => {} }
-                })?;
-                Ok(UdpConn::established(
-                    app,
-                    ConnMeta {
-                        remote_addr: Some(addr),
-                        ..ConnMeta::default()
-                    },
-                ))
-            })
+            Box::pin(bridge_udp_socket(ctx, addr, None))
         }
     }
 
@@ -842,7 +852,7 @@ mod tests {
                     .await
             })
             .await
-            .expect("connect_tcp timed out")
+            .expect("dial_tcp timed out")
             .unwrap();
             tcp.write_all(b"hy2-tcp").await.unwrap();
             tokio::time::timeout(Duration::from_secs(3), tcp.shutdown())
@@ -875,7 +885,7 @@ mod tests {
                     .await
             })
             .await
-            .expect("connect_udp_flow timed out")
+            .expect("dial_udp timed out")
             .unwrap();
             let big_payload = vec![0xABu8; 3500];
             udp.send(Bytes::from(big_payload.clone())).await.unwrap();
@@ -947,43 +957,9 @@ mod tests {
                 &remote: &'a SocketAddr,
             ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
                 Box::pin(async move {
-                    let bind = if remote.is_ipv6() {
-                        "[::1]:0"
-                    } else {
-                        "127.0.0.1:0"
-                    };
-                    let sock = Arc::new(tokio::net::UdpSocket::bind(bind).await?);
-                    sock.connect(remote).await?;
                     let (flow_ctx, flow_cancel) = ctx.child();
                     self.kills.lock().push(flow_cancel);
-                    let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
-                    let (tx, mut rx) = drv.split();
-                    let s1 = sock.clone();
-                    flow_ctx.spawn(async move {
-                        let up = async {
-                            while let Some(pkt) = rx.recv().await {
-                                if s1.send(&pkt).await.is_err() {
-                                    break;
-                                }
-                            }
-                        };
-                        let down = async {
-                            let mut buf = vec![0u8; 65_536];
-                            while let Ok(n) = sock.recv(&mut buf).await {
-                                if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-                                    break;
-                                }
-                            }
-                        };
-                        tokio::select! { () = up => {} () = down => {} }
-                    })?;
-                    Ok(UdpConn::established(
-                        app,
-                        ConnMeta {
-                            remote_addr: Some(remote),
-                            ..ConnMeta::default()
-                        },
-                    ))
+                    bridge_udp_socket(&flow_ctx, remote, None).await
                 })
             }
         }
@@ -1044,7 +1020,7 @@ mod tests {
         let raw_quic =
             quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(raw_tls)).unwrap();
         let mut raw_cfg = quinn::ClientConfig::new(Arc::new(raw_quic));
-        raw_cfg.transport_config(crate::quinn_transport_config());
+        raw_cfg.transport_config(crate::quinn_transport_config(256, 32 * 1024 * 1024));
         let mut raw_ep = quinn::Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
         raw_ep.set_default_client_config(raw_cfg);
         let raw_conn = raw_ep.connect(addr, "hy2.test").unwrap().await.unwrap();
@@ -1089,48 +1065,9 @@ mod tests {
                 let opened = Arc::clone(&self.opened);
                 let closed = Arc::clone(&self.closed);
                 Box::pin(async move {
-                    let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
-                    sock.connect(remote).await?;
-                    let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
+                    let conn = bridge_udp_socket(ctx, remote, Some(closed)).await?;
                     opened.notify_one();
-                    let (tx, mut rx) = drv.split();
-                    struct NotifyOnDrop(Arc<Notify>);
-                    impl Drop for NotifyOnDrop {
-                        fn drop(&mut self) {
-                            self.0.notify_one();
-                        }
-                    }
-
-                    let sock_w = Arc::clone(&sock);
-                    ctx.spawn(async move {
-                        let _notify_closed = NotifyOnDrop(closed);
-                        let up = async {
-                            while let Some(pkt) = rx.recv().await {
-                                if sock_w.send(&pkt).await.is_err() {
-                                    break;
-                                }
-                            }
-                        };
-                        let down = async {
-                            let mut buf = vec![0u8; 65_536];
-                            while let Ok(n) = sock.recv(&mut buf).await {
-                                if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
-                                    break;
-                                }
-                            }
-                        };
-                        tokio::select! {
-                            () = up => {}
-                            () = down => {}
-                        }
-                    })?;
-                    Ok(UdpConn::established(
-                        app,
-                        ConnMeta {
-                            remote_addr: Some(remote),
-                            ..ConnMeta::default()
-                        },
-                    ))
+                    Ok(conn)
                 })
             }
         }

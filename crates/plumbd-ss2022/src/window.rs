@@ -10,16 +10,14 @@ const RING_MASK: usize = RING_WORDS - 1;
 /// RFC 6479 2048-bit sliding-window replay filter with 64-word ring so the highest
 /// active word never aliases the lowest in-window word.
 pub(crate) struct PacketWindowFilter {
-    initialized: bool,
-    last: u64,
+    last: Option<u64>,
     bitmap: [u64; RING_WORDS],
 }
 
 impl PacketWindowFilter {
     pub(crate) fn new() -> Self {
         Self {
-            initialized: false,
-            last: 0,
+            last: None,
             bitmap: [0u64; RING_WORDS],
         }
     }
@@ -30,17 +28,15 @@ impl PacketWindowFilter {
         if packet_id >= PACKET_LIMIT {
             return false;
         }
-        if !self.initialized {
-            self.initialized = true;
-            self.last = packet_id;
+        let Some(last) = self.last else {
+            self.last = Some(packet_id);
             let word = (packet_id >> 6) as usize & RING_MASK;
-            let bit = 1u64 << (packet_id & 63);
-            self.bitmap[word] = bit;
+            self.bitmap[word] = 1u64 << (packet_id & 63);
             return true;
-        }
+        };
 
-        if packet_id > self.last {
-            let old_block = self.last >> 6;
+        if packet_id > last {
+            let old_block = last >> 6;
             let new_block = packet_id >> 6;
             let diff = new_block - old_block;
             if diff >= RING_WORDS as u64 {
@@ -51,13 +47,13 @@ impl PacketWindowFilter {
                     self.bitmap[idx] = 0;
                 }
             }
-            self.last = packet_id;
+            self.last = Some(packet_id);
             let word = (new_block as usize) & RING_MASK;
             self.bitmap[word] |= 1u64 << (packet_id & 63);
             return true;
         }
 
-        if self.last - packet_id >= WINDOW_BITS {
+        if last - packet_id >= WINDOW_BITS {
             return false;
         }
         let word = ((packet_id >> 6) as usize) & RING_MASK;

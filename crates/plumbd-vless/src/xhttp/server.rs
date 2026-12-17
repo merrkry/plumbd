@@ -3,14 +3,14 @@
 use super::*;
 use crate::server::Connection;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{Empty, Limited};
+use http_body_util::Limited;
 use hyper::{
     server::conn::{http1, http2},
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::Mutex;
-use plumbd_core::{BoxStream, CancelCause};
+use plumbd_core::{BoxStream, CancelCause, box_stream};
 use plumbd_proto::{HANDSHAKE_TIMEOUT, HandshakeLimiter, HandshakePermit};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -129,7 +129,7 @@ async fn pump(mut rx: mpsc::Receiver<Upload>, mut dest: DuplexStream) -> io::Res
 }
 
 fn status(code: StatusCode) -> Response<Body> {
-    let mut res = Response::new(Empty::new().map_err(|never| match never {}).boxed_unsync());
+    let mut res = Response::new(empty_body());
     *res.status_mut() = code;
     res
 }
@@ -238,7 +238,7 @@ async fn handle(mut conn: Connection, req: Request<Incoming>) -> Response<Body> 
     let (output, down) = tokio::io::duplex(CAPACITY);
     let stream = if *req.method() == Method::POST && tail.is_empty() && allows(XhttpMode::StreamOne)
     {
-        crate::boxed(tokio::io::join(reader(req.into_body()), down))
+        box_stream(tokio::io::join(reader(req.into_body()), down))
     } else if *req.method() == Method::GET
         && !id.is_empty()
         && seq.is_none()
@@ -252,7 +252,7 @@ async fn handle(mut conn: Connection, req: Request<Incoming>) -> Response<Body> 
             let _registration = registration;
             let _ = pump(rx, write).await;
         });
-        crate::boxed(tokio::io::join(read, down))
+        box_stream(tokio::io::join(read, down))
     } else {
         return status(StatusCode::BAD_REQUEST);
     };
@@ -260,7 +260,7 @@ async fn handle(mut conn: Connection, req: Request<Incoming>) -> Response<Body> 
     // The response body owns the session. Dropping it also cancels a
     // blocked read from a separate upload connection.
     let frames = Scoped {
-        stream: ReaderStream::with_capacity(output, 16384).map_ok(Frame::data),
+        stream: data_frames(output),
         _cancel: guard,
     };
     ok(StreamBody::new(frames).boxed_unsync())
@@ -373,11 +373,11 @@ mod tests {
         let (client, server) = tokio::io::duplex(CAPACITY);
         // A CDN can reuse a different HTTP/1 connection for the next POST.
         let (origin, upload) = tokio::io::duplex(CAPACITY);
-        let serving_upload = tokio::spawn(serve(conn.clone(), crate::boxed(upload), false));
+        let serving_upload = tokio::spawn(serve(conn.clone(), box_stream(upload), false));
         let (mut h1, h1_driver) =
             hyper::client::conn::http1::handshake(TokioIo::new(origin)).await?;
         let h1_driver = tokio::spawn(h1_driver);
-        let serving = tokio::spawn(serve(conn, crate::boxed(server), true));
+        let serving = tokio::spawn(serve(conn, box_stream(server), true));
         let (mut http, driver) =
             hyper::client::conn::http2::handshake(Executor(ctx.clone()), TokioIo::new(client))
                 .await?;

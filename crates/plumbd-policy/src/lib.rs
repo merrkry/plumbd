@@ -13,14 +13,15 @@ mod tailscale;
 mod wireguard;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
+use parking_lot::{Condvar, Mutex};
 use plumbd_core::{CancelCause, CancelHandle, Context, PlatformHost, ShutdownOutcome};
 use plumbd_engine::{Engine, EnginePhase};
 use std::{
     future::Future,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Condvar,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -212,7 +213,7 @@ struct TickerShared {
     active_polls: AtomicUsize,
     activity: AtomicBool,
     sleeping: AtomicBool,
-    stopped: std::sync::Mutex<bool>,
+    stopped: Mutex<bool>,
     cvar: Condvar,
 }
 
@@ -264,7 +265,7 @@ impl EpochTicker {
             active_polls: AtomicUsize::new(0),
             activity: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
-            stopped: std::sync::Mutex::new(false),
+            stopped: Mutex::new(false),
             cvar: Condvar::new(),
         });
         let shared_thread = shared.clone();
@@ -272,10 +273,7 @@ impl EpochTicker {
         let thread = std::thread::Builder::new()
             .name("plumbd-wasm-epoch".into())
             .spawn(move || {
-                let mut stopped = match shared_thread.stopped.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                let mut stopped = shared_thread.stopped.lock();
                 // Allow short gaps between requests without parking the
                 // ticker and waking it for every individual guest poll.
                 let mut idle = EPOCH_IDLE_GRACE_TICKS;
@@ -285,19 +283,15 @@ impl EpochTicker {
                         // Publish sleeping before rechecking the count. Paired
                         // with enter_poll, this prevents a lost first wake.
                         if shared_thread.active_polls.load(Ordering::SeqCst) == 0 {
-                            stopped = shared_thread
-                                .cvar
-                                .wait(stopped)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            shared_thread.cvar.wait(&mut stopped);
                         }
                         shared_thread.sleeping.store(false, Ordering::SeqCst);
                         idle = 0;
                         continue;
                     }
-                    (stopped, _) = shared_thread
+                    shared_thread
                         .cvar
-                        .wait_timeout(stopped, EPOCH_TICK_INTERVAL)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        .wait_for(&mut stopped, EPOCH_TICK_INTERVAL);
                     let active = shared_thread.activity.swap(false, Ordering::Relaxed);
                     if shared_thread.active_polls.load(Ordering::SeqCst) != 0 {
                         engine.increment_epoch();
@@ -321,10 +315,7 @@ impl EpochTicker {
         self.shared.activity.store(true, Ordering::Relaxed);
         let prev = self.shared.active_polls.fetch_add(1, Ordering::SeqCst);
         if prev == 0 && self.shared.sleeping.load(Ordering::SeqCst) {
-            let _guard = match self.shared.stopped.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let _guard = self.shared.stopped.lock();
             self.shared.cvar.notify_one();
         }
         EpochPollGuard {
@@ -335,7 +326,8 @@ impl EpochTicker {
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
-        if let Ok(mut stopped) = self.shared.stopped.lock() {
+        {
+            let mut stopped = self.shared.stopped.lock();
             *stopped = true;
             self.shared.cvar.notify_all();
         }
@@ -352,6 +344,7 @@ impl Drop for EpochTicker {
 #[derive(Clone)]
 pub struct PolicyRuntime {
     wasm_engine: Arc<wasmtime::Engine>,
+    linker: Arc<Linker<PolicyState>>,
     epoch_ticker: Arc<EpochTicker>,
     config: PolicyRuntimeConfig,
 }
@@ -403,9 +396,11 @@ impl PolicyRuntime {
         let wasm_engine = Arc::new(
             wasmtime::Engine::new(&wt).map_err(|err| PolicyError::Wasmtime(err.to_string()))?,
         );
+        let linker = Arc::new(build_linker(&wasm_engine)?);
         let epoch_ticker = Arc::new(EpochTicker::start(&wasm_engine)?);
         Ok(Self {
             wasm_engine,
+            linker,
             epoch_ticker,
             config,
         })
@@ -447,7 +442,21 @@ impl PolicyRuntime {
                     ))
                 }
             }
-            PolicySource::File(path) => load_component_from_file(&self.wasm_engine, path),
+            PolicySource::File(path) => {
+                #[cfg(feature = "cranelift")]
+                {
+                    let bytes = std::fs::read(path)?;
+                    Component::new(&self.wasm_engine, &bytes)
+                        .map_err(|err| PolicyError::Wasmtime(err.to_string()))
+                }
+                #[cfg(not(feature = "cranelift"))]
+                {
+                    let _ = path;
+                    Err(PolicyError::BackendUnavailable(
+                        "compiling raw .wasm files requires the `cranelift` feature; pass PolicySource::Precompiled",
+                    ))
+                }
+            }
             PolicySource::Precompiled(precompiled) => {
                 // SAFETY: `PrecompiledComponent` enforces at construction that
                 // bytes came from a trusted `PolicyRuntime::precompile` call.
@@ -456,6 +465,59 @@ impl PolicyRuntime {
             }
         }
     }
+
+    fn build_wasi_ctx(&self, instance: &PolicyInstanceConfig) -> Result<WasiCtx> {
+        let mut wasi_builder = WasiCtx::builder();
+        if instance
+            .allow_direct_network
+            .unwrap_or(self.config.allow_direct_network)
+        {
+            wasi_builder
+                .inherit_network()
+                .allow_tcp(true)
+                .allow_udp(true)
+                .allow_ip_name_lookup(true);
+        }
+        if instance.inherit_stdio {
+            wasi_builder.inherit_stdio();
+        }
+        if !instance.args.is_empty() {
+            wasi_builder.args(&instance.args);
+        }
+        if !instance.env.is_empty() {
+            wasi_builder.envs(&instance.env);
+        }
+        for dir in &instance.preopened_dirs {
+            let perms = match dir.perms {
+                DirPerms::ReadOnly => FsPerms::ReadOnly,
+                DirPerms::ReadWrite => FsPerms::ReadWrite,
+            };
+            wasi_builder
+                .preopened_dir(&dir.host_path, &dir.guest_path, perms)
+                .map_err(|err| {
+                    PolicyError::Startup(format!(
+                        "failed to preopen '{}': {err}",
+                        dir.host_path.display()
+                    ))
+                })?;
+        }
+        Ok(wasi_builder.build())
+    }
+}
+
+fn build_linker(engine: &wasmtime::Engine) -> Result<Linker<PolicyState>> {
+    let mut linker = Linker::<PolicyState>::new(engine);
+    let map = |err: wasmtime::Error| PolicyError::Wasmtime(err.to_string());
+    wasmtime_wasi::p3::add_to_linker(&mut linker).map_err(map)?;
+    wasmtime_wasi_http::p3::add_to_linker(&mut linker).map_err(map)?;
+    bindings::types::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s).map_err(map)?;
+    bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+        .map_err(map)?;
+    bindings::storage::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s).map_err(map)?;
+    bindings::rules::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s).map_err(map)?;
+    bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
+        .map_err(map)?;
+    Ok(linker)
 }
 
 #[cfg(feature = "pulley")]
@@ -464,21 +526,6 @@ fn pulley_target_name() -> &'static str {
         "pulley64"
     } else {
         "pulley32"
-    }
-}
-
-fn load_component_from_file(engine: &wasmtime::Engine, path: &Path) -> Result<Component> {
-    #[cfg(feature = "cranelift")]
-    {
-        let bytes = std::fs::read(path)?;
-        Component::new(engine, &bytes).map_err(|err| PolicyError::Wasmtime(err.to_string()))
-    }
-    #[cfg(not(feature = "cranelift"))]
-    {
-        let _ = (engine, path);
-        Err(PolicyError::BackendUnavailable(
-            "compiling raw .wasm files requires the `cranelift` feature; pass PolicySource::Precompiled",
-        ))
     }
 }
 
@@ -498,13 +545,13 @@ impl PolicySession {
     /// Observe the retained result after store, subprocess and engine cleanup.
     pub async fn wait(&self) -> Result<ShutdownOutcome> {
         let mut rx = self.exit.clone();
-        if rx.wait_for(Option::is_some).await.is_err() {
+        let Ok(result) = rx.wait_for(Option::is_some).await else {
             self.engine.abort().await;
             return Err(PolicyError::Execution("policy driver terminated".into()));
-        }
-        let Some(result) = rx.borrow().clone() else {
-            unreachable!("the driver publishes its result only once");
         };
+        let result = result
+            .clone()
+            .ok_or_else(|| PolicyError::Execution("policy driver terminated".into()))?;
         result.map_err(PolicyError::Execution)
     }
 
@@ -548,57 +595,7 @@ impl PolicyRuntime {
             .map_err(|_| PolicyError::Startup("startup cancelled during compilation".into()))?
             .map_err(|err| PolicyError::Startup(format!("compile task failed: {err}")))??;
 
-        let mut linker = Linker::<PolicyState>::new(&self.wasm_engine);
-        wasmtime_wasi::p3::add_to_linker(&mut linker)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        wasmtime_wasi_http::p3::add_to_linker(&mut linker)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        bindings::types::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        bindings::wit_engine::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        bindings::storage::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        bindings::rules::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-        bindings::wit_process::add_to_linker::<_, HasSelf<PolicyState>>(&mut linker, |s| s)
-            .map_err(|err| PolicyError::Startup(err.to_string()))?;
-
-        let mut wasi_builder = WasiCtx::builder();
-        if instance
-            .allow_direct_network
-            .unwrap_or(self.config.allow_direct_network)
-        {
-            wasi_builder
-                .inherit_network()
-                .allow_tcp(true)
-                .allow_udp(true)
-                .allow_ip_name_lookup(true);
-        }
-        if instance.inherit_stdio {
-            wasi_builder.inherit_stdio();
-        }
-        if !instance.args.is_empty() {
-            wasi_builder.args(&instance.args);
-        }
-        if !instance.env.is_empty() {
-            wasi_builder.envs(&instance.env);
-        }
-        for dir in &instance.preopened_dirs {
-            let perms = match dir.perms {
-                DirPerms::ReadOnly => FsPerms::ReadOnly,
-                DirPerms::ReadWrite => FsPerms::ReadWrite,
-            };
-            wasi_builder
-                .preopened_dir(&dir.host_path, &dir.guest_path, perms)
-                .map_err(|err| {
-                    PolicyError::Startup(format!(
-                        "failed to preopen '{}': {err}",
-                        dir.host_path.display()
-                    ))
-                })?;
-        }
-
+        let wasi = self.build_wasi_ctx(&instance)?;
         let (driver_ctx, driver_cancel) = Context::root();
         let allow_subprocess = instance
             .allow_subprocess
@@ -622,7 +619,7 @@ impl PolicyRuntime {
         let state = PolicyState {
             storage,
             shutdown_requested,
-            wasi: wasi_builder.build(),
+            wasi,
             http_ctx: WasiHttpCtx::new(),
             http_hooks: PlumbdHttpHooks {
                 pool: Default::default(),
@@ -656,7 +653,7 @@ impl PolicyRuntime {
         let bindings = startup_ctx
             .run(EpochTrackedFuture {
                 ticker: self.epoch_ticker.clone(),
-                future: PolicyBindings::instantiate_async(&mut store, &component, &linker),
+                future: PolicyBindings::instantiate_async(&mut store, &component, &self.linker),
             })
             .await
             .map_err(|_| PolicyError::Startup("startup cancelled during instantiation".into()))

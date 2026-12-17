@@ -27,13 +27,7 @@ pub(super) fn start<I: Attachable>(
     let link = builder.attach(device)?;
     assert!(matches!(link.outbound(), Err(EngineError::Closed(_))));
     let config = engine::new_ip_routing()?;
-    config.add_address(
-        link.id(),
-        &types::IpPrefix {
-            address: address.into(),
-            prefix: 24,
-        },
-    )?;
+    config.add_address(link.id(), &format!("{address}/24").parse()?)?;
     Ok((builder.start(config)?, link))
 }
 

@@ -1,127 +1,40 @@
 use crate::{
     PolicyState,
     bindings::{
-        borrow_handle, dns_client_config_from_wit, endpoint_from_wit, inbound_id_to_wit,
-        interface_id_from_wit, map_engine_error, outbound_config_from_wit, outbound_id_to_wit,
-        prefix_from_wit, protocol_from_wit, session_event_to_wit, session_id_from_wit,
-        session_snapshot_to_wit, socket_hints_from_wit, stack_id_to_wit, tun_from_wit, types,
-        wit_engine,
+        borrow_handle, dns_client_config_from_wit, endpoint_from_wit, interface_id_from_wit,
+        map_engine_error, outbound_config_from_wit, prefix_from_wit, protocol_from_wit,
+        session_event_to_wit, session_id_from_wit, session_snapshot_to_wit, socket_hints_from_wit,
+        tun_from_wit, types, wit_engine,
     },
     dispatch,
     dns::{DnsRequest, Query, Response},
-    http_transport::{http_error_to_code, send_http_via_outbound},
+    http_transport,
     io::{HostTcpIo, HostUdpIo},
-    network::{self, DialRequest, Peer, Resolution, StoredTcp, StoredUdp},
+    network::{self, DialRequest, Peer, Resolution, Stored, StoredTcp, StoredUdp},
     socket::{HostTcpListener, HostUdpSocket, Source},
     wireguard::WireGuard,
 };
-use bytes::Bytes;
-use core::pin::Pin;
-use core::task::{Context as TaskContext, Poll, Waker};
-use http_body::Body;
-use plumbd_core::{ConnMeta, CoreError, Resolver, ShutdownOutcome, TcpConn, UdpConn};
+use plumbd_core::{
+    ConnMeta, Context, CoreError, Endpoint, Resolver, ShutdownOutcome, TcpConn, UdpConn,
+};
 use plumbd_engine::{
     Attached, DnsClientHandle, Forward, Handler, Handlers, Inbound, IpAction, IpInterface, IpStack,
     IpStackBuilder, Origin, Outbound, ResolverHandle, Route, RouteTable, Routing, Rule, Server,
     TableId, TcpSocket, TcpUdpSockets,
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{Mutex, mpsc, oneshot};
-use wasmtime::{
-    StoreContextMut,
-    component::{
-        Access, Accessor, Destination, HasSelf, Resource, StreamProducer, StreamReader,
-        StreamResult, VecBuffer,
-    },
-};
-use wasmtime_wasi_http::{
-    Error as HttpError, WasiHttpView as _,
-    p3::{Request as WasiRequest, Response as WasiResponse, bindings::http::types::ErrorCode},
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, mpsc};
+use wasmtime::component::{Access, Accessor, HasSelf, Resource, StreamReader};
+use wasmtime_wasi_http::p3::{
+    Request as WasiRequest, Response as WasiResponse, bindings::http::types::ErrorCode,
 };
 
 const SESSION_EVENT_BUFFER: usize = 256;
 
-struct SessionEventProducer {
-    rx: mpsc::Receiver<types::SessionEvent>,
-}
-
-impl<D> StreamProducer<D> for SessionEventProducer {
-    type Item = types::SessionEvent;
-    type Buffer = VecBuffer<types::SessionEvent>;
-
-    fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        mut store: StoreContextMut<'a, D>,
-        mut dst: Destination<'a, Self::Item, Self::Buffer>,
-        finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        let max_items = dst.remaining(&mut store)?.unwrap_or(32);
-        if max_items == 0 {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
-
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(first)) => {
-                let mut batch = Vec::with_capacity(max_items.min(32));
-                batch.push(first);
-                while batch.len() < max_items {
-                    match self.rx.try_recv() {
-                        Ok(item) => batch.push(item),
-                        Err(_) => break,
-                    }
-                }
-                dst.set_buffer(batch.into());
-                Poll::Ready(Ok(StreamResult::Completed))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(StreamResult::Dropped)),
-            Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-struct AbortOnDropTask(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDropTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-struct BodyWithKeepalive<B, K> {
-    inner: B,
-    _keepalive: K,
-}
-
-impl<B, K> Body for BodyWithKeepalive<B, K>
-where
-    B: Body<Data = Bytes> + Unpin,
-    K: Unpin,
-{
-    type Data = Bytes;
-    type Error = B::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
 impl types::Host for PolicyState {}
 
 macro_rules! host_handle {
-    ($host:ident, $store:ident, $native:ty $(, $id:ty, $convert:ident)? $(; $method:item)* $(=> $store_method:item)*) => {
+    ($host:ident, $store:ident, $native:ty $(, $id:ty)? $(; $method:item)* $(=> $store_method:item)*) => {
         impl types::$host for PolicyState {
             $($method)*
             fn drop(&mut self, resource: Resource<$native>) -> wasmtime::Result<()> {
@@ -131,7 +44,7 @@ macro_rules! host_handle {
 
             $(
                 fn id(&mut self, resource: Resource<$native>) -> wasmtime::Result<$id> {
-                    Ok($convert(self.table.get(&resource)?.id()))
+                    Ok(self.table.get(&resource)?.id().into())
                 }
             )?
 
@@ -174,8 +87,7 @@ host_handle!(
     HostInbound,
     HostInboundWithStore,
     plumbd_engine::Inbound,
-    types::InboundId,
-    inbound_id_to_wit;
+    types::InboundId;
     fn local_address(&mut self, inbound: Resource<Inbound>) -> Result<types::SocketAddress, types::EngineError> {
         borrow_handle(&self.table, &inbound)?.local_addr().map(Into::into).map_err(map_engine_error)
     }
@@ -199,20 +111,14 @@ impl types::HostAttachedInterface for PolicyState {
     }
 
     fn id(&mut self, resource: Resource<Attached>) -> wasmtime::Result<types::InterfaceId> {
-        Ok(types::InterfaceId {
-            raw: self.table.get(&resource)?.id().get(),
-        })
+        Ok(self.table.get(&resource)?.id().into())
     }
 
     fn outbound(
         &mut self,
         resource: Resource<Attached>,
     ) -> Result<Resource<Outbound>, types::EngineError> {
-        let link = self
-            .table
-            .get(&resource)
-            .map_err(|err| types::EngineError::Closed(err.to_string()))?;
-        let outbound = link.outbound().map_err(map_engine_error)?;
+        let outbound = self.get(&resource)?.outbound().map_err(map_engine_error)?;
         self.push(outbound)
     }
 
@@ -230,7 +136,7 @@ impl types::HostIpStackBuilder for PolicyState {
     ) -> Result<Resource<Attached>, types::EngineError> {
         let link = self.take(link)?;
         let attached = self
-            .builder(&builder)?
+            .get_mut(&builder)?
             .attach(link)
             .map_err(map_engine_error)?;
         self.push(attached)
@@ -243,17 +149,13 @@ impl types::HostIpStackBuilder for PolicyState {
     ) -> Result<types::AttachedWireguard, types::EngineError> {
         let device = self.take(link)?;
         // Check both result slots before irreversibly moving I/O into the builder.
-        if self.table.max_capacity().saturating_sub(self.table.len()) < 2 {
-            return Err(types::EngineError::Other("resource table full".into()));
-        }
+        self.ensure_table_capacity(2)?;
         let link = self
-            .builder(&builder)?
+            .get_mut(&builder)?
             .attach(device.link)
             .map_err(map_engine_error)?;
-        Ok(types::AttachedWireguard {
-            link: self.push(link)?,
-            control: self.push(device.control)?,
-        })
+        let (link, control) = self.push_pair(link, device.control)?;
+        Ok(types::AttachedWireguard { link, control })
     }
 
     fn drop(&mut self, resource: Resource<IpStackBuilder>) -> wasmtime::Result<()> {
@@ -266,8 +168,7 @@ host_handle!(
     HostIpStack,
     HostIpStackWithStore,
     IpStack,
-    types::IpStackId,
-    stack_id_to_wit;
+    types::IpStackId;
     fn outbound(&mut self, stack: Resource<IpStack>) -> Result<Resource<Outbound>, types::EngineError> {
         let outbound = borrow_handle(&self.table, &stack)?.outbound().map_err(map_engine_error)?;
         self.push(outbound)
@@ -295,7 +196,7 @@ impl types::HostIpRouting for PolicyState {
             types::RpFilter::Loose => RpFilter::Loose,
             types::RpFilter::Strict => RpFilter::Strict,
         };
-        self.routing_mut(&config)?
+        self.get_mut(&config)?
             .set_rp_filter(interface_id_from_wit(link)?, filter);
         Ok(())
     }
@@ -306,7 +207,7 @@ impl types::HostIpRouting for PolicyState {
         link: types::InterfaceId,
         address: types::IpPrefix,
     ) -> Result<(), types::EngineError> {
-        self.routing_mut(&config)?
+        self.get_mut(&config)?
             .add_address(interface_id_from_wit(link)?, prefix_from_wit(address)?)
             .map_err(types::EngineError::InvalidConfig)
     }
@@ -317,7 +218,7 @@ impl types::HostIpRouting for PolicyState {
         link: types::InterfaceId,
         address: types::IpPrefix,
     ) -> Result<(), types::EngineError> {
-        self.routing_mut(&config)?
+        self.get_mut(&config)?
             .remove_address(interface_id_from_wit(link)?, prefix_from_wit(address)?);
         Ok(())
     }
@@ -335,7 +236,7 @@ impl types::HostIpRouting for PolicyState {
                 interface_id_from_wit(route.link)?,
             ));
         }
-        self.routing_mut(&config)?
+        self.get_mut(&config)?
             .replace_table(TableId::new(id.raw), table);
         Ok(())
     }
@@ -365,7 +266,7 @@ impl types::HostIpRouting for PolicyState {
                 action,
             });
         }
-        self.routing_mut(&config)?.replace_rules(next);
+        self.get_mut(&config)?.replace_rules(next);
         Ok(())
     }
 
@@ -379,8 +280,7 @@ host_handle!(
     HostOutbound,
     HostOutboundWithStore,
     Outbound,
-    types::OutboundId,
-    outbound_id_to_wit;
+    types::OutboundId;
     fn with_resolver(
         &mut self,
         carrier: Resource<Outbound>,
@@ -412,6 +312,20 @@ pub(crate) fn core_error(e: CoreError) -> types::EngineError {
     map_engine_error(e.into())
 }
 
+pub(crate) async fn run_in_ctx<T, E, F>(
+    ctx: &Context,
+    future: F,
+    map_err: fn(E) -> types::EngineError,
+) -> Result<T, types::EngineError>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    ctx.run(future)
+        .await
+        .map_err(|cause| core_error(CoreError::Cancelled(cause)))?
+        .map_err(map_err)
+}
+
 fn map_dns_error(error: plumbd_engine::EngineError) -> types::EngineError {
     let mut error = map_engine_error(error);
     if let types::EngineError::Io(io) = &mut error
@@ -434,22 +348,26 @@ impl PolicyState {
             .map_err(|_| types::EngineError::Other("UDP socket is borrowed".into()))
     }
 
-    fn builder(
+    fn get<T: Send + 'static>(&self, resource: &Resource<T>) -> Result<&T, types::EngineError> {
+        self.table
+            .get(resource)
+            .map_err(|err| types::EngineError::Closed(err.to_string()))
+    }
+
+    fn get_mut<T: Send + 'static>(
         &mut self,
-        resource: &Resource<IpStackBuilder>,
-    ) -> Result<&mut IpStackBuilder, types::EngineError> {
+        resource: &Resource<T>,
+    ) -> Result<&mut T, types::EngineError> {
         self.table
             .get_mut(resource)
             .map_err(|err| types::EngineError::Closed(err.to_string()))
     }
 
-    fn routing_mut(
-        &mut self,
-        config: &Resource<Routing>,
-    ) -> Result<&mut Routing, types::EngineError> {
-        self.table
-            .get_mut(config)
-            .map_err(|err| types::EngineError::Closed(err.to_string()))
+    fn ensure_table_capacity(&self, slots: usize) -> Result<(), types::EngineError> {
+        if self.table.max_capacity().saturating_sub(self.table.len()) < slots {
+            return Err(types::EngineError::Other("resource table full".into()));
+        }
+        Ok(())
     }
 
     fn listening(&self, input: &Inbound) {
@@ -467,10 +385,25 @@ impl PolicyState {
             .map_err(|err| types::EngineError::Other(err.to_string()))
     }
 
+    fn push_pair<A: Send + 'static, B: Send + 'static>(
+        &mut self,
+        a: A,
+        b: B,
+    ) -> Result<(Resource<A>, Resource<B>), types::EngineError> {
+        let first = self.push(a)?;
+        match self.push(b) {
+            Ok(second) => Ok((first, second)),
+            Err(err) => {
+                let _ = self.table.delete(first);
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn operation<T: Clone + Send + 'static>(
         &self,
         resource: &Resource<T>,
-    ) -> Result<(T, plumbd_core::Context), types::EngineError> {
+    ) -> Result<(T, Context), types::EngineError> {
         Ok((
             borrow_handle(&self.table, resource)?,
             self.driver_ctx.clone(),
@@ -574,7 +507,7 @@ impl wit_engine::Host for PolicyState {
         target: wit_engine::DnsTarget,
     ) -> Result<Resource<Server>, types::EngineError> {
         let target = self.take_dns(target)?;
-        self.push(Server::dns(network::transports(protocols), target).map_err(map_engine_error)?)
+        self.push(Server::dns(protocols.into(), target).map_err(map_engine_error)?)
     }
 
     fn create_tun(
@@ -617,6 +550,7 @@ impl wit_engine::Host for PolicyState {
         #[cfg(feature = "tailscale")]
         {
             use plumbd_engine::{Attachable, TailscaleDataPlane, tailscale::Config};
+            self.ensure_table_capacity(2)?;
             let device = self
                 .engine
                 .create_tailscale(
@@ -642,10 +576,8 @@ impl wit_engine::Host for PolicyState {
                 )
                 .map_err(map_engine_error)?;
             let (link, control) = device.into_parts();
-            Ok(types::Tailscale {
-                link: self.push(link)?,
-                control: self.push(control)?,
-            })
+            let (link, control) = self.push_pair(link, control)?;
+            Ok(types::Tailscale { link, control })
         }
     }
 
@@ -697,20 +629,20 @@ impl wit_engine::Host for PolicyState {
         &mut self,
     ) -> Result<(Resource<StoredTcp>, Resource<StoredTcp>), types::EngineError> {
         let (a, b) = tokio::io::duplex(65536);
-        Ok((
-            self.push_conn(TcpConn::established(Box::pin(a), ConnMeta::default()))?,
-            self.push_conn(TcpConn::established(Box::pin(b), ConnMeta::default()))?,
-        ))
+        self.push_pair(
+            Stored::new(TcpConn::established(Box::pin(a), ConnMeta::default())),
+            Stored::new(TcpConn::established(Box::pin(b), ConnMeta::default())),
+        )
     }
 
     fn udp_pair(
         &mut self,
     ) -> Result<(Resource<StoredUdp>, Resource<StoredUdp>), types::EngineError> {
         let (a, b) = plumbd_core::UdpFlow::pair(65536);
-        Ok((
-            self.push_conn(UdpConn::established(a, ConnMeta::default()))?,
-            self.push_conn(UdpConn::established(b, ConnMeta::default()))?,
-        ))
+        self.push_pair(
+            Stored::new(UdpConn::established(a, ConnMeta::default())),
+            Stored::new(UdpConn::established(b, ConnMeta::default())),
+        )
     }
 
     fn listen_tcp(
@@ -840,6 +772,63 @@ impl wit_engine::Host for PolicyState {
     }
 }
 
+fn register_stream<H, T>(
+    store: &mut Access<'_, PolicyState, HasSelf<PolicyState>>,
+    requests: dispatch::Requests<T>,
+    create: impl FnOnce(&plumbd_engine::Engine) -> plumbd_engine::Result<H>,
+) -> Result<(Resource<H>, StreamReader<T::Item>), types::EngineError>
+where
+    H: Send + 'static,
+    T: dispatch::Delivery,
+    T::Item: wasmtime::component::Lower + wasmtime::component::Lift,
+{
+    let handle = create(&store.get().engine).map_err(map_engine_error)?;
+    let requests = StreamReader::new(&mut *store, requests).map_err(stream_error)?;
+    let handle = store.get().push(handle)?;
+    Ok((handle, requests))
+}
+
+fn take_with_ctx<T: Send + 'static>(
+    accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
+    resource: Resource<T>,
+) -> Result<(Context, T), types::EngineError> {
+    accessor.with(|mut store| {
+        let state = store.get();
+        state
+            .take(resource)
+            .map(|value| (state.driver_ctx.clone(), value))
+    })
+}
+
+fn take_conn_with_ctx<C: Send + 'static>(
+    accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
+    conn: Resource<Stored<C>>,
+) -> Result<(Context, C), types::EngineError> {
+    accessor.with(|mut store| {
+        let state = store.get();
+        state
+            .take_conn(conn)
+            .map(|conn| (state.driver_ctx.clone(), conn))
+    })
+}
+
+fn lazy_conn<C: Send + 'static>(
+    store: &mut Access<'_, PolicyState, HasSelf<PolicyState>>,
+    target: types::Endpoint,
+    build: impl FnOnce(ConnMeta, mpsc::Sender<network::Dial>, Endpoint) -> C,
+) -> Result<(Resource<Stored<C>>, StreamReader<wit_engine::Dial>), types::EngineError> {
+    let target = endpoint_from_wit(target)?;
+    let (tx, rx) = mpsc::channel(1);
+    let meta = ConnMeta {
+        target: Some(target.clone()),
+        ..ConnMeta::default()
+    };
+    let conn = build(meta, tx, target);
+    let requests = StreamReader::new(&mut *store, dispatch::Requests(rx)).map_err(stream_error)?;
+    let conn = store.get().push_conn(conn)?;
+    Ok((conn, requests))
+}
+
 impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     async fn shutdown_requested(accessor: &Accessor<PolicyState, Self>) {
         let shutdown = accessor.with(|mut store| store.get().shutdown_requested.clone());
@@ -851,16 +840,10 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         protocols: types::Transports,
     ) -> Result<wit_engine::HandlerRegistration, types::EngineError> {
         let (handlers, requests) = dispatch::channel(protocols);
-        let handle = store
-            .get()
-            .engine
-            .create_handler(handlers)
-            .map_err(map_engine_error)?;
-        let requests = StreamReader::new(&mut store, requests).map_err(stream_error)?;
-        Ok(wit_engine::HandlerRegistration {
-            handle: store.get().push(handle)?,
-            requests,
-        })
+        let (handle, requests) = register_stream(&mut store, requests, |engine| {
+            engine.create_handler(handlers)
+        })?;
+        Ok(wit_engine::HandlerRegistration { handle, requests })
     }
 
     fn register_dialer(
@@ -869,51 +852,30 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     ) -> Result<wit_engine::DialerRegistration, types::EngineError> {
         let (tx, rx) = mpsc::channel(dispatch::REQUEST_BUFFER);
         let dialer = Arc::new(network::Dialer { tx, caps });
-        let handle = store
-            .get()
-            .engine
-            .create_outbound(plumbd_engine::OutboundSpec::Custom { dialer })
-            .map_err(map_engine_error)?;
-        let requests =
-            StreamReader::new(&mut store, dispatch::Requests(rx)).map_err(stream_error)?;
-        Ok(wit_engine::DialerRegistration {
-            handle: store.get().push(handle)?,
-            requests,
-        })
+        let (handle, requests) = register_stream(&mut store, dispatch::Requests(rx), |engine| {
+            engine.create_outbound(plumbd_engine::OutboundSpec::Custom { dialer })
+        })?;
+        Ok(wit_engine::DialerRegistration { handle, requests })
     }
 
     fn register_resolver(
         mut store: Access<'_, PolicyState, Self>,
     ) -> Result<wit_engine::ResolverRegistration, types::EngineError> {
         let (tx, rx) = mpsc::channel(dispatch::REQUEST_BUFFER);
-        let handle = store
-            .get()
-            .engine
-            .create_resolver(Arc::new(network::GuestResolver(tx)))
-            .map_err(map_engine_error)?;
-        let requests =
-            StreamReader::new(&mut store, dispatch::Requests(rx)).map_err(stream_error)?;
-        Ok(wit_engine::ResolverRegistration {
-            handle: store.get().push(handle)?,
-            requests,
-        })
+        let (handle, requests) = register_stream(&mut store, dispatch::Requests(rx), |engine| {
+            engine.create_resolver(Arc::new(network::GuestResolver(tx)))
+        })?;
+        Ok(wit_engine::ResolverRegistration { handle, requests })
     }
 
     fn register_dns_handler(
         mut store: Access<'_, PolicyState, Self>,
     ) -> Result<wit_engine::DnsRegistration, types::EngineError> {
         let (tx, rx) = mpsc::channel(dispatch::REQUEST_BUFFER);
-        let handle = store
-            .get()
-            .engine
-            .create_dns_handler(Arc::new(crate::dns::GuestDns(tx)))
-            .map_err(map_engine_error)?;
-        let requests =
-            StreamReader::new(&mut store, dispatch::Requests(rx)).map_err(stream_error)?;
-        Ok(wit_engine::DnsRegistration {
-            handle: store.get().push(handle)?,
-            requests,
-        })
+        let (handle, requests) = register_stream(&mut store, dispatch::Requests(rx), |engine| {
+            engine.create_dns_handler(Arc::new(crate::dns::GuestDns(tx)))
+        })?;
+        Ok(wit_engine::DnsRegistration { handle, requests })
     }
 
     async fn bind_tcp(
@@ -921,12 +883,9 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         source: wit_engine::BindSource,
         address: types::SocketAddress,
     ) -> Result<Resource<TcpSocket>, types::EngineError> {
-        let source = accessor.with(|mut store| Source::get(store.get(), source))?;
-        let tcp = match source {
-            Source::System(engine) => engine.system().bind_tcp(address.into()).await,
-            Source::Stack(stack) => stack.bind_tcp(address.into()).await,
-        }
-        .map_err(map_engine_error)?;
+        let tcp = accessor
+            .with(|mut store| Source::get(store.get(), source))?
+            .bind_tcp(address.into())?;
         accessor.with(|mut store| store.get().push(tcp))
     }
 
@@ -935,12 +894,9 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         source: wit_engine::BindSource,
         address: types::SocketAddress,
     ) -> Result<Resource<HostUdpSocket>, types::EngineError> {
-        let source = accessor.with(|mut store| Source::get(store.get(), source))?;
-        let udp = match source {
-            Source::System(engine) => engine.system().bind_udp(address.into()).await,
-            Source::Stack(stack) => stack.bind_udp(address.into()).await,
-        }
-        .map_err(map_engine_error)?;
+        let udp = accessor
+            .with(|mut store| Source::get(store.get(), source))?
+            .bind_udp(address.into())?;
         accessor.with(|mut store| store.get().push(Arc::new(udp)))
     }
 
@@ -949,12 +905,9 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         source: wit_engine::BindSource,
         address: types::SocketAddress,
     ) -> Result<Resource<TcpUdpSockets>, types::EngineError> {
-        let source = accessor.with(|mut store| Source::get(store.get(), source))?;
-        let sockets = match source {
-            Source::System(engine) => engine.system().bind_both(address.into()).await,
-            Source::Stack(stack) => stack.bind_both(address.into()).await,
-        }
-        .map_err(map_engine_error)?;
+        let sockets = accessor
+            .with(|mut store| Source::get(store.get(), source))?
+            .bind_both(address.into())?;
         accessor.with(|mut store| store.get().push(sockets))
     }
 
@@ -963,11 +916,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         listener: Resource<HostTcpListener>,
     ) -> Result<wit_engine::StreamInput, types::EngineError> {
         let (listener, ctx) = accessor.with(|mut store| store.get().operation(&listener))?;
-        let input = ctx
-            .run(listener.accept())
-            .await
-            .map_err(|cause| core_error(CoreError::Cancelled(cause)))?
-            .map_err(map_engine_error)?;
+        let input = run_in_ctx(&ctx, listener.accept(), map_engine_error).await?;
         accessor.with(|mut store| store.get().push_accepted(input))
     }
 
@@ -978,11 +927,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         peer: types::SocketAddress,
     ) -> Result<u32, types::EngineError> {
         let (socket, ctx) = accessor.with(|mut store| store.get().operation(&socket))?;
-        let sent = ctx
-            .run(socket.send_to(&data, peer.into()))
-            .await
-            .map_err(|cause| core_error(CoreError::Cancelled(cause)))?
-            .map_err(map_engine_error)?;
+        let sent = run_in_ctx(&ctx, socket.send_to(&data, peer.into()), map_engine_error).await?;
         Ok(sent as u32)
     }
 
@@ -993,11 +938,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     ) -> Result<wit_engine::Datagram, types::EngineError> {
         let (socket, ctx) = accessor.with(|mut store| store.get().operation(&socket))?;
         let mut data = vec![0; (max_bytes as usize).min(u16::MAX as usize)];
-        let (size, peer) = ctx
-            .run(socket.recv_from(&mut data))
-            .await
-            .map_err(|cause| core_error(CoreError::Cancelled(cause)))?
-            .map_err(map_engine_error)?;
+        let (size, peer) = run_in_ctx(&ctx, socket.recv_from(&mut data), map_engine_error).await?;
         data.truncate(size);
         Ok(wit_engine::Datagram {
             data,
@@ -1148,137 +1089,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         target: Resource<Outbound>,
         req: Resource<WasiRequest>,
     ) -> Result<Resource<WasiResponse>, ErrorCode> {
-        let (io_result_tx, io_result_rx) = oneshot::channel::<Result<(), HttpError>>();
-        // Always consume `req` from the resource table and wire its completion
-        // future first so early target/engine errors never leak the resource or
-        // leave the guest's `request.new` future hanging.
-        let (target, driver_ctx, pool, http_req, options) = match accessor.with(|mut store| {
-            let wasi_req = store
-                .get()
-                .table
-                .delete(req)
-                .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
-            let getter = store.getter();
-            let (http_req, options) = wasi_req
-                .into_http_with_getter(
-                    &mut store,
-                    async move {
-                        match io_result_rx.await {
-                            Ok(res) => res,
-                            Err(_) => Err(HttpError::InternalError(Some(
-                                "HTTP connection I/O task terminated".into(),
-                            ))),
-                        }
-                    },
-                    move |data| getter(data).http(),
-                )
-                .map_err(|err| match err.downcast() {
-                    Ok(code) => code,
-                    Err(other) => ErrorCode::InternalError(Some(other.to_string())),
-                })?;
-            let state = store.get();
-            let target = borrow_handle(&state.table, &target)
-                .map_err(|_| ErrorCode::ConnectionTerminated)?;
-            Ok::<_, ErrorCode>((
-                target,
-                state.driver_ctx.clone(),
-                state.http_hooks.pool.clone(),
-                http_req,
-                options,
-            ))
-        }) {
-            Ok(tuple) => tuple,
-            Err(code) => {
-                let _ = io_result_tx.send(Err(HttpError::from(code.clone())));
-                return Err(code);
-            }
-        };
-
-        let (res, io) = match send_http_via_outbound(
-            &driver_ctx,
-            pool,
-            target,
-            http_req,
-            options.as_deref().copied(),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let code = http_error_to_code(&err);
-                let _ = io_result_tx.send(Err(err));
-                return Err(code);
-            }
-        };
-
-        let mut io = Box::pin(io);
-        let (parts, body) = res.into_parts();
-        match io
-            .as_mut()
-            .poll(&mut TaskContext::from_waker(Waker::noop()))
-        {
-            Poll::Ready(Ok(())) => {
-                let _ = io_result_tx.send(Ok(()));
-                let http_res = http::Response::from_parts(parts, body);
-                accessor.with(|mut store| {
-                    let state = store.get();
-                    let (wasi_res, _res_io) =
-                        WasiResponse::from_http(&mut state.http_hooks, http_res);
-                    state
-                        .table
-                        .push(wasi_res)
-                        .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))
-                })
-            }
-            Poll::Ready(Err(err)) => {
-                let code = http_error_to_code(&err);
-                let _ = io_result_tx.send(Err(err));
-                Err(code)
-            }
-            Poll::Pending => {
-                let io_ctx = driver_ctx.clone();
-                let (done_tx, done_rx) = oneshot::channel::<()>();
-                let Ok(work_guard) = driver_ctx.track() else {
-                    let _ = io_result_tx.send(Err(HttpError::ConnectionTerminated));
-                    return Err(ErrorCode::ConnectionTerminated);
-                };
-                let handle = tokio::spawn(async move {
-                    let _work_guard = work_guard;
-                    let _done_tx = done_tx;
-                    let res = io_ctx
-                        .run(io)
-                        .await
-                        .unwrap_or(Err(HttpError::ConnectionTerminated));
-                    let _ = io_result_tx.send(res);
-                });
-                let keepalive = Arc::new(AbortOnDropTask(handle));
-                // Keep the connection I/O driver alive in the store until it completes
-                // (matching `wasmtime_wasi_http::p3::host::handler::send`) so dropping
-                // the response early does not silently abort an in-flight request upload.
-                let store_keepalive = keepalive.clone();
-                accessor
-                    .spawn(async move |_| {
-                        let _keepalive = store_keepalive;
-                        let _ = done_rx.await;
-                        Ok(())
-                    })
-                    .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
-                let wrapped = BodyWithKeepalive {
-                    inner: body,
-                    _keepalive: keepalive,
-                };
-                let http_res = http::Response::from_parts(parts, wrapped);
-                accessor.with(|mut store| {
-                    let state = store.get();
-                    let (wasi_res, _res_io) =
-                        WasiResponse::from_http(&mut state.http_hooks, http_res);
-                    state
-                        .table
-                        .push(wasi_res)
-                        .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))
-                })
-            }
-        }
+        http_transport::send_http(accessor, target, req).await
     }
 
     async fn prepare_tcp(
@@ -1298,12 +1109,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         conn: Resource<StoredTcp>,
     ) -> Result<Resource<StoredTcp>, types::EngineError> {
-        let (ctx, mut conn) = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .take(conn)
-                .map(|conn| (state.driver_ctx.clone(), conn))
-        })?;
+        let (ctx, mut conn) = take_with_ctx(accessor, conn)?;
         conn.get_mut()?.establish(&ctx).await.map_err(core_error)?;
         accessor.with(|mut store| store.get().push(conn))
     }
@@ -1312,28 +1118,19 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         mut store: Access<'_, PolicyState, Self>,
         target: types::Endpoint,
     ) -> Result<wit_engine::LazyTcpConnection, types::EngineError> {
-        let target = endpoint_from_wit(target)?;
-        let (tx, rx) = mpsc::channel(1);
-        let meta = ConnMeta {
-            target: Some(target.clone()),
-            ..ConnMeta::default()
-        };
-        let conn = TcpConn::lazy(meta, move |ctx, lifetime| {
-            Box::pin(async move {
-                let mut peer = network::dial(&tx, &ctx, types::TransportProtocol::Tcp, &target)
-                    .await?
-                    .tcp()?;
-                peer.establish_with(&ctx, &lifetime).await?;
-                let remote = peer.remote_addr();
-                Ok((peer.into_datapath(&ctx).await?, remote))
+        let (conn, requests) = lazy_conn(&mut store, target, |meta, tx, target| {
+            TcpConn::lazy(meta, move |ctx, lifetime| {
+                Box::pin(async move {
+                    let mut peer = network::dial(&tx, &ctx, types::TransportProtocol::Tcp, &target)
+                        .await?
+                        .tcp()?;
+                    peer.establish_with(&ctx, &lifetime).await?;
+                    let remote = peer.remote_addr();
+                    Ok((peer.into_datapath(&ctx).await?, remote))
+                })
             })
-        });
-        let requests =
-            StreamReader::new(&mut store, dispatch::Requests(rx)).map_err(stream_error)?;
-        Ok(wit_engine::LazyTcpConnection {
-            conn: store.get().push_conn(conn)?,
-            requests,
-        })
+        })?;
+        Ok(wit_engine::LazyTcpConnection { conn, requests })
     }
 
     async fn prepare_udp(
@@ -1353,12 +1150,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         conn: Resource<StoredUdp>,
     ) -> Result<Resource<StoredUdp>, types::EngineError> {
-        let (ctx, mut conn) = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .take(conn)
-                .map(|conn| (state.driver_ctx.clone(), conn))
-        })?;
+        let (ctx, mut conn) = take_with_ctx(accessor, conn)?;
         conn.get_mut()?.establish(&ctx).await.map_err(core_error)?;
         accessor.with(|mut store| store.get().push(conn))
     }
@@ -1367,40 +1159,26 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         mut store: Access<'_, PolicyState, Self>,
         target: types::Endpoint,
     ) -> Result<wit_engine::LazyUdpConnection, types::EngineError> {
-        let target = endpoint_from_wit(target)?;
-        let (tx, rx) = mpsc::channel(1);
-        let meta = ConnMeta {
-            target: Some(target.clone()),
-            ..ConnMeta::default()
-        };
-        let conn = UdpConn::lazy(meta, move |ctx, lifetime| {
-            Box::pin(async move {
-                let mut peer = network::dial(&tx, &ctx, types::TransportProtocol::Udp, &target)
-                    .await?
-                    .udp()?;
-                peer.establish_with(&ctx, &lifetime).await?;
-                let remote = peer.remote_addr();
-                Ok((peer.into_datapath(&ctx).await?, remote))
+        let (conn, requests) = lazy_conn(&mut store, target, |meta, tx, target| {
+            UdpConn::lazy(meta, move |ctx, lifetime| {
+                Box::pin(async move {
+                    let mut peer = network::dial(&tx, &ctx, types::TransportProtocol::Udp, &target)
+                        .await?
+                        .udp()?;
+                    peer.establish_with(&ctx, &lifetime).await?;
+                    let remote = peer.remote_addr();
+                    Ok((peer.into_datapath(&ctx).await?, remote))
+                })
             })
-        });
-        let requests =
-            StreamReader::new(&mut store, dispatch::Requests(rx)).map_err(stream_error)?;
-        Ok(wit_engine::LazyUdpConnection {
-            conn: store.get().push_conn(conn)?,
-            requests,
-        })
+        })?;
+        Ok(wit_engine::LazyUdpConnection { conn, requests })
     }
 
     async fn into_udp_io(
         accessor: &Accessor<PolicyState, Self>,
         conn: Resource<StoredUdp>,
     ) -> Result<Resource<HostUdpIo>, types::EngineError> {
-        let (ctx, conn) = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .take_conn(conn)
-                .map(|conn| (state.driver_ctx.clone(), conn))
-        })?;
+        let (ctx, conn) = take_conn_with_ctx(accessor, conn)?;
         let io = conn.into_io(&ctx).await.map_err(core_error)?;
         accessor.with(|mut store| store.get().push(HostUdpIo::new(io)))
     }
@@ -1432,12 +1210,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         conn: Resource<StoredTcp>,
     ) -> Result<Resource<HostTcpIo>, types::EngineError> {
-        let (ctx, conn) = accessor.with(|mut store| {
-            let state = store.get();
-            state
-                .take_conn(conn)
-                .map(|conn| (state.driver_ctx.clone(), conn))
-        })?;
+        let (ctx, conn) = take_conn_with_ctx(accessor, conn)?;
         let io = conn.into_io(&ctx).await.map_err(core_error)?;
         accessor.with(|mut store| store.get().push(HostTcpIo::new(io)))
     }
@@ -1451,7 +1224,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
             state.engine.subscribe_events(),
             SESSION_EVENT_BUFFER,
         );
-        StreamReader::new(&mut store, SessionEventProducer { rx })
+        StreamReader::new(&mut store, dispatch::Requests(rx))
     }
 }
 

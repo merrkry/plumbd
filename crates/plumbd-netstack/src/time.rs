@@ -61,16 +61,6 @@ impl Instant {
         }
     }
 
-    /// Create a new `Instant` from the current [std::time::SystemTime].
-    ///
-    /// See [std::time::SystemTime::now]
-    ///
-    /// [std::time::SystemTime]: https://doc.rust-lang.org/std/time/struct.SystemTime.html
-    /// [std::time::SystemTime::now]: https://doc.rust-lang.org/std/time/struct.SystemTime.html#method.now
-    pub fn now() -> Instant {
-        Self::from(::std::time::SystemTime::now())
-    }
-
     /// The fractional number of milliseconds that have passed
     /// since the beginning of time.
     pub const fn millis(&self) -> i64 {
@@ -94,39 +84,10 @@ impl Instant {
     pub const fn total_millis(&self) -> i64 {
         self.micros / 1000
     }
-    /// The total number of milliseconds that have passed since
+    /// The total number of microseconds that have passed since
     /// the beginning of time.
     pub const fn total_micros(&self) -> i64 {
         self.micros
-    }
-}
-
-impl From<::std::time::Instant> for Instant {
-    fn from(other: ::std::time::Instant) -> Instant {
-        static REFERENTIAL: ::std::sync::LazyLock<::std::time::Instant> =
-            ::std::sync::LazyLock::new(::std::time::Instant::now);
-
-        let n = other.saturating_duration_since(*REFERENTIAL);
-        Self::from_micros(n.as_secs() as i64 * 1000000 + n.subsec_micros() as i64)
-    }
-}
-
-impl From<::std::time::SystemTime> for Instant {
-    #[expect(
-        clippy::expect_used,
-        reason = "infallible From conversion matches upstream smoltcp panic contract for pre-epoch SystemTime"
-    )]
-    fn from(other: ::std::time::SystemTime) -> Instant {
-        let n = other
-            .duration_since(::std::time::UNIX_EPOCH)
-            .expect("start time must not be before the unix epoch");
-        Self::from_micros(n.as_secs() as i64 * 1000000 + n.subsec_micros() as i64)
-    }
-}
-
-impl From<Instant> for ::std::time::SystemTime {
-    fn from(val: Instant) -> Self {
-        ::std::time::UNIX_EPOCH + ::std::time::Duration::from_micros(val.micros as u64)
     }
 }
 
@@ -206,7 +167,7 @@ impl Duration {
         self.micros / 1000 % 1000
     }
 
-    /// The fractional number of milliseconds in this `Duration`.
+    /// The fractional number of microseconds in this `Duration`.
     pub const fn micros(&self) -> u64 {
         self.micros % 1000000
     }
@@ -375,35 +336,6 @@ mod test {
         assert_eq!(format!("{}", Instant::from_millis(74)), "0.074s");
         assert_eq!(format!("{}", Instant::from_millis(5674)), "5.674s");
         assert_eq!(format!("{}", Instant::from_millis(5000)), "5.000s");
-    }
-
-    #[test]
-    fn test_instant_conversions() {
-        let mut epoc: ::std::time::SystemTime = Instant::from_millis(0).into();
-        assert_eq!(
-            Instant::from(::std::time::UNIX_EPOCH),
-            Instant::from_millis(0)
-        );
-        assert_eq!(epoc, ::std::time::UNIX_EPOCH);
-        epoc = Instant::from_millis(2085955200i64 * 1000).into();
-        assert_eq!(
-            epoc,
-            ::std::time::UNIX_EPOCH + ::std::time::Duration::from_secs(2085955200)
-        );
-    }
-
-    #[test]
-    fn test_instant_conversions_from_std_instant() {
-        let std_now = ::std::time::Instant::now();
-
-        let before = Instant::from(std_now);
-        ::std::thread::sleep(::std::time::Duration::from_millis(5));
-        let after = Instant::from(std_now);
-
-        assert_eq!(
-            before, after,
-            "converting the same std Instant twice should yield the same result"
-        );
     }
 
     #[test]

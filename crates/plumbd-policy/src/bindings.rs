@@ -17,14 +17,14 @@ use plumbd_engine::Ss2022Method;
 #[cfg(feature = "anytls-inbound")]
 use plumbd_engine::{AnyTlsServerConfig, PaddingScheme};
 use plumbd_engine::{
-    DnsClientSpec, DnsConfig, DnsUpstream, EngineError, EngineEvent, InboundId, OutboundId,
-    OutboundSpec, Protocol, SessionId, SessionInfo, SessionSnapshot, SniffConfig, SniffInfo,
-    SniffProtocol,
+    DnsClientSpec, DnsConfig, DnsUpstream, EngineError, EngineEvent, InboundId, InterfaceId,
+    IpStackId, OutboundId, OutboundSpec, Protocol, SessionId, SessionInfo, SessionSnapshot,
+    SniffConfig, SniffInfo, SniffProtocol, Transports,
 };
 #[cfg(feature = "ss2022-inbound")]
 use plumbd_engine::{Ss2022ServerConfig, Ss2022User};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     num::NonZeroU64,
     time::Duration,
 };
@@ -212,48 +212,67 @@ fn nonzero_id(raw: u64, kind: &str) -> Result<NonZeroU64, types::EngineError> {
         .ok_or_else(|| types::EngineError::InvalidConfig(format!("{kind} id must be non-zero")))
 }
 
-pub(crate) fn inbound_id_to_wit(id: InboundId) -> types::InboundId {
-    types::InboundId { raw: id.get() }
+macro_rules! wit_id {
+    ($($native:ty => $wit:ty),* $(,)?) => {
+        $(
+            impl From<$native> for $wit {
+                fn from(id: $native) -> Self {
+                    Self { raw: id.get() }
+                }
+            }
+        )*
+    };
 }
 
-pub(crate) fn stack_id_to_wit(id: plumbd_engine::IpStackId) -> types::IpStackId {
-    types::IpStackId { raw: id.get() }
-}
+wit_id!(
+    InboundId => types::InboundId,
+    IpStackId => types::IpStackId,
+    InterfaceId => types::InterfaceId,
+    OutboundId => types::OutboundId,
+    SessionId => types::SessionId,
+);
 
 pub(crate) fn interface_id_from_wit(
     id: types::InterfaceId,
-) -> Result<plumbd_engine::InterfaceId, types::EngineError> {
-    Ok(plumbd_engine::InterfaceId::from_raw(nonzero_id(
-        id.raw,
-        "interface",
-    )?))
+) -> Result<InterfaceId, types::EngineError> {
+    Ok(InterfaceId::from_raw(nonzero_id(id.raw, "interface")?))
 }
 
 fn origin_to_wit(origin: plumbd_engine::SessionOrigin) -> types::SessionOrigin {
     use plumbd_engine::SessionOrigin;
     match origin {
-        SessionOrigin::Inbound(id) => types::SessionOrigin::Inbound(inbound_id_to_wit(id)),
+        SessionOrigin::Inbound(id) => types::SessionOrigin::Inbound(id.into()),
         SessionOrigin::Intercept { stack, interface } => {
             types::SessionOrigin::Intercept(types::InterceptOrigin {
-                stack: stack_id_to_wit(stack),
-                link: types::InterfaceId {
-                    raw: interface.get(),
-                },
+                stack: stack.into(),
+                link: interface.into(),
             })
         }
     }
 }
 
-pub(crate) fn outbound_id_to_wit(id: OutboundId) -> types::OutboundId {
-    types::OutboundId { raw: id.get() }
-}
-
-pub(crate) fn session_id_to_wit(id: SessionId) -> types::SessionId {
-    types::SessionId { raw: id.get() }
-}
-
 pub(crate) fn session_id_from_wit(id: types::SessionId) -> Result<SessionId, types::EngineError> {
     Ok(SessionId::from_raw(nonzero_id(id.raw, "session")?))
+}
+
+#[cfg(not(all(
+    feature = "http-inbound",
+    feature = "http-outbound",
+    feature = "socks5-inbound",
+    feature = "socks5-outbound",
+    feature = "ss2022-inbound",
+    feature = "ss2022-outbound",
+    feature = "vless-inbound",
+    feature = "vless-outbound",
+    feature = "anytls-inbound",
+    feature = "anytls-outbound",
+    feature = "hysteria2-inbound",
+    feature = "hysteria2-outbound",
+    feature = "wireguard",
+    feature = "tailscale",
+)))]
+pub(crate) fn feature_disabled(label: &str, feature: &str) -> types::EngineError {
+    types::EngineError::Other(format!("{label} requires the `{feature}` feature"))
 }
 
 pub(crate) fn borrow_handle<T: Clone + Send + 'static>(
@@ -333,14 +352,20 @@ pub(crate) fn protocol_to_wit(protocol: TransportProtocol) -> types::TransportPr
     }
 }
 
+pub(crate) fn ipv6_to_wit(ip: Ipv6Addr) -> (u64, u64) {
+    let bits = ip.to_bits();
+    ((bits >> 64) as u64, bits as u64)
+}
+
+pub(crate) fn ipv6_from_wit((hi, lo): (u64, u64)) -> Ipv6Addr {
+    Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo))
+}
+
 impl From<IpAddr> for types::IpAddress {
     fn from(ip: IpAddr) -> Self {
         match ip {
             IpAddr::V4(ip) => Self::V4(ip.to_bits()),
-            IpAddr::V6(ip) => {
-                let bits = ip.to_bits();
-                Self::V6(((bits >> 64) as u64, bits as u64))
-            }
+            IpAddr::V6(ip) => Self::V6(ipv6_to_wit(ip)),
         }
     }
 }
@@ -348,10 +373,8 @@ impl From<IpAddr> for types::IpAddress {
 impl From<types::IpAddress> for IpAddr {
     fn from(ip: types::IpAddress) -> Self {
         match ip {
-            types::IpAddress::V4(bits) => std::net::Ipv4Addr::from_bits(bits).into(),
-            types::IpAddress::V6((hi, lo)) => {
-                std::net::Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo)).into()
-            }
+            types::IpAddress::V4(bits) => Ipv4Addr::from_bits(bits).into(),
+            types::IpAddress::V6(parts) => ipv6_from_wit(parts).into(),
         }
     }
 }
@@ -359,16 +382,13 @@ impl From<types::IpAddress> for IpAddr {
 impl From<SocketAddr> for types::SocketAddress {
     fn from(addr: SocketAddr) -> Self {
         match addr {
-            SocketAddr::V4(a) => Self::Ipv4((u32::from(*a.ip()), a.port())),
-            SocketAddr::V6(a) => {
-                let ip = u128::from(*a.ip());
-                Self::Ipv6(types::Ipv6SocketAddress {
-                    address: ((ip >> 64) as u64, ip as u64),
-                    port: a.port(),
-                    flow_info: a.flowinfo(),
-                    scope_id: a.scope_id(),
-                })
-            }
+            SocketAddr::V4(a) => Self::Ipv4((a.ip().to_bits(), a.port())),
+            SocketAddr::V6(a) => Self::Ipv6(types::Ipv6SocketAddress {
+                address: ipv6_to_wit(*a.ip()),
+                port: a.port(),
+                flow_info: a.flowinfo(),
+                scope_id: a.scope_id(),
+            }),
         }
     }
 }
@@ -377,17 +397,14 @@ impl From<types::SocketAddress> for SocketAddr {
     fn from(addr: types::SocketAddress) -> Self {
         match addr {
             types::SocketAddress::Ipv4((ip, port)) => {
-                Self::new(std::net::Ipv4Addr::from(ip).into(), port)
+                Self::new(Ipv4Addr::from_bits(ip).into(), port)
             }
-            types::SocketAddress::Ipv6(a) => {
-                let ip = u128::from(a.address.0) << 64 | u128::from(a.address.1);
-                Self::V6(std::net::SocketAddrV6::new(
-                    ip.into(),
-                    a.port,
-                    a.flow_info,
-                    a.scope_id,
-                ))
-            }
+            types::SocketAddress::Ipv6(a) => Self::V6(SocketAddrV6::new(
+                ipv6_from_wit(a.address),
+                a.port,
+                a.flow_info,
+                a.scope_id,
+            )),
         }
     }
 }
@@ -443,41 +460,68 @@ fn credentials_from_wit(creds: types::Credentials) -> Credentials {
     }
 }
 
+impl From<types::Transports> for Transports {
+    fn from(value: types::Transports) -> Self {
+        match value {
+            types::Transports::Tcp => Self::Tcp,
+            types::Transports::Udp => Self::Udp,
+            types::Transports::Both => Self::Both,
+        }
+    }
+}
+
+impl From<Transports> for types::Transports {
+    fn from(value: Transports) -> Self {
+        match value {
+            Transports::Tcp => Self::Tcp,
+            Transports::Udp => Self::Udp,
+            Transports::Both => Self::Both,
+        }
+    }
+}
+
+impl From<types::SniffProtocol> for SniffProtocol {
+    fn from(value: types::SniffProtocol) -> Self {
+        match value {
+            types::SniffProtocol::Tls => Self::Tls,
+            types::SniffProtocol::Http => Self::Http,
+            types::SniffProtocol::Quic => Self::Quic,
+            types::SniffProtocol::Http2 => Self::Http2,
+            types::SniffProtocol::Dns => Self::Dns,
+            types::SniffProtocol::Stun => Self::Stun,
+            types::SniffProtocol::BitTorrent => Self::BitTorrent,
+            types::SniffProtocol::Ssh => Self::Ssh,
+        }
+    }
+}
+
+impl From<SniffProtocol> for types::SniffProtocol {
+    fn from(value: SniffProtocol) -> Self {
+        match value {
+            SniffProtocol::Tls => Self::Tls,
+            SniffProtocol::Http => Self::Http,
+            SniffProtocol::Quic => Self::Quic,
+            SniffProtocol::Http2 => Self::Http2,
+            SniffProtocol::Dns => Self::Dns,
+            SniffProtocol::Stun => Self::Stun,
+            SniffProtocol::BitTorrent => Self::BitTorrent,
+            SniffProtocol::Ssh => Self::Ssh,
+        }
+    }
+}
+
 pub(crate) fn sniff_config_from_wit(cfg: types::SniffConfig) -> SniffConfig {
-    let protocols = cfg
-        .protocols
-        .into_iter()
-        .map(|p| match p {
-            types::SniffProtocol::Tls => SniffProtocol::Tls,
-            types::SniffProtocol::Http => SniffProtocol::Http,
-            types::SniffProtocol::Quic => SniffProtocol::Quic,
-            types::SniffProtocol::Http2 => SniffProtocol::Http2,
-            types::SniffProtocol::Dns => SniffProtocol::Dns,
-            types::SniffProtocol::Stun => SniffProtocol::Stun,
-            types::SniffProtocol::BitTorrent => SniffProtocol::BitTorrent,
-            types::SniffProtocol::Ssh => SniffProtocol::Ssh,
-        })
-        .collect();
+    let protocols = cfg.protocols.into_iter().map(Into::into).collect();
     let timeout = cfg
         .timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or(SniffConfig::default().timeout);
+        .unwrap_or_else(|| SniffConfig::default().timeout);
     SniffConfig { protocols, timeout }
 }
 
 pub(crate) fn sniff_info_to_wit(info: &SniffInfo) -> types::SniffInfo {
-    let protocol = match info.protocol {
-        SniffProtocol::Tls => types::SniffProtocol::Tls,
-        SniffProtocol::Http => types::SniffProtocol::Http,
-        SniffProtocol::Quic => types::SniffProtocol::Quic,
-        SniffProtocol::Http2 => types::SniffProtocol::Http2,
-        SniffProtocol::Dns => types::SniffProtocol::Dns,
-        SniffProtocol::Stun => types::SniffProtocol::Stun,
-        SniffProtocol::BitTorrent => types::SniffProtocol::BitTorrent,
-        SniffProtocol::Ssh => types::SniffProtocol::Ssh,
-    };
     types::SniffInfo {
-        protocol,
+        protocol: info.protocol.into(),
         domain: info.domain.clone(),
     }
 }
@@ -491,15 +535,13 @@ fn ss2022_method_from_wit(method: types::Ss2022Method) -> Ss2022Method {
     }
 }
 
-pub(crate) fn prefix_from_wit(
-    prefix: types::IpPrefix,
-) -> Result<plumbd_engine::IpCidr, types::EngineError> {
-    let address = prefix
-        .address
-        .parse::<std::net::IpAddr>()
-        .map_err(|error| {
-            types::EngineError::InvalidConfig(format!("invalid IP address: {error}"))
-        })?;
+fn parse_ip_prefix(prefix: types::IpPrefix) -> Result<(IpAddr, u8), types::EngineError> {
+    let address = prefix.address.parse::<IpAddr>().map_err(|error| {
+        types::EngineError::InvalidConfig(format!(
+            "invalid IP address '{}': {error}",
+            prefix.address
+        ))
+    })?;
     let bits = if address.is_ipv4() { 32 } else { 128 };
     if prefix.prefix > bits {
         return Err(types::EngineError::InvalidConfig(format!(
@@ -507,25 +549,27 @@ pub(crate) fn prefix_from_wit(
             prefix.prefix
         )));
     }
-    Ok(plumbd_engine::IpCidr::new(address.into(), prefix.prefix))
+    Ok((address, prefix.prefix))
+}
+
+pub(crate) fn prefix_from_wit(
+    prefix: types::IpPrefix,
+) -> Result<plumbd_engine::IpCidr, types::EngineError> {
+    let (address, prefix_len) = parse_ip_prefix(prefix)?;
+    Ok(plumbd_engine::IpCidr::new(address.into(), prefix_len))
 }
 
 pub(crate) fn tun_from_wit(
     tun: types::TunConfig,
 ) -> Result<plumbd_core::TunConfig, types::EngineError> {
-    let mut addresses = Vec::with_capacity(tun.addresses.len());
-    for addr in tun.addresses {
-        let ip = addr.address.parse().map_err(|err| {
-            types::EngineError::InvalidConfig(format!(
-                "invalid TUN address '{}': {err}",
-                addr.address
-            ))
-        })?;
-        addresses.push(plumbd_core::TunAddress {
-            address: ip,
-            prefix: addr.prefix,
-        });
-    }
+    let addresses = tun
+        .addresses
+        .into_iter()
+        .map(|addr| {
+            let (address, prefix) = parse_ip_prefix(addr)?;
+            Ok(plumbd_core::TunAddress { address, prefix })
+        })
+        .collect::<Result<Vec<_>, types::EngineError>>()?;
     Ok(plumbd_core::TunConfig {
         name: tun.name,
         mtu: tun.mtu,
@@ -563,7 +607,7 @@ pub(crate) fn protocol_from_wit(
             let destination = endpoint_from_wit(direct.destination)?;
             Ok(Protocol::Direct {
                 destination,
-                transports: crate::network::transports(direct.transports),
+                transports: direct.transports.into(),
                 udp_idle_timeout: direct.udp_idle_timeout_ms.map(Duration::from_millis),
             })
         }
@@ -572,18 +616,16 @@ pub(crate) fn protocol_from_wit(
             credentials: http.credentials.map(credentials_from_wit),
         }),
         #[cfg(not(feature = "http-inbound"))]
-        types::ProtocolConfig::Http(_) => Err(types::EngineError::Other(
-            "HTTP inbound requires the `http-inbound` feature".into(),
-        )),
+        types::ProtocolConfig::Http(_) => Err(feature_disabled("HTTP inbound", "http-inbound")),
         #[cfg(feature = "socks5-inbound")]
         types::ProtocolConfig::Socks5(socks) => Ok(Protocol::Socks5 {
             credentials: socks.credentials.map(credentials_from_wit),
             udp_idle_timeout: socks.udp_idle_timeout_ms.map(Duration::from_millis),
         }),
         #[cfg(not(feature = "socks5-inbound"))]
-        types::ProtocolConfig::Socks5(_) => Err(types::EngineError::Other(
-            "SOCKS5 inbound requires the `socks5-inbound` feature".into(),
-        )),
+        types::ProtocolConfig::Socks5(_) => {
+            Err(feature_disabled("SOCKS5 inbound", "socks5-inbound"))
+        }
         #[cfg(feature = "ss2022-inbound")]
         types::ProtocolConfig::Ss2022(ss) => {
             let mut cfg =
@@ -602,8 +644,9 @@ pub(crate) fn protocol_from_wit(
             Ok(Protocol::Shadowsocks2022 { config: cfg })
         }
         #[cfg(not(feature = "ss2022-inbound"))]
-        types::ProtocolConfig::Ss2022(_) => Err(types::EngineError::Other(
-            "Shadowsocks 2022 inbound requires the `ss2022-inbound` feature".into(),
+        types::ProtocolConfig::Ss2022(_) => Err(feature_disabled(
+            "Shadowsocks 2022 inbound",
+            "ss2022-inbound",
         )),
         #[cfg(feature = "vless-inbound")]
         types::ProtocolConfig::Vless(cfg) => Ok(Protocol::Vless {
@@ -618,9 +661,7 @@ pub(crate) fn protocol_from_wit(
             },
         }),
         #[cfg(not(feature = "vless-inbound"))]
-        types::ProtocolConfig::Vless(_) => Err(types::EngineError::Other(
-            "VLESS inbound requires the vless-inbound feature".into(),
-        )),
+        types::ProtocolConfig::Vless(_) => Err(feature_disabled("VLESS inbound", "vless-inbound")),
         #[cfg(feature = "anytls-inbound")]
         types::ProtocolConfig::Anytls(any) => {
             let mut cfg = AnyTlsServerConfig::new(any.password, any.cert_pem, any.key_pem);
@@ -635,9 +676,9 @@ pub(crate) fn protocol_from_wit(
             Ok(Protocol::AnyTls { config: cfg })
         }
         #[cfg(not(feature = "anytls-inbound"))]
-        types::ProtocolConfig::Anytls(_) => Err(types::EngineError::Other(
-            "AnyTLS inbound requires the `anytls-inbound` feature".into(),
-        )),
+        types::ProtocolConfig::Anytls(_) => {
+            Err(feature_disabled("AnyTLS inbound", "anytls-inbound"))
+        }
         #[cfg(feature = "hysteria2-inbound")]
         types::ProtocolConfig::Hysteria2(hy2) => {
             let mut cfg = Hysteria2ServerConfig::new(hy2.password, hy2.cert_pem, hy2.key_pem);
@@ -648,9 +689,9 @@ pub(crate) fn protocol_from_wit(
             Ok(Protocol::Hysteria2 { config: cfg })
         }
         #[cfg(not(feature = "hysteria2-inbound"))]
-        types::ProtocolConfig::Hysteria2(_) => Err(types::EngineError::Other(
-            "Hysteria 2 inbound requires the `hysteria2-inbound` feature".into(),
-        )),
+        types::ProtocolConfig::Hysteria2(_) => {
+            Err(feature_disabled("Hysteria 2 inbound", "hysteria2-inbound"))
+        }
     }
 }
 
@@ -666,9 +707,7 @@ pub(crate) fn outbound_config_from_wit(
             carrier: borrow_handle(_table, &http.carrier)?,
         }),
         #[cfg(not(feature = "http-outbound"))]
-        types::OutboundConfig::Http(_) => Err(types::EngineError::Other(
-            "HTTP outbound requires the `http-outbound` feature".into(),
-        )),
+        types::OutboundConfig::Http(_) => Err(feature_disabled("HTTP outbound", "http-outbound")),
         #[cfg(feature = "socks5-outbound")]
         types::OutboundConfig::Socks5(socks) => Ok(OutboundSpec::Socks5 {
             server: endpoint_from_wit(socks.server)?,
@@ -676,9 +715,9 @@ pub(crate) fn outbound_config_from_wit(
             carrier: borrow_handle(_table, &socks.carrier)?,
         }),
         #[cfg(not(feature = "socks5-outbound"))]
-        types::OutboundConfig::Socks5(_) => Err(types::EngineError::Other(
-            "SOCKS5 outbound requires the `socks5-outbound` feature".into(),
-        )),
+        types::OutboundConfig::Socks5(_) => {
+            Err(feature_disabled("SOCKS5 outbound", "socks5-outbound"))
+        }
         #[cfg(feature = "ss2022-outbound")]
         types::OutboundConfig::Ss2022(ss) => Ok(OutboundSpec::Shadowsocks2022 {
             server: endpoint_from_wit(ss.server)?,
@@ -687,8 +726,9 @@ pub(crate) fn outbound_config_from_wit(
             carrier: borrow_handle(_table, &ss.carrier)?,
         }),
         #[cfg(not(feature = "ss2022-outbound"))]
-        types::OutboundConfig::Ss2022(_) => Err(types::EngineError::Other(
-            "Shadowsocks 2022 outbound requires the `ss2022-outbound` feature".into(),
+        types::OutboundConfig::Ss2022(_) => Err(feature_disabled(
+            "Shadowsocks 2022 outbound",
+            "ss2022-outbound",
         )),
         #[cfg(feature = "vless-outbound")]
         types::OutboundConfig::Vless(cfg) => Ok(OutboundSpec::Vless {
@@ -703,9 +743,9 @@ pub(crate) fn outbound_config_from_wit(
             carrier: borrow_handle(_table, &cfg.carrier)?,
         }),
         #[cfg(not(feature = "vless-outbound"))]
-        types::OutboundConfig::Vless(_) => Err(types::EngineError::Other(
-            "VLESS outbound requires the vless-outbound feature".into(),
-        )),
+        types::OutboundConfig::Vless(_) => {
+            Err(feature_disabled("VLESS outbound", "vless-outbound"))
+        }
         #[cfg(feature = "anytls-outbound")]
         types::OutboundConfig::Anytls(any) => {
             let mut cfg = AnyTlsClientConfig::new(endpoint_from_wit(any.server)?, any.password);
@@ -720,9 +760,9 @@ pub(crate) fn outbound_config_from_wit(
             })
         }
         #[cfg(not(feature = "anytls-outbound"))]
-        types::OutboundConfig::Anytls(_) => Err(types::EngineError::Other(
-            "AnyTLS outbound requires the `anytls-outbound` feature".into(),
-        )),
+        types::OutboundConfig::Anytls(_) => {
+            Err(feature_disabled("AnyTLS outbound", "anytls-outbound"))
+        }
         #[cfg(feature = "hysteria2-outbound")]
         types::OutboundConfig::Hysteria2(hy2) => {
             let mut cfg = Hysteria2ClientConfig::new(endpoint_from_wit(hy2.server)?, hy2.password);
@@ -738,8 +778,9 @@ pub(crate) fn outbound_config_from_wit(
             })
         }
         #[cfg(not(feature = "hysteria2-outbound"))]
-        types::OutboundConfig::Hysteria2(_) => Err(types::EngineError::Other(
-            "Hysteria 2 outbound requires the `hysteria2-outbound` feature".into(),
+        types::OutboundConfig::Hysteria2(_) => Err(feature_disabled(
+            "Hysteria 2 outbound",
+            "hysteria2-outbound",
         )),
     }
 }
@@ -788,7 +829,7 @@ pub(crate) fn dns_client_config_from_wit(
 
 pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
     types::SessionInfo {
-        id: session_id_to_wit(info.id),
+        id: info.id.into(),
         origin: info.origin.map(origin_to_wit),
         protocol: protocol_to_wit(info.protocol),
     }
@@ -796,9 +837,9 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
 
 pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::SessionSnapshot {
     types::SessionSnapshot {
-        id: session_id_to_wit(snapshot.id),
+        id: snapshot.id.into(),
         origin: snapshot.origin.map(origin_to_wit),
-        outbound_id: snapshot.outbound.map(outbound_id_to_wit),
+        outbound_id: snapshot.outbound.map(Into::into),
         protocol: protocol_to_wit(snapshot.protocol),
         source: snapshot.source.map(Into::into),
         destination: endpoint_to_wit(&snapshot.destination),
@@ -897,5 +938,19 @@ mod tests {
             plumbd_core::TcpCongestionControl::None
         );
         assert_eq!(config.udp_idle_timeout, Some(Duration::from_secs(15)));
+
+        assert!(matches!(
+            tun_from_wit(types::TunConfig {
+                name: "tun2".into(),
+                mtu: 1500,
+                addresses: vec![types::IpPrefix {
+                    address: "198.18.0.1".into(),
+                    prefix: 33,
+                }],
+                udp_idle_timeout_ms: None,
+                congestion_control: None,
+            }),
+            Err(types::EngineError::InvalidConfig(_))
+        ));
     }
 }

@@ -17,6 +17,14 @@ use tokio::{
     time::Instant,
 };
 
+pub(crate) fn inspect_echo_datagram(bytes: &[u8]) -> Result<bool> {
+    ensure!(
+        !bytes.starts_with(b"INVALID"),
+        "malformed datagram reached outbound"
+    );
+    Ok(bytes.starts_with(b"CONTROL"))
+}
+
 pub async fn serve(
     args: Arc<Args>,
     mut stopping: oneshot::Receiver<()>,
@@ -61,11 +69,7 @@ pub async fn serve(
                 _ = &mut stopping => return Ok(controls),
                 received = socket.recv_from(&mut bytes) => {
                     let (size, peer) = received?;
-                    ensure!(
-                        !bytes[..size].starts_with(b"INVALID"),
-                        "malformed datagram reached outbound"
-                    );
-                    let is_control = bytes[..size].starts_with(b"CONTROL");
+                    let is_control = inspect_echo_datagram(&bytes[..size])?;
                     controls += u64::from(is_control);
                     ensure!(
                         socket.send_to(&bytes[..size], peer).await? == size,
@@ -209,7 +213,9 @@ async fn receive_paced(
     let mut seen = HashMap::new();
     let mut stats = Stats::new()?;
     let mut bytes = vec![0; 65536];
-    let mut deadline = None;
+    let drain_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(drain_sleep);
+    let mut draining = false;
     let mut last = 0;
     loop {
         let total = *finishing.borrow();
@@ -218,17 +224,13 @@ async fn receive_paced(
         }
         // Observe completion even when it happened before this receiver was polled.
         // Lost UDP replies must not leave the receiver waiting without a deadline.
-        if total.is_some() && deadline.is_none() {
-            deadline = Some(Instant::now() + drain_timeout);
+        if total.is_some() && !draining {
+            drain_sleep.as_mut().reset(Instant::now() + drain_timeout);
+            draining = true;
         }
         tokio::select! {
             changed = finishing.changed(), if total.is_none() => { changed?; }
-            _ = async {
-                match deadline {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => break,
+            () = &mut drain_sleep, if draining => break,
             received = socket.recv(&mut bytes) => {
                 let size = received?;
                 let at = Instant::now();

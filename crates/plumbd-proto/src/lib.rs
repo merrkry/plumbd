@@ -16,13 +16,9 @@ pub mod uot;
 pub mod vless_addr;
 
 use ahash::AHashMap;
+use parking_lot::Mutex;
 use plumbd_core::{Context, CoreError};
-use std::{
-    io,
-    net::IpAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 
 /// Default upper bound for inbound and outbound protocol handshakes.
@@ -53,6 +49,7 @@ impl From<ProtoError> for CoreError {
         match error {
             ProtoError::Core(core) => core,
             ProtoError::Io(io) => CoreError::Io(io),
+            ProtoError::Timeout => CoreError::Io(io::Error::new(io::ErrorKind::TimedOut, error)),
             other => CoreError::Io(io::Error::other(other.to_string())),
         }
     }
@@ -102,10 +99,7 @@ pub struct HandshakePermit {
 
 impl Drop for HandshakePermit {
     fn drop(&mut self) {
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.lock();
         debug_assert!(state.total > 0);
         state.total = state.total.saturating_sub(1);
         if let Some(count) = state.per_ip.get_mut(&self.ip) {
@@ -115,6 +109,12 @@ impl Drop for HandshakePermit {
                 *count -= 1;
             }
         }
+    }
+}
+
+impl Default for HandshakeLimiter {
+    fn default() -> Self {
+        Self::new(1024, 64)
     }
 }
 
@@ -133,10 +133,7 @@ impl HandshakeLimiter {
     /// Streams without peer metadata share one anonymous source quota.
     pub fn try_acquire(&self, ip: Option<IpAddr>) -> Option<HandshakePermit> {
         let ip = ip.map(|ip| ip.to_canonical());
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.lock();
         if state.total >= self.max_total {
             return None;
         }
@@ -153,18 +150,6 @@ impl HandshakeLimiter {
     }
 }
 
-/// Check whether a UDP socket error is transient and should not tear down a listener loop.
-pub fn is_transient_udp_recv_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::Interrupted
-    )
-}
-
 /// Run a protocol handshake bounded by `ctx` cancellation and `timeout`.
 pub async fn with_handshake_timeout<T>(
     ctx: &Context,
@@ -175,6 +160,104 @@ pub async fn with_handshake_timeout<T>(
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err(ProtoError::Timeout),
         Err(cause) => Err(ProtoError::Core(CoreError::Cancelled(cause))),
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(
+    all(feature = "http-inbound", feature = "http-outbound"),
+    all(feature = "socks5-inbound", feature = "socks5-outbound")
+))]
+pub(crate) mod test_support {
+    use bytes::Bytes;
+    use plumbd_core::{
+        AnyDialer, BoxFuture, BoxStream, CancelCause, ConnMeta, Context, CoreError, TcpConn,
+        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
+    };
+    use std::{net::SocketAddr, sync::Arc};
+    use tokio::net::{TcpStream, UdpSocket};
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct DirectCarrier;
+
+    impl TcpDialer<SocketAddr> for DirectCarrier {
+        fn dial_tcp<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+            Box::pin(async move {
+                Ok(TcpConn::established(
+                    Box::pin(TcpStream::connect(addr).await?) as BoxStream,
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
+            })
+        }
+    }
+
+    impl UdpDialer<SocketAddr> for DirectCarrier {
+        fn dial_udp<'a>(
+            &'a self,
+            ctx: &'a Context,
+            &addr: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+            Box::pin(async move {
+                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+                sock.connect(addr).await?;
+                let (flow_ctx, flow_cancel) = ctx.child();
+                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
+                let (to_app, mut from_app) = internal.split();
+                let cancel_task = flow_cancel.clone();
+                flow_ctx
+                    .spawn(async move {
+                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
+                        let mut buf = vec![0u8; 65536];
+                        let s1 = sock.clone();
+                        let up = async move {
+                            while let Some(pkt) = from_app.recv().await {
+                                if s1.send(&pkt).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let down = async move {
+                            while let Ok(n) = sock.recv(&mut buf).await {
+                                if to_app
+                                    .send(Bytes::copy_from_slice(&buf[..n]))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! { () = up => {} () = down => {} }
+                    })
+                    .map_err(CoreError::Cancelled)?;
+                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                Ok(UdpConn::established(
+                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    ConnMeta {
+                        remote_addr: Some(addr),
+                        ..ConnMeta::default()
+                    },
+                ))
+            })
+        }
+    }
+
+    impl AnyDialer for DirectCarrier {
+        fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+            Some(self)
+        }
+
+        fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
+            Some(self)
+        }
     }
 }
 

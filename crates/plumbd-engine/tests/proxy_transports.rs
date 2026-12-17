@@ -13,8 +13,11 @@
     reason = "integration tests assert expected results with unwrap"
 )]
 
+mod common;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
+use common::{self_signed_cert, spawn_tcp_echo, spawn_udp_echo};
 use plumbd_core::{BoxFuture, Context, DefaultPlatformHost, Endpoint, ShutdownOutcome};
 use plumbd_engine::{
     AnyTlsClientConfig, AnyTlsServerConfig, Engine, Forward, Handlers, Hysteria2ClientConfig,
@@ -22,13 +25,12 @@ use plumbd_engine::{
     SniffProtocol, Ss2022Method, Ss2022ServerConfig, Ss2022User, TcpHandler, TcpSession,
 };
 use std::{
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UdpSocket},
+    net::UdpSocket,
 };
 
 struct Sniffing {
@@ -55,40 +57,6 @@ impl TcpHandler for Sniffing {
             self.forward.handle_tcp(session).await
         })
     }
-}
-
-async fn spawn_tcp_echo() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if stream.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    addr
-}
-
-async fn spawn_udp_echo() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = sock.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_536];
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            let _ = sock.send_to(&buf[..n], peer).await;
-        }
-    });
-    addr
 }
 
 /// Exercise the same connectors as a transparent relay, including when there
@@ -145,18 +113,10 @@ async fn check_udp_mapping(outbound: &plumbd_engine::Outbound, ctx: &Context) {
     .unwrap();
 }
 
-fn self_signed(host: &str) -> (Vec<u8>, Vec<u8>) {
-    let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
-    (
-        cert.cert.pem().into_bytes(),
-        cert.signing_key.serialize_pem().into_bytes(),
-    )
-}
-
 #[tokio::test]
 async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
-    let tcp_echo = spawn_tcp_echo().await;
-    let udp_echo = spawn_udp_echo().await;
+    let (tcp_echo, tcp_task) = spawn_tcp_echo(b"").await;
+    let (udp_echo, udp_task) = spawn_udp_echo(b"").await;
 
     let srv_psk = BASE64.encode([0x11u8; 16]);
     let user_psk = BASE64.encode([0x22u8; 16]);
@@ -177,7 +137,6 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     let socks_inbound = srv_engine
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let socks_addr = socks_inbound.local_addr().unwrap();
 
@@ -194,7 +153,6 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
     let ss_inbound = srv_engine
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let ss_addr = ss_inbound.local_addr().unwrap();
 
@@ -288,14 +246,16 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         srv_engine.drain(Some(Duration::from_secs(3))).await,
         ShutdownOutcome::Drained
     );
+    tcp_task.abort();
+    udp_task.abort();
 }
 
 #[tokio::test]
 async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
-    let tcp_echo = spawn_tcp_echo().await;
+    let (tcp_echo, tcp_task) = spawn_tcp_echo(b"").await;
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_echo = peer.local_addr().unwrap();
-    let (cert_pem, key_pem) = self_signed("anytls.local");
+    let (cert_pem, key_pem) = self_signed_cert("anytls.local");
 
     let srv_engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let srv_sys = srv_engine.system().outbound().unwrap();
@@ -315,7 +275,6 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
     let anytls_inbound = srv_engine
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let anytls_addr = anytls_inbound.local_addr().unwrap();
 
@@ -399,13 +358,14 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         srv_engine.drain(Some(Duration::from_secs(3))).await,
         ShutdownOutcome::Drained
     );
+    tcp_task.abort();
 }
 
 #[tokio::test]
 async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_drain() {
-    let tcp_echo = spawn_tcp_echo().await;
-    let udp_echo = spawn_udp_echo().await;
-    let (cert_pem, key_pem) = self_signed("hy2.local");
+    let (tcp_echo, tcp_task) = spawn_tcp_echo(b"").await;
+    let (udp_echo, udp_task) = spawn_udp_echo(b"").await;
+    let (cert_pem, key_pem) = self_signed_cert("hy2.local");
 
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let srv_sys = srv_engine.system().outbound().unwrap();
@@ -421,7 +381,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     let socks_inbound = srv_engine
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let socks_addr = socks_inbound.local_addr().unwrap();
 
@@ -437,7 +396,6 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     let hy2_inbound = srv_engine
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let hy2_addr = hy2_inbound.local_addr().unwrap();
 
@@ -540,12 +498,14 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         srv_engine.drain(Some(Duration::from_secs(3))).await,
         ShutdownOutcome::Drained
     );
+    tcp_task.abort();
+    udp_task.abort();
 }
 
 #[tokio::test]
 async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() {
-    let tcp_echo = spawn_tcp_echo().await;
-    let (cert_pem, key_pem) = self_signed("hy2-drain.local");
+    let (tcp_echo, tcp_task) = spawn_tcp_echo(b"").await;
+    let (cert_pem, key_pem) = self_signed_cert("hy2-drain.local");
 
     let srv_engine = Engine::new(Arc::new(DefaultPlatformHost));
     let srv_sys = srv_engine.system().outbound().unwrap();
@@ -561,7 +521,6 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     let hy2_inbound = srv_engine
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let hy2_addr = hy2_inbound.local_addr().unwrap();
 
@@ -588,6 +547,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         .unwrap();
 
     // Begin draining before either admitted lazy handle establishes.
+    let invalidated = cli_hy2.pool_invalidated();
     let drain = cli_hy2.drain(None);
     tokio::pin!(drain);
     std::future::poll_fn(|cx| {
@@ -597,13 +557,9 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     })
     .await;
     // Wait until drain has closed new admission and triggered `begin_drain`.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while cli_hy2.is_admitting() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), invalidated)
+        .await
+        .unwrap();
 
     // Both already-admitted handles establish concurrently; dropping the first
     // must not close the shared session under the second.
@@ -640,4 +596,5 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         srv_engine.drain(Some(Duration::from_secs(3))).await,
         ShutdownOutcome::Drained
     );
+    tcp_task.abort();
 }

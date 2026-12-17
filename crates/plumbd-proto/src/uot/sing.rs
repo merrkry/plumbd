@@ -4,7 +4,10 @@ use super::{
     Association, DatagramCodec, Uot, UotServer, read_payload,
     server::{Routes, serve_length_prefixed},
 };
-use crate::{ProtoError, Result, authority, socks5_addr};
+use crate::{
+    Result,
+    socks5_addr::{self, AddrTags},
+};
 use bytes::Bytes;
 use plumbd_core::{BoxStream, Context, DomainEndpoint, Endpoint, InboundHandler, TcpDialer};
 use std::{net::SocketAddr, sync::Arc};
@@ -13,9 +16,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 const HOST: &str = "sp.v2.udp-over-tcp.arpa";
 const UNCONNECTED: u8 = 0;
 const CONNECTED: u8 = 1;
-const UOT_ATYP_IPV4: u8 = 0;
-const UOT_ATYP_IPV6: u8 = 1;
-const UOT_ATYP_DOMAIN: u8 = 2;
+const UOT_TAGS: AddrTags = AddrTags {
+    ipv4: 0,
+    ipv6: 1,
+    domain: 2,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SingUotV2;
@@ -78,7 +83,7 @@ impl UotServer for SingUotV2 {
 impl DatagramCodec for SingCodec {
     fn encode_header(&self, peer: &Endpoint, len: u16, header: &mut Vec<u8>) -> Result<()> {
         if self.0.is_none() {
-            encode_uot_addr(peer, header)?;
+            socks5_addr::encode_with_tags(peer, UOT_TAGS, header)?;
         }
         header.extend_from_slice(&len.to_be_bytes());
         Ok(())
@@ -90,70 +95,8 @@ impl DatagramCodec for SingCodec {
     ) -> Result<Option<(Endpoint, Bytes)>> {
         let peer = match &self.0 {
             Some(target) => target.clone(),
-            None => read_uot_addr(reader).await?,
+            None => socks5_addr::read_with_tags(reader, UOT_TAGS).await?,
         };
         Ok(Some((peer, read_payload(reader, u16::MAX.into()).await?)))
     }
-}
-
-async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Endpoint> {
-    let atyp = reader.read_u8().await?;
-    match atyp {
-        UOT_ATYP_IPV4 => {
-            let mut ip = [0; 4];
-            reader.read_exact(&mut ip).await?;
-            Ok(Endpoint::Ip((ip, reader.read_u16().await?).into()))
-        }
-        UOT_ATYP_IPV6 => {
-            let mut ip = [0; 16];
-            reader.read_exact(&mut ip).await?;
-            Ok(Endpoint::Ip((ip, reader.read_u16().await?).into()))
-        }
-        UOT_ATYP_DOMAIN => {
-            let len = usize::from(reader.read_u8().await?);
-            if len == 0 {
-                return Err(ProtoError::Protocol("empty UoT domain".into()));
-            }
-            let mut buf = vec![0; len];
-            reader.read_exact(&mut buf).await?;
-            let host = String::from_utf8(buf)
-                .map_err(|_| ProtoError::Protocol("non-UTF-8 UoT domain".into()))?;
-            if !authority::is_valid_hostname(&host) {
-                return Err(ProtoError::Protocol("invalid UoT domain".into()));
-            }
-            Ok(Endpoint::Domain {
-                host,
-                port: reader.read_u16().await?,
-            })
-        }
-        other => Err(ProtoError::Protocol(format!(
-            "unsupported UoT ATYP {other:#x}"
-        ))),
-    }
-}
-
-fn encode_uot_addr(endpoint: &Endpoint, out: &mut Vec<u8>) -> Result<()> {
-    match endpoint {
-        Endpoint::Ip(SocketAddr::V4(v4)) => {
-            out.push(UOT_ATYP_IPV4);
-            out.extend_from_slice(&v4.ip().octets());
-            out.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        Endpoint::Ip(SocketAddr::V6(v6)) => {
-            out.push(UOT_ATYP_IPV6);
-            out.extend_from_slice(&v6.ip().octets());
-            out.extend_from_slice(&v6.port().to_be_bytes());
-        }
-        Endpoint::Domain { host, port } => {
-            let bytes = host.as_bytes();
-            if bytes.is_empty() || bytes.len() > 255 {
-                return Err(ProtoError::Protocol("invalid UoT domain length".into()));
-            }
-            out.push(UOT_ATYP_DOMAIN);
-            out.push(bytes.len() as u8);
-            out.extend_from_slice(bytes);
-            out.extend_from_slice(&port.to_be_bytes());
-        }
-    }
-    Ok(())
 }

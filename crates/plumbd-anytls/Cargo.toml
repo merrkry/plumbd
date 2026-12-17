@@ -6,8 +6,8 @@ version.workspace = true
 
 [features]
 default = []
-outbound = ["dep:sha2", "dep:tokio-rustls"]
-inbound = ["dep:sha2", "dep:subtle", "dep:tokio-rustls"]
+outbound = ["dep:tracing"]
+inbound = ["dep:subtle"]
 
 [dependencies]
 bytes.workspace = true
@@ -16,17 +16,15 @@ parking_lot.workspace = true
 plumbd-core.workspace = true
 plumbd-proto = { workspace = true, default-features = false }
 rand.workspace = true
-rustls.workspace = true
-sha2 = { workspace = true, optional = true }
+ring.workspace = true
 subtle = { workspace = true, optional = true }
-thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
-tokio-rustls = { workspace = true, optional = true }
-tracing.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

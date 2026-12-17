@@ -1,6 +1,8 @@
 #![cfg(feature = "wireguard")]
 #![expect(clippy::unwrap_used, reason = "wireguard test setup and assertions")]
 
+mod common;
+
 use plumbd_core::{
     Context, CoreError, DefaultPlatformHost, PlatformHost, ShutdownOutcome, SocketHints,
 };
@@ -46,13 +48,7 @@ fn host() -> SocketAddr {
 }
 
 fn start(engine: &Engine, interface: impl Attachable, addr: SocketAddr) -> IpStack {
-    let mut builder = engine.ip_stack();
-    let link = builder.attach(interface).unwrap();
-    let mut routing = Routing::default();
-    routing
-        .add_address(&link, IpCidr::new(addr.ip().into(), 24))
-        .unwrap();
-    builder.start(routing).unwrap()
+    common::single_link_stack(engine, interface, addr).0
 }
 
 fn tunnel(engine: &Engine, socket: UdpSocket, id: u8, endpoint: Option<SocketAddr>) -> IpStack {
@@ -88,8 +84,8 @@ async fn exchange(engine: &Engine, a: UdpSocket, b: UdpSocket) {
     })
     .await
     .unwrap();
-    let left_udp = left.bind_udp(inner(1)).await.unwrap();
-    let right_udp = right.bind_udp(inner(2)).await.unwrap();
+    let left_udp = left.bind_udp(inner(1)).unwrap();
+    let right_udp = right.bind_udp(inner(2)).unwrap();
     // The first datagram must survive the handshake. Exercise IP fragmentation
     // above the tunnel, then use the learned outer address for a new TCP flow.
     let payload = vec![19; 3000];
@@ -116,10 +112,9 @@ async fn exchange(engine: &Engine, a: UdpSocket, b: UdpSocket) {
     assert!(peer.time_since_last_handshake.is_some());
     assert!(peer.tx_bytes > 0 && peer.rx_bytes > 0);
 
-    let listener = left.bind_tcp(inner(1)).await.unwrap().listen().unwrap();
+    let listener = left.bind_tcp(inner(1)).unwrap().listen().unwrap();
     let mut conn = right
         .bind_tcp(inner(2))
-        .await
         .unwrap()
         .prepare_connect(listener.local_addr())
         .unwrap();
@@ -152,8 +147,8 @@ async fn controls_are_scoped_to_one_attachment_and_cannot_keep_it_alive() {
     let updated = SocketAddr::new(outer(2).ip(), 10002);
     let key = config(1, None).peers[0].public_key;
     let mut builder = engine.ip_stack();
-    let mut attach = async |name: &str| {
-        let socket = engine.system().bind_udp(host()).await.unwrap();
+    let mut attach = |name: &str| {
+        let socket = engine.system().bind_udp(host()).unwrap();
         let config = WireGuardConfig {
             name: name.into(),
             ..config(1, Some(initial))
@@ -162,8 +157,8 @@ async fn controls_are_scoped_to_one_attachment_and_cannot_keep_it_alive() {
             .attach(engine.create_wireguard(config, socket).unwrap())
             .unwrap()
     };
-    let a = attach("a").await;
-    let b = attach("b").await;
+    let a = attach("a");
+    let b = attach("b");
     let stack = builder.start(Routing::default()).unwrap();
     assert_ne!(a.id(), b.id());
     let a_copy = a.clone();
@@ -198,8 +193,8 @@ async fn controls_are_scoped_to_one_attachment_and_cannot_keep_it_alive() {
 #[tokio::test]
 async fn wireguard_over_system_udp() {
     let engine = engine();
-    let a = engine.system().bind_udp(host()).await.unwrap();
-    let b = engine.system().bind_udp(host()).await.unwrap();
+    let a = engine.system().bind_udp(host()).unwrap();
+    let b = engine.system().bind_udp(host()).unwrap();
     let ports = [a.local_addr(), b.local_addr()];
     exchange(&engine, a, b).await;
     for port in ports {
@@ -213,8 +208,8 @@ async fn wireguard_over_userspace_udp() {
     let (a, b) = memory::pair(32);
     let client = start(&engine, IpInterface::new("client", 1500, vec![a]), outer(1));
     let server = start(&engine, IpInterface::new("server", 1500, vec![b]), outer(2));
-    let a = client.bind_udp(outer(1)).await.unwrap();
-    let b = server.bind_udp(outer(2)).await.unwrap();
+    let a = client.bind_udp(outer(1)).unwrap();
+    let b = server.bind_udp(outer(2)).unwrap();
     exchange(&engine, a, b).await;
 }
 
@@ -223,15 +218,15 @@ async fn dropping_the_underlay_revokes_an_active_tunnel() {
     let engine = engine();
     let (a, _b) = memory::pair(8);
     let stack = start(&engine, IpInterface::new("net", 1500, vec![a]), outer(1));
-    let udp = stack.bind_udp(outer(1)).await.unwrap();
+    let udp = stack.bind_udp(outer(1)).unwrap();
     let wg = tunnel(&engine, udp, 1, None);
-    let inner = wg.bind_udp(inner(1)).await.unwrap();
+    let wg_out = wg.outbound().unwrap();
+    let inner = wg.bind_udp(inner(1)).unwrap();
     drop(stack);
     assert!(inner.recv_from(&mut [0; 1]).await.is_err());
-    // The worker closes the inner port before the engine sees its exit.
-    while wg.is_admitting() {
-        tokio::task::yield_now().await;
-    }
+    // Wait until the stack's worker notifies the engine and closes admission.
+    wg_out.pool_invalidated().await;
+    assert!(!wg.is_admitting());
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
     assert_eq!(engine.resource_count(), 0);
 }
@@ -239,7 +234,7 @@ async fn dropping_the_underlay_revokes_an_active_tunnel() {
 #[tokio::test]
 async fn an_unstarted_interface_cannot_pin_the_udp_port() {
     let engine = engine();
-    let udp = engine.system().bind_udp(host()).await.unwrap();
+    let udp = engine.system().bind_udp(host()).unwrap();
     let port = udp.local_addr();
     let wg = engine.create_wireguard(config(1, None), udp).unwrap();
     let mut builder = engine.ip_stack();
@@ -254,13 +249,13 @@ async fn an_unstarted_interface_cannot_pin_the_udp_port() {
 async fn rejects_another_engines_socket_or_stack_at_startup() {
     let owner = engine();
     let other = engine();
-    let udp = owner.system().bind_udp(host()).await.unwrap();
+    let udp = owner.system().bind_udp(host()).unwrap();
     let address = udp.local_addr();
     assert!(matches!(
         other.create_wireguard(config(1, None), udp),
         Err(EngineError::InvalidConfig(_))
     ));
-    let udp = owner.system().bind_udp(address).await.unwrap();
+    let udp = owner.system().bind_udp(address).unwrap();
     let wg = owner.create_wireguard(config(1, None), udp).unwrap();
     let mut builder = other.ip_stack();
     builder.attach(wg).unwrap();
@@ -273,11 +268,11 @@ async fn rejects_another_engines_socket_or_stack_at_startup() {
 #[tokio::test]
 async fn abort_releases_the_outer_socket_with_a_live_stack_handle() {
     let engine = engine();
-    let udp = engine.system().bind_udp(host()).await.unwrap();
+    let udp = engine.system().bind_udp(host()).unwrap();
     let addr = udp.local_addr();
     let sink = tokio::net::UdpSocket::bind(host()).await.unwrap();
     let stack = tunnel(&engine, udp, 1, Some(sink.local_addr().unwrap()));
-    let socket = stack.bind_udp(inner(1)).await.unwrap();
+    let socket = stack.bind_udp(inner(1)).unwrap();
     socket
         .send_to(b"ping", ([10, 0, 0, 2], 4242).into())
         .await
@@ -312,8 +307,8 @@ async fn startup_reuses_socket_configuration_and_rolls_back_all_ports_on_failure
 
     let platform = Arc::new(Platform::default());
     let engine = Engine::new(platform.clone());
-    let a = engine.system().bind_udp(host()).await.unwrap();
-    let b = engine.system().bind_udp(host()).await.unwrap();
+    let a = engine.system().bind_udp(host()).unwrap();
+    let b = engine.system().bind_udp(host()).unwrap();
     let addresses = [a.local_addr(), b.local_addr()];
     a.send_to(b"configured", b.local_addr()).await.unwrap();
 
@@ -340,7 +335,7 @@ async fn startup_reuses_socket_configuration_and_rolls_back_all_ports_on_failure
 #[tokio::test]
 async fn drain_dispatches_the_final_datagram() {
     let engine = engine();
-    let socket = engine.system().bind_udp(host()).await.unwrap();
+    let socket = engine.system().bind_udp(host()).unwrap();
     let outer = socket.local_addr();
     let sink = std::net::UdpSocket::bind(host()).unwrap();
     sink.set_nonblocking(true).unwrap();
@@ -348,7 +343,7 @@ async fn drain_dispatches_the_final_datagram() {
         .create_wireguard(config(1, Some(sink.local_addr().unwrap())), socket)
         .unwrap();
     let stack = start(&engine, IpInterface::from(wg), inner(1));
-    let udp = stack.bind_udp(inner(1)).await.unwrap();
+    let udp = stack.bind_udp(inner(1)).unwrap();
     let mut dst = inner(2);
     dst.set_port(4242);
     udp.send_to(b"ping", dst).await.unwrap();

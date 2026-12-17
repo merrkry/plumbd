@@ -9,6 +9,22 @@ pub const ATYP_IPV4: u8 = 0x01;
 pub const ATYP_DOMAIN: u8 = 0x03;
 pub const ATYP_IPV6: u8 = 0x04;
 
+/// Wire tag numbering for `[ATYP, addr, port]` encodings (SOCKS5 and SagerNet UoT).
+#[derive(Clone, Copy)]
+pub(crate) struct AddrTags {
+    pub ipv4: u8,
+    pub ipv6: u8,
+    pub domain: u8,
+}
+
+impl AddrTags {
+    pub const SOCKS5: Self = Self {
+        ipv4: ATYP_IPV4,
+        ipv6: ATYP_IPV6,
+        domain: ATYP_DOMAIN,
+    };
+}
+
 pub fn encoded_len(endpoint: &Endpoint) -> Result<usize> {
     match endpoint {
         Endpoint::Ip(SocketAddr::V4(_)) => Ok(1 + 4 + 2),
@@ -26,20 +42,28 @@ pub fn encoded_len(endpoint: &Endpoint) -> Result<usize> {
 }
 
 pub fn encode(endpoint: &Endpoint, out: &mut Vec<u8>) -> Result<()> {
+    encode_with_tags(endpoint, AddrTags::SOCKS5, out)
+}
+
+pub(crate) fn encode_with_tags(
+    endpoint: &Endpoint,
+    tags: AddrTags,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let _ = encoded_len(endpoint)?;
     match endpoint {
         Endpoint::Ip(SocketAddr::V4(v4)) => {
-            out.push(ATYP_IPV4);
+            out.push(tags.ipv4);
             out.extend_from_slice(&v4.ip().octets());
             out.extend_from_slice(&v4.port().to_be_bytes());
         }
         Endpoint::Ip(SocketAddr::V6(v6)) => {
-            out.push(ATYP_IPV6);
+            out.push(tags.ipv6);
             out.extend_from_slice(&v6.ip().octets());
             out.extend_from_slice(&v6.port().to_be_bytes());
         }
         Endpoint::Domain { host, port } => {
-            out.push(ATYP_DOMAIN);
+            out.push(tags.domain);
             out.push(host.len() as u8);
             out.extend_from_slice(host.as_bytes());
             out.extend_from_slice(&port.to_be_bytes());
@@ -105,45 +129,49 @@ pub fn decode(buf: &[u8]) -> Result<(Endpoint, usize)> {
 
 /// Read an RFC 1928 address asynchronously from `reader`.
 pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Endpoint> {
+    read_with_tags(reader, AddrTags::SOCKS5).await
+}
+
+pub(crate) async fn read_with_tags<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tags: AddrTags,
+) -> Result<Endpoint> {
     let atyp = reader.read_u8().await?;
-    match atyp {
-        ATYP_IPV4 => {
-            let mut buf = [0u8; 6];
-            reader.read_exact(&mut buf).await?;
-            let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = u16::from_be_bytes([buf[4], buf[5]]);
-            Ok(Endpoint::Ip(SocketAddr::new(IpAddr::V4(ip), port)))
+    if atyp == tags.ipv4 {
+        let mut buf = [0u8; 6];
+        reader.read_exact(&mut buf).await?;
+        let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
+        let port = u16::from_be_bytes([buf[4], buf[5]]);
+        Ok(Endpoint::Ip(SocketAddr::new(IpAddr::V4(ip), port)))
+    } else if atyp == tags.ipv6 {
+        let mut buf = [0u8; 18];
+        reader.read_exact(&mut buf).await?;
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&buf[..16]);
+        let ip = Ipv6Addr::from(octets);
+        let port = u16::from_be_bytes([buf[16], buf[17]]);
+        Ok(Endpoint::Ip(SocketAddr::new(IpAddr::V6(ip), port)))
+    } else if atyp == tags.domain {
+        let len = usize::from(reader.read_u8().await?);
+        if len == 0 {
+            return Err(ProtoError::Protocol("empty domain address".into()));
         }
-        ATYP_IPV6 => {
-            let mut buf = [0u8; 18];
-            reader.read_exact(&mut buf).await?;
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[..16]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([buf[16], buf[17]]);
-            Ok(Endpoint::Ip(SocketAddr::new(IpAddr::V6(ip), port)))
+        let mut buf = [0u8; 257];
+        reader.read_exact(&mut buf[..len + 2]).await?;
+        let host = std::str::from_utf8(&buf[..len])
+            .map_err(|_| ProtoError::Protocol("non-UTF-8 domain address".into()))?;
+        if !crate::authority::is_valid_hostname(host) {
+            return Err(ProtoError::Protocol("invalid domain name".into()));
         }
-        ATYP_DOMAIN => {
-            let len = usize::from(reader.read_u8().await?);
-            if len == 0 {
-                return Err(ProtoError::Protocol("empty SOCKS5 domain".into()));
-            }
-            let mut buf = vec![0u8; len + 2];
-            reader.read_exact(&mut buf).await?;
-            let host = std::str::from_utf8(&buf[..len])
-                .map_err(|_| ProtoError::Protocol("non-UTF-8 SOCKS5 domain".into()))?;
-            if !crate::authority::is_valid_hostname(host) {
-                return Err(ProtoError::Protocol("invalid SOCKS5 domain name".into()));
-            }
-            let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
-            Ok(Endpoint::Domain {
-                host: host.to_owned(),
-                port,
-            })
-        }
-        other => Err(ProtoError::Protocol(format!(
-            "unsupported address type {other:#x}"
-        ))),
+        let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
+        Ok(Endpoint::Domain {
+            host: host.to_owned(),
+            port,
+        })
+    } else {
+        Err(ProtoError::Protocol(format!(
+            "unsupported address type {atyp:#x}"
+        )))
     }
 }
 

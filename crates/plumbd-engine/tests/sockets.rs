@@ -1,9 +1,9 @@
 #![expect(clippy::unwrap_used, reason = "socket test setup and assertions")]
 
+mod common;
+
 use plumbd_core::{ConnState, Context, CoreError, DefaultPlatformHost, ShutdownOutcome};
-use plumbd_engine::{
-    Engine, EngineError, IpCidr, IpInterface, IpStack, Routing, Rule, TcpSocket, UdpSocket,
-};
+use plumbd_engine::{Engine, EngineError, IpInterface, IpStack, Rule, TcpSocket, UdpSocket};
 use plumbd_ip::memory;
 use std::{net::SocketAddr, sync::Arc, task::Waker};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,15 +13,7 @@ fn loopback() -> SocketAddr {
 }
 
 fn stack(engine: &Engine, queue: memory::Interface, local: SocketAddr) -> IpStack {
-    let mut builder = engine.ip_stack();
-    let link = builder
-        .attach(IpInterface::new("test", 1500, vec![queue]))
-        .unwrap();
-    let mut routing = Routing::default();
-    routing
-        .add_address(&link, IpCidr::new(local.ip().into(), 24))
-        .unwrap();
-    builder.start(routing).unwrap()
+    common::single_link_stack(engine, IpInterface::new("test", 1500, vec![queue]), local).0
 }
 
 async fn tcp_exchange(client: TcpSocket, server: TcpSocket) {
@@ -67,14 +59,14 @@ async fn host_sockets_keep_their_endpoints_for_both_directions() {
     let system = engine.system();
     let local = loopback();
     tcp_exchange(
-        system.bind_tcp(local).await.unwrap(),
-        system.bind_tcp(local).await.unwrap(),
+        system.bind_tcp(local).unwrap(),
+        system.bind_tcp(local).unwrap(),
     )
     .await;
     udp_exchange(
-        system.bind_udp(local).await.unwrap(),
-        system.bind_udp(local).await.unwrap(),
-        system.bind_udp(local).await.unwrap(),
+        system.bind_udp(local).unwrap(),
+        system.bind_udp(local).unwrap(),
+        system.bind_udp(local).unwrap(),
     )
     .await;
     assert_eq!(engine.resource_count(), 0);
@@ -90,14 +82,14 @@ async fn userspace_sockets_keep_their_endpoints_for_both_directions() {
     let client = stack(&engine, a, left);
     let server = stack(&engine, b, right);
     tcp_exchange(
-        client.bind_tcp(left).await.unwrap(),
-        server.bind_tcp(right).await.unwrap(),
+        client.bind_tcp(left).unwrap(),
+        server.bind_tcp(right).unwrap(),
     )
     .await;
     udp_exchange(
-        client.bind_udp(left).await.unwrap(),
-        server.bind_udp(right).await.unwrap(),
-        server.bind_udp(right).await.unwrap(),
+        client.bind_udp(left).unwrap(),
+        server.bind_udp(right).unwrap(),
+        server.bind_udp(right).unwrap(),
     )
     .await;
     engine.abort().await;
@@ -109,10 +101,10 @@ async fn prepared_connect_uses_the_route_at_establishment() {
     let (mut wire, iface) = memory::pair(16);
     let local = ([192, 0, 2, 1], 0).into();
     let stack = stack(&engine, iface, local);
-    let tcp = stack.bind_tcp(local).await.unwrap();
+    let tcp = stack.bind_tcp(local).unwrap();
     let source = tcp.local_addr();
     let mut conn = tcp.prepare_connect(([192, 0, 2, 2], 80).into()).unwrap();
-    assert!(stack.bind_tcp(source).await.is_err());
+    assert!(stack.bind_tcp(source).is_err());
 
     let mut routing = stack.routing().unwrap();
     routing.replace_rules([Rule::originated()]);
@@ -125,7 +117,7 @@ async fn prepared_connect_uses_the_route_at_establishment() {
     assert!(matches!(result,
         Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NetworkUnreachable));
     assert_eq!(conn.state(), ConnState::Closed);
-    drop(stack.bind_tcp(source).await.unwrap());
+    drop(stack.bind_tcp(source).unwrap());
     engine.abort().await;
 }
 
@@ -133,28 +125,25 @@ async fn prepared_connect_uses_the_route_at_establishment() {
 async fn dropping_a_prepared_connection_releases_its_port() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let system = engine.system();
-    let tcp = system.bind_tcp(loopback()).await.unwrap();
+    let tcp = system.bind_tcp(loopback()).unwrap();
     let local = tcp.local_addr();
     let conn = tcp.prepare_connect(([127, 0, 0, 1], 80).into()).unwrap();
-    assert!(system.bind_tcp(local).await.is_err());
+    assert!(system.bind_tcp(local).is_err());
     drop(conn);
-    let tcp = system.bind_tcp(local).await.unwrap();
+    let tcp = system.bind_tcp(local).unwrap();
     assert!(tcp.prepare_connect(([0u16; 8], 80).into()).is_err());
-    drop(system.bind_tcp(local).await.unwrap());
+    drop(system.bind_tcp(local).unwrap());
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
-    assert!(matches!(
-        system.bind_tcp(local).await,
-        Err(EngineError::Stopped)
-    ));
+    assert!(matches!(system.bind_tcp(local), Err(EngineError::Stopped)));
 }
 
 #[tokio::test]
 async fn pending_io_does_not_hold_ports_during_shutdown() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let system = engine.system();
-    let tcp = system.bind_tcp(loopback()).await.unwrap();
+    let tcp = system.bind_tcp(loopback()).unwrap();
     let addr = tcp.local_addr();
-    let udp = system.bind_udp(loopback()).await.unwrap();
+    let udp = system.bind_udp(loopback()).unwrap();
     let udp_addr = udp.local_addr();
     let listener = tcp.listen().unwrap();
     let mut buf = [0; 8];
@@ -175,14 +164,14 @@ async fn pending_io_does_not_hold_ports_during_shutdown() {
 async fn abort_releases_an_unpolled_connection_and_unused_reservations() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let system = engine.system();
-    let pair = system.bind_both(loopback()).await.unwrap();
+    let pair = system.bind_both(loopback()).unwrap();
     let peer = pair.local_addr();
-    let client = system.bind_tcp(loopback()).await.unwrap();
+    let client = system.bind_tcp(loopback()).unwrap();
     let source = client.local_addr();
     let conn = client.prepare_connect(peer).unwrap();
-    assert!(system.bind_tcp(source).await.is_err());
-    assert!(system.bind_tcp(peer).await.is_err());
-    assert!(system.bind_udp(peer).await.is_err());
+    assert!(system.bind_tcp(source).is_err());
+    assert!(system.bind_tcp(peer).is_err());
+    assert!(system.bind_udp(peer).is_err());
     engine.abort().await;
     assert_eq!(conn.state(), ConnState::Closed);
     assert!(pair.into_inbound().is_err());
@@ -197,9 +186,9 @@ async fn bound_sockets_do_not_keep_an_ip_stack_alive() {
     let (mut wire, iface) = memory::pair(16);
     let local = ([192, 0, 2, 1], 0).into();
     let stack = stack(&engine, iface, local);
-    let tcp = stack.bind_tcp(local).await.unwrap();
-    let udp = stack.bind_udp(local).await.unwrap();
-    let listener = stack.bind_tcp(local).await.unwrap().listen().unwrap();
+    let tcp = stack.bind_tcp(local).unwrap();
+    let udp = stack.bind_udp(local).unwrap();
+    let listener = stack.bind_tcp(local).unwrap().listen().unwrap();
     drop(stack);
     assert!(wire.0.recv().await.is_none());
     assert!(matches!(listener.accept().await, Err(EngineError::Closed)));

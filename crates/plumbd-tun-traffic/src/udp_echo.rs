@@ -13,41 +13,11 @@ use tokio::{
 };
 
 pub fn receive_buffer(socket: &UdpSocket, requested: u32) -> io::Result<u32> {
-    let mut bytes = libc::c_int::try_from(requested).map_err(io::Error::other)?;
-    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    let sock = socket2::SockRef::from(socket);
     if requested != 0 {
-        // SAFETY: The live socket owns the fd; setsockopt copies this integer
-        // synchronously. This changes only the benchmark server's socket.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&bytes as *const libc::c_int).cast(),
-                length,
-            )
-        };
-        if result == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        sock.set_recv_buffer_size(requested as usize)?;
     }
-
-    // SAFETY: The writable integer and length have the size required by
-    // SO_RCVBUF. Both remain live during this synchronous getsockopt call.
-    let result = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&mut bytes as *mut libc::c_int).cast(),
-            &mut length,
-        )
-    };
-    if result == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    debug_assert_eq!(length as usize, size_of::<libc::c_int>());
-    u32::try_from(bytes).map_err(io::Error::other)
+    u32::try_from(sock.recv_buffer_size()?).map_err(io::Error::other)
 }
 
 struct Batch {
@@ -205,11 +175,7 @@ pub fn serve(
             let previous = controls;
             for index in 0..received {
                 let bytes = &batch.buffers[index][..batch.lengths[index]];
-                ensure!(
-                    !bytes.starts_with(b"INVALID"),
-                    "malformed datagram reached outbound"
-                );
-                controls += u64::from(bytes.starts_with(b"CONTROL"));
+                controls += u64::from(crate::udp::inspect_echo_datagram(bytes)?);
             }
 
             let mut offset = 0;

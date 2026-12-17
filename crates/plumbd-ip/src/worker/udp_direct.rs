@@ -217,11 +217,11 @@ impl State {
             // Limit both descriptors and bytes so a GRO batch cannot monopolize
             // the writer or turn one queue reservation into unbounded storage.
             let mut count = 1usize;
-            let mut batch_cost = first.len() + 48;
+            let mut batch_cost = Transmit::datagram_size(first.len());
             let mut batch_payload_bytes = first.len() as u64;
             for next in self.received[self.received_offset + 1..].iter().take(63) {
-                let next_cost = next.len() + 48;
-                if batch_cost + next_cost > 65536 {
+                let next_cost = Transmit::datagram_size(next.len());
+                if batch_cost + next_cost > crate::transmit::MAX_UDP_BATCH_COST {
                     break;
                 }
                 count += 1;

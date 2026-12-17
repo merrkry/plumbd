@@ -120,7 +120,7 @@ impl Worker {
         frame: Option<&crate::Received>,
         verified: bool,
         handler: Option<crate::Handler>,
-        mut queue_owner: Option<QueueOwner>,
+        queue_owner: Option<QueueOwner>,
         now: Instant,
     ) -> std::io::Result<bool> {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
@@ -129,22 +129,13 @@ impl Worker {
         if self.udp.get(&flow).is_some_and(|e| e.ctx.is_cancelled()) {
             self.remove_udp(&flow);
         }
-        let route_key = RouteKey::udp(flow);
-        if self.context.ingress.link().is_multi_queue()
-            && queue_owner.is_none()
-            && !self.owns_flow(route_key)
-        {
-            let (owner, assigned) = self
-                .context
-                .ingress
-                .link()
-                .assign_owner(route_key, Some(self.id));
-            if owner != self.id {
+        let queue_owner = match self.claim_queue_owner(RouteKey::udp(flow), queue_owner) {
+            Ok(owner) => owner,
+            Err((owner, assigned)) => {
                 self.forward_packet(packet, owner, assigned);
                 return Ok(false);
             }
-            queue_owner = assigned;
-        }
+        };
         let backing = packet
             .owned_bytes()
             .or_else(|| frame.and_then(|frame| frame.as_bytes()));
@@ -153,20 +144,26 @@ impl Worker {
             .and_then(|frame| frame.udp_segment_size)
             .map(|size| usize::from(size.get()))
             .unwrap_or(payload.len().max(1));
+        let slice_bytes = |part: &[u8]| {
+            backing
+                .and_then(|source| crate::storage::view(source, part))
+                .unwrap_or_else(|| self.pool.copy(part))
+        };
+        let parts = || {
+            payload
+                .chunks(segment)
+                .chain(payload.is_empty().then_some(payload))
+        };
 
-        if !self.udp.contains_key(&flow) {
+        let entry = if self.udp.contains_key(&flow) {
+            self.udp.get_mut(&flow)
+        } else {
             let Some(handler) = handler else {
                 let Some(socket) = self.context.ingress.ports.udp(flow) else {
                     return Ok(false);
                 };
-                for part in payload
-                    .chunks(segment)
-                    .chain(payload.is_empty().then_some(payload))
-                {
-                    let data = backing
-                        .and_then(|bytes| crate::storage::view(bytes, part))
-                        .unwrap_or_else(|| self.pool.copy(part));
-                    if socket.try_send((data, flow.source)).is_err() {
+                for part in parts() {
+                    if socket.try_send((slice_bytes(part), flow.source)).is_err() {
                         self.stats.capacity_drops += 1;
                     }
                 }
@@ -176,7 +173,7 @@ impl Worker {
                 self.stats.capacity_drops += 1;
                 return Ok(false);
             }
-            let generation = self.next_generation();
+            let generation = self.generation.next();
             let (flow_ctx, flow_cancel) = self.context.work.child();
             let activity = Activity::default();
             let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
@@ -222,9 +219,8 @@ impl Worker {
             };
             let task_activity = activity.clone();
             let task_cancel = flow_cancel.clone();
-            let idle_cancel = flow_cancel.clone();
+            let driver_cancel = flow_cancel.clone();
             let handler_cancel = flow_cancel.clone();
-            let reply_cancel = flow_cancel.clone();
             let flow_ctx_watch = flow_ctx.clone();
             let handler_fut = handler.handle_udp(
                 &flow_ctx,
@@ -249,13 +245,13 @@ impl Worker {
                             biased;
                             _ = flow_ctx_watch.cancelled() => {}
                             _ = admission.cancelled() => {
-                                idle_cancel.cancel_with(CancelCause::Draining);
+                                driver_cancel.cancel_with(CancelCause::Draining);
                             }
                             () = task_activity.until_idle(idle_timeout) => {
-                                idle_cancel.cancel_with(CancelCause::DeadlineExceeded);
+                                driver_cancel.cancel_with(CancelCause::DeadlineExceeded);
                             }
                             () = replies => {
-                                reply_cancel.cancel_with(CancelCause::Cancelled);
+                                driver_cancel.cancel_with(CancelCause::Cancelled);
                             }
                         }
                     };
@@ -274,9 +270,8 @@ impl Worker {
                 queue_owner.is_some(),
                 self.context.ingress.link().is_multi_queue()
             );
-            self.udp.insert(
-                flow,
-                UdpEntry {
+            Some(
+                self.udp.entry(flow).or_insert(UdpEntry {
                     _session: self
                         .shared
                         .fragments
@@ -288,45 +283,32 @@ impl Worker {
                     ctx: flow_ctx,
                     cancel: flow_cancel,
                     generation,
-                },
-            );
-        }
+                }),
+            )
+        };
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
 
-        debug_assert!(self.udp.contains_key(&flow));
-        #[expect(
-            clippy::expect_used,
-            reason = "flow was found or inserted above and only dispatch mutates self.udp"
-        )]
-        let entry = self.udp.get_mut(&flow).expect("admitted UDP flow");
-        let mut parts = payload.chunks(segment).peekable();
-        let mut first = true;
         let mut accepted_any = false;
-        while first || parts.peek().is_some() {
-            first = false;
-            let payload = parts.next().unwrap_or(&[]);
+        for part in parts() {
             match &mut entry.state {
                 UdpState::Direct(direct) => {
-                    let payload = backing
-                        .and_then(|source| crate::storage::view(source, payload))
-                        .unwrap_or_else(|| self.pool.copy(payload));
-                    if direct.enqueue(payload, now) {
+                    if direct.enqueue(slice_bytes(part), now) {
                         accepted_any = true;
                     } else {
                         self.stats.capacity_drops += 1;
                     }
                 }
                 UdpState::Pending(packets) => {
-                    let Ok(permit) = packets.try_reserve(payload.len()) else {
+                    let Ok(permit) = packets.try_reserve(part.len()) else {
                         self.stats.capacity_drops += 1;
                         if accepted_any {
                             entry.activity.record_at(now);
                         }
                         return Ok(false);
                     };
-                    let payload = backing
-                        .and_then(|source| crate::storage::view(source, payload))
-                        .unwrap_or_else(|| self.pool.copy(payload));
-                    permit.send(payload);
+                    permit.send(slice_bytes(part));
                     accepted_any = true;
                 }
             }
@@ -351,18 +333,13 @@ async fn udp_replies(
     while replies.recv_many(&mut batch, 32).await != 0 {
         let mut pending = batch.drain(..).peekable();
         while let Some(first_payload) = pending.next() {
-            let mut bytes = first_payload.len() + 48;
+            let mut bytes = Transmit::datagram_size(first_payload.len());
             let mut payload = vec![first_payload];
-            while let Some(next) = pending.peek() {
-                if bytes + next.len() + 48 > 65536 {
-                    break;
-                }
-                bytes += next.len() + 48;
-                #[expect(
-                    clippy::expect_used,
-                    reason = "peek found this packet in the local receive batch"
-                )]
-                payload.push(pending.next().expect("peeked UDP reply"));
+            while let Some(next) = pending.next_if(|next| {
+                bytes + Transmit::datagram_size(next.len()) <= crate::transmit::MAX_UDP_BATCH_COST
+            }) {
+                bytes += Transmit::datagram_size(next.len());
+                payload.push(next);
             }
             if output
                 .send(Transmit::Datagrams {

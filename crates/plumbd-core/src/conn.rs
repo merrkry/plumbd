@@ -35,7 +35,7 @@ use std::{
     sync::Arc,
     task::{Context as TaskContext, Poll},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
 
 /// Lifecycle state of an opaque [`TcpConn`] or [`UdpConn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +90,7 @@ impl ConnLease {
     /// Acquire a child context and [`WorkGuard`] bound to `resource_work`.
     pub fn new(resource_work: &Context) -> Result<Self> {
         let (ctx, cancel) = resource_work.child();
-        let work = ctx.track().map_err(CoreError::Cancelled)?;
+        let work = ctx.track()?;
         Ok(Self::from_parts(
             ctx,
             cancel.cancel_on_drop(CancelCause::Cancelled),
@@ -131,9 +131,9 @@ impl ConnLease {
         self.ctx.is_cancelled()
     }
 
-    fn into_tcp_parts(self) -> (Context, LeaseDropGuard) {
+    fn into_tcp_guard(self) -> LeaseDropGuard {
         let Self {
-            ctx,
+            ctx: _,
             _release_on_cancel,
             caller_link,
             cancel_on_drop,
@@ -141,13 +141,10 @@ impl ConnLease {
         } = self;
         drop(_release_on_cancel);
         drop(work);
-        (
-            ctx,
-            LeaseDropGuard {
-                _caller_link: caller_link,
-                _cancel_on_drop: cancel_on_drop,
-            },
-        )
+        LeaseDropGuard {
+            _caller_link: caller_link,
+            _cancel_on_drop: cancel_on_drop,
+        }
     }
 
     fn into_udp_parts(self) -> Result<(Context, CancelOnDrop, WorkGuard, Option<CancelGuard>)> {
@@ -302,14 +299,7 @@ impl<T, P> ConnCore<T, P> {
                     pending_leases.push(own_lease);
                 }
                 for lease in &pending_leases {
-                    match lease.ctx.track() {
-                        Ok(guard) => in_flight_work.push(guard),
-                        Err(cause) => {
-                            drop(pending_leases);
-                            drop(in_flight_work);
-                            return Err(CoreError::Cancelled(cause));
-                        }
-                    }
+                    in_flight_work.push(lease.ctx.track()?);
                 }
 
                 debug_assert!(!pending_leases.is_empty());
@@ -321,43 +311,22 @@ impl<T, P> ConnCore<T, P> {
                     dial_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
                 let _lease_links: Vec<_> = pending_leases
                     .iter()
-                    .map(|lease| {
-                        let c = dial_cancel.clone();
-                        lease.ctx.after_cancel(move |cause| c.cancel_with(cause))
-                    })
+                    .map(|lease| lease.ctx.link_cancel(dial_cancel.clone()))
                     .collect();
-                let _caller_link =
-                    attempt_ctx.after_cancel(move |cause| dial_cancel.cancel_with(cause));
+                let _caller_link = attempt_ctx.link_cancel(dial_cancel);
 
-                let opened = dial_ctx
+                let (transport, remote_addr) = dial_ctx
                     .run(opener(dial_ctx.clone(), conn_ctx, params))
-                    .await
-                    .map_err(CoreError::Cancelled);
-                let (transport, remote_addr) = match opened {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(err)) => {
-                        drop(pending_leases);
-                        drop(in_flight_work);
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        drop(pending_leases);
-                        drop(in_flight_work);
-                        return Err(err);
-                    }
-                };
+                    .await??;
 
                 let transport = attach_leases(transport, pending_leases)?;
                 if transport_closed(&transport) {
-                    drop(transport);
-                    drop(in_flight_work);
                     return Err(CoreError::Closed);
                 }
                 if remote_addr.is_some() {
                     self.meta.remote_addr = remote_addr;
                 }
                 self.inner = ConnInner::Established(transport);
-                drop(in_flight_work);
                 Ok(())
             }
         }
@@ -385,15 +354,15 @@ impl<T, P> ConnCore<T, P> {
 /// (triggering immediate `ScopedStream` revocation and `io`-before-`work` drop order).
 struct LeasedStream {
     _guard: LeaseDropGuard,
-    stream: BoxStream,
+    stream: ScopedStream<BoxStream>,
 }
 
 fn attach_tcp_lease(stream: BoxStream, lease: ConnLease) -> Result<BoxStream> {
-    let scoped = ScopedStream::new(&lease.ctx, stream).map_err(CoreError::Cancelled)?;
-    let (_ctx, guard) = lease.into_tcp_parts();
+    let scoped = ScopedStream::new(&lease.ctx, stream)?;
+    let guard = lease.into_tcp_guard();
     Ok(Box::pin(LeasedStream {
         _guard: guard,
-        stream: Box::pin(scoped) as BoxStream,
+        stream: scoped,
     }) as BoxStream)
 }
 
@@ -427,43 +396,15 @@ impl AsyncRead for LeasedStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_read(cx, buf)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for LeasedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.stream.as_mut().poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.stream.as_mut().poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.stream.as_mut().poll_shutdown(cx)
-    }
-}
+crate::io::delegate_async_write!(LeasedStream, stream);
 
 impl ProxyStream for LeasedStream {
     fn poll_direct(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
-        self.stream.as_mut().poll_direct(cx)
+        Pin::new(&mut self.stream).poll_direct(cx)
     }
 
     fn take_over(
@@ -472,10 +413,7 @@ impl ProxyStream for LeasedStream {
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
     ) -> Option<BoxFuture<'static, io::Result<()>>> {
-        self.get_mut()
-            .stream
-            .as_mut()
-            .take_over(prefix, peer, counters)
+        Pin::new(&mut self.get_mut().stream).take_over(prefix, peer, counters)
     }
 
     fn poll_read_chunk(
@@ -483,7 +421,7 @@ impl ProxyStream for LeasedStream {
         cx: &mut TaskContext<'_>,
         buffer: &mut ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        self.stream.as_mut().poll_read_chunk(cx, buffer)
+        Pin::new(&mut self.stream).poll_read_chunk(cx, buffer)
     }
 
     fn poll_write_chunk(
@@ -491,7 +429,7 @@ impl ProxyStream for LeasedStream {
         cx: &mut TaskContext<'_>,
         bytes: &mut Bytes,
     ) -> Poll<io::Result<usize>> {
-        self.stream.as_mut().poll_write_chunk(cx, bytes)
+        Pin::new(&mut self.stream).poll_write_chunk(cx, bytes)
     }
 
     fn needs_consume_chunk(&self) -> bool {
@@ -499,22 +437,15 @@ impl ProxyStream for LeasedStream {
     }
 
     fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        self.stream.as_mut().consume_chunk(bytes);
+        Pin::new(&mut self.stream).consume_chunk(bytes);
     }
 }
 
 /// Opaque, lazy-by-default TCP connection handle carrying resource leases and
 /// read-only metadata.
-pub struct TcpConn<Role = Client> {
+pub struct TcpConn {
     core: ConnCore<BoxStream>,
-    role: Role,
 }
-
-pub struct Client;
-pub struct Server {
-    reply: Option<Reply>,
-}
-pub type IncomingTcp = TcpConn<Server>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpReply {
@@ -524,7 +455,20 @@ pub enum TcpReply {
 
 type Reply = Box<dyn FnOnce(BoxStream, TcpReply) -> BoxFuture<'static, Result<BoxStream>> + Send>;
 
-impl TcpConn<Server> {
+enum IncomingState {
+    Pending { stream: BoxStream, reply: Reply },
+    Accepted(BoxStream),
+    Closed,
+}
+
+/// Server-side incoming TCP request presented to an [`crate::InboundHandler`].
+pub struct IncomingTcp {
+    source: Option<SocketAddr>,
+    destination: Endpoint,
+    state: IncomingState,
+}
+
+impl IncomingTcp {
     /// The adapter owns wire framing. It must return the original stream,
     /// including any data read ahead while parsing the request.
     pub fn pending<F>(
@@ -536,68 +480,67 @@ impl TcpConn<Server> {
     where
         F: FnOnce(BoxStream, TcpReply) -> BoxFuture<'static, Result<BoxStream>> + Send + 'static,
     {
-        let mut request = Self::accepted(source, destination, stream);
-        request.role.reply = Some(Box::new(reply));
-        request
+        Self {
+            source,
+            destination,
+            state: IncomingState::Pending {
+                stream,
+                reply: Box::new(reply),
+            },
+        }
     }
 
     pub fn accepted(source: Option<SocketAddr>, destination: Endpoint, stream: BoxStream) -> Self {
-        let meta = ConnMeta {
-            remote_addr: source,
-            target: Some(destination),
-            resource_id: None,
-        };
         Self {
-            core: ConnCore::established(stream, meta),
-            role: Server { reply: None },
+            source,
+            destination,
+            state: IncomingState::Accepted(stream),
         }
     }
 
     pub fn source(&self) -> Option<SocketAddr> {
-        self.core.meta.remote_addr
+        self.source
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "both server constructors populate immutable peer metadata"
-    )]
     pub fn destination(&self) -> &Endpoint {
-        self.core
-            .meta
-            .target
-            .as_ref()
-            .expect("incoming connections have a destination")
+        &self.destination
     }
 
     pub fn state(&self) -> ConnState {
-        if self.role.reply.is_some() {
-            ConnState::Lazy
-        } else {
-            self.core.state(|_| false)
+        match &self.state {
+            IncomingState::Pending { .. } => ConnState::Lazy,
+            IncomingState::Accepted(_) => ConnState::Established,
+            IncomingState::Closed => ConnState::Closed,
         }
     }
 
     /// Commit the success reply once. Cancellation during a partial write
     /// leaves the request closed so a second reply can never be sent.
     pub async fn accept(&mut self, ctx: &Context) -> Result<()> {
-        if let Some(reply) = self.role.reply.take() {
-            let stream = self.take_stream()?;
-            let stream = ctx.run(reply(stream, TcpReply::Accept)).await??;
-            self.core.inner = ConnInner::Established(stream);
-        }
-        match self.state() {
-            ConnState::Established => Ok(()),
-            _ => Err(CoreError::Closed),
+        match std::mem::replace(&mut self.state, IncomingState::Closed) {
+            IncomingState::Pending { stream, reply } => {
+                let stream = ctx.run(reply(stream, TcpReply::Accept)).await??;
+                self.state = IncomingState::Accepted(stream);
+                Ok(())
+            }
+            IncomingState::Accepted(stream) => {
+                self.state = IncomingState::Accepted(stream);
+                Ok(())
+            }
+            IncomingState::Closed => Err(CoreError::Closed),
         }
     }
 
     /// Send a protocol refusal while pending, or close an accepted stream.
     pub async fn reject(mut self, ctx: &Context) -> Result<()> {
-        let stream = self.take_stream()?;
-        if let Some(reply) = self.role.reply.take() {
-            ctx.run(reply(stream, TcpReply::Reject)).await??;
+        match std::mem::replace(&mut self.state, IncomingState::Closed) {
+            IncomingState::Pending { stream, reply } => {
+                ctx.run(reply(stream, TcpReply::Reject)).await??;
+                Ok(())
+            }
+            IncomingState::Accepted(_) => Ok(()),
+            IncomingState::Closed => Err(CoreError::Closed),
         }
-        Ok(())
     }
 
     /// Consume input silently until the peer closes or the owner stops accepting.
@@ -610,20 +553,20 @@ impl TcpConn<Server> {
     }
 
     fn take_stream(&mut self) -> Result<BoxStream> {
-        match std::mem::replace(&mut self.core.inner, ConnInner::Closed) {
-            ConnInner::Established(stream) => Ok(stream),
-            _ => Err(CoreError::Closed),
+        match std::mem::replace(&mut self.state, IncomingState::Closed) {
+            IncomingState::Pending { stream, .. } | IncomingState::Accepted(stream) => Ok(stream),
+            IncomingState::Closed => Err(CoreError::Closed),
         }
     }
 
     /// Borrow the native stream for lossless, cancellation-safe sniffing.
     pub fn inspect(&mut self) -> Result<Inspection<'_>> {
-        if self.state() != ConnState::Established {
+        if !matches!(self.state, IncomingState::Accepted(_)) {
             return Err(CoreError::Closed);
         }
         let stream = self.take_stream()?;
         Ok(Inspection {
-            inner: &mut self.core.inner,
+            state: &mut self.state,
             stream: Some(stream),
         })
     }
@@ -641,14 +584,14 @@ impl TcpConn<Server> {
 }
 
 pub struct Inspection<'a> {
-    inner: &'a mut ConnInner<BoxStream>,
+    state: &'a mut IncomingState,
     pub stream: Option<BoxStream>,
 }
 
 impl Drop for Inspection<'_> {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.take() {
-            *self.inner = ConnInner::Established(stream);
+            *self.state = IncomingState::Accepted(stream);
         }
     }
 }
@@ -664,7 +607,11 @@ pub struct BorrowedIncoming<'a> {
 impl Drop for BorrowedIncoming<'_> {
     fn drop(&mut self) {
         debug_assert!(matches!(self.slot, ConnInner::Closed));
-        std::mem::swap(self.slot, &mut self.incoming.core.inner);
+        if let IncomingState::Accepted(stream) =
+            std::mem::replace(&mut self.incoming.state, IncomingState::Closed)
+        {
+            *self.slot = ConnInner::Established(stream);
+        }
     }
 }
 
@@ -700,7 +647,6 @@ impl TcpConn {
             + 'static,
     {
         Self {
-            role: Client,
             core: ConnCore::lazy(meta, move |dial, conn, ()| opener(dial, conn)),
         }
     }
@@ -708,7 +654,6 @@ impl TcpConn {
     /// Construct an already-established TCP connection handle.
     pub fn established(stream: BoxStream, meta: ConnMeta) -> Self {
         Self {
-            role: Client,
             core: ConnCore::established(stream, meta),
         }
     }
@@ -717,7 +662,6 @@ impl TcpConn {
     /// carrier leases.
     pub fn with_lease(self, lease: ConnLease) -> Self {
         Self {
-            role: Client,
             core: self.core.with_lease(lease, attach_tcp_lease),
         }
     }
@@ -736,9 +680,7 @@ impl TcpConn {
     pub fn state(&self) -> ConnState {
         self.core.state(|_| false)
     }
-}
 
-impl<R> TcpConn<R> {
     pub fn meta(&self) -> &ConnMeta {
         &self.core.meta
     }
@@ -759,9 +701,7 @@ impl<R> TcpConn<R> {
     pub fn lease_ctx(&self) -> Option<&Context> {
         self.core.lease_ctxs.first()
     }
-}
 
-impl TcpConn {
     /// Explicitly establish the underlying transport now without sending
     /// synthetic application payload. Idempotent once established.
     ///
@@ -772,9 +712,7 @@ impl TcpConn {
     pub async fn establish(&mut self, ctx: &Context) -> Result<()> {
         self.establish_with(ctx, ctx).await
     }
-}
 
-impl TcpConn {
     /// Explicitly establish the underlying transport using `dial_ctx` to bound
     /// the establishment attempt and `conn_ctx` as the persistent connection
     /// lifetime when no resource lease is attached.
@@ -824,35 +762,7 @@ impl AsyncRead for TcpIo {
     }
 }
 
-impl AsyncWrite for TcpIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.inner.as_mut().poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.inner.as_mut().poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.inner.as_mut().poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.inner.as_mut().poll_shutdown(cx)
-    }
-}
+crate::io::delegate_async_write!(TcpIo, inner);
 
 /// Opaque, lazy-by-default single-target UDP connection handle carrying
 /// resource leases and read-only metadata.
@@ -1072,7 +982,7 @@ impl UdpIoReceiver {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     #[tokio::test]
     async fn interrupted_accept_cannot_emit_a_second_reply() {

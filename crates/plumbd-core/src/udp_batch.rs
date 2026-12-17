@@ -96,6 +96,10 @@ pub fn try_recv_batch<B: AsMut<[u8]>>(
     for index in 0..received {
         // SAFETY: `index < received <= count`, so `headers[index]` was initialized above.
         let entry = unsafe { headers[index].assume_init_ref() };
+        if entry.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            slots[index].meta = None;
+            continue;
+        }
         // A UDP source fits in sockaddr_in6 on Linux. Only expand the
         // addresses actually returned by recvmmsg into socket2 storage.
         const { assert!(size_of::<libc::sockaddr_in>() <= size_of::<libc::sockaddr_in6>()) };
@@ -120,7 +124,7 @@ pub fn try_recv_batch<B: AsMut<[u8]>>(
             continue;
         };
         let mut segment_size = 0u16;
-        let mut valid = entry.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0;
+        let mut valid = true;
         // SAFETY: Kernel wrote within `controls[index]` up to `msg_controllen`.
         // `CMSG_NXTHDR` validates bounds against `msg_controllen`.
         unsafe {

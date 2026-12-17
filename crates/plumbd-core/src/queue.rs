@@ -4,7 +4,7 @@ use crossbeam_queue::SegQueue;
 use futures_util::task::AtomicWaker;
 use std::{
     collections::VecDeque,
-    fmt, io,
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
@@ -67,22 +67,13 @@ impl Capacity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    #[error("queue full")]
     Full,
+    #[error("queue closed")]
     Closed,
 }
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Full => "queue full",
-            Self::Closed => "queue closed",
-        })
-    }
-}
-
-impl std::error::Error for Error {}
 
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
@@ -96,22 +87,13 @@ impl From<Error> for io::Error {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TryRecvError {
+    #[error("queue empty")]
     Empty,
+    #[error("queue closed")]
     Closed,
 }
-
-impl fmt::Display for TryRecvError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "queue empty",
-            Self::Closed => "queue closed",
-        })
-    }
-}
-
-impl std::error::Error for TryRecvError {}
 
 impl From<TryRecvError> for io::Error {
     fn from(error: TryRecvError) -> Self {
@@ -393,8 +375,6 @@ impl<T> Sender<T> {
         let cost = total_bytes.checked_add(overhead).ok_or(Error::Full)?;
         if cost != 0 {
             self.reserve_cost(cost, count == 1)?;
-        } else if self.is_closed() {
-            return Err(Error::Closed);
         }
         let permit = BatchPermit {
             sender: self,
@@ -412,10 +392,9 @@ impl<T> Sender<T> {
     }
 
     async fn wait_for_capacity(&self, bytes: usize) -> Result<Permit<'_, T>, Error> {
-        if let Ok(permit) = self.try_reserve(bytes) {
-            return Ok(permit);
-        } else if self.is_closed() {
-            return Err(Error::Closed);
+        match self.try_reserve(bytes) {
+            Err(Error::Full) => {}
+            result => return result,
         }
         loop {
             let notified = self.0.writable.notified();

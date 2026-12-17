@@ -39,9 +39,14 @@ impl ResolveSender {
     }
 }
 
+enum ResolveSource {
+    Channel(mpsc::Receiver<ResolveEvent>),
+    Once(Option<ResolveEvent>),
+}
+
 /// Asynchronous stream of incremental IP resolution events.
 pub struct ResolveStream {
-    rx: mpsc::Receiver<ResolveEvent>,
+    source: ResolveSource,
     lifetime: Option<Context>,
     _guards: Vec<Box<dyn Send>>,
 }
@@ -52,7 +57,7 @@ impl ResolveStream {
         (
             ResolveSender { tx },
             Self {
-                rx,
+                source: ResolveSource::Channel(rx),
                 lifetime: None,
                 _guards: Vec::new(),
             },
@@ -63,15 +68,11 @@ impl ResolveStream {
     /// automatically if the consumer drops this [`ResolveStream`] early.
     pub fn scoped_channel(parent: &Context, capacity: usize) -> (Context, ResolveSender, Self) {
         let (ctx, cancel) = parent.child();
-        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let (tx, stream) = Self::channel(capacity);
         (
             ctx,
-            ResolveSender { tx },
-            Self {
-                rx,
-                lifetime: None,
-                _guards: vec![Box::new(cancel.cancel_on_drop(CancelCause::Cancelled))],
-            },
+            tx,
+            stream.with_drop_guard(cancel.cancel_on_drop(CancelCause::Cancelled)),
         )
     }
 
@@ -90,7 +91,7 @@ impl ResolveStream {
             None => ctx.clone(),
             Some(inner) => {
                 let (combined, cancel) = inner.child();
-                let link = ctx.after_cancel(move |cause| cancel.cancel_with(cause));
+                let link = ctx.link_cancel(cancel);
                 self._guards.push(Box::new(link));
                 combined
             }
@@ -100,12 +101,9 @@ impl ResolveStream {
 
     /// Create an already-completed stream yielding `ips`.
     pub fn from_ips(ips: Vec<IpAddr>) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        if !ips.is_empty() {
-            let _ = tx.try_send(ResolveEvent::Addresses(ips));
-        }
+        let event = (!ips.is_empty()).then_some(ResolveEvent::Addresses(ips));
         Self {
-            rx,
+            source: ResolveSource::Once(event),
             lifetime: None,
             _guards: Vec::new(),
         }
@@ -113,19 +111,23 @@ impl ResolveStream {
 
     /// Create an already-completed stream yielding a single error event.
     pub fn from_error(message: impl Into<String>) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        let _ = tx.try_send(ResolveEvent::Error(message.into()));
         Self {
-            rx,
+            source: ResolveSource::Once(Some(ResolveEvent::Error(message.into()))),
             lifetime: None,
             _guards: Vec::new(),
         }
     }
 
     pub async fn next(&mut self) -> Option<ResolveEvent> {
+        let next = async {
+            match &mut self.source {
+                ResolveSource::Channel(rx) => rx.recv().await,
+                ResolveSource::Once(event) => event.take(),
+            }
+        };
         match &self.lifetime {
-            Some(ctx) => ctx.run(self.rx.recv()).await.ok().flatten(),
-            None => self.rx.recv().await,
+            Some(ctx) => ctx.run(next).await.ok().flatten(),
+            None => next.await,
         }
     }
 
@@ -134,12 +136,7 @@ impl ResolveStream {
     pub async fn collect_ips(mut self, ctx: &Context) -> Result<Vec<IpAddr>> {
         let mut ips = Vec::new();
         let mut first_error = None;
-        loop {
-            let event = match ctx.run(self.next()).await {
-                Ok(Some(event)) => event,
-                Ok(None) => break,
-                Err(cause) => return Err(CoreError::Cancelled(cause)),
-            };
+        while let Some(event) = ctx.run(self.next()).await? {
             match event {
                 ResolveEvent::Addresses(batch) => {
                     for ip in batch {
@@ -149,9 +146,7 @@ impl ResolveStream {
                     }
                 }
                 ResolveEvent::Error(msg) => {
-                    if first_error.is_none() {
-                        first_error = Some(msg);
-                    }
+                    first_error.get_or_insert(msg);
                 }
             }
         }

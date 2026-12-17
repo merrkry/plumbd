@@ -10,7 +10,6 @@ use plumbd_core::{AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, TcpCo
 use plumbd_core::{BoxStream, Endpoint, prefix_stream};
 #[cfg(feature = "http-outbound")]
 use std::net::SocketAddr;
-#[cfg(any(feature = "http-inbound", feature = "http-outbound"))]
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -58,8 +57,8 @@ where
         if let Some(cause) = ctx.cause() {
             return Err(CoreError::Cancelled(cause));
         }
+        authority::validate(&target).map_err(CoreError::from)?;
         let target_auth = authority::format(&target);
-        authority::parse(&target_auth).map_err(CoreError::from)?;
 
         let inner = self.inner.clone();
         let remote_addr = target.as_ip();
@@ -156,30 +155,37 @@ async fn read_header(stream: &mut BoxStream) -> Result<(Bytes, Bytes)> {
     }
 }
 
-#[cfg(feature = "http-outbound")]
-fn parse_response_status(head: &[u8]) -> Result<u16> {
-    fn inner<'a>(head: &'a [u8], headers: &mut [httparse::Header<'a>]) -> Result<u16> {
-        let mut resp = httparse::Response::new(headers);
-        match resp.parse(head) {
-            Ok(httparse::Status::Complete(n)) if n == head.len() => resp
-                .code
-                .ok_or_else(|| ProtoError::Protocol("missing HTTP status code".into())),
-            Ok(_) => Err(ProtoError::Protocol(
-                "incomplete or trailing bytes in HTTP response head".into(),
-            )),
-            Err(err) => Err(ProtoError::Protocol(format!(
-                "invalid HTTP response: {err}"
-            ))),
-        }
-    }
-
+fn parse_with_header_retry<'a, T>(
+    head: &'a [u8],
+    parse: impl Fn(&'a [u8], &mut [httparse::Header<'a>]) -> std::result::Result<T, httparse::Error>,
+) -> std::result::Result<T, httparse::Error> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
-    match inner(head, &mut headers) {
-        Err(ProtoError::Protocol(msg)) if msg.contains("too many headers") => {
+    match parse(head, &mut headers) {
+        Err(httparse::Error::TooManyHeaders) => {
             let mut large = [httparse::EMPTY_HEADER; 256];
-            inner(head, &mut large)
+            parse(head, &mut large)
         }
         other => other,
+    }
+}
+
+#[cfg(feature = "http-outbound")]
+fn parse_response_status(head: &[u8]) -> Result<u16> {
+    let status = parse_with_header_retry(head, |head, headers| {
+        let mut resp = httparse::Response::new(headers);
+        let parsed = resp.parse(head)?;
+        Ok((parsed, resp.code))
+    })
+    .map_err(|err| ProtoError::Protocol(format!("invalid HTTP response: {err}")))?;
+
+    match status {
+        (httparse::Status::Complete(n), Some(code)) if n == head.len() => Ok(code),
+        (httparse::Status::Complete(n), None) if n == head.len() => {
+            Err(ProtoError::Protocol("missing HTTP status code".into()))
+        }
+        _ => Err(ProtoError::Protocol(
+            "incomplete or trailing bytes in HTTP response head".into(),
+        )),
     }
 }
 
@@ -293,72 +299,58 @@ pub mod server {
     }
 
     fn parse_connect_request(head: &[u8], expected: Option<&Credentials>) -> Result<Endpoint> {
-        fn inner<'a>(
-            head: &'a [u8],
-            headers: &mut [httparse::Header<'a>],
-            expected: Option<&Credentials>,
-        ) -> Result<Endpoint> {
+        let parsed = parse_with_header_retry(head, |head, headers| {
             let mut req = httparse::Request::new(headers);
-            let consumed = match req.parse(head) {
-                Ok(httparse::Status::Complete(n)) => n,
-                Ok(httparse::Status::Partial) => {
-                    return Err(ProtoError::Protocol("incomplete HTTP request".into()));
-                }
-                Err(err) => {
-                    return Err(ProtoError::Protocol(format!("invalid HTTP request: {err}")));
-                }
+            let status = req.parse(head)?;
+            let auth = req
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))
+                .map(|h| h.value);
+            Ok((status, req.method, req.path, auth))
+        })
+        .map_err(|err| ProtoError::Protocol(format!("invalid HTTP request: {err}")))?;
+
+        let (status, method, path, auth_header) = parsed;
+        let consumed = match status {
+            httparse::Status::Complete(n) => n,
+            httparse::Status::Partial => {
+                return Err(ProtoError::Protocol("incomplete HTTP request".into()));
+            }
+        };
+        if consumed != head.len() {
+            return Err(ProtoError::Protocol("smuggled HTTP request bytes".into()));
+        }
+        if method != Some("CONNECT") {
+            return Err(ProtoError::Protocol("HTTP method must be CONNECT".into()));
+        }
+        let path = path.ok_or_else(|| ProtoError::Protocol("missing CONNECT target".into()))?;
+        let destination = authority::parse(path)?;
+
+        if let Some(creds) = expected {
+            let value = auth_header
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(str::trim)
+                .ok_or(ProtoError::AuthFailed)?;
+            let Some((scheme, encoded)) = value.split_once(' ') else {
+                return Err(ProtoError::AuthFailed);
             };
-            if consumed != head.len() {
-                return Err(ProtoError::Protocol("smuggled HTTP request bytes".into()));
+            if !scheme.eq_ignore_ascii_case("basic") {
+                return Err(ProtoError::AuthFailed);
             }
-            if req.method != Some("CONNECT") {
-                return Err(ProtoError::Protocol("HTTP method must be CONNECT".into()));
+            let decoded = BASE64
+                .decode(encoded.trim().as_bytes())
+                .map_err(|_| ProtoError::AuthFailed)?;
+            let decoded_str = std::str::from_utf8(&decoded).map_err(|_| ProtoError::AuthFailed)?;
+            let Some((user, pass)) = decoded_str.split_once(':') else {
+                return Err(ProtoError::AuthFailed);
+            };
+            if !creds.matches(user, pass) {
+                return Err(ProtoError::AuthFailed);
             }
-            let path = req
-                .path
-                .ok_or_else(|| ProtoError::Protocol("missing CONNECT target".into()))?;
-            let destination = authority::parse(path)?;
-
-            if let Some(creds) = expected {
-                let auth_header = req
-                    .headers
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))
-                    .and_then(|h| std::str::from_utf8(h.value).ok())
-                    .map(str::trim);
-                let Some(value) = auth_header else {
-                    return Err(ProtoError::AuthFailed);
-                };
-                let Some(encoded) = value
-                    .strip_prefix("Basic ")
-                    .or_else(|| value.strip_prefix("basic "))
-                else {
-                    return Err(ProtoError::AuthFailed);
-                };
-                let decoded = BASE64
-                    .decode(encoded.trim().as_bytes())
-                    .map_err(|_| ProtoError::AuthFailed)?;
-                let decoded_str =
-                    std::str::from_utf8(&decoded).map_err(|_| ProtoError::AuthFailed)?;
-                let Some((user, pass)) = decoded_str.split_once(':') else {
-                    return Err(ProtoError::AuthFailed);
-                };
-                if !creds.matches(user, pass) {
-                    return Err(ProtoError::AuthFailed);
-                }
-            }
-
-            Ok(destination)
         }
 
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        match inner(head, &mut headers, expected) {
-            Err(ProtoError::Protocol(msg)) if msg.contains("too many headers") => {
-                let mut large = [httparse::EMPTY_HEADER; 256];
-                inner(head, &mut large, expected)
-            }
-            other => other,
-        }
+        Ok(destination)
     }
 }
 
@@ -366,30 +358,11 @@ pub mod server {
 #[cfg(all(feature = "http-inbound", feature = "http-outbound"))]
 mod tests {
     use super::*;
+    use crate::test_support::DirectCarrier;
     use plumbd_core::server::StreamServer;
     use plumbd_core::{BoxFuture, Graceful, InboundHandler, TcpDialer, UdpFlow};
     use std::net::SocketAddr;
     use tokio::net::TcpStream;
-
-    struct DirectTcpCarrier;
-    impl TcpDialer<SocketAddr> for DirectTcpCarrier {
-        fn dial_tcp<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            &addr: &'a SocketAddr,
-        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
-            Box::pin(async move {
-                let tcp = TcpStream::connect(addr).await?;
-                Ok(TcpConn::established(
-                    Box::pin(tcp) as BoxStream,
-                    ConnMeta {
-                        remote_addr: Some(addr),
-                        ..ConnMeta::default()
-                    },
-                ))
-            })
-        }
-    }
 
     struct EchoHandler;
     impl InboundHandler for EchoHandler {
@@ -441,7 +414,7 @@ mod tests {
             .unwrap();
 
         // 1. Valid auth + domain target round-trip.
-        let client = HttpConnector::new(listen, DirectTcpCarrier, Some(creds));
+        let client = HttpConnector::new(listen, DirectCarrier, Some(creds));
         let mut stream = client
             .dial_tcp(&root, &DomainEndpoint::new("example.com", 443))
             .await
@@ -457,7 +430,7 @@ mod tests {
         // 2. Wrong credentials rejected with 407.
         let bad_client = HttpConnector::new(
             listen,
-            DirectTcpCarrier,
+            DirectCarrier,
             Some(Credentials {
                 username: "alice".into(),
                 password: "wrong".into(),

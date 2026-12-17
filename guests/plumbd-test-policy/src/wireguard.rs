@@ -2,9 +2,14 @@ use crate::ip_stack;
 use futures_util::future::{Either, select};
 use plumbd_policy_sdk::{
     Attached, EngineError, IpStack, Resolver, UdpSocket, WireGuard, WireGuardConfig,
-    WireGuardControl, WireGuardPeer, dns_handler, engine, system, types,
+    WireGuardControl, WireGuardPeer, dns_handler, engine, fake_ip::Ipv4Net, system, types,
 };
-use std::{cell::Cell, net::SocketAddr, pin::pin, rc::Rc};
+use std::{
+    cell::Cell,
+    net::{Ipv4Addr, SocketAddr},
+    pin::pin,
+    rc::Rc,
+};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -26,10 +31,7 @@ fn config(id: u8, endpoint: Option<SocketAddr>) -> WireGuardConfig {
         peers: vec![WireGuardPeer {
             public_key: if id == 1 { PROXY } else { CLIENT }.to_vec(),
             preshared_key: Some(vec![9; 32]),
-            allowed_ips: vec![types::IpPrefix {
-                address: format!("192.0.2.{}", 3 - id),
-                prefix: 32,
-            }],
+            allowed_ips: vec![Ipv4Net::new_assert(Ipv4Addr::new(192, 0, 2, 3 - id), 32).into()],
             endpoint: endpoint.map(Into::into),
             persistent_keepalive_secs: None,
         }],
@@ -117,13 +119,7 @@ async fn rejected_config_releases_socket() -> Result<()> {
         host.bind_udp(addr).await?,
     )?)?;
     let routing = engine::new_ip_routing()?;
-    routing.add_address(
-        pending.id(),
-        &types::IpPrefix {
-            address: "192.0.2.1".into(),
-            prefix: 24,
-        },
-    )?;
+    routing.add_address(pending.id(), &"192.0.2.1/24".parse()?)?;
     assert!(matches!(
         builder.start(routing),
         Err(EngineError::InvalidConfig(_))

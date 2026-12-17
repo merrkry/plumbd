@@ -30,14 +30,12 @@ publish = false
 
 [workspace.dependencies]
 aes = "0.9.4"
-aes-gcm = "0.11.1"
 ahash = "0.8.17"
 aho-corasick = "1.1.5"
 anyhow = "1.0.105"
 base64 = "0.23.1"
 blake2 = "0.11.0"
 blake3 = "1.8.9"
-byteorder = "1.5.1"
 bytes = "1.12.2"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -53,26 +51,26 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 hdrhistogram = { version = "7.6.0", default-features = false }
 hickory-proto = { version = "0.26.4", default-features = false }
-is = "0.12.1"
-humantime = "2.4.0"
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 httparse = "1.10.1"
+humantime = "2.4.0"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 ip_network = "0.4.1"
 ip_network_table = "0.2.0"
+is = "0.12.1"
 libc = "0.2.191"
 md-5 = { version = "0.11.0", default-features = false }
 memchr = "2.8.4"
 ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
 moka = { version = "0.12.16", default-features = false, features = ["sync"] }
 parking_lot = "0.13.0"
+plumbd-address = { path = "crates/plumbd-address" }
 plumbd-anytls = { path = "crates/plumbd-anytls" }
 plumbd-core = { path = "crates/plumbd-core" }
 plumbd-dns = { path = "crates/plumbd-dns" }
-plumbd-address = { path = "crates/plumbd-address" }
 plumbd-engine = { path = "crates/plumbd-engine" }
 plumbd-hysteria2 = { path = "crates/plumbd-hysteria2" }
 plumbd-ip = { path = "crates/plumbd-ip" }
@@ -102,7 +100,6 @@ rustls = { version = "=0.23.48", default-features = false, features = ["ring", "
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sha2 = "0.11.3"
 socket2 = { version = "0.6.7", features = ["all"] }
 subtle = "2.6.1"
 tc_blake = { version = "0.1.0", features = ["blake3"] }
@@ -119,6 +116,15 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
   "json",
   "ansi",
 ] }
+ts_bart = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865" }
+ts_dataplane = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865" }
+ts_keys = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865", features = [
+  "serde",
+] }
+ts_packetfilter = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865" }
+ts_runtime = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865", default-features = false }
+ts_transport = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865" }
+ts_tunnel = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865" }
 tun-rs = "2.8.21"
 uuid = { version = "1.29.3", features = ["v4", "v5"] }
 wasmtime = { version = "51.0.1", default-features = false, features = [
@@ -132,7 +138,7 @@ wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p3"
 wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p3"] }
 webpki-roots = "1.0.12"
 x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
-zeroize = "1.8"
+zeroize = "1.9.2"
 zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.clippy]

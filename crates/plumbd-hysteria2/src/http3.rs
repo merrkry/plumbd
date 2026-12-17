@@ -1,6 +1,6 @@
 //! Server-side HTTP/3 + Hysteria 2 `0x401` bidirectional stream demultiplexer.
 
-use crate::{Hysteria2Error, Result, wire::TCP_REQUEST_ID};
+use crate::{ProtoError, Result, wire::TCP_REQUEST_ID};
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use h3::quic::{self, BidiStream, OpenStreams, RecvStream, SendStream, SendStreamUnframed};
@@ -43,6 +43,16 @@ impl DemuxRecv {
         self.inner.poll_data(cx)
     }
 
+    fn prepend(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut combined = BytesMut::with_capacity(bytes.len() + self.prefix.len());
+        combined.extend_from_slice(bytes);
+        combined.extend_from_slice(&self.prefix);
+        self.prefix = combined;
+    }
+
     async fn read_one_byte(&mut self) -> Result<Option<u8>> {
         if !self.prefix.is_empty() {
             let b = self.prefix[0];
@@ -64,7 +74,7 @@ impl DemuxRecv {
                 }
                 Poll::Ready(Ok(Some(b)))
             }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(Hysteria2Error::Io(io::Error::other(err)))),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(ProtoError::Io(io::Error::other(err)))),
         })
         .await
     }
@@ -236,28 +246,22 @@ async fn classify(mut stream: DemuxStream) -> Result<(bool, DemuxStream)> {
         return Ok((false, stream));
     };
     let len = 1usize << (first >> 6);
-    let mut raw = Vec::with_capacity(len);
-    raw.push(first);
-    for _ in 1..len {
+    let mut raw = [0u8; 8];
+    raw[0] = first;
+    for i in 1..len {
         let Some(b) = stream.recv.read_one_byte().await? else {
             // Prepend back and let h3 handle the truncated stream.
-            let mut combined = BytesMut::with_capacity(raw.len() + stream.recv.prefix.len());
-            combined.extend_from_slice(&raw);
-            combined.extend_from_slice(&stream.recv.prefix);
-            stream.recv.prefix = combined;
+            stream.recv.prepend(&raw[..i]);
             return Ok((false, stream));
         };
-        raw.push(b);
+        raw[i] = b;
     }
-    let (id, _) = crate::wire::decode_varint(&raw)?;
+    let (id, _) = crate::wire::decode_varint(&raw[..len])?;
     if id == TCP_REQUEST_ID {
         return Ok((true, stream));
     }
     // Not a Hysteria 2 TCP proxy stream: restore consumed bytes ahead of any buffered suffix.
-    let mut combined = BytesMut::with_capacity(raw.len() + stream.recv.prefix.len());
-    combined.extend_from_slice(&raw);
-    combined.extend_from_slice(&stream.recv.prefix);
-    stream.recv.prefix = combined;
+    stream.recv.prepend(&raw[..len]);
     Ok((false, stream))
 }
 
@@ -335,7 +339,7 @@ impl quic::Connection<Bytes> for DemuxConnection {
                         self.pending.push(Box::pin(async move {
                             tokio::time::timeout(timeout, classify(DemuxStream::new(stream)))
                                 .await
-                                .map_err(|_| Hysteria2Error::Timeout)?
+                                .map_err(|_| ProtoError::Timeout)?
                         }));
                     }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

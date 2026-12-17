@@ -42,8 +42,10 @@ where
         let prev = self.remove(&key);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        self.order.insert((expires_at, seq, key.clone()));
+        let inserted = self.order.insert((expires_at, seq, key.clone()));
+        debug_assert!(inserted);
         self.entries.insert(key, (value, expires_at, seq));
+        debug_assert_eq!(self.entries.len(), self.order.len());
         prev
     }
 
@@ -63,18 +65,21 @@ where
     ) -> Option<&mut V> {
         let (value, old_exp, old_seq) = self.entries.get_mut(key)?;
         let expires_at = expiry(value);
-        self.order.remove(&(*old_exp, *old_seq, key.clone()));
+        let removed = self.order.remove(&(*old_exp, *old_seq, key.clone()));
+        debug_assert!(removed);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         *old_exp = expires_at;
         *old_seq = seq;
-        self.order.insert((expires_at, seq, key.clone()));
+        let inserted = self.order.insert((expires_at, seq, key.clone()));
+        debug_assert!(inserted);
         Some(value)
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let (value, exp, seq) = self.entries.remove(key)?;
-        self.order.remove(&(exp, seq, key.clone()));
+        let removed = self.order.remove(&(exp, seq, key.clone()));
+        debug_assert!(removed);
         Some(value)
     }
 
@@ -88,14 +93,9 @@ where
 
     pub fn evict_expired(&mut self, now: Instant) -> Vec<(K, V)> {
         let mut evicted = Vec::new();
-        while let Some((exp, _, _)) = self.order.first() {
-            if *exp > now {
-                break;
-            }
-            if let Some((_, _, key)) = self.order.pop_first()
-                && let Some((value, _, _)) = self.entries.remove(&key)
-            {
-                evicted.push((key, value));
+        while self.next_expiry().is_some_and(|exp| exp <= now) {
+            if let Some(entry) = self.evict_oldest() {
+                evicted.push(entry);
             }
         }
         evicted
@@ -103,7 +103,9 @@ where
 
     pub fn evict_oldest(&mut self) -> Option<(K, V)> {
         let (_, _, key) = self.order.pop_first()?;
-        let (value, _, _) = self.entries.remove(&key)?;
+        let entry = self.entries.remove(&key);
+        debug_assert!(entry.is_some());
+        let (value, _, _) = entry?;
         Some((key, value))
     }
 

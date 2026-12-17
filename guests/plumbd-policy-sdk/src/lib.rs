@@ -10,28 +10,44 @@ pub mod bindings {
     });
 }
 
-pub use bindings::export as export_policy;
-pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
+mod address;
+mod affinity;
 pub mod dns;
 pub mod fake_ip;
 mod http;
-pub use dns::{DnsQuery, dns_handler, resolver};
-pub use fake_ip::{FakeIp, FakeIpConfig};
-pub use http::HttpRequest;
+mod io;
+mod ip;
+mod network;
 pub mod rules;
+mod session;
+mod socket;
 pub mod storage;
-pub use storage::{Blob, BlobSlot, PersistentMap};
 pub mod time;
+
+pub use address::*;
+pub use affinity::AffinityMap;
+pub use bindings::export as export_policy;
+pub use bindings::exports::plumbd::policy::handler::Guest as PolicyHandler;
 pub use bindings::plumbd::policy::{engine, process, types};
 pub use bindings::wasi::filesystem::{preopens, types as filesystem};
 pub use bindings::wasi::http::{client as http_client, types as http_types};
 pub use bindings::wasi::{clocks, sockets};
 pub use bindings::{wit_future, wit_stream};
+pub use dns::{DnsQuery, dns_handler, resolver};
+pub use engine::{UdpAffinity, UdpMapping, UdpTraffic};
+pub use fake_ip::{FakeIp, FakeIpConfig};
+pub use http::HttpRequest;
+pub use io::TcpStream;
+pub use ip::*;
+pub use network::*;
+pub use session::*;
+pub use socket::*;
+pub use storage::{Blob, BlobSlot, PersistentMap};
 pub use types::{DnsClient, DnsHandler, EngineError, Outbound, Resolver};
 pub use wit_bindgen::{self, spawn_local};
 
-/// Build a `types::SocketHints` matching `plumbd_core::SocketHints::default()`
-/// (`protect: true` to prevent Android VPN routing loops; a no-op elsewhere).
+/// Build default socket hints (`protect: true` to prevent Android VPN routing
+/// loops; a no-op elsewhere).
 pub fn default_socket_hints() -> types::SocketHints {
     types::SocketHints {
         bind_interface: None,
@@ -71,16 +87,6 @@ pub fn reset_pools() {
     engine::reset_pools();
 }
 
-macro_rules! clone_handle {
-    ($($name:ident),*) => {
-        $(impl Clone for types::$name {
-            fn clone(&self) -> Self {
-                self.duplicate()
-            }
-        })*
-    };
-}
-
 impl types::TableId {
     pub const LOCAL: Self = Self { raw: 255 };
     pub const MAIN: Self = Self { raw: 254 };
@@ -90,30 +96,26 @@ impl types::TableId {
     }
 }
 
+macro_rules! clone_handle {
+    ($($ty:path),* $(,)?) => {
+        $(impl Clone for $ty {
+            fn clone(&self) -> Self {
+                self.duplicate()
+            }
+        })*
+    };
+}
+
 clone_handle!(
-    Inbound,
-    IpStack,
-    AttachedInterface,
-    WireguardControl,
-    TailscaleControl,
-    Outbound,
-    DnsClient,
-    Resolver,
-    SessionHandler,
-    DnsHandler
+    types::Inbound,
+    types::IpStack,
+    types::AttachedInterface,
+    types::WireguardControl,
+    types::TailscaleControl,
+    types::Outbound,
+    types::DnsClient,
+    types::Resolver,
+    types::SessionHandler,
+    types::DnsHandler,
+    engine::UdpAffinity,
 );
-mod affinity;
-pub use affinity::AffinityMap;
-pub use engine::{UdpAffinity, UdpMapping, UdpTraffic};
-mod address;
-pub use address::*;
-mod io;
-pub use io::TcpStream;
-mod ip;
-pub use ip::*;
-mod network;
-mod session;
-mod socket;
-pub use network::*;
-pub use session::*;
-pub use socket::*;

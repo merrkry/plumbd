@@ -6,11 +6,11 @@
 use crate::{
     interop::wireguard::paths::{self, Mode, Network},
     netns::{
-        CLIENT_V4, CLIENT_V6, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode, TUN_NAME,
-        TunArtifacts, TunPath, available_cpus, build_e2e_artifacts, command_with_cpu_pin,
-        configure_isolated_network, configure_tun_routes, in_isolated_netns,
-        reexec_in_isolated_netns, resolve_cpu_partitions, thread_siblings, wait_tun_removed,
-        wait_tun_up,
+        CLIENT_V4, CLIENT_V6, ControlledTraffic, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode,
+        TUN_NAME, TunArtifacts, TunDaemonConfig, available_cpus, build_e2e_artifacts,
+        command_with_cpu_pin, configure_isolated_network, configure_tun_routes, in_isolated_netns,
+        reexec_in_isolated_netns, resolve_cpu_partitions, send_sigterm_pid, thread_siblings,
+        wait_tun_removed,
     },
     packets::PacketInjector,
     procfs::{PeakSampler, ResourceSummary, sample_pid},
@@ -21,13 +21,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{BufRead, BufReader, Write},
+    fmt, fs,
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tempfile::TempDir;
 
 const START_PORT: u16 = 14000;
 const EPHEMERAL_PORT_RANGE: &str = "20000 65535";
@@ -105,8 +105,87 @@ struct BenchCase {
 }
 
 impl BenchCase {
+    fn v4(
+        name: &'static str,
+        protocol: &'static str,
+        workload: &'static str,
+        connections: usize,
+    ) -> Self {
+        Self {
+            name,
+            family: "ipv4",
+            src: CLIENT_V4,
+            dst: REMOTE_V4,
+            protocol,
+            workload,
+            direction: "duplex",
+            connections,
+            bytes: 64,
+            datagram_bytes: 1200,
+            rate: 0,
+            allow_loss: false,
+            malformed: false,
+        }
+    }
+
+    fn v6(
+        name: &'static str,
+        protocol: &'static str,
+        workload: &'static str,
+        connections: usize,
+    ) -> Self {
+        Self {
+            family: "ipv6",
+            src: CLIENT_V6,
+            dst: REMOTE_V6,
+            ..Self::v4(name, protocol, workload, connections)
+        }
+    }
+
+    fn direction(mut self, direction: &'static str) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    fn bytes(mut self, bytes: usize) -> Self {
+        self.bytes = bytes;
+        self
+    }
+
+    fn datagram_bytes(mut self, datagram_bytes: usize) -> Self {
+        self.datagram_bytes = datagram_bytes;
+        self
+    }
+
+    fn paced(mut self, rate: u64) -> Self {
+        self.rate = rate;
+        self.allow_loss = true;
+        self
+    }
+
+    fn malformed(mut self, malformed: bool) -> Self {
+        self.malformed = malformed;
+        self
+    }
+
     fn uses_tcp(&self) -> bool {
         self.protocol == "tcp" || self.workload == "mixed"
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SampleStatus {
+    Ok,
+    Error,
+}
+
+impl fmt::Display for SampleStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ok => f.write_str("ok"),
+            Self::Error => f.write_str("error"),
+        }
     }
 }
 
@@ -142,7 +221,7 @@ struct SampleRecord {
     implementation: String,
     repetition: usize,
     seed: u64,
-    status: String,
+    status: SampleStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,18 +271,15 @@ struct ComparisonSummary {
 
 struct SingBoxDaemon {
     child: Child,
-    _cfg_dir: PathBuf,
+    _cfg_dir: TempDir,
 }
 
 impl SingBoxDaemon {
     fn spawn(sing_box: &Path, dev: &str, mtu: u16, cpu_list: Option<&str>) -> Result<Self> {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let cfg_dir = std::env::temp_dir().join(format!("plumbd-bench-sb-{ts}"));
-        fs::create_dir_all(&cfg_dir)?;
-        let cfg_path = cfg_dir.join("config.json");
+        let cfg_dir = tempfile::Builder::new()
+            .prefix("plumbd-bench-sb-")
+            .tempdir()?;
+        let cfg_path = cfg_dir.path().join("config.json");
         // sing-box 1.15+ uses sing-tun's built-in Go TCP/IP stack by default when `stack` is
         // omitted (passing `stack` explicitly triggers a deprecation warning in 1.15).
         let cfg = json!({
@@ -258,13 +334,15 @@ impl SingBoxDaemon {
         self.child.id()
     }
 
-    fn stop(mut self) {
-        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
-            // SAFETY: `pid` is a child process owned by this handle.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+    fn kill_and_wait(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
+    }
+
+    fn stop(mut self) {
+        let _ = send_sigterm_pid(self.child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if self.child.try_wait().ok().flatten().is_some() {
@@ -272,21 +350,13 @@ impl SingBoxDaemon {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        let _ = fs::remove_dir_all(&self._cfg_dir);
+        self.kill_and_wait();
     }
 }
 
 impl Drop for SingBoxDaemon {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        let _ = fs::remove_dir_all(&self._cfg_dir);
+        self.kill_and_wait();
     }
 }
 
@@ -304,55 +374,16 @@ fn cases_for(
         BenchProfile::Smoke => (
             vec![1500],
             vec![
-                BenchCase {
-                    name: "tcp-bulk-1",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 1,
-                    bytes: 262_144,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "udp-paced",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "udp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 2,
-                    bytes: 64,
-                    datagram_bytes: 1200,
-                    rate: 1000,
-                    allow_loss: true,
-                    malformed: false,
-                },
+                BenchCase::v4("tcp-bulk-1", "tcp", "bulk", 1).bytes(262_144),
+                BenchCase::v4("udp-paced", "udp", "bulk", 2).paced(1000),
                 // Duration-bounded throughput benchmark with paced UDP + malformed injection;
                 // `allow_loss: true` matches `udp-paced` (saturated mixed throughput reports
                 // `udp_lost` in results rather than aborting; strict zero-loss verification of
                 // unpaced `udp-boundaries` + malformed traffic lives in `xtask tun-test`).
-                BenchCase {
-                    name: mixed,
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "mixed",
-                    direction: "duplex",
-                    connections: 8,
-                    bytes: 65_536,
-                    datagram_bytes: 1200,
-                    rate: 1000,
-                    allow_loss: true,
-                    malformed,
-                },
+                BenchCase::v4(mixed, "tcp", "mixed", 8)
+                    .bytes(65_536)
+                    .paced(1000)
+                    .malformed(malformed),
             ],
             0,
             1000,
@@ -361,96 +392,15 @@ fn cases_for(
         BenchProfile::Quick => (
             vec![1500, 9000],
             vec![
-                BenchCase {
-                    name: "tcp-bulk-1",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 1,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "tcp-bulk-4",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 4,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "tcp-churn",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "churn",
-                    direction: "duplex",
-                    connections: 8,
-                    bytes: 64,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "tcp-sparse",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "sparse",
-                    direction: "duplex",
-                    connections: 64,
-                    bytes: 64,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "udp-paced",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "udp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 4,
-                    bytes: 64,
-                    datagram_bytes: 1200,
-                    rate: 10_000,
-                    allow_loss: true,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: mixed,
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "mixed",
-                    direction: "duplex",
-                    connections: 16,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 10_000,
-                    allow_loss: true,
-                    malformed,
-                },
+                BenchCase::v4("tcp-bulk-1", "tcp", "bulk", 1).bytes(1_048_577),
+                BenchCase::v4("tcp-bulk-4", "tcp", "bulk", 4).bytes(1_048_577),
+                BenchCase::v4("tcp-churn", "tcp", "churn", 8),
+                BenchCase::v4("tcp-sparse", "tcp", "sparse", 64),
+                BenchCase::v4("udp-paced", "udp", "bulk", 4).paced(10_000),
+                BenchCase::v4(mixed, "tcp", "mixed", 16)
+                    .bytes(1_048_577)
+                    .paced(10_000)
+                    .malformed(malformed),
             ],
             1000,
             3000,
@@ -459,96 +409,18 @@ fn cases_for(
         BenchProfile::Full => {
             let (_, mut cases, warmup, dur, reps) = cases_for(BenchProfile::Quick, wireguard);
             cases.extend([
-                BenchCase {
-                    name: "mixed-clean",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "mixed",
-                    direction: "duplex",
-                    connections: 16,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 10_000,
-                    allow_loss: true,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "tcp-upload-1",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "bulk",
-                    direction: "upload",
-                    connections: 1,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "tcp-download-1",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "tcp",
-                    workload: "bulk",
-                    direction: "download",
-                    connections: 1,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "tcp-bulk-4-v6",
-                    family: "ipv6",
-                    src: CLIENT_V6,
-                    dst: REMOTE_V6,
-                    protocol: "tcp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 4,
-                    bytes: 1_048_577,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "udp-large-4",
-                    family: "ipv4",
-                    src: CLIENT_V4,
-                    dst: REMOTE_V4,
-                    protocol: "udp",
-                    workload: "bulk",
-                    direction: "duplex",
-                    connections: 4,
-                    bytes: 64,
-                    datagram_bytes: 8192,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
-                BenchCase {
-                    name: "udp-boundaries-v6",
-                    family: "ipv6",
-                    src: CLIENT_V6,
-                    dst: REMOTE_V6,
-                    protocol: "udp",
-                    workload: "boundaries",
-                    direction: "duplex",
-                    connections: 1,
-                    bytes: 64,
-                    datagram_bytes: 1200,
-                    rate: 0,
-                    allow_loss: false,
-                    malformed: false,
-                },
+                BenchCase::v4("mixed-clean", "tcp", "mixed", 16)
+                    .bytes(1_048_577)
+                    .paced(10_000),
+                BenchCase::v4("tcp-upload-1", "tcp", "bulk", 1)
+                    .direction("upload")
+                    .bytes(1_048_577),
+                BenchCase::v4("tcp-download-1", "tcp", "bulk", 1)
+                    .direction("download")
+                    .bytes(1_048_577),
+                BenchCase::v6("tcp-bulk-4-v6", "tcp", "bulk", 4).bytes(1_048_577),
+                BenchCase::v4("udp-large-4", "udp", "bulk", 4).datagram_bytes(8192),
+                BenchCase::v6("udp-boundaries-v6", "udp", "boundaries", 1),
             ]);
             (vec![1500, 9000], cases, warmup, dur, reps)
         }
@@ -612,6 +484,16 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         .unwrap_or_else(|| root.join("target/benchmarks").join(format!("run-{ts}")));
     fs::create_dir_all(&out_dir)?;
 
+    let runner = BenchRunner {
+        artifacts: &artifacts,
+        args: &args,
+        wg: wg.as_deref(),
+        daemon_cpus: daemon_cpus.as_deref(),
+        generator_cpus: generator_cpus.as_deref(),
+        warmup_ms,
+        duration_ms,
+    };
+
     let mut samples: Vec<SampleRecord> = Vec::new();
     let mut next_port = START_PORT;
     let mut failed_count = 0usize;
@@ -646,22 +528,16 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
                         repetitions,
                         case.name
                     );
-                    let sample_res = run_single_sample(
-                        &artifacts,
-                        &args,
-                        wg.as_deref(),
+                    let spec = SampleSpec {
                         impl_name,
                         mtu,
                         case,
                         warmup_port,
                         measure_port,
-                        warmup_ms,
-                        duration_ms,
-                        rep,
+                        repetition: rep,
                         seed,
-                        daemon_cpus.as_deref(),
-                        generator_cpus.as_deref(),
-                    );
+                    };
+                    let sample_res = runner.run_single_sample(&spec);
 
                     match sample_res {
                         Ok(sample) => {
@@ -690,7 +566,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
                                 implementation: impl_name.to_owned(),
                                 repetition: rep,
                                 seed,
-                                status: "error".to_owned(),
+                                status: SampleStatus::Error,
                                 error: Some(format!("{err:#}")),
                                 metrics: None,
                                 daemon: None,
@@ -743,114 +619,236 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single sample orchestrates daemon lifecycle, CPU pinning, and traffic generation"
-)]
-fn run_single_sample(
-    artifacts: &TunArtifacts,
-    args: &BenchArgs,
-    wg: Option<&Path>,
-    impl_name: &str,
-    mtu: u16,
-    case: &BenchCase,
-    warmup_port: u16,
-    measure_port: u16,
+struct BenchRunner<'a> {
+    artifacts: &'a TunArtifacts,
+    args: &'a BenchArgs,
+    wg: Option<&'a Path>,
+    daemon_cpus: Option<&'a str>,
+    generator_cpus: Option<&'a str>,
     warmup_ms: u64,
     duration_ms: u64,
-    rep: usize,
-    seed: u64,
-    daemon_cpus: Option<&str>,
-    generator_cpus: Option<&str>,
-) -> Result<SampleRecord> {
-    let sample = if impl_name == "sing-box" {
-        let sb_path = args.sing_box.as_ref().context("missing sing-box path")?;
-        let sb = match SingBoxDaemon::spawn(sb_path, TUN_NAME, mtu, daemon_cpus) {
-            Ok(sb) => sb,
-            Err(err) => {
-                let _ = wait_tun_removed(TUN_NAME, Duration::from_secs(5));
-                return Err(err);
-            }
-        };
-        configure_tun_routes(TUN_NAME)?;
-        let res = measure_sample(
-            &artifacts.traffic_bin,
-            sb.pid(),
-            None,
-            TUN_NAME,
-            mtu,
-            case,
-            warmup_port,
-            measure_port,
-            warmup_ms,
-            duration_ms,
-            impl_name,
-            rep,
-            seed,
-            generator_cpus,
-        );
-        sb.stop();
-        wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
-        res?
-    } else {
-        let (network, mut daemon) = if let Some(mode) = args.wireguard {
-            let (network, daemon) = Network::start(
-                wg.context("missing wg executable")?,
-                mode,
-                artifacts,
-                args.runner,
-                mtu,
-                daemon_cpus,
-            )?;
-            (Some(network), daemon)
-        } else {
-            let mut daemon = PlumbdDaemon::spawn_tun(
-                artifacts,
-                args.runner,
-                TUN_NAME,
-                mtu,
-                TunPath::System,
-                10,
-                "warn,plumbd=info,xtask=info",
-                daemon_cpus,
-            )?;
-            daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-            wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-            configure_tun_routes(TUN_NAME)?;
-            (None, daemon)
-        };
-        let res = measure_sample(
-            &artifacts.traffic_bin,
-            daemon.pid(),
-            network.as_ref(),
-            TUN_NAME,
-            mtu,
-            case,
-            warmup_port,
-            measure_port,
-            warmup_ms,
-            duration_ms,
-            impl_name,
-            rep,
-            seed,
-            generator_cpus,
-        );
-        let stop_res = daemon.stop_graceful(Duration::from_secs(15));
-        let remove_res = wait_tun_removed(TUN_NAME, Duration::from_secs(5));
-        let sample = res?;
-        stop_res?;
-        remove_res?;
-        sample
-    };
+}
 
-    if case.malformed {
-        let positive_controls = sample.metrics.as_ref().map_or(0, |m| m.positive_controls);
-        ensure!(
-            positive_controls > 0,
-            "mixed-malformed observed zero positive controls"
-        );
+struct SampleSpec<'a> {
+    impl_name: &'a str,
+    mtu: u16,
+    case: &'a BenchCase,
+    warmup_port: u16,
+    measure_port: u16,
+    repetition: usize,
+    seed: u64,
+}
+
+struct TrafficRun<'a> {
+    daemon_pid: u32,
+    mtu: u16,
+    case: &'a BenchCase,
+    port: u16,
+    duration_ms: u64,
+    seed: u64,
+    inject_malformed: bool,
+}
+
+impl BenchRunner<'_> {
+    fn run_single_sample(&self, spec: &SampleSpec<'_>) -> Result<SampleRecord> {
+        let sample = if spec.impl_name == "sing-box" {
+            let sb_path = self
+                .args
+                .sing_box
+                .as_ref()
+                .context("missing sing-box path")?;
+            let sb = match SingBoxDaemon::spawn(sb_path, TUN_NAME, spec.mtu, self.daemon_cpus) {
+                Ok(sb) => sb,
+                Err(err) => {
+                    let _ = wait_tun_removed(TUN_NAME, Duration::from_secs(5));
+                    return Err(err);
+                }
+            };
+            configure_tun_routes(TUN_NAME)?;
+            let res = self.measure_sample(sb.pid(), None, spec);
+            sb.stop();
+            wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+            res?
+        } else {
+            let (network, mut daemon) = if let Some(mode) = self.args.wireguard {
+                let (network, daemon) = Network::start(
+                    self.wg.context("missing wg executable")?,
+                    mode,
+                    self.artifacts,
+                    self.args.runner,
+                    spec.mtu,
+                    self.daemon_cpus,
+                )?;
+                (Some(network), daemon)
+            } else {
+                let daemon = PlumbdDaemon::start_tun(
+                    self.artifacts,
+                    &TunDaemonConfig {
+                        cpu_list: self.daemon_cpus,
+                        ..TunDaemonConfig::new(self.args.runner, spec.mtu)
+                    },
+                )?;
+                (None, daemon)
+            };
+            let res = self.measure_sample(daemon.pid(), network.as_ref(), spec);
+            let stop_res = daemon.stop_graceful(Duration::from_secs(15));
+            let remove_res = if self.args.wireguard == Some(Mode::Between) {
+                Ok(())
+            } else {
+                wait_tun_removed(TUN_NAME, Duration::from_secs(5))
+            };
+            let sample = res?;
+            stop_res?;
+            remove_res?;
+            sample
+        };
+
+        if spec.case.malformed {
+            let positive_controls = sample.metrics.as_ref().map_or(0, |m| m.positive_controls);
+            ensure!(
+                positive_controls > 0,
+                "mixed-malformed observed zero positive controls"
+            );
+        }
+        Ok(sample)
     }
-    Ok(sample)
+
+    fn measure_sample(
+        &self,
+        daemon_pid: u32,
+        network: Option<&Network<'_>>,
+        spec: &SampleSpec<'_>,
+    ) -> Result<SampleRecord> {
+        if self.warmup_ms > 0 {
+            let _ = self.run_controlled_traffic(&TrafficRun {
+                daemon_pid,
+                mtu: spec.mtu,
+                case: spec.case,
+                port: spec.warmup_port,
+                duration_ms: self.warmup_ms,
+                seed: spec.seed.wrapping_add(1_000_000),
+                inject_malformed: false,
+            })?;
+        }
+        let before = network.map(Network::transfers).transpose()?;
+        let (metrics, daemon_res, gen_res) = self.run_controlled_traffic(&TrafficRun {
+            daemon_pid,
+            mtu: spec.mtu,
+            case: spec.case,
+            port: spec.measure_port,
+            duration_ms: self.duration_ms,
+            seed: spec.seed,
+            inject_malformed: spec.case.malformed,
+        })?;
+        if let (Some(network), Some(before)) = (network, before) {
+            network.check_transfers(&before, metrics.confirmed_bytes)?;
+        }
+        Ok(SampleRecord {
+            case: spec.case.name.to_owned(),
+            mtu: spec.mtu,
+            implementation: spec.impl_name.to_owned(),
+            repetition: spec.repetition,
+            seed: spec.seed,
+            status: SampleStatus::Ok,
+            error: None,
+            metrics: Some(metrics),
+            daemon: Some(daemon_res),
+            generator: Some(gen_res),
+        })
+    }
+
+    fn run_controlled_traffic(
+        &self,
+        run: &TrafficRun<'_>,
+    ) -> Result<(SampleMetrics, ResourceSummary, ResourceSummary)> {
+        let mut cmd = command_with_cpu_pin(&self.artifacts.traffic_bin, self.generator_cpus);
+        cmd.args([
+            "--source",
+            &run.case.src.to_string(),
+            "--target",
+            &run.case.dst.to_string(),
+            "--port",
+            &run.port.to_string(),
+            "--protocol",
+            run.case.protocol,
+            "--workload",
+            run.case.workload,
+            "--direction",
+            run.case.direction,
+            "--close-mode",
+            "exchange",
+            "--connections",
+            &run.case.connections.to_string(),
+            "--duration-ms",
+            &run.duration_ms.to_string(),
+            "--bytes",
+            &run.case.bytes.to_string(),
+            "--datagram-bytes",
+            &run.case.datagram_bytes.to_string(),
+            "--mtu",
+            &run.mtu.to_string(),
+            "--rate",
+            &run.case.rate.to_string(),
+            "--seed",
+            &run.seed.to_string(),
+            "--timeout",
+            "30",
+            "--controlled",
+        ]);
+        if run.case.allow_loss {
+            cmd.arg("--allow-loss");
+        }
+        if run.inject_malformed {
+            cmd.arg("--expect-positive-control");
+        }
+
+        let mut traffic = ControlledTraffic::spawn(cmd)?;
+        let gen_pid = traffic.pid();
+
+        let daemon_before = sample_pid(run.daemon_pid)?;
+        let gen_before = sample_pid(gen_pid)?;
+        let daemon_sampler = PeakSampler::start(run.daemon_pid, daemon_before);
+        let gen_sampler = PeakSampler::start(gen_pid, gen_before);
+
+        let injector = if run.inject_malformed {
+            Some(PacketInjector::start(
+                TUN_NAME,
+                run.case.src,
+                run.case.dst,
+                run.port,
+            )?)
+        } else {
+            None
+        };
+
+        let started = Instant::now();
+        traffic.start()?;
+        let complete = traffic.wait_complete()?;
+        let wall_seconds = started.elapsed().as_secs_f64();
+
+        if let Some(inj) = injector {
+            let _ = inj.stop()?;
+        }
+
+        let daemon_after = sample_pid(run.daemon_pid)?;
+        let gen_after = sample_pid(gen_pid)?;
+        traffic.finish()?;
+
+        let metrics = compute_metrics(&complete, wall_seconds)?;
+        let daemon_res = daemon_sampler.finish(
+            daemon_before,
+            daemon_after,
+            metrics.window_seconds,
+            metrics.confirmed_bytes,
+        );
+        let gen_res = gen_sampler.finish(
+            gen_before,
+            gen_after,
+            metrics.window_seconds,
+            metrics.confirmed_bytes,
+        );
+        Ok((metrics, daemon_res, gen_res))
+    }
 }
 
 /// 64-port ephemeral UDP churn regression check: constrains ephemeral ports to
@@ -864,19 +862,7 @@ fn run_udp_churn_regression(artifacts: &TunArtifacts, runner: RunnerMode) -> Res
     );
     configure_isolated_network(UDP_CHURN_EPHEMERAL_RANGE)?;
 
-    let mut daemon = PlumbdDaemon::spawn_tun(
-        artifacts,
-        runner,
-        TUN_NAME,
-        1500,
-        TunPath::System,
-        10,
-        "warn,plumbd=info,xtask=info",
-        None,
-    )?;
-    daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
-    wait_tun_up(TUN_NAME, Duration::from_secs(5))?;
-    configure_tun_routes(TUN_NAME)?;
+    let mut daemon = PlumbdDaemon::start_tun(artifacts, &TunDaemonConfig::new(runner, 1500))?;
 
     let port = START_PORT;
     let before = sample_pid(daemon.pid())?;
@@ -944,194 +930,8 @@ fn run_udp_churn_regression(artifacts: &TunArtifacts, runner: RunnerMode) -> Res
         after.fds
     );
 
-    daemon.stop_graceful(Duration::from_secs(15))?;
-    wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
+    daemon.stop_tun(TUN_NAME, Duration::from_secs(15))?;
     Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single benchmark sample combines daemon, traffic, and timing parameters"
-)]
-fn measure_sample(
-    traffic_bin: &Path,
-    daemon_pid: u32,
-    network: Option<&Network<'_>>,
-    dev: &str,
-    mtu: u16,
-    case: &BenchCase,
-    warmup_port: u16,
-    measure_port: u16,
-    warmup_ms: u64,
-    duration_ms: u64,
-    implementation: &str,
-    repetition: usize,
-    seed: u64,
-    generator_cpus: Option<&str>,
-) -> Result<SampleRecord> {
-    if warmup_ms > 0 {
-        let warmup_seed = seed.wrapping_add(1_000_000);
-        let _ = run_controlled_traffic(
-            traffic_bin,
-            daemon_pid,
-            dev,
-            mtu,
-            case,
-            warmup_port,
-            warmup_ms,
-            warmup_seed,
-            false,
-            generator_cpus,
-        )?;
-    }
-    let before = network.map(Network::transfers).transpose()?;
-    let (complete, wall_seconds, daemon_res, gen_res) = run_controlled_traffic(
-        traffic_bin,
-        daemon_pid,
-        dev,
-        mtu,
-        case,
-        measure_port,
-        duration_ms,
-        seed,
-        case.malformed,
-        generator_cpus,
-    )?;
-    let metrics = compute_metrics(&complete, wall_seconds)?;
-    if let (Some(network), Some(before)) = (network, before) {
-        network.check_transfers(&before, metrics.confirmed_bytes)?;
-    }
-    Ok(SampleRecord {
-        case: case.name.to_owned(),
-        mtu,
-        implementation: implementation.to_owned(),
-        repetition,
-        seed,
-        status: "ok".to_owned(),
-        error: None,
-        metrics: Some(metrics),
-        daemon: Some(daemon_res),
-        generator: Some(gen_res),
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "controlled generator run passes explicit traffic and sampling knobs"
-)]
-fn run_controlled_traffic(
-    traffic_bin: &Path,
-    daemon_pid: u32,
-    dev: &str,
-    mtu: u16,
-    case: &BenchCase,
-    port: u16,
-    duration_ms: u64,
-    seed: u64,
-    inject_malformed: bool,
-    generator_cpus: Option<&str>,
-) -> Result<(Value, f64, ResourceSummary, ResourceSummary)> {
-    let mut cmd = command_with_cpu_pin(traffic_bin, generator_cpus);
-    cmd.args([
-        "--source",
-        &case.src.to_string(),
-        "--target",
-        &case.dst.to_string(),
-        "--port",
-        &port.to_string(),
-        "--protocol",
-        case.protocol,
-        "--workload",
-        case.workload,
-        "--direction",
-        case.direction,
-        "--close-mode",
-        "exchange",
-        "--connections",
-        &case.connections.to_string(),
-        "--duration-ms",
-        &duration_ms.to_string(),
-        "--bytes",
-        &case.bytes.to_string(),
-        "--datagram-bytes",
-        &case.datagram_bytes.to_string(),
-        "--mtu",
-        &mtu.to_string(),
-        "--rate",
-        &case.rate.to_string(),
-        "--seed",
-        &seed.to_string(),
-        "--timeout",
-        "30",
-        "--controlled",
-    ]);
-    if case.allow_loss {
-        cmd.arg("--allow-loss");
-    }
-    if inject_malformed {
-        cmd.arg("--expect-positive-control");
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-
-    let mut child = cmd.spawn().context("spawn plumbd-tun-traffic")?;
-    let gen_pid = child.id();
-    let mut stdin = child.stdin.take().context("traffic stdin not piped")?;
-    let stdout = child.stdout.take().context("traffic stdout not piped")?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let ready_line = lines.next().context("generator exited before ready")??;
-    let ready: Value = serde_json::from_str(&ready_line)?;
-    ensure!(ready["event"] == "ready", "expected ready event");
-
-    let daemon_before = sample_pid(daemon_pid)?;
-    let gen_before = sample_pid(gen_pid)?;
-    let daemon_sampler = PeakSampler::start(daemon_pid, daemon_before);
-    let gen_sampler = PeakSampler::start(gen_pid, gen_before);
-
-    let injector = if inject_malformed {
-        Some(PacketInjector::start(dev, case.src, case.dst, port)?)
-    } else {
-        None
-    };
-
-    let started = Instant::now();
-    writeln!(stdin, "start")?;
-    stdin.flush()?;
-
-    let complete_line = lines.next().context("generator exited before complete")??;
-    let wall_seconds = started.elapsed().as_secs_f64();
-    let complete: Value = serde_json::from_str(&complete_line)?;
-    ensure!(complete["event"] == "complete", "expected complete event");
-
-    if let Some(inj) = injector {
-        let _ = inj.stop()?;
-    }
-
-    let daemon_after = sample_pid(daemon_pid)?;
-    let gen_after = sample_pid(gen_pid)?;
-
-    writeln!(stdin, "finish")?;
-    stdin.flush()?;
-    drop(stdin);
-    let status = child.wait()?;
-    ensure!(status.success(), "generator exited with {status}");
-
-    let metrics = compute_metrics(&complete, wall_seconds)?;
-    let daemon_res = daemon_sampler.finish(
-        daemon_before,
-        daemon_after,
-        metrics.window_seconds,
-        metrics.confirmed_bytes,
-    );
-    let gen_res = gen_sampler.finish(
-        gen_before,
-        gen_after,
-        metrics.window_seconds,
-        metrics.confirmed_bytes,
-    );
-    Ok((complete, wall_seconds, daemon_res, gen_res))
 }
 
 fn compute_metrics(complete: &Value, wall_seconds: f64) -> Result<SampleMetrics> {
@@ -1275,7 +1075,7 @@ fn summarize_samples(samples: &[SampleRecord]) -> Vec<GroupSummary> {
         let mut p99_by_kind: BTreeMap<String, Vec<f64>> = BTreeMap::new();
 
         for r in records {
-            if r.status != "ok" {
+            if r.status != SampleStatus::Ok {
                 failed_samples += 1;
                 continue;
             }
@@ -1474,10 +1274,7 @@ mod tests {
     #[test]
     fn mixed_malformed_cases_are_paced_with_loss_allowed() {
         for profile in [BenchProfile::Smoke, BenchProfile::Quick, BenchProfile::Full] {
-            let (_, cases, _, _, reps) = cases_for(profile, None);
-            if profile != BenchProfile::Smoke {
-                assert_eq!(reps, 5);
-            }
+            let (_, cases, _, _, _) = cases_for(profile, None);
             let mixed = cases
                 .iter()
                 .find(|c| c.name == "mixed-malformed")

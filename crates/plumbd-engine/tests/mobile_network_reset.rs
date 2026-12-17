@@ -8,12 +8,14 @@
     feature = "hysteria2-inbound",
     feature = "hysteria2-outbound"
 ))]
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "integration test asserts setup and protocol responses"
 )]
 
+mod common;
+
+use common::{CountingDialer, self_signed_cert, spawn_tcp_echo};
 use hickory_proto::{
     op::Message,
     rr::{RData, Record, RecordType, rdata::A},
@@ -40,52 +42,6 @@ use tokio::{
     net::TcpListener,
     sync::Notify,
 };
-
-struct CountingDialer {
-    inner: Arc<dyn AnyDialer>,
-    tcp_dials: Arc<AtomicUsize>,
-    udp_dials: Arc<AtomicUsize>,
-}
-
-impl TcpDialer<SocketAddr> for CountingDialer {
-    fn dial_tcp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        &addr: &'a SocketAddr,
-    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
-        self.tcp_dials.fetch_add(1, Ordering::AcqRel);
-        Box::pin(async move { self.inner.dial_tcp(ctx, &Endpoint::Ip(addr)).await })
-    }
-}
-
-impl UdpDialer<SocketAddr> for CountingDialer {
-    fn dial_udp<'a>(
-        &'a self,
-        ctx: &'a Context,
-        &addr: &'a SocketAddr,
-    ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
-        self.udp_dials.fetch_add(1, Ordering::AcqRel);
-        Box::pin(async move { self.inner.dial_udp(ctx, &Endpoint::Ip(addr)).await })
-    }
-}
-
-impl AnyDialer for CountingDialer {
-    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
-        Some(self)
-    }
-
-    fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
-        Some(self)
-    }
-}
-
-fn generate_self_signed(host: &str) -> (Vec<u8>, Vec<u8>) {
-    let cert = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
-    (
-        cert.cert.pem().into_bytes(),
-        cert.signing_key.serialize_pem().into_bytes(),
-    )
-}
 
 async fn spawn_counting_tcp_dns() -> (
     SocketAddr,
@@ -150,27 +106,6 @@ async fn spawn_counting_tcp_dns() -> (
     (addr, accepts, queries, task)
 }
 
-async fn spawn_tcp_echo(tag: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        while let Ok((mut s, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = s.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if s.write_all(tag).await.is_err() || s.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    (addr, task)
-}
-
 async fn echo_round_trip(stream: &mut BoxStream, msg: &[u8]) {
     stream.write_all(msg).await.unwrap();
     let mut buf = vec![0u8; 5 + msg.len()];
@@ -216,8 +151,8 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let (dns_addr, dns_accepts, dns_queries, dns_task) = spawn_counting_tcp_dns().await;
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo(b"echo:").await;
 
-    let (anytls_cert, anytls_key) = generate_self_signed("anytls.reset.test");
-    let (hy2_cert, hy2_key) = generate_self_signed("hy2.reset.test");
+    let (anytls_cert, anytls_key) = self_signed_cert("anytls.reset.test");
+    let (hy2_cert, hy2_key) = self_signed_cert("hy2.reset.test");
 
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let backend_sys = backend.system().outbound().unwrap();
@@ -232,7 +167,6 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let anytls_inbound = backend
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let anytls_addr = anytls_inbound.local_addr().unwrap();
     let server = Server::new(
@@ -245,7 +179,6 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
     let hy2_inbound = backend
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let hy2_addr = hy2_inbound.local_addr().unwrap();
 
@@ -258,20 +191,20 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
 
     let anytls_carrier = engine
         .create_outbound(OutboundSpec::Custom {
-            dialer: Arc::new(CountingDialer {
-                inner: sys_dialer.clone(),
-                tcp_dials: anytls_tcp_dials.clone(),
-                udp_dials: Arc::new(AtomicUsize::new(0)),
-            }),
+            dialer: Arc::new(CountingDialer::both(
+                sys_dialer.clone(),
+                anytls_tcp_dials.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            )),
         })
         .unwrap();
     let hy2_carrier = engine
         .create_outbound(OutboundSpec::Custom {
-            dialer: Arc::new(CountingDialer {
-                inner: sys_dialer,
-                tcp_dials: Arc::new(AtomicUsize::new(0)),
-                udp_dials: hy2_udp_dials.clone(),
-            }),
+            dialer: Arc::new(CountingDialer::both(
+                sys_dialer,
+                Arc::new(AtomicUsize::new(0)),
+                hy2_udp_dials.clone(),
+            )),
         })
         .unwrap();
 
@@ -551,7 +484,7 @@ impl AnyDialer for GatedFirstDialer {
 async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     let (dns_addr, _dns_accepts, _dns_queries, dns_task) = spawn_counting_tcp_dns().await;
     let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo(b"echo:").await;
-    let (hy2_cert, hy2_key) = generate_self_signed("hy2.inflight.test");
+    let (hy2_cert, hy2_key) = self_signed_cert("hy2.inflight.test");
 
     let backend = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let backend_sys = backend.system().outbound().unwrap();
@@ -566,7 +499,6 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
     let hy2_inbound = backend
         .system()
         .listen("127.0.0.1:0".parse().unwrap(), server)
-        .await
         .unwrap();
     let hy2_addr = hy2_inbound.local_addr().unwrap();
 

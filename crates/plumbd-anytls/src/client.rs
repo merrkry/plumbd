@@ -2,7 +2,7 @@
 //! dynamic padding scheme propagation, and graceful drain.
 
 use crate::{
-    AnyTlsError, DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, PaddingScheme, Result,
+    DEFAULT_IDLE_SESSION_TIMEOUT, HANDSHAKE_TIMEOUT, PaddingScheme, ProtoError, Result,
     frame::password_hash, session::ClientSession,
 };
 use parking_lot::Mutex;
@@ -67,9 +67,18 @@ struct PoolState {
     idle: BTreeMap<u64, IdleEntry>,
 }
 
+impl PoolState {
+    fn drain_idle(&mut self) -> Vec<Arc<ClientSession>> {
+        std::mem::take(&mut self.idle)
+            .into_values()
+            .map(|e| e.session)
+            .collect()
+    }
+}
+
 struct AnyTlsInner<S, D> {
     server: S,
-    sni: rustls::pki_types::ServerName<'static>,
+    sni: tokio_rustls::rustls::pki_types::ServerName<'static>,
     tls: TlsConnector,
     password_hash: [u8; 32],
     idle_timeout: Duration,
@@ -102,12 +111,12 @@ where
 {
     pub fn new(config: AnyTlsClientConfig<S>, carrier: D, owner_ctx: Context) -> Result<Self> {
         if config.password.is_empty() {
-            return Err(AnyTlsError::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "AnyTLS password must not be empty".into(),
             ));
         }
         if config.idle_session_timeout.is_zero() {
-            return Err(AnyTlsError::InvalidConfig(
+            return Err(ProtoError::InvalidConfig(
                 "AnyTLS idle_session_timeout must be positive".into(),
             ));
         }
@@ -248,29 +257,15 @@ where
         // Dial the underlying carrier stream under `owner_ctx` (bounded by caller `ctx`
         // during handshake) so the pooled TLS session outlives its first logical stream.
         let (dial_ctx, dial_cancel) = self.owner_ctx.child();
-        let _caller_link = ctx.after_cancel({
-            let dial_cancel = dial_cancel.clone();
-            move |cause| dial_cancel.cancel_with(cause)
-        });
+        let _caller_link = ctx.link_cancel(dial_cancel);
         let raw_tcp = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
-            let mut conn = self
-                .carrier
-                .dial_tcp(&self.owner_ctx, &self.server)
-                .await
-                .map_err(plumbd_proto::ProtoError::Core)?;
-            conn.establish_with(&dial_ctx, &self.owner_ctx)
-                .await
-                .map_err(plumbd_proto::ProtoError::Core)?;
-            conn.into_datapath(&self.owner_ctx)
-                .await
-                .map_err(plumbd_proto::ProtoError::Core)
+            let mut conn = self.carrier.dial_tcp(&self.owner_ctx, &self.server).await?;
+            conn.establish_with(&dial_ctx, &self.owner_ctx).await?;
+            Ok(conn.into_datapath(&self.owner_ctx).await?)
         })
         .await?;
         let tls_stream = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
-            self.tls
-                .connect(self.sni.clone(), raw_tcp)
-                .await
-                .map_err(plumbd_proto::ProtoError::Io)
+            Ok(self.tls.connect(self.sni.clone(), raw_tcp).await?)
         })
         .await?;
 
@@ -364,13 +359,10 @@ where
     /// timer, and prevents future idle pooling while allowing active streams to finish.
     fn begin_drain(&self) {
         self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
-        let evicted: Vec<Arc<ClientSession>> = {
+        let evicted = {
             let mut state = self.inner.pool.lock();
             state.draining = true;
-            std::mem::take(&mut state.idle)
-                .into_values()
-                .map(|e| e.session)
-                .collect()
+            state.drain_idle()
         };
         for sess in evicted {
             sess.close();
@@ -380,13 +372,10 @@ where
     /// Evict all cached idle sessions and mark in-flight sessions non-poolable
     /// without disabling future pooling (used on mobile network changes).
     fn reset_pools(&self) {
-        let evicted: Vec<Arc<ClientSession>> = {
+        let evicted = {
             let mut state = self.inner.pool.lock();
             state.reset_epoch = state.reset_epoch.wrapping_add(1);
-            std::mem::take(&mut state.idle)
-                .into_values()
-                .map(|e| e.session)
-                .collect()
+            state.drain_idle()
         };
         for sess in evicted {
             sess.close();

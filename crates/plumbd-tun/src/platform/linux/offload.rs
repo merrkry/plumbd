@@ -1,5 +1,6 @@
 //! Normalize Linux virtio frames before the common IP validation path.
 
+use crate::platform::{pack_io_slices, pack_io_slices_heap};
 use bytes::Bytes;
 use plumbd_ip::{
     IpMeta, PacketData, PacketSend, ReceiveBuffer, Received, SinglePacketReceive, TcpOffload,
@@ -20,6 +21,9 @@ use tun_rs::{
 };
 
 const MAX_IP_PACKET: usize = 65575;
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
+const VIRTIO_NET_HDR_CSUM_VERIFIED: u8 = VIRTIO_NET_HDR_F_NEEDS_CSUM | VIRTIO_NET_HDR_F_DATA_VALID;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 const RX_BUF_LEN: usize = MAX_IP_PACKET + VIRTIO_NET_HDR_LEN;
 const ZERO_VIRTIO_HDR: [u8; VIRTIO_NET_HDR_LEN] = [0; VIRTIO_NET_HDR_LEN];
@@ -31,10 +35,21 @@ struct OffloadMetadata {
     ip: Option<IpMeta>,
 }
 
+impl OffloadMetadata {
+    fn unverified(ip: Option<IpMeta>) -> Self {
+        Self {
+            checksum_verified: false,
+            tcp_segment_size: None,
+            udp_segment_size: None,
+            ip,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Capabilities {
-    pub tcp_gso: bool,
-    pub udp_gso: bool,
+struct Capabilities {
+    tcp_gso: bool,
+    udp_gso: bool,
 }
 
 impl Capabilities {
@@ -55,7 +70,7 @@ pub(crate) struct Sender {
     caps: Capabilities,
 }
 
-pub(crate) fn tcp_offload_header(offload: TcpOffload) -> io::Result<[u8; VIRTIO_NET_HDR_LEN]> {
+fn tcp_offload_header(offload: TcpOffload) -> io::Result<[u8; VIRTIO_NET_HDR_LEN]> {
     let (gso_type, gso_size) = match offload.segment_size {
         Some(size) => (
             if offload.is_ipv6 {
@@ -69,7 +84,7 @@ pub(crate) fn tcp_offload_header(offload: TcpOffload) -> io::Result<[u8; VIRTIO_
     };
     let mut bytes = [0; VIRTIO_NET_HDR_LEN];
     VirtioNetHdr {
-        flags: 1, // VIRTIO_NET_HDR_F_NEEDS_CSUM
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
         gso_type,
         hdr_len: u16::from(offload.ip_header_len) + u16::from(offload.tcp_header_len),
         gso_size,
@@ -104,7 +119,7 @@ pub(crate) fn queues(
     for _ in 1..count {
         queues.push(device.try_clone()?);
     }
-    queues.insert(0, device);
+    queues.push(device);
     Ok(queues
         .into_iter()
         .map(move |device| {
@@ -177,7 +192,7 @@ impl PacketSend for Sender {
         };
         let mut virtio = [0; VIRTIO_NET_HDR_LEN];
         VirtioNetHdr {
-            flags: 1,
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
             gso_type: if payload.len() > 1 {
                 VIRTIO_NET_HDR_GSO_UDP_L4
             } else {
@@ -208,8 +223,7 @@ impl PacketSend for Sender {
         header: &[u8],
         payload: &[T],
     ) -> io::Result<()> {
-        let virtio = [0; VIRTIO_NET_HDR_LEN];
-        send_vectors(&self.device, &virtio, header, payload).await
+        send_vectors(&self.device, &ZERO_VIRTIO_HDR, header, payload).await
     }
 
     async fn send_packets(&mut self, packets: &mut Vec<PacketData>) -> io::Result<()> {
@@ -448,16 +462,7 @@ async fn send_vectors<T: AsRef<[u8]>>(
 ) -> io::Result<()> {
     if payload.len() <= 6 {
         let mut stack = [IoSlice::new(&[]); 8];
-        stack[0] = IoSlice::new(virtio);
-        stack[1] = IoSlice::new(header);
-        let mut count = 2;
-        for part in payload {
-            let slice = part.as_ref();
-            if !slice.is_empty() {
-                stack[count] = IoSlice::new(slice);
-                count += 1;
-            }
-        }
+        let count = pack_io_slices(&[virtio, header], payload, &mut stack);
         return write_vectors(device, &stack[..count]).await;
     }
     send_vectors_many(device, virtio, header, payload).await
@@ -471,29 +476,12 @@ async fn send_vectors_many<T: AsRef<[u8]>>(
     payload: &[T],
 ) -> io::Result<()> {
     let mut stack = [IoSlice::new(&[]); 66];
-    let mut heap = Vec::new();
+    let heap;
     let vectors: &[IoSlice<'_>] = if payload.len() <= 64 {
-        stack[0] = IoSlice::new(virtio);
-        stack[1] = IoSlice::new(header);
-        let mut count = 2;
-        for part in payload {
-            let slice = part.as_ref();
-            if !slice.is_empty() {
-                stack[count] = IoSlice::new(slice);
-                count += 1;
-            }
-        }
+        let count = pack_io_slices(&[virtio, header], payload, &mut stack);
         &stack[..count]
     } else {
-        heap.reserve(payload.len() + 2);
-        heap.push(IoSlice::new(virtio));
-        heap.push(IoSlice::new(header));
-        for part in payload {
-            let slice = part.as_ref();
-            if !slice.is_empty() {
-                heap.push(IoSlice::new(slice));
-            }
-        }
+        heap = pack_io_slices_heap(&[virtio, header], payload);
         &heap
     };
     write_vectors(device, vectors).await
@@ -507,15 +495,10 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
     let header = VirtioNetHdr::decode(frame)?;
     let packet = &mut frame[VIRTIO_NET_HDR_LEN..];
     let gso = header.gso_type != 0;
-    let needs_csum = header.flags & 1 != 0;
-    let verified = header.flags & 3 != 0;
+    let needs_csum = header.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+    let verified = header.flags & VIRTIO_NET_HDR_CSUM_VERIFIED != 0;
     if !gso && !verified {
-        return Ok(OffloadMetadata {
-            checksum_verified: false,
-            tcp_segment_size: None,
-            udp_segment_size: None,
-            ip: None,
-        });
+        return Ok(OffloadMetadata::unverified(None));
     }
     let gso_size = if gso {
         if !verified {
@@ -560,34 +543,19 @@ fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
     let (protocol, meta) = {
         let Some(parsed) = IpMeta::parse(packet) else {
             if !gso && !needs_csum {
-                return Ok(OffloadMetadata {
-                    checksum_verified: false,
-                    tcp_segment_size: None,
-                    udp_segment_size: None,
-                    ip: None,
-                });
+                return Ok(OffloadMetadata::unverified(None));
             }
             return Err(invalid("invalid offload IP header"));
         };
         if parsed.is_fragment() {
             if !gso && !needs_csum {
-                return Ok(OffloadMetadata {
-                    checksum_verified: false,
-                    tcp_segment_size: None,
-                    udp_segment_size: None,
-                    ip: Some(parsed),
-                });
+                return Ok(OffloadMetadata::unverified(Some(parsed)));
             }
             return Err(invalid("fragmented offload frame"));
         }
         let Some(protocol) = parsed.transport() else {
             if !gso && !needs_csum {
-                return Ok(OffloadMetadata {
-                    checksum_verified: false,
-                    tcp_segment_size: None,
-                    udp_segment_size: None,
-                    ip: Some(parsed),
-                });
+                return Ok(OffloadMetadata::unverified(Some(parsed)));
             }
             return Err(invalid("unsupported offload transport"));
         };

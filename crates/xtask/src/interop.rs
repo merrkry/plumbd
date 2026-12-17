@@ -19,8 +19,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener as AsyncTcpListener, TcpStream, UdpSocket as AsyncUdpSocket},
@@ -69,6 +70,24 @@ struct CertBundle {
     ca_pem: String,
     leaf_pem: String,
     leaf_key_pem: String,
+}
+
+struct CertPaths {
+    ca: PathBuf,
+    leaf: PathBuf,
+    key: PathBuf,
+}
+
+impl CertBundle {
+    fn write_to(&self, dir: &Path) -> Result<CertPaths> {
+        let ca = dir.join("ca.pem");
+        let leaf = dir.join("leaf.pem");
+        let key = dir.join("leaf.key");
+        fs::write(&ca, &self.ca_pem)?;
+        fs::write(&leaf, &self.leaf_pem)?;
+        fs::write(&key, &self.leaf_key_pem)?;
+        Ok(CertPaths { ca, leaf, key })
+    }
 }
 
 /// Generate a P-256 EC CA (`CA:TRUE`) and signed P-256 server leaf (`CA:FALSE`,
@@ -121,15 +140,29 @@ fn find_binary(explicit: Option<&PathBuf>, env_key: &str, name: &str) -> Option<
     None
 }
 
-fn reserve_free_port() -> Result<u16> {
-    for _ in 0..128 {
-        let tcp = TcpListener::bind("127.0.0.1:0")?;
-        let port = tcp.local_addr()?.port();
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return Ok(port);
+fn reserve_free_ports<const N: usize>() -> Result<[u16; N]> {
+    let mut held = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        let mut reserved = None;
+        for _ in 0..128 {
+            let tcp = TcpListener::bind("127.0.0.1:0")?;
+            let port = tcp.local_addr()?.port();
+            if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) {
+                reserved = Some((port, tcp, udp));
+                break;
+            }
         }
+        let (port, tcp, udp) =
+            reserved.context("could not reserve a free loopback TCP+UDP port")?;
+        *slot = port;
+        held.push((tcp, udp));
     }
-    bail!("could not reserve a free loopback TCP+UDP port")
+    Ok(ports)
+}
+
+fn reserve_free_port() -> Result<u16> {
+    Ok(reserve_free_ports::<1>()?[0])
 }
 
 struct ManagedChild {
@@ -156,45 +189,26 @@ impl ManagedChild {
         Ok(())
     }
 
-    fn stop(mut self) {
+    fn kill_and_wait(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+
+    fn stop(mut self) {
+        self.kill_and_wait();
     }
 }
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.kill_and_wait();
     }
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self> {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{ts}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn create_temp_dir(prefix: &str) -> Result<TempDir> {
+    Ok(tempfile::Builder::new().prefix(prefix).tempdir()?)
 }
 
 async fn wait_tcp_ready(
@@ -373,6 +387,19 @@ struct InteropCtx {
 }
 
 impl InteropCtx {
+    fn spawn_plumbd(
+        &self,
+        envs: &[(&str, String)],
+        wait_timeout: Duration,
+    ) -> Result<PlumbdDaemon> {
+        let log_filter =
+            std::env::var("PLUMBD_INTEROP_LOG").unwrap_or_else(|_| "warn,plumbd=info".to_owned());
+        let mut plumbd =
+            PlumbdDaemon::spawn_policy(&self.plumbd_bin, &self.policy_wasm, envs, 10, &log_filter)?;
+        plumbd.wait_event("inbound_listening", wait_timeout)?;
+        Ok(plumbd)
+    }
+
     /// Test `plumbd (client) -> sing-box (server)`.
     async fn run_plumbd_to_singbox(
         &self,
@@ -384,7 +411,7 @@ impl InteropCtx {
         proxy_port: u16,
     ) -> Result<()> {
         eprintln!("  [interop] {label}");
-        let tmp = TempDirGuard::create("plumbd-interop-sb-srv")?;
+        let tmp = create_temp_dir("plumbd-interop-sb-srv-")?;
         let sb_cfg_path = tmp.path().join("sing-box.json");
         let sb_cfg = json!({
             "log": { "level": "warn" },
@@ -415,16 +442,7 @@ impl InteropCtx {
         ];
         envs.extend(plumbd_envs);
 
-        let log_filter =
-            std::env::var("PLUMBD_INTEROP_LOG").unwrap_or_else(|_| "warn,plumbd=info".to_owned());
-        let mut plumbd = PlumbdDaemon::spawn_policy(
-            &self.plumbd_bin,
-            &self.policy_wasm,
-            &envs,
-            10,
-            &log_filter,
-        )?;
-        plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
+        let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
 
         let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
         verify_tcp_streams(entry, 4, 64 * 1024).await?;
@@ -450,19 +468,10 @@ impl InteropCtx {
         let mut envs = vec![("OUTBOUND_KIND", "system".to_owned())];
         envs.extend(plumbd_envs);
 
-        let log_filter =
-            std::env::var("PLUMBD_INTEROP_LOG").unwrap_or_else(|_| "warn,plumbd=info".to_owned());
-        let mut plumbd = PlumbdDaemon::spawn_policy(
-            &self.plumbd_bin,
-            &self.policy_wasm,
-            &envs,
-            10,
-            &log_filter,
-        )?;
-        plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
+        let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
 
         let entry_port = reserve_free_port()?;
-        let tmp = TempDirGuard::create("plumbd-interop-sb-cli")?;
+        let tmp = create_temp_dir("plumbd-interop-sb-cli-")?;
         let sb_cfg_path = tmp.path().join("sing-box.json");
         let sb_cfg = json!({
             "log": { "level": "warn" },
@@ -733,13 +742,8 @@ impl InteropCtx {
 
     async fn run_anytls_suite(&self, sing_box: &Path) -> Result<()> {
         eprintln!("=== Interop: AnyTLS v2 TCP+UoT (sing-box) ===");
-        let cert_dir = TempDirGuard::create("plumbd-interop-anytls-certs")?;
-        let ca_path = cert_dir.path().join("ca.pem");
-        let leaf_path = cert_dir.path().join("leaf.pem");
-        let key_path = cert_dir.path().join("leaf.key");
-        fs::write(&ca_path, &self.certs.ca_pem)?;
-        fs::write(&leaf_path, &self.certs.leaf_pem)?;
-        fs::write(&key_path, &self.certs.leaf_key_pem)?;
+        let cert_dir = create_temp_dir("plumbd-interop-anytls-certs-")?;
+        let certs = self.certs.write_to(cert_dir.path())?;
 
         // plumbd -> sing-box
         let p = reserve_free_port()?;
@@ -753,8 +757,8 @@ impl InteropCtx {
                 "users": [{ "password": "anytls-interop-password" }],
                 "tls": {
                     "enabled": true,
-                    "certificate_path": leaf_path,
-                    "key_path": key_path,
+                    "certificate_path": certs.leaf,
+                    "key_path": certs.key,
                 }
             }),
             vec![
@@ -782,7 +786,7 @@ impl InteropCtx {
                 "tls": {
                     "enabled": true,
                     "server_name": "proxy.test",
-                    "certificate_path": ca_path,
+                    "certificate_path": certs.ca,
                 }
             }),
             vec![
@@ -800,13 +804,8 @@ impl InteropCtx {
 
     async fn run_hysteria2_suite(&self, hysteria: &Path) -> Result<()> {
         eprintln!("=== Interop: Hysteria 2 plain & Salamander (hysteria) ===");
-        let cert_dir = TempDirGuard::create("plumbd-interop-hy2-certs")?;
-        let ca_path = cert_dir.path().join("ca.pem");
-        let leaf_path = cert_dir.path().join("leaf.pem");
-        let key_path = cert_dir.path().join("leaf.key");
-        fs::write(&ca_path, &self.certs.ca_pem)?;
-        fs::write(&leaf_path, &self.certs.leaf_pem)?;
-        fs::write(&key_path, &self.certs.leaf_key_pem)?;
+        let cert_dir = create_temp_dir("plumbd-interop-hy2-certs-")?;
+        let certs = self.certs.write_to(cert_dir.path())?;
 
         for obfs in [None, Some("salamander-interop-key")] {
             let mode = if obfs.is_some() {
@@ -819,13 +818,12 @@ impl InteropCtx {
             {
                 let label = format!("hysteria2/{mode} plumbd -> hysteria");
                 eprintln!("  [interop] {label}");
-                let proxy_port = reserve_free_port()?;
-                let entry_port = reserve_free_port()?;
-                let tmp = TempDirGuard::create("plumbd-interop-hy2-srv")?;
+                let [proxy_port, entry_port] = reserve_free_ports()?;
+                let tmp = create_temp_dir("plumbd-interop-hy2-srv-")?;
                 let cfg_path = tmp.path().join("server.json");
                 let mut srv_cfg = json!({
                     "listen": format!("127.0.0.1:{proxy_port}"),
-                    "tls": { "cert": leaf_path, "key": key_path },
+                    "tls": { "cert": certs.leaf, "key": certs.key },
                     "auth": { "type": "password", "password": "hy2-interop-password" },
                     "ignoreClientBandwidth": true,
                 });
@@ -856,14 +854,7 @@ impl InteropCtx {
                 if let Some(pwd) = obfs {
                     envs.push(("OUTBOUND_OBFS_PASSWORD", pwd.to_owned()));
                 }
-                let mut plumbd = PlumbdDaemon::spawn_policy(
-                    &self.plumbd_bin,
-                    &self.policy_wasm,
-                    &envs,
-                    10,
-                    "warn,plumbd=info",
-                )?;
-                plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
+                let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
 
                 let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
                 verify_tcp_streams(entry, 4, 64 * 1024).await?;
@@ -878,9 +869,7 @@ impl InteropCtx {
             {
                 let label = format!("hysteria2/{mode} hysteria -> plumbd");
                 eprintln!("  [interop] {label}");
-                let proxy_port = reserve_free_port()?;
-                let entry_tcp = reserve_free_port()?;
-                let entry_udp = reserve_free_port()?;
+                let [proxy_port, entry_tcp, entry_udp] = reserve_free_ports()?;
 
                 let mut envs = vec![
                     ("OUTBOUND_KIND", "system".to_owned()),
@@ -893,21 +882,14 @@ impl InteropCtx {
                 if let Some(pwd) = obfs {
                     envs.push(("INBOUND_OBFS_PASSWORD", pwd.to_owned()));
                 }
-                let mut plumbd = PlumbdDaemon::spawn_policy(
-                    &self.plumbd_bin,
-                    &self.policy_wasm,
-                    &envs,
-                    10,
-                    "warn,plumbd=info",
-                )?;
-                plumbd.wait_event("inbound_listening", Duration::from_secs(15))?;
+                let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
 
-                let tmp = TempDirGuard::create("plumbd-interop-hy2-cli")?;
+                let tmp = create_temp_dir("plumbd-interop-hy2-cli-")?;
                 let cfg_path = tmp.path().join("client.json");
                 let mut cli_cfg = json!({
                     "server": format!("127.0.0.1:{proxy_port}"),
                     "auth": "hy2-interop-password",
-                    "tls": { "sni": "proxy.test", "ca": ca_path },
+                    "tls": { "sni": "proxy.test", "ca": certs.ca },
                     "tcpForwarding": [{
                         "listen": format!("127.0.0.1:{entry_tcp}"),
                         "remote": format!("127.0.0.1:{}", self.echo_port),

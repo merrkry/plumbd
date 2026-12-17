@@ -1,7 +1,7 @@
 //! Keep the application boundary (two independent SOCKS5 associations) fixed
 //! while swapping either end of the encrypted relay.
 use super::{
-    CertBundle, ManagedChild, TempDirGuard, generate_cert_bundle, wait_tcp_ready, wait_udp_bound,
+    CertBundle, ManagedChild, create_temp_dir, generate_cert_bundle, wait_tcp_ready, wait_udp_bound,
 };
 use crate::netns::{PlumbdDaemon, TunArtifacts};
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,7 @@ use std::{
     process::Command,
     time::Duration,
 };
+use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
 // The network namespace is private and its ephemeral range starts at 20000.
@@ -157,7 +158,7 @@ impl Peer<'_> {
                 Ok(Daemon::Plumbd(daemon))
             }
             Self::SingBox(bin) => {
-                let dir = TempDirGuard::create("plumbd-udp")?;
+                let dir = create_temp_dir("plumbd-udp-")?;
                 let config = dir.path().join("sing-box.json");
                 fs::write(&config, serde_json::to_vec(&role.sing_box(certs))?)?;
                 let mut cmd = Command::new(bin);
@@ -170,7 +171,7 @@ impl Peer<'_> {
                     }
                     _ => rt.block_on(wait_tcp_ready(addr, &mut child, TIMEOUT))?,
                 }
-                Ok(Daemon::SingBox(child))
+                Ok(Daemon::SingBox(child, dir))
             }
         }
     }
@@ -178,14 +179,14 @@ impl Peer<'_> {
 
 enum Daemon {
     Plumbd(PlumbdDaemon),
-    SingBox(ManagedChild),
+    SingBox(ManagedChild, TempDir),
 }
 
 impl Daemon {
     fn stop(self) -> Result<()> {
         match self {
             Self::Plumbd(mut daemon) => daemon.stop_graceful(TIMEOUT),
-            Self::SingBox(mut child) => {
+            Self::SingBox(mut child, _dir) => {
                 child.ensure_running()?;
                 child.stop();
                 Ok(())

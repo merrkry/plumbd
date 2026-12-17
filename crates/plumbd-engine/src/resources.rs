@@ -2,8 +2,8 @@ use crate::{DialScope, EngineError, Result};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, CancelCause, CancelGuard, CancelHandle, ConnLease, ConnectionPool, Context,
-    CoreError, Graceful, ShutdownOutcome, WorkGuard,
+    AnyDialer, CancelCause, CancelGuard, CancelHandle, CancelOnDrop, ConnLease, ConnectionPool,
+    Context, CoreError, Graceful, ShutdownOutcome, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
 #[cfg(any(
@@ -327,7 +327,7 @@ impl<T> Handle<(), T> {
 pub(crate) struct Call {
     pub(crate) ctx: Context,
     _link: CancelGuard,
-    _cancel: plumbd_core::context::CancelOnDrop,
+    _cancel: CancelOnDrop,
     _work: WorkGuard,
 }
 
@@ -337,8 +337,8 @@ impl Call {
         let work = ctx.track().map_err(|_| EngineError::Closed)?;
         Ok(Self {
             ctx,
-            _link: link_cancel(parent, cancel.clone()),
-            _cancel: cancel_on_drop_guard(cancel),
+            _link: parent.link_cancel(cancel.clone()),
+            _cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
             _work: work,
         })
     }
@@ -358,7 +358,7 @@ pub(crate) struct AcquiredOutbound {
     pub(crate) dialer: Arc<dyn AnyDialer>,
     pub(crate) ctx: Context,
     caller: Caller,
-    cancel: plumbd_core::context::CancelOnDrop,
+    cancel: CancelOnDrop,
     work: WorkGuard,
 }
 
@@ -421,12 +421,12 @@ impl Outbound {
             DialScope::Operation => {
                 let work = caller_ctx.track().map_err(CoreError::Cancelled)?;
                 let (ctx, cancel) = resource.child();
-                let link = link_cancel(caller_ctx, cancel.clone());
+                let link = caller_ctx.link_cancel(cancel.clone());
                 (ctx, cancel, Caller::Operation { link, _work: work })
             }
             DialScope::Carrier => {
                 let (ctx, cancel) = resource.child_also_tracked_by(caller_ctx);
-                let link = link_cancel(caller_ctx, cancel.clone());
+                let link = caller_ctx.link_cancel(cancel.clone());
                 (ctx, cancel, Caller::Carrier(link))
             }
         };
@@ -434,14 +434,14 @@ impl Outbound {
             if !self.graceful().is_admitting() {
                 EngineError::Closed
             } else {
-                EngineError::Core(plumbd_core::CoreError::Cancelled(cause))
+                EngineError::Core(CoreError::Cancelled(cause))
             }
         })?;
         Ok(AcquiredOutbound {
             id: self.id(),
             dialer: self.admit(Some(caller_ctx))?,
             ctx,
-            cancel: cancel_on_drop_guard(cancel),
+            cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
             work,
             caller,
         })
@@ -568,15 +568,6 @@ impl Registry {
         Some(listener.address)
     }
 
-    pub(crate) fn alloc_inbound_id(&self) -> Result<InboundId> {
-        let state = self.state.lock();
-        if !state.accepting {
-            return Err(EngineError::Stopped);
-        }
-        drop(state);
-        Ok(InboundId::from_raw(self.alloc_id()?))
-    }
-
     pub(crate) fn socket<T: Send + 'static>(
         self: &Arc<Self>,
         stack: Option<&Graceful>,
@@ -593,15 +584,16 @@ impl Registry {
         )
     }
 
-    pub(crate) fn commit_inbound(
+    pub(crate) fn inbound(
         self: &Arc<Self>,
-        id: InboundId,
-        graceful: Graceful,
-        listener: crate::inbound::Listener,
         stack: Option<&Graceful>,
+        build: impl FnOnce(InboundId, Graceful) -> crate::inbound::Listener,
     ) -> Result<Inbound> {
+        let raw = self.alloc_id()?;
+        let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
+        let listener = build(InboundId::from_raw(raw), graceful.clone());
         self.insert(
-            self.control(id.0, graceful),
+            self.control(raw, graceful),
             InboundId,
             Arc::new(listener),
             Tier::EntryPoint,
@@ -799,12 +791,4 @@ impl Registry {
         let entries = std::mem::take(&mut self.state.lock().entries);
         drop(entries);
     }
-}
-
-pub(crate) fn link_cancel(from: &Context, to: CancelHandle) -> plumbd_core::CancelGuard {
-    from.after_cancel(move |cause| to.cancel_with(cause))
-}
-
-pub(crate) fn cancel_on_drop_guard(handle: CancelHandle) -> plumbd_core::context::CancelOnDrop {
-    handle.cancel_on_drop(CancelCause::Cancelled)
 }

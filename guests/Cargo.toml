@@ -8,13 +8,17 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+base64 = "0.23.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.4.4"
 ipnet = "2.12.3"
+plumbd-address = { path = "../crates/plumbd-address" }
 plumbd-policy-sdk = { path = "plumbd-policy-sdk" }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
-serde = "1.0.230"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
 thiserror = "2.0.21"
+url = "2.5.9"
 wit-bindgen = { version = "0.64.1", features = ["async-spawn"] }
 
 [workspace.lints.clippy]

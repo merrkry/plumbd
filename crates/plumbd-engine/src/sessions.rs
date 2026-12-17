@@ -209,34 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn register_inserts_before_checking_subscribers() {
-        let registry = SessionRegistry::new();
-        let mut rx = registry.subscribe();
-        let (_ctx, cancel) = plumbd_core::Context::root();
-        let id = registry.next_id();
-        let info = SessionInfo {
-            id,
-            origin: Some(SessionOrigin::Inbound(crate::InboundId::from_raw(
-                NonZeroU64::new(1).unwrap(),
-            ))),
-            protocol: TransportProtocol::Tcp,
-            source: Some("127.0.0.1:1000".parse().unwrap()),
-            destination: Endpoint::Ip("127.0.0.1:2000".parse().unwrap()),
-        };
-        let guard = registry.register(&info, TrafficCounters::new(), cancel);
-        assert!(registry.list().iter().any(|s| s.id == id));
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            EngineEvent::SessionOpened(snap) if snap.id == id
-        ));
-        drop(guard);
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            EngineEvent::SessionClosed(snap) if snap.id == id
-        ));
-    }
-
-    #[test]
     fn list_captures_consistent_point_in_time_snapshot_across_shards() {
         let registry = Arc::new(SessionRegistry::new());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

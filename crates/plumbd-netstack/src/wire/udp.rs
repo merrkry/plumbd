@@ -1,4 +1,4 @@
-use byteorder::{ByteOrder, NetworkEndian};
+use super::be;
 use core::fmt;
 
 use super::{Error, Result};
@@ -83,28 +83,28 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn src_port(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::SRC_PORT])
+        be::read_u16(&data[field::SRC_PORT])
     }
 
     /// Return the destination port field.
     #[inline]
     pub fn dst_port(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::DST_PORT])
+        be::read_u16(&data[field::DST_PORT])
     }
 
     /// Return the length field.
     #[inline]
     pub fn len(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::LENGTH])
+        be::read_u16(&data[field::LENGTH])
     }
 
     /// Return the checksum field.
     #[inline]
     pub fn checksum(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::CHECKSUM])
+        be::read_u16(&data[field::CHECKSUM])
     }
 
     /// Validate the partial packet checksum.
@@ -154,28 +154,28 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     #[inline]
     pub fn set_src_port(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::SRC_PORT], value)
+        be::write_u16(&mut data[field::SRC_PORT], value)
     }
 
     /// Set the destination port field.
     #[inline]
     pub fn set_dst_port(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::DST_PORT], value)
+        be::write_u16(&mut data[field::DST_PORT], value)
     }
 
     /// Set the length field.
     #[inline]
     pub fn set_len(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::LENGTH], value)
+        be::write_u16(&mut data[field::LENGTH], value)
     }
 
     /// Set the checksum field.
     #[inline]
     pub fn set_checksum(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::CHECKSUM], value)
+        be::write_u16(&mut data[field::CHECKSUM], value)
     }
 
     /// Compute and fill in the header checksum.

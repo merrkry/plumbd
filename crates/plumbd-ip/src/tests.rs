@@ -143,13 +143,26 @@ fn build_tcp_segment(
     Bytes::from(buf)
 }
 
-fn parse_tcp_frame(raw: &[u8]) -> (FlowKey, TcpRepr<'static>) {
+struct ParsedTcp {
+    control: TcpControl,
+    seq_number: TcpSeqNumber,
+    ack_number: Option<TcpSeqNumber>,
+    payload: Vec<u8>,
+}
+
+fn parse_tcp_frame(raw: &[u8]) -> (FlowKey, ParsedTcp) {
     let mut decoder = Decoder::default();
     let packet = decoder.decode(raw, Instant::now()).unwrap().into_owned();
     let (flow, repr) = packet.tcp().unwrap();
-    let payload: &'static [u8] = Box::leak(repr.payload.to_vec().into_boxed_slice());
-    let owned = TcpRepr { payload, ..repr };
-    (flow, owned)
+    (
+        flow,
+        ParsedTcp {
+            control: repr.control,
+            seq_number: repr.seq_number,
+            ack_number: repr.ack_number,
+            payload: repr.payload.to_vec(),
+        },
+    )
 }
 
 struct Active(Arc<AtomicUsize>);
@@ -233,7 +246,7 @@ impl plumbd_core::InboundHandler for EchoHandler {
     }
 }
 
-async fn recv_tcp(rx: &mut memory::Receiver) -> (FlowKey, TcpRepr<'static>) {
+async fn recv_tcp(rx: &mut memory::Receiver) -> (FlowKey, ParsedTcp) {
     let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("timed out waiting for TCP packet")
@@ -306,7 +319,7 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
         while echoed.len() < payload.len() {
             let (_, seg) = recv_tcp(&mut out_rx).await;
             if !seg.payload.is_empty() {
-                echoed.extend_from_slice(seg.payload);
+                echoed.extend_from_slice(&seg.payload);
                 server_seq = seg.seq_number.0 + seg.payload.len() as i32;
             }
         }
@@ -462,7 +475,7 @@ async fn active_close(drain: bool) {
     while !saw_fin {
         let (_, seg) = recv_tcp(&mut out_rx).await;
         if !seg.payload.is_empty() {
-            body.extend_from_slice(seg.payload);
+            body.extend_from_slice(&seg.payload);
             server_seq = seg.seq_number.0 + seg.payload.len() as i32;
         }
         if seg.control == TcpControl::Fin {
@@ -706,7 +719,7 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
             saw_fin_ack = true;
         }
         if !seg.payload.is_empty() {
-            echoed.extend_from_slice(seg.payload);
+            echoed.extend_from_slice(&seg.payload);
             server_seq = seg.seq_number.0 + seg.payload.len() as i32;
         }
         if seg.control == TcpControl::Fin {
@@ -948,7 +961,7 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
         let (_, seg) = tokio::time::timeout_at(deadline, recv_tcp(&mut out_rx))
             .await
             .unwrap();
-        echoed.extend_from_slice(seg.payload);
+        echoed.extend_from_slice(&seg.payload);
     }
     assert_eq!(&echoed[..16], b"PREFIX_AND_TAIL!");
 

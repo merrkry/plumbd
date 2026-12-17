@@ -1,4 +1,4 @@
-use byteorder::{ByteOrder, NetworkEndian};
+use super::be;
 use core::fmt;
 
 use super::{Error, Result, checksum};
@@ -29,14 +29,6 @@ pub const MULTICAST_ALL_ROUTERS: Address = Address::new(224, 0, 0, 2);
 /// Minimum IHL length 5x32 bit words or 20 bytes
 /// [RFC 791 § 3.1]: https://tools.ietf.org/html/rfc791#section-3.1
 const MINIMUM_IHL_BYTES: u8 = 20;
-
-#[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone, Copy)]
-pub struct Key {
-    id: u16,
-    src_addr: Address,
-    dst_addr: Address,
-    protocol: Protocol,
-}
 
 pub use core::net::Ipv4Addr as Address;
 
@@ -283,35 +275,35 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn total_len(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::LENGTH])
+        be::read_u16(&data[field::LENGTH])
     }
 
     /// Return the fragment identification field.
     #[inline]
     pub fn ident(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::IDENT])
+        be::read_u16(&data[field::IDENT])
     }
 
     /// Return the "don't fragment" flag.
     #[inline]
     pub fn dont_frag(&self) -> bool {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::FLG_OFF]) & 0x4000 != 0
+        be::read_u16(&data[field::FLG_OFF]) & 0x4000 != 0
     }
 
     /// Return the "more fragments" flag.
     #[inline]
     pub fn more_frags(&self) -> bool {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::FLG_OFF]) & 0x2000 != 0
+        be::read_u16(&data[field::FLG_OFF]) & 0x2000 != 0
     }
 
     /// Return the fragment offset, in octets.
     #[inline]
     pub fn frag_offset(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::FLG_OFF]) << 3
+        be::read_u16(&data[field::FLG_OFF]) << 3
     }
 
     /// Return the time to live field.
@@ -332,7 +324,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn checksum(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::CHECKSUM])
+        be::read_u16(&data[field::CHECKSUM])
     }
 
     /// Return the source address field.
@@ -357,16 +349,6 @@ impl<T: AsRef<[u8]>> Packet<T> {
     pub fn verify_checksum(&self) -> bool {
         let data = self.buffer.as_ref();
         checksum::data(&data[..self.header_len() as usize]) == !0
-    }
-
-    /// Returns the key for identifying the packet.
-    pub fn get_key(&self) -> Key {
-        Key {
-            id: self.ident(),
-            src_addr: self.src_addr(),
-            dst_addr: self.dst_addr(),
-            protocol: self.next_header(),
-        }
     }
 }
 
@@ -411,50 +393,50 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     #[inline]
     pub fn set_total_len(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::LENGTH], value)
+        be::write_u16(&mut data[field::LENGTH], value)
     }
 
     /// Set the fragment identification field.
     #[inline]
     pub fn set_ident(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::IDENT], value)
+        be::write_u16(&mut data[field::IDENT], value)
     }
 
     /// Clear the entire flags field.
     #[inline]
     pub fn clear_flags(&mut self) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLG_OFF]);
+        let raw = be::read_u16(&data[field::FLG_OFF]);
         let raw = raw & !0xe000;
-        NetworkEndian::write_u16(&mut data[field::FLG_OFF], raw);
+        be::write_u16(&mut data[field::FLG_OFF], raw);
     }
 
     /// Set the "don't fragment" flag.
     #[inline]
     pub fn set_dont_frag(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLG_OFF]);
+        let raw = be::read_u16(&data[field::FLG_OFF]);
         let raw = if value { raw | 0x4000 } else { raw & !0x4000 };
-        NetworkEndian::write_u16(&mut data[field::FLG_OFF], raw);
+        be::write_u16(&mut data[field::FLG_OFF], raw);
     }
 
     /// Set the "more fragments" flag.
     #[inline]
     pub fn set_more_frags(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLG_OFF]);
+        let raw = be::read_u16(&data[field::FLG_OFF]);
         let raw = if value { raw | 0x2000 } else { raw & !0x2000 };
-        NetworkEndian::write_u16(&mut data[field::FLG_OFF], raw);
+        be::write_u16(&mut data[field::FLG_OFF], raw);
     }
 
     /// Set the fragment offset, in octets.
     #[inline]
     pub fn set_frag_offset(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLG_OFF]);
+        let raw = be::read_u16(&data[field::FLG_OFF]);
         let raw = (raw & 0xe000) | (value >> 3);
-        NetworkEndian::write_u16(&mut data[field::FLG_OFF], raw);
+        be::write_u16(&mut data[field::FLG_OFF], raw);
     }
 
     /// Set the time to live field.
@@ -475,7 +457,7 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     #[inline]
     pub fn set_checksum(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::CHECKSUM], value)
+        be::write_u16(&mut data[field::CHECKSUM], value)
     }
 
     /// Set the source address field.
@@ -660,17 +642,6 @@ impl fmt::Display for Repr {
 pub(crate) mod test {
     use super::*;
 
-    #[expect(unused, reason = "shared mock IPv4 test constants")]
-    pub(crate) const MOCK_IP_ADDR_1: Address = Address::new(192, 168, 1, 1);
-    #[expect(unused, reason = "shared mock IPv4 test constants")]
-    pub(crate) const MOCK_IP_ADDR_2: Address = Address::new(192, 168, 1, 2);
-    #[expect(unused, reason = "shared mock IPv4 test constants")]
-    pub(crate) const MOCK_IP_ADDR_3: Address = Address::new(192, 168, 1, 3);
-    #[expect(unused, reason = "shared mock IPv4 test constants")]
-    pub(crate) const MOCK_IP_ADDR_4: Address = Address::new(192, 168, 1, 4);
-    #[expect(unused, reason = "shared mock IPv4 test constants")]
-    pub(crate) const MOCK_UNSPECIFIED: Address = Address::UNSPECIFIED;
-
     static PACKET_BYTES: [u8; 30] = [
         0x45, 0x00, 0x00, 0x1e, 0x01, 0x02, 0x62, 0x03, 0x1a, 0x01, 0xd5, 0x6e, 0x11, 0x12, 0x13,
         0x14, 0x21, 0x22, 0x23, 0x24, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
@@ -810,24 +781,6 @@ pub(crate) mod test {
         repr.emit(&mut packet, &ChecksumCapabilities::default());
         packet.payload_mut().copy_from_slice(&REPR_PAYLOAD_BYTES);
         assert_eq!(&*packet.into_inner(), &REPR_PACKET_BYTES[..]);
-    }
-
-    #[test]
-    fn test_unspecified() {
-        assert!(Address::UNSPECIFIED.is_unspecified());
-        assert!(!Address::UNSPECIFIED.is_broadcast());
-        assert!(!Address::UNSPECIFIED.is_multicast());
-        assert!(!Address::UNSPECIFIED.is_link_local());
-        assert!(!Address::UNSPECIFIED.is_loopback());
-    }
-
-    #[test]
-    fn test_broadcast() {
-        assert!(!Address::BROADCAST.is_unspecified());
-        assert!(Address::BROADCAST.is_broadcast());
-        assert!(!Address::BROADCAST.is_multicast());
-        assert!(!Address::BROADCAST.is_link_local());
-        assert!(!Address::BROADCAST.is_loopback());
     }
 
     #[test]

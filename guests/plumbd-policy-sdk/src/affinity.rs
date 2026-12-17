@@ -105,7 +105,7 @@ impl<T: 'static> AffinityMap<T> {
         if let Some(entry) = entries.get(&id) {
             return entry.slot.clone();
         }
-        let observer = affinity.duplicate();
+        let observer = affinity.clone();
         let weak = Rc::downgrade(&self.entries);
         let (watch, cleanup) = abortable(async move {
             observer.closed().await;

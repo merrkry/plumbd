@@ -64,15 +64,38 @@ pub fn server_name(override_sni: Option<&str>, endpoint: &Endpoint) -> Result<Se
 /// Derive and validate a TLS SNI string (for APIs like Quinn `Endpoint::connect`
 /// that accept `&str`) from an explicit override or an [`Endpoint`].
 pub fn server_name_str(override_sni: Option<&str>, endpoint: &Endpoint) -> Result<String> {
-    let sni = match override_sni {
-        Some(name) => name.to_owned(),
-        None => match endpoint {
-            Endpoint::Domain { host, .. } => host.clone(),
-            Endpoint::Ip(addr) => addr.ip().to_string(),
-        },
-    };
-    let _ = server_name(Some(&sni), endpoint)?;
-    Ok(sni)
+    if let Some(sni) = override_sni {
+        ServerName::try_from(sni)
+            .map_err(|_| ProtoError::InvalidConfig(format!("invalid TLS server name '{sni}'")))?;
+        return Ok(sni.to_owned());
+    }
+    match endpoint {
+        Endpoint::Ip(addr) => Ok(addr.ip().to_string()),
+        Endpoint::Domain { host, .. } => {
+            ServerName::try_from(host.as_str()).map_err(|_| {
+                ProtoError::InvalidConfig(format!("invalid TLS server name '{host}'"))
+            })?;
+            Ok(host.clone())
+        }
+    }
+}
+
+fn build_client_config(
+    extra_ca_pem: Option<&[u8]>,
+    alpn_protocols: Vec<Vec<u8>>,
+    tls13_only: bool,
+) -> Result<ClientConfig> {
+    let roots = root_store(extra_ca_pem)?;
+    let builder = ClientConfig::builder_with_provider(crypto_provider());
+    let builder = if tls13_only {
+        builder.with_protocol_versions(&[&rustls::version::TLS13])
+    } else {
+        builder.with_safe_default_protocol_versions()
+    }
+    .map_err(|err| ProtoError::InvalidConfig(format!("TLS client versions: {err}")))?;
+    let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(cfg)
 }
 
 /// Build a `rustls::ClientConfig` with optional custom CA roots and ALPN protocols.
@@ -80,14 +103,7 @@ pub fn client_config(
     extra_ca_pem: Option<&[u8]>,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ClientConfig> {
-    let roots = root_store(extra_ca_pem)?;
-    let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|err| ProtoError::InvalidConfig(format!("TLS client versions: {err}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn_protocols;
-    Ok(cfg)
+    build_client_config(extra_ca_pem, alpn_protocols, false)
 }
 
 /// Build a TLS 1.3-only `rustls::ClientConfig` with optional custom CA roots and ALPN protocols.
@@ -95,14 +111,7 @@ pub fn client_config_tls13(
     extra_ca_pem: Option<&[u8]>,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ClientConfig> {
-    let roots = root_store(extra_ca_pem)?;
-    let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|err| ProtoError::InvalidConfig(format!("TLS 1.3 client versions: {err}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn_protocols;
-    Ok(cfg)
+    build_client_config(extra_ca_pem, alpn_protocols, true)
 }
 
 fn parse_server_identity(
@@ -122,21 +131,35 @@ fn parse_server_identity(
     Ok((certs, key))
 }
 
+fn build_server_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn_protocols: Vec<Vec<u8>>,
+    tls13_only: bool,
+) -> Result<ServerConfig> {
+    let (certs, key) = parse_server_identity(cert_pem, key_pem)?;
+    let builder = ServerConfig::builder_with_provider(crypto_provider());
+    let builder = if tls13_only {
+        builder.with_protocol_versions(&[&rustls::version::TLS13])
+    } else {
+        builder.with_safe_default_protocol_versions()
+    }
+    .map_err(|err| ProtoError::InvalidConfig(format!("TLS server versions: {err}")))?;
+    let mut cfg = builder
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|err| ProtoError::InvalidConfig(format!("invalid TLS server cert/key: {err}")))?;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(cfg)
+}
+
 /// Build a `rustls::ServerConfig` from PEM-encoded certificate chain and private key.
 pub fn server_config(
     cert_pem: &[u8],
     key_pem: &[u8],
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ServerConfig> {
-    let (certs, key) = parse_server_identity(cert_pem, key_pem)?;
-    let mut cfg = ServerConfig::builder_with_provider(crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|err| ProtoError::InvalidConfig(format!("TLS server versions: {err}")))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|err| ProtoError::InvalidConfig(format!("invalid TLS server cert/key: {err}")))?;
-    cfg.alpn_protocols = alpn_protocols;
-    Ok(cfg)
+    build_server_config(cert_pem, key_pem, alpn_protocols, false)
 }
 
 /// Build a TLS 1.3-only `rustls::ServerConfig` from PEM-encoded certificate chain and private key.
@@ -145,13 +168,5 @@ pub fn server_config_tls13(
     key_pem: &[u8],
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ServerConfig> {
-    let (certs, key) = parse_server_identity(cert_pem, key_pem)?;
-    let mut cfg = ServerConfig::builder_with_provider(crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|err| ProtoError::InvalidConfig(format!("TLS 1.3 server versions: {err}")))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|err| ProtoError::InvalidConfig(format!("invalid TLS server cert/key: {err}")))?;
-    cfg.alpn_protocols = alpn_protocols;
-    Ok(cfg)
+    build_server_config(cert_pem, key_pem, alpn_protocols, true)
 }

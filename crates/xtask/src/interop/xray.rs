@@ -43,6 +43,31 @@ enum Peer {
     HttpOrigin,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VlessMode {
+    Raw,
+    Auto,
+    PacketUp,
+    StreamUp,
+    StreamOne,
+}
+
+impl VlessMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Auto => "auto",
+            Self::PacketUp => "packet-up",
+            Self::StreamUp => "stream-up",
+            Self::StreamOne => "stream-one",
+        }
+    }
+
+    fn is_xhttp(self) -> bool {
+        self != Self::Raw
+    }
+}
+
 impl InteropCtx {
     pub(super) async fn run_vless_suite(&self, xray: &Path) -> Result<()> {
         eprintln!("=== Interop: VLESS over TLS and XHTTP (Xray) ===");
@@ -62,62 +87,62 @@ impl InteropCtx {
             decryption: "none".into(),
         };
         for (mode, auth) in [
-            ("raw", &plain),
-            ("packet-up", &keys[0]),
-            ("stream-up", &keys[1]),
-            ("stream-one", &full),
+            (VlessMode::Raw, &plain),
+            (VlessMode::PacketUp, &keys[0]),
+            (VlessMode::StreamUp, &keys[1]),
+            (VlessMode::StreamOne, &full),
         ] {
             for peer in [Peer::XrayServer, Peer::XrayClient] {
                 self.vless_case(xray, mode, auth, peer).await?;
             }
         }
         // Simulate the HTTP/1.1 hop between a TLS terminator and an origin.
-        self.vless_case(xray, "auto", &plain, Peer::HttpOrigin)
+        self.vless_case(xray, VlessMode::Auto, &plain, Peer::HttpOrigin)
             .await
     }
 
-    async fn vless_case(&self, xray: &Path, mode: &str, auth: &Keys, role: Peer) -> Result<()> {
+    async fn vless_case(
+        &self,
+        xray: &Path,
+        mode: VlessMode,
+        auth: &Keys,
+        role: Peer,
+    ) -> Result<()> {
+        let mode_str = mode.as_str();
         let xray_server = role == Peer::XrayServer;
         let direction = match role {
             Peer::XrayServer => "plumbd -> xray",
             Peer::XrayClient => "xray -> plumbd",
             Peer::HttpOrigin => "xray -> plumbd (HTTP/1.1 origin)",
         };
-        eprintln!("  [interop] vless/{mode} {direction}");
-        let tmp = TempDirGuard::create("plumbd-interop-xray")?;
+        eprintln!("  [interop] vless/{mode_str} {direction}");
+        let tmp = create_temp_dir("plumbd-interop-xray-")?;
         let root = tmp.path();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
-        let proxy = reserve_free_port()?;
-        let mut entry_port = reserve_free_port()?;
-        while entry_port == proxy {
-            entry_port = reserve_free_port()?;
-        }
+        let certs = self.certs.write_to(root)?;
+        let [proxy, entry_port] = reserve_free_ports()?;
         let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
         let peer = SocketAddr::from(([127, 0, 0, 1], proxy));
         let mut envs = vec![("VLESS_ID", ID.into())];
         let mut stream = json!({"network":"raw","security":"tls"});
-        if mode != "raw" {
+        if mode.is_xhttp() {
             envs.extend([
-                ("XHTTP_MODE", mode.into()),
+                ("XHTTP_MODE", mode_str.into()),
                 ("XHTTP_HOST", HOST.into()),
                 ("XHTTP_PATH", PATH.into()),
             ]);
             stream["network"] = json!("xhttp");
-            stream["xhttpSettings"] = json!({"host":HOST,"path":PATH,"mode":mode});
+            stream["xhttpSettings"] = json!({"host":HOST,"path":PATH,"mode":mode_str});
         }
-        let alpn = if mode == "raw" {
-            vec!["http/1.1"]
-        } else {
+        let alpn = if mode.is_xhttp() {
             vec!["h2"]
+        } else {
+            vec!["http/1.1"]
         };
         let (inbound, outbound) = if xray_server {
-            let cert = root.join("cert.pem");
-            let key = root.join("key.pem");
-            fs::write(&cert, &self.certs.leaf_pem)?;
-            fs::write(&key, &self.certs.leaf_key_pem)?;
-            stream["tlsSettings"] =
-                json!({"alpn":alpn,"certificates":[{"certificateFile":cert,"keyFile":key}]});
+            stream["tlsSettings"] = json!({
+                "alpn": alpn,
+                "certificates": [{"certificateFile": certs.leaf, "keyFile": certs.key}]
+            });
             envs.extend([
                 ("OUTBOUND_KIND", "vless".into()),
                 ("OUTBOUND_SERVER", peer.to_string()),
@@ -145,11 +170,10 @@ impl InteropCtx {
                 stream["security"] = json!("none");
                 envs.push(("VLESS_ORIGIN", "1".into()));
             } else {
-                let ca = root.join("ca.pem");
-                fs::write(&ca, &self.certs.ca_pem)?;
                 stream["tlsSettings"] = json!({
-                    "alpn":alpn, "serverName":HOST,
-                    "certificates":[{"usage":"verify","certificateFile":ca}]
+                    "alpn": alpn,
+                    "serverName": HOST,
+                    "certificates": [{"usage": "verify", "certificateFile": certs.ca}]
                 });
                 envs.extend([
                     ("INBOUND_CERT_PEM", self.certs.leaf_pem.clone()),
@@ -184,11 +208,7 @@ impl InteropCtx {
         )?;
         let mut cmd = Command::new(xray);
         cmd.args(["run", "-c"]).arg(config);
-        let filter =
-            std::env::var("PLUMBD_INTEROP_LOG").unwrap_or_else(|_| "warn,plumbd=info".into());
-        let mut plumbd =
-            PlumbdDaemon::spawn_policy(&self.plumbd_bin, &self.policy_wasm, &envs, 10, &filter)?;
-        plumbd.wait_event("inbound_listening", Duration::from_secs(60))?;
+        let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(60))?;
         let mut child = ManagedChild::spawn("xray", cmd)?;
         let result = async {
             wait_tcp_ready(
@@ -211,7 +231,7 @@ impl InteropCtx {
         child.stop();
         result.with_context(|| {
             format!(
-                "VLESS {mode} {direction}: {}",
+                "VLESS {mode_str} {direction}: {}",
                 fs::read_to_string(log).unwrap_or_default()
             )
         })?;

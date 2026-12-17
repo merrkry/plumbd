@@ -1,7 +1,7 @@
 use super::{Attachable, Attached, IpStackBuilder, TailscaleDns};
 use crate::{
-    EngineError, Outbound, PersistentMap, Resolver, UdpSocket, engine, storage::MapError, system,
-    types,
+    EngineError, Outbound, PersistentMap, Resolver, UdpSocket, address::ipv6_from_parts, engine,
+    storage::MapError, system, types,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -235,12 +235,9 @@ impl From<types::TailscaleNetwork> for TailscaleNetwork {
             W::Connecting => Connecting,
             W::LoginRequired(url) => LoginRequired(url),
             W::Authorized => Authorized,
-            W::Ready(types::TailscaleAddresses {
-                ipv4,
-                ipv6: (hi, lo),
-            }) => Ready {
+            W::Ready(types::TailscaleAddresses { ipv4, ipv6 }) => Ready {
                 ipv4: Ipv4Addr::from_bits(ipv4),
-                ipv6: Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo)),
+                ipv6: ipv6_from_parts(ipv6),
             },
             W::Unauthorized => Unauthorized,
             W::Stopped => Stopped,
@@ -276,14 +273,19 @@ impl TailscaleControl {
         self.0.wait_dns(version).await
     }
 
-    /// Start the stack first. Registration can succeed before addresses arrive.
-    /// After displaying a login URL, wait for a change with `wait_network(version)`.
-    pub async fn authorization(&self) -> TailscaleNetwork {
+    async fn wait_while(&self, mut pred: impl FnMut(&TailscaleState) -> bool) -> TailscaleNetwork {
         let mut network = self.network();
-        while matches!(network.state, TailscaleState::Connecting) {
+        while pred(&network.state) {
             network = self.wait_network(network.version).await;
         }
         network
+    }
+
+    /// Start the stack first. Registration can succeed before addresses arrive.
+    /// After displaying a login URL, wait for a change with `wait_network(version)`.
+    pub async fn authorization(&self) -> TailscaleNetwork {
+        self.wait_while(|state| matches!(state, TailscaleState::Connecting))
+            .await
     }
 
     /// Wait for assigned IPs, a login request, loss of authorization or shutdown.
@@ -291,15 +293,15 @@ impl TailscaleControl {
     /// tailnet and replaces its entire routing configuration on each change.
     ///
     /// ```no_run
-    /// # use plumbd_policy_sdk::{Attached, Tailscale, TailscaleState, IpStack, EngineError, engine, types};
+    /// # use plumbd_policy_sdk::{Attached, Tailscale, TailscaleState, IpStack, EngineError, engine};
     /// # async fn configure(stack: &IpStack, node: &Attached<Tailscale>) -> Result<(), EngineError> {
     /// let mut network = node.ready().await;
     /// loop {
     ///     let routing = engine::new_ip_routing()?;
     ///     match network.state {
     ///         TailscaleState::Ready { ipv4, ipv6 } => {
-    ///             for (address, prefix) in [(ipv4.to_string(), 10), (ipv6.to_string(), 48)] {
-    ///                 routing.add_address(node.id(), &types::IpPrefix { address, prefix })?;
+    ///             for prefix in [format!("{ipv4}/10").parse()?, format!("{ipv6}/48").parse()?] {
+    ///                 routing.add_address(node.id(), &prefix)?;
     ///             }
     ///         }
     ///         TailscaleState::Stopped => {
@@ -315,28 +317,35 @@ impl TailscaleControl {
     /// # }
     /// ```
     pub async fn ready(&self) -> TailscaleNetwork {
-        let mut network = self.authorization().await;
-        while matches!(network.state, TailscaleState::Authorized) {
-            network = self.wait_network(network.version).await;
-        }
-        network
+        self.wait_while(|state| {
+            matches!(
+                state,
+                TailscaleState::Connecting | TailscaleState::Authorized
+            )
+        })
+        .await
     }
 }
 
-#[test]
-fn ready_preserves_address_families_and_byte_order() {
-    let network = TailscaleNetwork::from(types::TailscaleNetwork {
-        version: 3,
-        state: types::TailscaleState::Ready(types::TailscaleAddresses {
-            ipv4: 0x6440_0102,
-            ipv6: (0xfd7a_115c_a1e0_0000, 0x0000_0000_1234_5678),
-        }),
-    });
-    assert_eq!(
-        network.state,
-        TailscaleState::Ready {
-            ipv4: Ipv4Addr::new(100, 64, 1, 2),
-            ipv6: Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0x1234, 0x5678),
-        }
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_preserves_address_families_and_byte_order() {
+        let network = TailscaleNetwork::from(types::TailscaleNetwork {
+            version: 3,
+            state: types::TailscaleState::Ready(types::TailscaleAddresses {
+                ipv4: 0x6440_0102,
+                ipv6: (0xfd7a_115c_a1e0_0000, 0x0000_0000_1234_5678),
+            }),
+        });
+        assert_eq!(
+            network.state,
+            TailscaleState::Ready {
+                ipv4: Ipv4Addr::new(100, 64, 1, 2),
+                ipv6: Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0x1234, 0x5678),
+            }
+        );
+    }
 }

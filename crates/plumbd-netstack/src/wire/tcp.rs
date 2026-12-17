@@ -1,4 +1,4 @@
-use byteorder::{ByteOrder, NetworkEndian};
+use super::be;
 use core::{cmp, fmt, ops};
 
 use super::{Error, Result};
@@ -170,35 +170,35 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn src_port(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::SRC_PORT])
+        be::read_u16(&data[field::SRC_PORT])
     }
 
     /// Return the destination port field.
     #[inline]
     pub fn dst_port(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::DST_PORT])
+        be::read_u16(&data[field::DST_PORT])
     }
 
     /// Return the sequence number field.
     #[inline]
     pub fn seq_number(&self) -> SeqNumber {
         let data = self.buffer.as_ref();
-        SeqNumber(NetworkEndian::read_i32(&data[field::SEQ_NUM]))
+        SeqNumber(be::read_i32(&data[field::SEQ_NUM]))
     }
 
     /// Return the acknowledgement number field.
     #[inline]
     pub fn ack_number(&self) -> SeqNumber {
         let data = self.buffer.as_ref();
-        SeqNumber(NetworkEndian::read_i32(&data[field::ACK_NUM]))
+        SeqNumber(be::read_i32(&data[field::ACK_NUM]))
     }
 
     /// Return the FIN flag.
     #[inline]
     pub fn fin(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_FIN != 0
     }
 
@@ -206,7 +206,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn syn(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_SYN != 0
     }
 
@@ -214,7 +214,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn rst(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_RST != 0
     }
 
@@ -222,7 +222,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn psh(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_PSH != 0
     }
 
@@ -230,7 +230,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn ack(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_ACK != 0
     }
 
@@ -238,7 +238,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn urg(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_URG != 0
     }
 
@@ -246,7 +246,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn ece(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_ECE != 0
     }
 
@@ -254,7 +254,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn cwr(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_CWR != 0
     }
 
@@ -262,7 +262,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn ns(&self) -> bool {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         raw & field::FLG_NS != 0
     }
 
@@ -270,7 +270,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn header_len(&self) -> u8 {
         let data = self.buffer.as_ref();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         ((raw >> 12) * 4) as u8
     }
 
@@ -278,21 +278,21 @@ impl<T: AsRef<[u8]>> Packet<T> {
     #[inline]
     pub fn window_len(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::WIN_SIZE])
+        be::read_u16(&data[field::WIN_SIZE])
     }
 
     /// Return the checksum field.
     #[inline]
     pub fn checksum(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::CHECKSUM])
+        be::read_u16(&data[field::CHECKSUM])
     }
 
     /// Return the urgent pointer field.
     #[inline]
     pub fn urgent_at(&self) -> u16 {
         let data = self.buffer.as_ref();
-        NetworkEndian::read_u16(&data[field::URGENT])
+        be::read_u16(&data[field::URGENT])
     }
 
     /// Return the length of the segment, in terms of sequence space.
@@ -409,184 +409,184 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     #[inline]
     pub fn set_src_port(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::SRC_PORT], value)
+        be::write_u16(&mut data[field::SRC_PORT], value)
     }
 
     /// Set the destination port field.
     #[inline]
     pub fn set_dst_port(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::DST_PORT], value)
+        be::write_u16(&mut data[field::DST_PORT], value)
     }
 
     /// Set the sequence number field.
     #[inline]
     pub fn set_seq_number(&mut self, value: SeqNumber) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_i32(&mut data[field::SEQ_NUM], value.0)
+        be::write_i32(&mut data[field::SEQ_NUM], value.0)
     }
 
     /// Set the acknowledgement number field.
     #[inline]
     pub fn set_ack_number(&mut self, value: SeqNumber) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_i32(&mut data[field::ACK_NUM], value.0)
+        be::write_i32(&mut data[field::ACK_NUM], value.0)
     }
 
     /// Clear the entire flags field.
     #[inline]
     pub fn clear_flags(&mut self) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = raw & !0x0fff;
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the FIN flag.
     #[inline]
     pub fn set_fin(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_FIN
         } else {
             raw & !field::FLG_FIN
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the SYN flag.
     #[inline]
     pub fn set_syn(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_SYN
         } else {
             raw & !field::FLG_SYN
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the RST flag.
     #[inline]
     pub fn set_rst(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_RST
         } else {
             raw & !field::FLG_RST
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the PSH flag.
     #[inline]
     pub fn set_psh(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_PSH
         } else {
             raw & !field::FLG_PSH
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the ACK flag.
     #[inline]
     pub fn set_ack(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_ACK
         } else {
             raw & !field::FLG_ACK
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the URG flag.
     #[inline]
     pub fn set_urg(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_URG
         } else {
             raw & !field::FLG_URG
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the ECE flag.
     #[inline]
     pub fn set_ece(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_ECE
         } else {
             raw & !field::FLG_ECE
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the CWR flag.
     #[inline]
     pub fn set_cwr(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_CWR
         } else {
             raw & !field::FLG_CWR
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the NS flag.
     #[inline]
     pub fn set_ns(&mut self, value: bool) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = if value {
             raw | field::FLG_NS
         } else {
             raw & !field::FLG_NS
         };
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the header length, in octets.
     #[inline]
     pub fn set_header_len(&mut self, value: u8) {
         let data = self.buffer.as_mut();
-        let raw = NetworkEndian::read_u16(&data[field::FLAGS]);
+        let raw = be::read_u16(&data[field::FLAGS]);
         let raw = (raw & !0xf000) | ((value as u16) / 4) << 12;
-        NetworkEndian::write_u16(&mut data[field::FLAGS], raw)
+        be::write_u16(&mut data[field::FLAGS], raw)
     }
 
     /// Set the window size field.
     #[inline]
     pub fn set_window_len(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::WIN_SIZE], value)
+        be::write_u16(&mut data[field::WIN_SIZE], value)
     }
 
     /// Set the checksum field.
     #[inline]
     pub fn set_checksum(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::CHECKSUM], value)
+        be::write_u16(&mut data[field::CHECKSUM], value)
     }
 
     /// Set the urgent pointer field.
     #[inline]
     pub fn set_urgent_at(&mut self, value: u16) {
         let data = self.buffer.as_mut();
-        NetworkEndian::write_u16(&mut data[field::URGENT], value)
+        be::write_u16(&mut data[field::URGENT], value)
     }
 
     /// Compute and fill in the header checksum.
@@ -670,9 +670,7 @@ impl<'a> TcpOption<'a> {
                 let data = buffer.get(2..length).ok_or(Error)?;
                 match (kind, length) {
                     (field::OPT_END, _) | (field::OPT_NOP, _) => unreachable!(),
-                    (field::OPT_MSS, 4) => {
-                        option = TcpOption::MaxSegmentSize(NetworkEndian::read_u16(data))
-                    }
+                    (field::OPT_MSS, 4) => option = TcpOption::MaxSegmentSize(be::read_u16(data)),
                     (field::OPT_MSS, _) => return Err(Error),
                     (field::OPT_WS, 3) => option = TcpOption::WindowScale(data[0]),
                     (field::OPT_WS, _) => return Err(Error),
@@ -704,8 +702,8 @@ impl<'a> TcpOption<'a> {
                             *nmut = if left < data.len() {
                                 let mid = left + 4;
                                 let right = mid + 4;
-                                let range_left = NetworkEndian::read_u32(&data[left..mid]);
-                                let range_right = NetworkEndian::read_u32(&data[mid..right]);
+                                let range_left = be::read_u32(&data[left..mid]);
+                                let range_right = be::read_u32(&data[mid..right]);
                                 Some((range_left, range_right))
                             } else {
                                 None
@@ -714,8 +712,8 @@ impl<'a> TcpOption<'a> {
                         option = TcpOption::SackRange(sack_ranges);
                     }
                     (field::OPT_TSTAMP, 10) => {
-                        let tsval = NetworkEndian::read_u32(&data[0..4]);
-                        let tsecr = NetworkEndian::read_u32(&data[4..8]);
+                        let tsval = be::read_u32(&data[0..4]);
+                        let tsecr = be::read_u32(&data[4..8]);
                         option = TcpOption::TimeStamp { tsval, tsecr };
                     }
                     (_, _) => option = TcpOption::Unknown { kind, data },
@@ -759,7 +757,7 @@ impl<'a> TcpOption<'a> {
                     &TcpOption::EndOfList | &TcpOption::NoOperation => unreachable!(),
                     &TcpOption::MaxSegmentSize(value) => {
                         buffer[0] = field::OPT_MSS;
-                        NetworkEndian::write_u16(&mut buffer[2..], value)
+                        be::write_u16(&mut buffer[2..], value)
                     }
                     &TcpOption::WindowScale(value) => {
                         buffer[0] = field::OPT_WS;
@@ -776,14 +774,14 @@ impl<'a> TcpOption<'a> {
                             .enumerate()
                             .for_each(|(i, &(first, second))| {
                                 let pos = i * 8 + 2;
-                                NetworkEndian::write_u32(&mut buffer[pos..], first);
-                                NetworkEndian::write_u32(&mut buffer[pos + 4..], second);
+                                be::write_u32(&mut buffer[pos..], first);
+                                be::write_u32(&mut buffer[pos + 4..], second);
                             });
                     }
                     &TcpOption::TimeStamp { tsval, tsecr } => {
                         buffer[0] = field::OPT_TSTAMP;
-                        NetworkEndian::write_u32(&mut buffer[2..], tsval);
-                        NetworkEndian::write_u32(&mut buffer[6..], tsecr);
+                        be::write_u32(&mut buffer[2..], tsval);
+                        be::write_u32(&mut buffer[6..], tsecr);
                     }
                     &TcpOption::Unknown {
                         kind,

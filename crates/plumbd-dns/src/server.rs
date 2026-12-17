@@ -1,5 +1,5 @@
 //! Inline DNS responder (RFC 6891 EDNS normalization and OPT-preserving
-//! truncation) plus standalone UDP/TCP DNS listener (always built).
+//! truncation) plus standalone UDP/TCP DNS listener.
 
 use hickory_proto::{
     op::{Edns, Header, Message, MessageType, OpCode, ResponseCode},
@@ -61,25 +61,8 @@ impl Responder {
         let udp_limit = client_edns.map_or(512, |e| e.max_payload().max(512));
         let max_size = if is_tcp { u16::MAX } else { udp_limit };
 
-        if let Some(edns) = client_edns
-            && edns.version() != 0
-        {
-            let reply = error_reply(&request, ResponseCode::BADVERS, true);
-            return encode_message(&reply, max_size);
-        }
-        if request.metadata.op_code != OpCode::Query || request.signature.is_some() {
-            let reply = error_reply(&request, ResponseCode::NotImp, client_edns.is_some());
-            return encode_message(&reply, max_size);
-        }
-        if request.queries.len() != 1 {
-            let reply = error_reply(&request, ResponseCode::FormErr, client_edns.is_some());
-            return encode_message(&reply, max_size);
-        }
-        if matches!(
-            request.queries[0].query_type(),
-            RecordType::AXFR | RecordType::IXFR
-        ) {
-            let reply = error_reply(&request, ResponseCode::NotImp, client_edns.is_some());
+        if let Some((code, include_edns)) = validate_request(&request) {
+            let reply = error_reply(&request, code, include_edns);
             return encode_message(&reply, max_size);
         }
 
@@ -99,6 +82,29 @@ impl Responder {
             encode_message(&fail, max_size)
         })
     }
+}
+
+fn validate_request(request: &Message) -> Option<(ResponseCode, bool)> {
+    let client_edns = request.edns.as_ref();
+    if let Some(edns) = client_edns
+        && edns.version() != 0
+    {
+        return Some((ResponseCode::BADVERS, true));
+    }
+    let has_edns = client_edns.is_some();
+    if request.metadata.op_code != OpCode::Query || request.signature.is_some() {
+        return Some((ResponseCode::NotImp, has_edns));
+    }
+    if request.queries.len() != 1 {
+        return Some((ResponseCode::FormErr, has_edns));
+    }
+    if matches!(
+        request.queries[0].query_type(),
+        RecordType::AXFR | RecordType::IXFR
+    ) {
+        return Some((ResponseCode::NotImp, has_edns));
+    }
+    None
 }
 
 fn error_reply(request: &Message, code: ResponseCode, include_edns: bool) -> Message {
@@ -164,9 +170,8 @@ fn encode_message(message: &Message, max_size: u16) -> Option<Vec<u8>> {
 
 pub mod listener {
     use super::*;
-    use crate::{DnsError, Result};
-    use plumbd_core::{CancelCause, CoreError, Graceful};
-    use plumbd_proto::is_transient_udp_recv_error;
+    use crate::{DnsError, Result, transport::write_dns_frame};
+    use plumbd_core::{CancelCause, CoreError, Graceful, is_transient_udp_recv_error};
     use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -247,10 +252,7 @@ pub mod listener {
                         return;
                     };
                     let mut w = writer.lock().await;
-                    if w.write_all(&reply_len.to_be_bytes()).await.is_err()
-                        || w.write_all(&reply).await.is_err()
-                        || w.flush().await.is_err()
-                    {
+                    if write_dns_frame(&mut *w, &reply).await.is_err() {
                         fail_cancel.cancel_with(CancelCause::Cancelled);
                     } else if let Some(counters) = counters {
                         counters.add_rx_bytes(u64::from(reply_len) + 2);
@@ -350,12 +352,13 @@ mod tests {
         rdata::{A, AAAA, TXT},
     };
     use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
     use plumbd_core::ConnectionPool;
     use plumbd_core::{
-        AnyDialer, BoxStream, CancelCause, ConnMeta, CoreError, Endpoint, Graceful, TcpConn,
-        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
+        AnyDialer, BoxStream, CancelCause, ConnMeta, CoreError, Endpoint, Graceful, Resolver,
+        TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
     };
-    use plumbd_proto::tls;
+    use plumbd_proto::{happy_eyeballs::order_addresses, tls};
     use std::{
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         time::Duration,
@@ -364,6 +367,19 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream, UdpSocket},
     };
+
+    async fn resolve_ips(
+        client: &DnsClient,
+        ctx: &Context,
+        host: &str,
+    ) -> plumbd_core::Result<Vec<IpAddr>> {
+        let ips = client
+            .resolver()
+            .resolve(ctx, host)
+            .collect_ips(ctx)
+            .await?;
+        Ok(order_addresses(ips))
+    }
 
     async fn listen(graceful: &Graceful, responder: Arc<Responder>, udp: bool) -> SocketAddr {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -552,11 +568,7 @@ mod tests {
         .unwrap();
 
         // 1. Concurrent AAAA + A resolution ordered IPv6-first.
-        let ips = client
-            .resolver()
-            .resolve_ips(&root, "app.example")
-            .await
-            .unwrap();
+        let ips = resolve_ips(&client, &root, "app.example").await.unwrap();
         assert_eq!(
             ips,
             vec![
@@ -565,15 +577,10 @@ mod tests {
             ]
         );
 
-        // 1b. Non-NoError rcodes surface as errors on both `resolve_ips` and `Resolver::resolve`.
-        assert!(matches!(
-            client
-                .resolver()
-                .resolve_ips(&root, "nxdomain.example")
-                .await,
-            Err(crate::DnsError::Protocol(_))
-        ));
-        let nx_err = plumbd_core::Resolver::resolve(&client.resolver(), &root, "nxdomain.example")
+        // 1b. Non-NoError rcodes surface as errors on `Resolver::resolve`.
+        let nx_err = client
+            .resolver()
+            .resolve(&root, "nxdomain.example")
             .collect_ips(&root)
             .await
             .unwrap_err()
@@ -610,8 +617,7 @@ mod tests {
             let c = tcp_client.clone();
             let ctx = root.clone();
             tasks.push(tokio::spawn(async move {
-                c.resolver()
-                    .resolve_ips(&ctx, &format!("h{i}.example"))
+                resolve_ips(&c, &ctx, &format!("h{i}.example"))
                     .await
                     .unwrap()
             }));
@@ -679,15 +685,7 @@ mod tests {
         ));
         let wire_resp = udp_only_client.exchange_message(&root, tc_q).await.unwrap();
         assert!(wire_resp.metadata.truncation);
-        assert!(
-            udp_only_client
-                .resolver()
-                .resolve_ips(&root, "trunc.example")
-                .await
-                .is_err()
-        );
-        let mut stream =
-            plumbd_core::Resolver::resolve(&udp_only_client.resolver(), &root, "trunc.example");
+        let mut stream = udp_only_client.resolver().resolve(&root, "trunc.example");
         let mut saw_error = false;
         while let Some(ev) = stream.next().await {
             match ev {
@@ -756,9 +754,7 @@ mod tests {
             root.clone(),
         )
         .unwrap();
-        let dot_ips = dot_client
-            .resolver()
-            .resolve_ips(&root, "dot.example")
+        let dot_ips = resolve_ips(&dot_client, &root, "dot.example")
             .await
             .unwrap();
         assert_eq!(dot_ips.len(), 2);
@@ -781,7 +777,7 @@ mod tests {
                     let Ok(tls_s) = acceptor.accept(tcp).await else {
                         return;
                     };
-                    let io = crate::transport::HyperIo(tls_s);
+                    let io = TokioIo::new(tls_s);
                     let service = hyper::service::service_fn(
                         move |req: http::Request<hyper::body::Incoming>| {
                             let resp = resp.clone();
@@ -821,9 +817,7 @@ mod tests {
             root.clone(),
         )
         .unwrap();
-        let doh_ips = doh_client
-            .resolver()
-            .resolve_ips(&root, "doh.example")
+        let doh_ips = resolve_ips(&doh_client, &root, "doh.example")
             .await
             .unwrap();
         assert_eq!(doh_ips.len(), 2);
@@ -885,9 +879,7 @@ mod tests {
             root.clone(),
         )
         .unwrap();
-        let doq_ips = doq_client
-            .resolver()
-            .resolve_ips(&root, "doq.example")
+        let doq_ips = resolve_ips(&doq_client, &root, "doq.example")
             .await
             .unwrap();
         assert_eq!(doq_ips.len(), 2);
@@ -896,15 +888,11 @@ mod tests {
         let (cancelled_ctx, cancel_handle) = root.child();
         cancel_handle.cancel();
         assert!(
-            doq_client
-                .resolver()
-                .resolve_ips(&cancelled_ctx, "cancelled.example")
+            resolve_ips(&doq_client, &cancelled_ctx, "cancelled.example")
                 .await
                 .is_err()
         );
-        let doq_ips2 = doq_client
-            .resolver()
-            .resolve_ips(&root, "doq2.example")
+        let doq_ips2 = resolve_ips(&doq_client, &root, "doq2.example")
             .await
             .unwrap();
         assert_eq!(doq_ips2.len(), 2);
@@ -921,18 +909,6 @@ mod tests {
         use http_body_util::{BodyExt, Full};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio_rustls::TlsAcceptor;
-
-        #[derive(Clone, Copy)]
-        struct TestExec;
-        impl<F> hyper::rt::Executor<F> for TestExec
-        where
-            F: std::future::Future + Send + 'static,
-            F::Output: Send + 'static,
-        {
-            fn execute(&self, fut: F) {
-                tokio::spawn(fut);
-            }
-        }
 
         let (root, root_cancel) = Context::root();
         let graceful = Graceful::new(&root);
@@ -988,8 +964,8 @@ mod tests {
                             }
                         },
                     );
-                    let _ = hyper::server::conn::http2::Builder::new(TestExec)
-                        .serve_connection(crate::transport::HyperIo(tls_stream), service)
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls_stream), service)
                         .await;
                 });
             }
@@ -1007,11 +983,7 @@ mod tests {
         )
         .unwrap();
 
-        let ips = doh_client
-            .resolver()
-            .resolve_ips(&root, "h2.example")
-            .await
-            .unwrap();
+        let ips = resolve_ips(&doh_client, &root, "h2.example").await.unwrap();
         assert_eq!(ips.len(), 2);
 
         // Verify RFC 8484 section 5.1 HTTP Age subtraction (60s - 25s = 35s).
@@ -1023,9 +995,7 @@ mod tests {
         let aged_resp = doh_client.exchange_message(&root, q).await.unwrap();
         assert_eq!(aged_resp.answers[0].ttl, 35);
 
-        let ips2 = doh_client
-            .resolver()
-            .resolve_ips(&root, "h2-second.example")
+        let ips2 = resolve_ips(&doh_client, &root, "h2-second.example")
             .await
             .unwrap();
         assert_eq!(ips2.len(), 2);
@@ -1170,14 +1140,12 @@ mod tests {
 
         let (ctx_a, cancel_a) = root.child();
         let c1 = client.clone();
-        let task_a =
-            tokio::spawn(async move { c1.resolver().resolve_ips(&ctx_a, "first.example").await });
+        let task_a = tokio::spawn(async move { resolve_ips(&c1, &ctx_a, "first.example").await });
         dial_started.notified().await;
 
         let c2 = client.clone();
         let root_b = root.clone();
-        let task_b =
-            tokio::spawn(async move { c2.resolver().resolve_ips(&root_b, "second.example").await });
+        let task_b = tokio::spawn(async move { resolve_ips(&c2, &root_b, "second.example").await });
         tokio::task::yield_now().await;
 
         // Cancel caller A before the dial completes; caller B must still succeed.
@@ -1191,16 +1159,10 @@ mod tests {
         let c_slow = client.clone();
         let root_s = root.clone();
         let slow_task =
-            tokio::spawn(
-                async move { c_slow.resolver().resolve_ips(&root_s, "slow.example").await },
-            );
+            tokio::spawn(async move { resolve_ips(&c_slow, &root_s, "slow.example").await });
         slow_entered.notified().await;
 
-        let fast_ips = client
-            .resolver()
-            .resolve_ips(&root, "fast.example")
-            .await
-            .unwrap();
+        let fast_ips = resolve_ips(&client, &root, "fast.example").await.unwrap();
         assert_eq!(fast_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]);
         assert!(fast_answered.load(Ordering::SeqCst));
 
@@ -1210,8 +1172,14 @@ mod tests {
 
         // An upstream-dropped query times out and leaves an orphaned entry in
         // `inflight`, which must NOT stall `begin_drain()` / graceful drain.
+        let mut drop_q = Message::new(0x55aa, MessageType::Query, OpCode::Query);
+        drop_q.metadata.recursion_desired = true;
+        drop_q.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("drop.example.").unwrap(),
+            RecordType::A,
+        ));
         assert!(matches!(
-            client.resolver().resolve_ips(&root, "drop.example").await,
+            client.exchange_message(&root, drop_q).await,
             Err(crate::DnsError::Timeout)
         ));
 

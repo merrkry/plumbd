@@ -28,6 +28,8 @@ pub(crate) enum Transmit {
     },
 }
 
+pub(crate) const MAX_UDP_BATCH_COST: usize = 65536;
+
 impl Transmit {
     pub fn datagram_size(len: usize) -> usize {
         len + 48

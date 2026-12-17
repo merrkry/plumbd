@@ -11,8 +11,8 @@ use common::{read_http_request_head_and_body, spawn_tagged_echo, write_http_resp
 use plumbd_core::{Context, DefaultPlatformHost, ShutdownOutcome};
 use plumbd_engine::EnginePhase;
 use plumbd_policy::{
-    PolicyError, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySource,
-    PreopenedDir,
+    PolicyError, PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySession,
+    PolicySource, PrecompiledComponent, PreopenedDir,
 };
 use std::{
     net::SocketAddr,
@@ -59,6 +59,60 @@ fn test_policy_wasm() -> Vec<u8> {
         std::fs::read(&wasm_path).expect("read compiled plumbd_test_policy.wasm")
     })
     .clone()
+}
+
+fn shared_runtime() -> &'static PolicyRuntime {
+    static RUNTIME: OnceLock<PolicyRuntime> = OnceLock::new();
+    RUNTIME.get_or_init(|| PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap())
+}
+
+fn no_direct_network_runtime() -> &'static PolicyRuntime {
+    static RUNTIME: OnceLock<PolicyRuntime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        PolicyRuntime::new(PolicyRuntimeConfig {
+            allow_direct_network: false,
+            ..Default::default()
+        })
+        .unwrap()
+    })
+}
+
+async fn precompiled_component() -> PrecompiledComponent {
+    tokio::task::spawn_blocking(|| {
+        static COMPONENT: OnceLock<PrecompiledComponent> = OnceLock::new();
+        COMPONENT
+            .get_or_init(|| shared_runtime().precompile(&test_policy_wasm()).unwrap())
+            .clone()
+    })
+    .await
+    .unwrap()
+}
+
+async fn start_policy(env: Vec<(String, String)>) -> PolicySession {
+    start_policy_with(
+        Arc::new(DefaultPlatformHost),
+        PolicyInstanceConfig {
+            env,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn start_policy_with(
+    platform: Arc<dyn plumbd_core::PlatformHost>,
+    config: PolicyInstanceConfig,
+) -> PolicySession {
+    let component = precompiled_component().await;
+    shared_runtime()
+        .start(
+            Context::root().0,
+            platform,
+            PolicySource::Precompiled(component),
+            config,
+        )
+        .await
+        .unwrap()
 }
 
 /// Spawns a tiny HTTP/1.1 server capturing every `(path, body)` request and
@@ -199,34 +253,22 @@ async fn wasi_policy_executes_concurrent_async_routes() {
         }
     });
 
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                    (
-                        "PLUMBD_CONCURRENT_HTTP_AUTHORITY".into(),
-                        barrier_addr.to_string(),
-                    ),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+        ("PLUMBD_TARGET".into(), target_addr.to_string()),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+        (
+            "PLUMBD_CONCURRENT_HTTP_AUTHORITY".into(),
+            barrier_addr.to_string(),
+        ),
+    ])
+    .await;
     let (path, body) = report_rx.recv().await.unwrap();
     assert_eq!(path, "/inbound");
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
     // Open two connections concurrently; neither can complete routing unless both
-    // guest `route()` invocations execute concurrently inside WASI 0.3.
+    // guest route handlers execute concurrently inside WASI 0.3.
     let call_one = |msg: &'static [u8]| async move {
         let mut s = TcpStream::connect(listen_addr).await.unwrap();
         s.write_all(msg).await.unwrap();
@@ -240,7 +282,7 @@ async fn wasi_policy_executes_concurrent_async_routes() {
         tokio::join!(call_one(b"one"), call_one(b"two"))
     })
     .await
-    .expect("concurrent WASI 0.3 route calls must not serialize or deadlock");
+    .expect("concurrent WASI 0.3 route handlers must not serialize or deadlock");
 
     assert_eq!(r1, b"conc:one");
     assert_eq!(r2, b"conc:two");
@@ -294,27 +336,16 @@ async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() 
     let (target3_addr, target3_task) = spawn_tagged_echo(b"t3:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let precompiled = runtime.precompile(&test_policy_wasm()).unwrap();
+    let precompiled = precompiled_component().await;
 
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target1_addr.to_string()),
-                    ("PLUMBD_TARGET_2".into(), target2_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                    ("PLUMBD_SWAP_ON_SECOND_ROUTE".into(), "1".into()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+        ("PLUMBD_TARGET".into(), target1_addr.to_string()),
+        ("PLUMBD_TARGET_2".into(), target2_addr.to_string()),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+        ("PLUMBD_SWAP_ON_SECOND_ROUTE".into(), "1".into()),
+    ])
+    .await;
     let (_, body) = report_rx.recv().await.unwrap();
     let listen1: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -353,7 +384,7 @@ async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() 
         instance.stop(stop_context()).await.unwrap(),
         ShutdownOutcome::Drained
     );
-    let instance = runtime
+    let instance = shared_runtime()
         .start(
             Context::root().0,
             Arc::new(DefaultPlatformHost),
@@ -392,64 +423,28 @@ async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() 
 #[cfg(unix)]
 #[tokio::test]
 async fn wasi_policy_subprocess_io_redirection_and_unsupported_fallback() {
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-
     // 1. Subprocess enabled: stdin -> stdout + stderr + exit status verified inside the guest.
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![("PLUMBD_SUBPROCESS_MODE".into(), "echo".into())],
-                allow_subprocess: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
-        ShutdownOutcome::Drained
-    );
-
     // 2. Dropping `child` handle must NOT kill the running subprocess.
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![("PLUMBD_SUBPROCESS_MODE".into(), "drop_child".into())],
-                allow_subprocess: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
-        ShutdownOutcome::Drained
-    );
-
     // 3. Subprocess disabled: guest receives `ProcessError::Unsupported`.
-    let instance = runtime
-        .start(
-            Context::root().0,
+    for (mode, allow_subprocess) in [
+        ("echo", true),
+        ("drop_child", true),
+        ("expect_unsupported", false),
+    ] {
+        let instance = start_policy_with(
             Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
             PolicyInstanceConfig {
-                env: vec![("PLUMBD_SUBPROCESS_MODE".into(), "expect_unsupported".into())],
-                allow_subprocess: Some(false),
+                env: vec![("PLUMBD_SUBPROCESS_MODE".into(), mode.into())],
+                allow_subprocess: Some(allow_subprocess),
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
-    assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
-        ShutdownOutcome::Drained
-    );
+        .await;
+        assert_eq!(
+            instance.stop(stop_context()).await.unwrap(),
+            ShutdownOutcome::Drained
+        );
+    }
 }
 
 #[tokio::test]
@@ -469,33 +464,21 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
         write_http_response(&mut stream, b"ok").await;
     });
 
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                    ("PLUMBD_SHUTDOWN_AUTHORITY".into(), report_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                    (
-                        "PLUMBD_CONCURRENT_HTTP_AUTHORITY".into(),
-                        gate_addr.to_string(),
-                    ),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+        ("PLUMBD_TARGET".into(), target_addr.to_string()),
+        ("PLUMBD_SHUTDOWN_AUTHORITY".into(), report_addr.to_string()),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+        (
+            "PLUMBD_CONCURRENT_HTTP_AUTHORITY".into(),
+            gate_addr.to_string(),
+        ),
+    ])
+    .await;
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
-    // Start client session and wait until guest `route()` is parked inside the HTTP gate.
+    // Start client session and wait until the guest handler is parked inside the HTTP gate.
     let client_task = tokio::spawn(async move {
         let mut s = TcpStream::connect(listen_addr).await.unwrap();
         s.write_all(b"hi").await.unwrap();
@@ -506,7 +489,7 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
     });
     entered_rx.await.unwrap();
 
-    // Begin graceful stop while `route()` is still in flight.
+    // Begin graceful stop while the route decision is still in flight.
     let stop_task = tokio::spawn(async move { instance.stop(stop_context()).await });
     assert_eq!(report_rx.recv().await.unwrap().0, "/shutdown");
 
@@ -530,25 +513,13 @@ async fn wasi_policy_route_trap_aborts_engine_and_retains_exit_error() {
     let (target_addr, target_task) = spawn_tagged_echo(b"x:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                    ("PLUMBD_PANIC_IN_ROUTE".into(), "1".into()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+        ("PLUMBD_TARGET".into(), target_addr.to_string()),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+        ("PLUMBD_PANIC_IN_ROUTE".into(), "1".into()),
+    ])
+    .await;
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -572,12 +543,13 @@ async fn wasi_policy_route_trap_aborts_engine_and_retains_exit_error() {
 #[tokio::test(flavor = "current_thread")]
 async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
     let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
+    let component = precompiled_component().await;
 
     let instance = runtime
         .start(
             Context::root().0,
             Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
+            PolicySource::Precompiled(component),
             PolicyInstanceConfig {
                 env: vec![("PLUMBD_SPIN".into(), "1".into())],
                 ..Default::default()
@@ -675,29 +647,24 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
     use tokio::net::UdpSocket;
     use tun_support::{ExternalTunPlatform, build_ipv4_udp};
     let split = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let (tun, peer) = UnixDatagram::pair().unwrap();
     peer.set_nonblocking(true).unwrap();
     let peer = tokio::net::UnixDatagram::from_std(peer).unwrap();
     let platform = Arc::new(ExternalTunPlatform(Some(Arc::new(tun.into()))));
-    let instance = runtime
-        .start(
-            Context::root().0,
-            platform,
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_TUN_NAME".into(), "affinity0".into()),
-                    (
-                        "PLUMBD_AFFINITY_SPLIT_PORT".into(),
-                        split.local_addr().unwrap().port().to_string(),
-                    ),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        platform,
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "affinity0".into()),
+                (
+                    "PLUMBD_AFFINITY_SPLIT_PORT".into(),
+                    split.local_addr().unwrap().port().to_string(),
+                ),
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
 
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -812,12 +779,8 @@ async fn wasi_wireguard_disabled_releases_the_socket() {
 #[tokio::test]
 async fn fake_ip_routes_intercepted_tcp_and_udp_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
-        allow_direct_network: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    let runtime = no_direct_network_runtime();
+    let component = precompiled_component().await;
     for phase in ["issue", "restore"] {
         let platform = tun_pair();
         let instance = runtime
@@ -827,7 +790,7 @@ async fn fake_ip_routes_intercepted_tcp_and_udp_across_restarts() {
                 PolicySource::Precompiled(component.clone()),
                 PolicyInstanceConfig {
                     env: vec![("PLUMBD_FAKE_IP".into(), phase.into())],
-                    storage: Some(dir.path().join("state.redb")),
+                    storage: Some(dir.path().join("state")),
                     inherit_stdio: true,
                     ..Default::default()
                 },
@@ -874,16 +837,12 @@ fn tun_pair() -> Arc<dyn plumbd_core::PlatformHost> {
 }
 
 async fn stack_guest(platform: Arc<dyn plumbd_core::PlatformHost>, name: &str, value: &str) {
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
-        allow_direct_network: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let instance = runtime
+    let component = precompiled_component().await;
+    let instance = no_direct_network_runtime()
         .start(
             Context::root().0,
             platform,
-            PolicySource::Bytes(test_policy_wasm()),
+            PolicySource::Precompiled(component),
             PolicyInstanceConfig {
                 env: vec![(name.into(), value.into())],
                 ..Default::default()
@@ -905,8 +864,6 @@ async fn wasi_policy_attaches_tun_to_ip_stack_and_maps_platform_and_config_error
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
     use tokio::net::UdpSocket;
     use tun_support::{ExternalTunPlatform, build_ipv4_udp};
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let wasm = test_policy_wasm();
 
     // 1. Happy path: Wasm policy attaches an external TUN fd to a stack and intercepts UDP.
     let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -923,22 +880,18 @@ async fn wasi_policy_attaches_tun_to_ip_stack_and_maps_platform_and_config_error
     let (tun_sock, peer_sock) = UnixDatagram::pair().unwrap();
     let tun_fd = Arc::new(OwnedFd::from(tun_sock));
     let platform = Arc::new(ExternalTunPlatform(Some(tun_fd.clone())));
-    let instance = runtime
-        .start(
-            Context::root().0,
-            platform,
-            PolicySource::Bytes(wasm.clone()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_TUN_NAME".into(), "wasm-tun0".into()),
-                    ("PLUMBD_TUN_ADDR".into(), "198.18.0.1/24".into()),
-                    ("PLUMBD_TARGET".into(), udp_echo_addr.to_string()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        platform,
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "wasm-tun0".into()),
+                ("PLUMBD_TUN_ADDR".into(), "198.18.0.1/24".into()),
+                ("PLUMBD_TARGET".into(), udp_echo_addr.to_string()),
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
 
     let pkt = build_ipv4_udp([198, 18, 0, 2], 45001, [203, 0, 113, 9], 5353, b"hello");
     peer_sock.set_nonblocking(true).unwrap();
@@ -961,41 +914,33 @@ async fn wasi_policy_attaches_tun_to_ip_stack_and_maps_platform_and_config_error
 
     // 2. Platform PermissionDenied surfaces to the Wasm policy as EngineError::Io.
     let platform = Arc::new(ExternalTunPlatform(None));
-    let instance = runtime
-        .start(
-            Context::root().0,
-            platform,
-            PolicySource::Bytes(wasm.clone()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_TUN_NAME".into(), "denied-tun0".into()),
-                    ("PLUMBD_TUN_EXPECT_ERROR".into(), "io".into()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        platform,
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "denied-tun0".into()),
+                ("PLUMBD_TUN_EXPECT_ERROR".into(), "io".into()),
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
     assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
 
     // 3. Invalid TUN address surfaces to the Wasm policy as EngineError::InvalidConfig.
     let platform = Arc::new(ExternalTunPlatform(Some(tun_fd)));
-    let instance = runtime
-        .start(
-            Context::root().0,
-            platform,
-            PolicySource::Bytes(wasm),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_TUN_NAME".into(), "bad-tun0".into()),
-                    ("PLUMBD_TUN_ADDR".into(), "not-an-ip/24".into()),
-                    ("PLUMBD_TUN_EXPECT_ERROR".into(), "invalid-config".into()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        platform,
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_TUN_NAME".into(), "bad-tun0".into()),
+                ("PLUMBD_TUN_ADDR".into(), "not-an-ip/24".into()),
+                ("PLUMBD_TUN_EXPECT_ERROR".into(), "invalid-config".into()),
+            ],
+            ..Default::default()
+        },
+    )
+    .await;
     assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
 }
 
@@ -1068,11 +1013,10 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
     let (target_addr, target_task) = spawn_tagged_echo(b"WASM-SNIFF:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
-    let rules_dir = std::env::temp_dir().join(format!("plumbd-rules-{}", std::process::id()));
-    std::fs::create_dir(&rules_dir).unwrap();
+    let rules_dir = tempfile::tempdir().unwrap();
     // TEST contains 203.0.113.0/24.
     std::fs::write(
-        rules_dir.join("geoip.dat"),
+        rules_dir.path().join("geoip.dat"),
         b"\x0a\x10\x0a\x04TEST\x12\x08\x0a\x04\xcb\0\x71\0\x10\x18",
     )
     .unwrap();
@@ -1103,34 +1047,28 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
         }
     });
 
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                    ("PLUMBD_UPSTREAM_DNS".into(), dns_addr.to_string()),
-                    ("PLUMBD_INBOUND_KIND".into(), "http".into()),
-                    ("PLUMBD_RULES_AUTHORITY".into(), rules_addr.to_string()),
-                ],
-                preopened_dirs: vec![PreopenedDir::read_only(&rules_dir, "/rules")],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        Arc::new(DefaultPlatformHost),
+        PolicyInstanceConfig {
+            env: vec![
+                ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+                ("PLUMBD_TARGET".into(), target_addr.to_string()),
+                ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+                ("PLUMBD_UPSTREAM_DNS".into(), dns_addr.to_string()),
+                ("PLUMBD_INBOUND_KIND".into(), "http".into()),
+                ("PLUMBD_RULES_AUTHORITY".into(), rules_addr.to_string()),
+            ],
+            preopened_dirs: vec![PreopenedDir::read_only(rules_dir.path(), "/rules")],
+            ..Default::default()
+        },
+    )
+    .await;
     let body = tokio::select! {
         result = instance.wait() => panic!("policy exited while loading rules: {result:?}"),
         report = report_rx.recv() => report.unwrap().1,
     };
     serve_rules.await.unwrap();
-    std::fs::remove_file(rules_dir.join("geoip.dat")).unwrap();
-    std::fs::remove_dir(&rules_dir).unwrap();
+    drop(rules_dir);
     let proxy_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
     assert_eq!(
         a_queries.load(Ordering::Acquire),
@@ -1218,26 +1156,15 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
 async fn wasi_policy_shadowsocks2022_inbound_and_outbound_round_trip() {
     let (target_addr, target_task) = spawn_tagged_echo(b"SS2022:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     // 16-byte AES-128-GCM key (base64 of 16x 0x33).
     let psk = "MzMzMzMzMzMzMzMzMzMzMw==";
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                    ("PLUMBD_SS2022_LOOPBACK_PSK".into(), psk.into()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+        ("PLUMBD_TARGET".into(), target_addr.to_string()),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+        ("PLUMBD_SS2022_LOOPBACK_PSK".into(), psk.into()),
+    ])
+    .await;
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -1260,23 +1187,12 @@ async fn wasi_policy_shadowsocks2022_inbound_and_outbound_round_trip() {
 async fn wasi_policy_route_burst_exceeding_queue_capacity_completes_all() {
     let (target_addr, target_task) = spawn_tagged_echo(b"BURST:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
-                    ("PLUMBD_TARGET".into(), target_addr.to_string()),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
+        ("PLUMBD_TARGET".into(), target_addr.to_string()),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
+    ])
+    .await;
     let (_, body) = report_rx.recv().await.unwrap();
     let listen_addr: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
 
@@ -1314,23 +1230,12 @@ async fn concurrent_policies_have_independent_listeners_and_readonly_preopens() 
     let (target_addr, target_task) = spawn_tagged_echo(b"SHARED:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "plumbd-ro-preopen-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    std::fs::write(tmp_dir.join("check.txt"), "readonly-ok\n").unwrap();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(tmp_dir.path().join("check.txt"), "readonly-ok\n").unwrap();
 
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let start = || {
-        runtime.start(
-            Context::root().0,
+        start_policy_with(
             Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
             PolicyInstanceConfig {
                 env: vec![
                     ("PLUMBD_LISTEN".into(), "127.0.0.1:0".into()),
@@ -1338,13 +1243,13 @@ async fn concurrent_policies_have_independent_listeners_and_readonly_preopens() 
                     ("PLUMBD_REPORT_AUTHORITY".into(), report_addr.to_string()),
                     ("PLUMBD_EXPECT_RO_FILE".into(), "/ro/check.txt".into()),
                 ],
-                preopened_dirs: vec![PreopenedDir::read_only(&tmp_dir, "/ro")],
+                preopened_dirs: vec![PreopenedDir::read_only(tmp_dir.path(), "/ro")],
                 ..Default::default()
             },
         )
     };
 
-    let (session_a, session_b) = tokio::try_join!(start(), start()).unwrap();
+    let (session_a, session_b) = tokio::join!(start(), start());
 
     let (_, body_1) = report_rx.recv().await.unwrap();
     let (_, body_2) = report_rx.recv().await.unwrap();
@@ -1373,7 +1278,6 @@ async fn concurrent_policies_have_independent_listeners_and_readonly_preopens() 
     assert_eq!(stop_a.unwrap(), ShutdownOutcome::Drained);
     assert_eq!(stop_b.unwrap(), ShutdownOutcome::Drained);
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     target_task.abort();
     report_task.abort();
 }
@@ -1381,19 +1285,7 @@ async fn concurrent_policies_have_independent_listeners_and_readonly_preopens() 
 #[tokio::test]
 async fn nested_callbacks_during_setup_and_shutdown() {
     let (addr, mut reports, server) = spawn_control_http_server().await;
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![("PLUMBD_CALLBACK_TARGET".into(), addr.to_string())],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![("PLUMBD_CALLBACK_TARGET".into(), addr.to_string())]).await;
     let call = async {
         for path in ["/nested", "/setup"] {
             assert_eq!(reports.recv().await.unwrap().0, path);
@@ -1417,25 +1309,14 @@ async fn nested_callbacks_during_setup_and_shutdown() {
 async fn cancelled_routes_release_pending_imports_and_keep_transferred_connections() {
     let (addr, mut reports, server) = spawn_control_http_server().await;
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    (
-                        "PLUMBD_PENDING_TARGET".into(),
-                        peer.local_addr().unwrap().to_string(),
-                    ),
-                    ("PLUMBD_REPORT_AUTHORITY".into(), addr.to_string()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        (
+            "PLUMBD_PENDING_TARGET".into(),
+            peer.local_addr().unwrap().to_string(),
+        ),
+        ("PLUMBD_REPORT_AUTHORITY".into(), addr.to_string()),
+    ])
+    .await;
     let probe = async {
         let listen = String::from_utf8(reports.recv().await.unwrap().1).unwrap();
         let mut saved = None;
@@ -1490,28 +1371,14 @@ async fn cancelled_routes_release_pending_imports_and_keep_transferred_connectio
 
 #[tokio::test]
 async fn immediate_exit_and_setup_failure_survive_restart_and_external_stop() {
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let source = PolicySource::Precompiled(runtime.precompile(&test_policy_wasm()).unwrap());
-    let start = |name: &str, value: &str| {
-        runtime.start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            source.clone(),
-            PolicyInstanceConfig {
-                env: vec![(name.into(), value.into())],
-                ..Default::default()
-            },
-        )
-    };
-    let first = start("PLUMBD_EXIT", "1").await.unwrap();
+    let start = |name: &str, value: &str| start_policy(vec![(name.into(), value.into())]);
+    let first = start("PLUMBD_EXIT", "1").await;
     assert_eq!(first.wait().await.unwrap(), ShutdownOutcome::Drained);
-    let failed = start("PLUMBD_TARGET", "invalid").await.unwrap();
+    let failed = start("PLUMBD_TARGET", "invalid").await;
     let err = failed.wait().await.unwrap_err();
     assert!(matches!(&err, PolicyError::Execution(message) if message.contains("invalid")));
     let (addr, mut reports, server) = spawn_control_http_server().await;
-    let live = start("PLUMBD_REPORT_AUTHORITY", &addr.to_string())
-        .await
-        .unwrap();
+    let live = start("PLUMBD_REPORT_AUTHORITY", &addr.to_string()).await;
     let listen = String::from_utf8(reports.recv().await.unwrap().1).unwrap();
     assert_eq!(first.abort().await.unwrap(), ShutdownOutcome::Drained);
     assert_eq!(
@@ -1528,28 +1395,17 @@ async fn immediate_exit_and_setup_failure_survive_restart_and_external_stop() {
 #[cfg(feature = "http-outbound")]
 #[tokio::test]
 async fn typed_lazy_guest_race_closes_losing_handshake_before_shutdown() {
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let winner = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = winner.local_addr().unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![
-                    (
-                        "PLUMBD_RACE_GATE".into(),
-                        gate.local_addr().unwrap().to_string(),
-                    ),
-                    ("PLUMBD_TARGET".into(), target.to_string()),
-                ],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![
+        (
+            "PLUMBD_RACE_GATE".into(),
+            gate.local_addr().unwrap().to_string(),
+        ),
+        ("PLUMBD_TARGET".into(), target.to_string()),
+    ])
+    .await;
     let probe = async {
         let mut loser = None;
         let mut release = None;
@@ -1597,20 +1453,8 @@ async fn typed_guest_dns_interception_and_standalone_share_policy() {
         msg.edns = Some(Default::default());
         msg.to_bytes().unwrap()
     }
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
     let (report, mut addresses, task) = spawn_control_http_server().await;
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![("PLUMBD_DNS_REPORT".into(), report.to_string())],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![("PLUMBD_DNS_REPORT".into(), report.to_string())]).await;
     let probe = async {
         for _ in 0..2 {
             let (path, _) = addresses.recv().await.unwrap();
@@ -1702,19 +1546,7 @@ async fn typed_outbound_with_resolver_is_lazy_and_preserves_ip_dials() {
 }
 
 async fn run_network_example(example: &str) {
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![(example.into(), "1".into())],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy(vec![(example.into(), "1".into())]).await;
     let result = tokio::time::timeout(Duration::from_secs(15), instance.wait())
         .await
         .unwrap();
@@ -1732,12 +1564,8 @@ async fn direct_network_permissions_are_independent_of_outbounds() {
         assert_eq!(&buf[..n], b"ping");
         socket.send_to(b"pong", peer).await.unwrap();
     });
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig {
-        allow_direct_network: false,
-        ..Default::default()
-    })
-    .unwrap();
-    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    let runtime = no_direct_network_runtime();
+    let component = precompiled_component().await;
     for permission in [None, Some(true)] {
         let mut env = vec![("PLUMBD_DIRECT_TCP".into(), tcp.to_string())];
         if permission == Some(true) {
@@ -1813,21 +1641,16 @@ async fn outbound_io_preserves_datagrams_and_upgrades_tcp_to_tls() {
             tls.shutdown().await.unwrap();
         }
     });
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env,
-                allow_direct_network: Some(false),
-                inherit_stdio: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        Arc::new(DefaultPlatformHost),
+        PolicyInstanceConfig {
+            env,
+            allow_direct_network: Some(false),
+            inherit_stdio: true,
+            ..Default::default()
+        },
+    )
+    .await;
     let result = tokio::time::timeout(Duration::from_secs(15), instance.wait())
         .await
         .unwrap();
@@ -1839,21 +1662,16 @@ async fn outbound_io_preserves_datagrams_and_upgrades_tcp_to_tls() {
 async fn http_client_reuses_only_idle_connections_on_the_same_outbound() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap();
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let instance = runtime
-        .start(
-            Context::root().0,
-            Arc::new(DefaultPlatformHost),
-            PolicySource::Bytes(test_policy_wasm()),
-            PolicyInstanceConfig {
-                env: vec![("PLUMBD_HTTP_CLIENT".into(), authority.to_string())],
-                inherit_stdio: true,
-                allow_direct_network: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let instance = start_policy_with(
+        Arc::new(DefaultPlatformHost),
+        PolicyInstanceConfig {
+            env: vec![("PLUMBD_HTTP_CLIENT".into(), authority.to_string())],
+            inherit_stdio: true,
+            allow_direct_network: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
     let server = async {
         let (mut first, _) = listener.accept().await.unwrap();
         let (method, path, body) = read_http_request_head_and_body(&mut first).await;
@@ -1925,23 +1743,17 @@ async fn wasi_tailscale_identity_survives_restart_and_rejects_corruption() {
 async fn storage_guest(name: &str, phases: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let component = runtime.precompile(&test_policy_wasm()).unwrap();
     for &phase in phases {
-        let instance = runtime
-            .start(
-                Context::root().0,
-                Arc::new(DefaultPlatformHost),
-                PolicySource::Precompiled(component.clone()),
-                PolicyInstanceConfig {
-                    env: vec![(name.into(), phase.into())],
-                    storage: (phase != "denied").then(|| path.clone()),
-                    inherit_stdio: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let instance = start_policy_with(
+            Arc::new(DefaultPlatformHost),
+            PolicyInstanceConfig {
+                env: vec![(name.into(), phase.into())],
+                storage: (phase != "denied").then(|| path.clone()),
+                inherit_stdio: true,
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
     }
 }
@@ -1971,8 +1783,7 @@ async fn remote_rules_survive_failed_updates_and_restart() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let runtime = PolicyRuntime::new(PolicyRuntimeConfig::default()).unwrap();
-    let component = runtime.precompile(&test_policy_wasm()).unwrap();
+    let _ = precompiled_component().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/rules?format=dat#ignored",
@@ -2044,23 +1855,19 @@ async fn remote_rules_survive_failed_updates_and_restart() {
     };
     let run = async {
         for phase in ["write", "update", "offline"] {
-            let instance = runtime
-                .start(
-                    Context::root().0,
-                    Arc::new(DefaultPlatformHost),
-                    PolicySource::Precompiled(component.clone()),
-                    PolicyInstanceConfig {
-                        env: vec![
-                            ("PLUMBD_RULE_URL".into(), url.clone()),
-                            ("PLUMBD_RULE_PHASE".into(), phase.into()),
-                        ],
-                        storage: Some(dir.path().join("state")),
-                        inherit_stdio: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
+            let instance = start_policy_with(
+                Arc::new(DefaultPlatformHost),
+                PolicyInstanceConfig {
+                    env: vec![
+                        ("PLUMBD_RULE_URL".into(), url.clone()),
+                        ("PLUMBD_RULE_PHASE".into(), phase.into()),
+                    ],
+                    storage: Some(dir.path().join("state")),
+                    inherit_stdio: true,
+                    ..Default::default()
+                },
+            )
+            .await;
             assert_eq!(instance.wait().await.unwrap(), ShutdownOutcome::Drained);
         }
     };

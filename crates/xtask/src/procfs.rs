@@ -5,10 +5,7 @@ use anyhow::Result;
 use serde::Serialize;
 use std::{
     fs,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -80,30 +77,32 @@ pub fn sample_pid(pid: u32) -> Result<ProcSnapshot> {
 }
 
 pub struct PeakSampler {
-    stop: Arc<AtomicBool>,
+    stop_tx: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<(u64, Option<u64>)>>,
 }
 
 impl PeakSampler {
     pub fn start(pid: u32, initial: ProcSnapshot) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+        let (stop_tx, stop_rx) = mpsc::channel();
         let handle = thread::spawn(move || {
             let mut peak_rss = initial.rss_bytes;
             let mut peak_pss = initial.pss_bytes;
-            while !stop_flag.load(Ordering::Relaxed) {
+            loop {
                 if let Ok(snap) = sample_pid(pid) {
                     peak_rss = peak_rss.max(snap.rss_bytes);
                     if let Some(p) = snap.pss_bytes {
                         peak_pss = Some(peak_pss.map_or(p, |prev| prev.max(p)));
                     }
                 }
-                thread::sleep(Duration::from_millis(100));
+                match stop_rx.recv_timeout(Duration::from_millis(100)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
             (peak_rss, peak_pss)
         });
         Self {
-            stop,
+            stop_tx: Some(stop_tx),
             handle: Some(handle),
         }
     }
@@ -115,7 +114,7 @@ impl PeakSampler {
         window_seconds: f64,
         confirmed_bytes: u64,
     ) -> ResourceSummary {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop_tx.take();
         let (mut peak_rss, mut peak_pss) = self
             .handle
             .take()
@@ -152,7 +151,7 @@ impl PeakSampler {
 
 impl Drop for PeakSampler {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop_tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

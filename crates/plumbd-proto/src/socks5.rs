@@ -9,12 +9,13 @@ use crate::{
 use bytes::Bytes;
 #[cfg(feature = "socks5-outbound")]
 use plumbd_core::{
-    AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, TcpConn, TcpDialer, UdpConn,
-    UdpDialer, UdpFlowSender,
-    context::CancelOnDrop,
-    udp_mapping::{Mapping, UdpMappings},
+    AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport, TcpConn, TcpDialer,
+    UdpConn, UdpDialer,
+    udp_mapping::{UdpMappings, relay::Relay},
 };
-use plumbd_core::{BoxStream, CancelCause, Endpoint, UdpFlow, queue};
+use plumbd_core::{BoxStream, Endpoint};
+#[cfg(feature = "socks5-inbound")]
+use plumbd_core::{CancelCause, UdpFlow, queue};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -29,6 +30,10 @@ const USERPASS_VERSION: u8 = 0x01;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const REP_SUCCEEDED: u8 = 0x00;
+#[cfg(feature = "socks5-inbound")]
+const REP_GENERAL_FAILURE: u8 = 0x01;
+#[cfg(feature = "socks5-inbound")]
+const REP_NOT_ALLOWED: u8 = 0x02;
 #[cfg(feature = "socks5-inbound")]
 const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 #[cfg(feature = "socks5-inbound")]
@@ -66,11 +71,6 @@ pub fn decode_udp_packet(wire: &Bytes) -> Result<(Endpoint, Bytes)> {
     let (target, consumed) = socks5_addr::decode(&wire[3..])?;
     Ok((target, wire.slice(3 + consumed..)))
 }
-
-/// Marker for a TCP-only [`Socks5Connector`] without a UDP relay carrier.
-#[cfg(feature = "socks5-outbound")]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoUdp;
 
 /// Typed IP-only UDP relay carrier slot for [`Socks5Connector::new`].
 #[cfg(feature = "socks5-outbound")]
@@ -128,12 +128,12 @@ struct Socks5Inner<S, T, U> {
     credentials: Option<Credentials>,
     tcp_carrier: T,
     udp_carrier: U,
-    mappings: Arc<UdpMappings<Arc<Association>>>,
+    mappings: Arc<UdpMappings<Relay>>,
 }
 
 /// SOCKS5 outbound client chaining over generic TCP (and optional UDP) carriers.
 #[cfg(feature = "socks5-outbound")]
-pub struct Socks5Connector<S, T, U = NoUdp> {
+pub struct Socks5Connector<S, T, U = NoTransport> {
     inner: Arc<Socks5Inner<S, T, U>>,
 }
 
@@ -147,7 +147,7 @@ impl<S, T, U> Clone for Socks5Connector<S, T, U> {
 }
 
 #[cfg(feature = "socks5-outbound")]
-impl<S, T> Socks5Connector<S, T, NoUdp>
+impl<S, T> Socks5Connector<S, T, NoTransport>
 where
     S: Send + Sync + 'static,
     T: TcpDialer<S> + 'static,
@@ -159,7 +159,7 @@ where
                 server,
                 credentials,
                 tcp_carrier,
-                udp_carrier: NoUdp,
+                udp_carrier: NoTransport,
                 mappings: Arc::default(),
             }),
         }
@@ -348,26 +348,16 @@ where
 }
 
 #[cfg(feature = "socks5-outbound")]
-struct Association {
-    tx: UdpFlowSender,
-    ctx: Context,
-    _cancel: CancelOnDrop,
-}
-
-#[cfg(feature = "socks5-outbound")]
-enum ReturnPath {
-    Shared(std::sync::Weak<Mapping<Arc<Association>>>),
-    Private(Endpoint, queue::Sender<Bytes>),
-}
-
-#[cfg(feature = "socks5-outbound")]
 impl<S, T, U> Socks5Inner<S, T, U>
 where
     S: Into<Endpoint> + Clone + Send + Sync + 'static,
     T: TcpDialer<S> + 'static,
     U: sealed::Socks5UdpCarrier,
 {
-    async fn associate(&self, ctx: &Context) -> plumbd_core::Result<(BoxStream, UdpFlow)> {
+    async fn associate(
+        &self,
+        ctx: &Context,
+    ) -> plumbd_core::Result<(BoxStream, plumbd_core::UdpFlow)> {
         let mut control_conn = self.tcp_carrier.dial_tcp(ctx, &self.server).await?;
         control_conn.establish(ctx).await?;
         let control_remote_addr = control_conn.remote_addr();
@@ -415,72 +405,6 @@ where
 
         Ok((control, udp_carrier))
     }
-
-    async fn open_association(
-        &self,
-        dial: &Context,
-        replies: ReturnPath,
-    ) -> plumbd_core::Result<Association> {
-        // The lifetime belongs to the association, independently of which
-        // destination finished the handshake first.
-        let (ctx, cancel) = Context::root();
-        let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-        let link = dial.after_cancel({
-            let cancel = cancel.clone();
-            move |cause| cancel.cancel_with(cause)
-        });
-        let (mut control, carrier) = self.associate(&ctx).await?;
-        drop(link);
-        let (tx, mut rx) = carrier.split();
-        ctx.spawn(async move {
-            let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-            let mut ctrl = [0; 1];
-            let mut batch = Vec::with_capacity(32);
-            let receive = async {
-                while rx.recv_many(&mut batch, 32).await != 0 {
-                    for wire in batch.drain(..) {
-                        let Ok((source, payload)) = decode_udp_packet(&wire) else {
-                            continue;
-                        };
-                        match &replies {
-                            ReturnPath::Shared(mapping) => {
-                                let Some(mapping) = mapping.upgrade() else {
-                                    return;
-                                };
-                                if let Endpoint::Ip(addr) = source {
-                                    mapping.replies.deliver(addr, payload);
-                                }
-                            }
-                            ReturnPath::Private(target, to_app) => {
-                                // A single-target flow cannot represent an alternate IP.
-                                if matches!(target, Endpoint::Ip(_)) && source != *target {
-                                    continue;
-                                }
-                                if to_app.send(payload).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            tokio::select! {
-                _ = control.read(&mut ctrl) => {}
-                () = receive => {}
-            }
-            if let ReturnPath::Shared(mapping) = replies
-                && let Some(mapping) = mapping.upgrade()
-            {
-                mapping.close();
-            }
-        })
-        .map_err(CoreError::Cancelled)?;
-        Ok(Association {
-            tx,
-            ctx,
-            _cancel: guard,
-        })
-    }
 }
 
 #[cfg(feature = "socks5-outbound")]
@@ -497,75 +421,43 @@ where
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
-        let remote_addr = target.as_ip();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone()),
-            remote_addr,
-        };
-        Ok(UdpConn::lazy_routed(
-            meta,
-            move |dial_ctx, conn_ctx, origin| {
-                Box::pin(async move {
-                    let (flow_ctx, flow_cancel) = conn_ctx.child();
-                    let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
-                    let (upload, mut from_app) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                    let (association, incoming, registration) = if let (Some(origin), Some(addr)) =
-                        (origin, remote_addr)
-                    {
-                        let (registration, incoming) = inner.mappings.register(origin, addr)?;
-                        let mapping = &registration.mapping;
-                        let shared = mapping
-                            .transport(|| async {
-                                inner
-                                    .open_association(
-                                        &dial_ctx,
-                                        ReturnPath::Shared(Arc::downgrade(mapping)),
-                                    )
-                                    .await
-                                    .map(Arc::new)
-                            })
-                            .await?;
-                        (shared.clone(), incoming, Some(registration))
-                    } else {
-                        let (tx, incoming) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                        let private = inner
-                            .open_association(&dial_ctx, ReturnPath::Private(target.clone(), tx))
-                            .await?;
-                        (Arc::new(private), incoming, None)
-                    };
-                    let app_flow = UdpFlow::new(upload, incoming);
-                    let cancel_for_task = flow_cancel.clone();
-                    flow_ctx
-                        .spawn(async move {
-                            let _guard = cancel_for_task.cancel_on_drop(CancelCause::Cancelled);
-                            let send = async {
-                                let mut batch = Vec::with_capacity(32);
-                                while from_app.recv_many(&mut batch, 32).await != 0 {
-                                    for payload in batch.drain(..) {
-                                        let Ok(wire) = encode_udp_packet(&target, &payload) else {
-                                            continue;
-                                        };
-                                        if association.tx.send(wire).await.is_err() {
-                                            return;
-                                        }
-                                        if let Some(route) = &registration {
-                                            route.mapping.replies.traffic.sent(payload.len(), 1);
-                                        }
-                                    }
-                                }
+        Ok(self
+            .inner
+            .mappings
+            .dial(target, move |driver_ctx, mut uploads, replies| async move {
+                let (mut control, carrier) = inner.associate(&driver_ctx).await?;
+                Ok(async move {
+                    let (tx, mut rx) = carrier.split();
+                    let upload = async {
+                        while let Some((destination, payload)) = uploads.recv().await {
+                            let Ok(wire) = encode_udp_packet(&destination, &payload) else {
+                                continue;
                             };
-                            let _ = association.ctx.run(send).await;
-                        })
-                        .map_err(CoreError::Cancelled)?;
-                    let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                    Ok((
-                        app_flow.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
-                        remote_addr,
-                    ))
+                            if tx.send(wire).await.is_err() {
+                                return;
+                            }
+                            uploads.sent(payload.len());
+                        }
+                    };
+                    let download = async {
+                        let mut batch = Vec::with_capacity(32);
+                        while rx.recv_many(&mut batch, 32).await != 0 {
+                            for wire in batch.drain(..) {
+                                let Ok((source, payload)) = decode_udp_packet(&wire) else {
+                                    continue;
+                                };
+                                replies.deliver(source, payload).await;
+                            }
+                        }
+                    };
+                    let mut ctrl = [0u8; 1];
+                    tokio::select! {
+                        _ = control.read(&mut ctrl) => {}
+                        () = upload => {}
+                        () = download => {}
+                    }
                 })
-            },
-        ))
+            }))
     }
 }
 
@@ -584,7 +476,7 @@ plumbd_core::impl_endpoint_dialers!(
 );
 
 #[cfg(feature = "socks5-outbound")]
-impl<S, T> AnyDialer for Socks5Connector<S, T, NoUdp>
+impl<S, T> AnyDialer for Socks5Connector<S, T, NoTransport>
 where
     S: Send + Sync + 'static,
     T: TcpDialer<S> + 'static,
@@ -629,10 +521,9 @@ where
 #[cfg(feature = "socks5-inbound")]
 pub mod server {
     use super::*;
-    use crate::is_transient_udp_recv_error;
     use ahash::AHashMap;
     use plumbd_core::{
-        Activity, Context, InboundHandler,
+        Activity, Context, InboundHandler, is_transient_udp_recv_error,
         server::{DatagramSocket, StreamInput, StreamServer},
         udp_mapping::{MappingTraffic, UdpScope},
     };
@@ -708,7 +599,7 @@ pub mod server {
                             Box::pin(async move {
                                 let rep = match reply {
                                     plumbd_core::TcpReply::Accept => REP_SUCCEEDED,
-                                    plumbd_core::TcpReply::Reject => 0x02,
+                                    plumbd_core::TcpReply::Reject => REP_NOT_ALLOWED,
                                 };
                                 write_reply(&mut stream, rep, reply_addr).await?;
                                 Ok(stream)
@@ -726,7 +617,7 @@ pub mod server {
                             return None;
                         };
                         let Ok(socket) = bind(SocketAddr::new(local.ip(), 0)).await else {
-                            let _ = write_reply(&mut stream, 0x01, reply_addr).await;
+                            let _ = write_reply(&mut stream, REP_GENERAL_FAILURE, reply_addr).await;
                             return None;
                         };
                         let local = canonical_addr(socket.local_addr().ok()?);
@@ -736,16 +627,17 @@ pub mod server {
                     let Ok(Some((socket, peer))) = admission.run(setup).await else {
                         return;
                     };
-                    run_udp_associate(
+                    UdpAssociate {
                         admission,
-                        ctx,
-                        stream,
-                        socket,
-                        peer,
+                        session_ctx: ctx,
+                        control: stream,
+                        udp_sock: socket,
+                        client_tcp: peer,
                         advertised,
-                        self.udp_idle_timeout,
+                        idle_timeout: self.udp_idle_timeout,
                         handler,
-                    )
+                    }
+                    .run()
                     .await;
                 }
                 Command::Unsupported => {}
@@ -843,171 +735,181 @@ pub mod server {
         generation: u64,
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "UDP association ties control TCP, UDP socket, and admission/session contexts"
-    )]
-    async fn run_udp_associate(
-        admission: &Context,
-        session_ctx: &Context,
-        mut control: BoxStream,
+    struct UdpAssociate<'a> {
+        admission: &'a Context,
+        session_ctx: &'a Context,
+        control: BoxStream,
         udp_sock: Arc<dyn DatagramSocket>,
         client_tcp: SocketAddr,
         advertised: Endpoint,
         idle_timeout: Duration,
         handler: Arc<dyn InboundHandler>,
-    ) {
-        let scope = UdpScope::default();
-        struct Alternate {
-            client: SocketAddr,
-            wire: Bytes,
-            traffic: Arc<MappingTraffic>,
-            payload_len: usize,
-        }
-        let (alternate, mut replies) =
-            queue::channel(queue::INITIAL_BYTES, |reply: &Alternate| reply.wire.len());
-        let send_alternates = async {
-            while let Some(reply) = replies.recv().await {
-                if udp_sock.send_to(&reply.wire, reply.client).await.is_ok() {
-                    reply.traffic.received(reply.payload_len);
-                }
-            }
-        };
-        tokio::pin!(send_alternates);
-        let mut pinned_peer: Option<SocketAddr> =
-            (advertised.port() != 0).then_some(SocketAddr::new(client_tcp.ip(), advertised.port()));
-        let mut flows: AHashMap<Endpoint, AssocFlow> = AHashMap::new();
-        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(Endpoint, u64)>();
-        let mut next_gen = 0u64;
-        let mut recv_buf = vec![0u8; 65536];
-        let mut ctrl_byte = [0u8; 1];
+    }
 
-        loop {
-            tokio::select! {
-                biased;
-                _ = admission.cancelled() => break,
-                _ = session_ctx.cancelled() => break,
-                _ = control.read(&mut ctrl_byte) => break,
-                Some((dest, generation)) = done_rx.recv() => {
-                    if flows.get(&dest).is_some_and(|e| e.generation == generation) {
-                        flows.remove(&dest);
+    impl UdpAssociate<'_> {
+        async fn run(mut self) {
+            let Self {
+                admission,
+                session_ctx,
+                ref mut control,
+                udp_sock,
+                client_tcp,
+                advertised,
+                idle_timeout,
+                handler,
+            } = self;
+            let scope = UdpScope::default();
+            struct Alternate {
+                client: SocketAddr,
+                wire: Bytes,
+                traffic: Arc<MappingTraffic>,
+                payload_len: usize,
+            }
+            let (alternate, mut replies) =
+                queue::channel(queue::INITIAL_BYTES, |reply: &Alternate| reply.wire.len());
+            let send_alternates = async {
+                while let Some(reply) = replies.recv().await {
+                    if udp_sock.send_to(&reply.wire, reply.client).await.is_ok() {
+                        reply.traffic.received(reply.payload_len);
                     }
                 }
-                () = &mut send_alternates => break,
-                recv = udp_sock.recv_from(&mut recv_buf) => {
-                    let (n, raw_from) = match recv {
-                        Ok(pair) => pair,
-                        Err(err) if is_transient_udp_recv_error(&err) => continue,
-                        Err(_) => break,
-                    };
-                    let from = canonical_addr(raw_from);
-                    let expected_peer = match pinned_peer {
-                        Some(peer) => peer,
-                        None => {
-                            if from.ip() != client_tcp.ip() || from.port() == 0 {
+            };
+            tokio::pin!(send_alternates);
+            let mut pinned_peer: Option<SocketAddr> = (advertised.port() != 0)
+                .then_some(SocketAddr::new(client_tcp.ip(), advertised.port()));
+            let mut flows: AHashMap<Endpoint, AssocFlow> = AHashMap::new();
+            let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(Endpoint, u64)>();
+            let mut next_gen = 0u64;
+            let mut recv_buf = vec![0u8; 65536];
+            let mut ctrl_byte = [0u8; 1];
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = admission.cancelled() => break,
+                    _ = session_ctx.cancelled() => break,
+                    _ = control.read(&mut ctrl_byte) => break,
+                    Some((dest, generation)) = done_rx.recv() => {
+                        if flows.get(&dest).is_some_and(|e| e.generation == generation) {
+                            flows.remove(&dest);
+                        }
+                    }
+                    () = &mut send_alternates => break,
+                    recv = udp_sock.recv_from(&mut recv_buf) => {
+                        let (n, raw_from) = match recv {
+                            Ok(pair) => pair,
+                            Err(err) if is_transient_udp_recv_error(&err) => continue,
+                            Err(_) => break,
+                        };
+                        let from = canonical_addr(raw_from);
+                        let expected_peer = match pinned_peer {
+                            Some(peer) => peer,
+                            None => {
+                                if from.ip() != client_tcp.ip() || from.port() == 0 {
+                                    continue;
+                                }
+                                from
+                            }
+                        };
+                        if from != expected_peer {
+                            continue;
+                        }
+                        let wire = Bytes::copy_from_slice(&recv_buf[..n]);
+                        let Ok((destination, payload)) = decode_udp_packet(&wire) else {
+                            continue;
+                        };
+                        if pinned_peer.is_none() {
+                            pinned_peer = Some(from);
+                        }
+
+                        if let Some(entry) = flows.get(&destination) {
+                            if entry.tx.try_send(payload.clone()).is_ok() {
+                                entry.activity.record();
                                 continue;
                             }
-                            from
-                        }
-                    };
-                    if from != expected_peer {
-                        continue;
-                    }
-                    let wire = Bytes::copy_from_slice(&recv_buf[..n]);
-                    let Ok((destination, payload)) = decode_udp_packet(&wire) else {
-                        continue;
-                    };
-                    if pinned_peer.is_none() {
-                        pinned_peer = Some(from);
-                    }
-
-                    if let Some(entry) = flows.get(&destination) {
-                        if entry.tx.try_send(payload.clone()).is_ok() {
-                            entry.activity.record();
-                            continue;
-                        }
-                        if !entry.tx.is_closed() {
-                            // Backpressure drop without tearing down the association.
-                            continue;
-                        }
-                        flows.remove(&destination);
-                    }
-                    if flows.len() >= MAX_UDP_DESTINATIONS {
-                        continue;
-                    }
-
-                    next_gen = next_gen.wrapping_add(1);
-                    let generation = next_gen;
-                    let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                    let (out_tx, mut out_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                    let _ = in_tx.try_send(payload);
-                    let activity = Activity::default();
-                    activity.record();
-                    flows.insert(
-                        destination.clone(),
-                        AssocFlow {
-                            tx: in_tx,
-                            activity: activity.clone(),
-                            generation,
-                        },
-                    );
-
-                    let (flow_ctx, flow_cancel) = session_ctx.child();
-                    let mut inbound = UdpFlow::new(out_tx, in_rx);
-                    let claim = if let Endpoint::Ip(target) = destination {
-                        let alternate = alternate.clone();
-                        let (origin, claim) = scope.bind(from, target, move |peer, payload, traffic| {
-                            if let Ok(wire) = encode_udp_packet(&Endpoint::Ip(peer), &payload) {
-                                let _ = alternate.try_send(Alternate { client: raw_from, wire, traffic: traffic.clone(), payload_len: payload.len() });
+                            if !entry.tx.is_closed() {
+                                // Backpressure drop without tearing down the association.
+                                continue;
                             }
-                        });
-                        inbound = inbound.with_origin(origin);
-                        Some(claim)
-                    } else {
-                        None
-                    };
-                    let handler_fut = handler.handle_udp(
-                        &flow_ctx,
-                        Some(raw_from),
-                        destination.clone(),
-                        inbound,
-                    );
-                    let sock = udp_sock.clone();
-                    let dest_for_reply = destination.clone();
-                    let done_tx = done_tx.clone();
-                    let admission = admission.clone();
-                    let _ = flow_ctx.spawn_unaborted(async move {
-                        let _claim = claim;
-                        let _cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                        let reply_loop = async {
-                            let mut batch = Vec::with_capacity(32);
-                            while out_rx.recv_many(&mut batch, 32).await != 0 {
-                                for reply_payload in batch.drain(..) {
-                                    let Ok(wire) = encode_udp_packet(&dest_for_reply, &reply_payload) else {
-                                        continue;
-                                    };
-                                    if sock.send_to(&wire, raw_from).await.is_ok() {
-                                        activity.record();
+                            flows.remove(&destination);
+                        }
+                        if flows.len() >= MAX_UDP_DESTINATIONS {
+                            continue;
+                        }
+
+                        next_gen = next_gen.wrapping_add(1);
+                        let generation = next_gen;
+                        let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                        let (out_tx, mut out_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                        let _ = in_tx.try_send(payload);
+                        let activity = Activity::default();
+                        activity.record();
+                        flows.insert(
+                            destination.clone(),
+                            AssocFlow {
+                                tx: in_tx,
+                                activity: activity.clone(),
+                                generation,
+                            },
+                        );
+
+                        let (flow_ctx, flow_cancel) = session_ctx.child();
+                        let mut inbound = UdpFlow::new(out_tx, in_rx);
+                        let claim = if let Endpoint::Ip(target) = destination {
+                            let alternate = alternate.clone();
+                            let (origin, claim) = scope.bind(from, target, move |peer, payload, traffic| {
+                                if let Ok(wire) = encode_udp_packet(&Endpoint::Ip(peer), &payload) {
+                                    let _ = alternate.try_send(Alternate { client: raw_from, wire, traffic: traffic.clone(), payload_len: payload.len() });
+                                }
+                            });
+                            inbound = inbound.with_origin(origin);
+                            Some(claim)
+                        } else {
+                            None
+                        };
+                        let handler_fut = handler.handle_udp(
+                            &flow_ctx,
+                            Some(raw_from),
+                            destination.clone(),
+                            inbound,
+                        );
+                        let sock = udp_sock.clone();
+                        let dest_for_reply = destination.clone();
+                        let done_tx = done_tx.clone();
+                        let admission = admission.clone();
+                        let _ = flow_ctx.spawn_unaborted(async move {
+                            let _claim = claim;
+                            let _cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+                            let reply_loop = async {
+                                let mut batch = Vec::with_capacity(32);
+                                while out_rx.recv_many(&mut batch, 32).await != 0 {
+                                    for reply_payload in batch.drain(..) {
+                                        let Ok(wire) = encode_udp_packet(&dest_for_reply, &reply_payload) else {
+                                            continue;
+                                        };
+                                        if sock.send_to(&wire, raw_from).await.is_ok() {
+                                            activity.record();
+                                        }
                                     }
                                 }
-                            }
-                        };
-                        let watch = async {
-                            tokio::select! {
-                                biased;
-                                _ = admission.cancelled() => {}
-                                () = activity.until_idle(idle_timeout) => {}
-                                () = reply_loop => {}
-                            }
-                            flow_cancel.cancel();
-                        };
-                        tokio::join!(handler_fut, watch);
-                        let _ = done_tx.send((dest_for_reply, generation));
-                    });
+                            };
+                            let watch = async {
+                                tokio::select! {
+                                    biased;
+                                    _ = admission.cancelled() => {}
+                                    () = activity.until_idle(idle_timeout) => {}
+                                    () = reply_loop => {}
+                                }
+                                flow_cancel.cancel();
+                            };
+                            tokio::join!(handler_fut, watch);
+                            let _ = done_tx.send((dest_for_reply, generation));
+                        });
+                    }
                 }
             }
+            flows.clear();
         }
-        flows.clear();
     }
 }
 
@@ -1015,91 +917,10 @@ pub mod server {
 #[cfg(all(feature = "socks5-inbound", feature = "socks5-outbound"))]
 mod tests {
     use super::*;
+    use crate::test_support::DirectCarrier;
     use plumbd_core::server::StreamServer;
     use plumbd_core::{BoxFuture, Graceful, InboundHandler};
-    use tokio::net::{TcpStream, UdpSocket};
-
-    #[derive(Clone, Copy)]
-    struct DirectCarrier;
-    impl TcpDialer<SocketAddr> for DirectCarrier {
-        fn dial_tcp<'a>(
-            &'a self,
-            _ctx: &'a Context,
-            &addr: &'a SocketAddr,
-        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
-            Box::pin(async move {
-                Ok(TcpConn::established(
-                    Box::pin(TcpStream::connect(addr).await?) as BoxStream,
-                    ConnMeta {
-                        remote_addr: Some(addr),
-                        ..ConnMeta::default()
-                    },
-                ))
-            })
-        }
-    }
-
-    impl UdpDialer<SocketAddr> for DirectCarrier {
-        fn dial_udp<'a>(
-            &'a self,
-            ctx: &'a Context,
-            &addr: &'a SocketAddr,
-        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
-            Box::pin(async move {
-                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-                sock.connect(addr).await?;
-                let (flow_ctx, flow_cancel) = ctx.child();
-                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
-                let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
-                let (to_app, mut from_app) = internal.split();
-                let cancel_task = flow_cancel.clone();
-                flow_ctx
-                    .spawn(async move {
-                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
-                        let mut buf = vec![0u8; 65536];
-                        let s1 = sock.clone();
-                        let up = async move {
-                            while let Some(pkt) = from_app.recv().await {
-                                if s1.send(&pkt).await.is_err() {
-                                    break;
-                                }
-                            }
-                        };
-                        let down = async move {
-                            while let Ok(n) = sock.recv(&mut buf).await {
-                                if to_app
-                                    .send(Bytes::copy_from_slice(&buf[..n]))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        };
-                        tokio::select! { () = up => {} () = down => {} }
-                    })
-                    .map_err(CoreError::Cancelled)?;
-                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                Ok(UdpConn::established(
-                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
-                    ConnMeta {
-                        remote_addr: Some(addr),
-                        ..ConnMeta::default()
-                    },
-                ))
-            })
-        }
-    }
-
-    impl AnyDialer for DirectCarrier {
-        fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
-            Some(self)
-        }
-
-        fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
-            Some(self)
-        }
-    }
+    use tokio::net::TcpStream;
 
     struct EchoHandler;
     impl InboundHandler for EchoHandler {
@@ -1265,8 +1086,8 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn socks5_new_accepts_typed_ip_udp_carrier_without_any_dialer() {
+    #[test]
+    fn socks5_new_accepts_typed_ip_udp_carrier_without_any_dialer() {
         #[derive(Clone, Copy)]
         struct TypedOnlyIpUdpCarrier;
 

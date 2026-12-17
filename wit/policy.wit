@@ -70,7 +70,7 @@ interface types {
         udp,
     }
 
-    /// Integers in network order, with the most significant half first.
+    /// Big-endian unsigned integer values, with the most significant 64-bit half first for IPv6.
     variant ip-address {
         v4(u32),
         v6(tuple<u64, u64>),
@@ -86,9 +86,9 @@ interface types {
         port: u16,
     }
 
-    // Socket options applied to outbound OS sockets. Policies should default
-    // `protect` to true (matching `plumbd_core::SocketHints::default()`) so
-    // Android VPN hosts exempt proxy egress sockets from routing loops.
+    /// Socket options applied to outbound OS sockets. Policies should default
+    /// `protect` to true so Android VPN hosts exempt proxy egress sockets from
+    /// routing loops.
     record socket-hints {
         bind-interface: option<string>,
         mark: option<u32>,
@@ -195,7 +195,7 @@ interface types {
         ephemeral: bool,
     }
 
-    /// Network byte order, most significant half of IPv6 first.
+    /// Big-endian unsigned integer values, with the most significant 64-bit half of IPv6 first.
     record tailscale-addresses {
         ipv4: u32,
         ipv6: tuple<u64, u64>,
@@ -524,7 +524,7 @@ interface types {
         intercept(intercept-origin),
     }
 
-    /// IP addresses are unsigned integers in network order, high half first.
+    /// Big-endian unsigned integer values, with the most significant 64-bit half first for IPv6.
     record ipv6-socket-address {
         address: tuple<u64, u64>,
         port: u16,

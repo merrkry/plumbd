@@ -165,20 +165,11 @@ pub async fn run(phase: &str) -> Result<()> {
     )?;
     let (client, link) = super::ip_stack::stack("client", "192.0.2.1")?;
     let local = client.routing()?;
-    local.add_address(
-        link.id(),
-        &types::IpPrefix {
-            address: "2001:db8::1".into(),
-            prefix: 64,
-        },
-    )?;
+    local.add_address(link.id(), &"2001:db8::1/64".parse()?)?;
     client.apply(local)?;
     let (proxy, ingress) = super::ip_stack::stack("proxy", "192.0.2.2")?;
     let routing = proxy.routing()?;
-    let dns_ip = types::IpPrefix {
-        address: "192.0.2.53".into(),
-        prefix: 32,
-    };
+    let dns_ip = "192.0.2.53/32".parse()?;
     let rules = fake
         .prefixes()
         .chain([dns_ip])

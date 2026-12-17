@@ -60,10 +60,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         Forward::new(outbound.clone()),
     )
     .unwrap();
-    let other = stack
-        .listen(SocketAddr::new(proxy, 0), direct)
-        .await
-        .unwrap();
+    let other = stack.listen(SocketAddr::new(proxy, 0), direct).unwrap();
     let other_addr = other.local_addr().unwrap();
     assert_ne!(other_addr.port(), 0);
     let server = Server::new(
@@ -74,10 +71,7 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         Forward::new(outbound),
     )
     .unwrap();
-    let listener = stack
-        .listen(SocketAddr::new(proxy, 1080), server)
-        .await
-        .unwrap();
+    let listener = stack.listen(SocketAddr::new(proxy, 1080), server).unwrap();
     let addr = listener.local_addr().unwrap();
     let carrier = local.routed_dialer();
     let connector = Socks5Connector::new(addr, None, carrier.clone(), carrier.clone());

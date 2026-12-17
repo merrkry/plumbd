@@ -3,12 +3,14 @@
     reason = "integration tests assert setup and packet parsing"
 )]
 
+mod common;
 #[path = "tun/ice.rs"]
 mod ice;
 
 use bytes::Bytes;
+use common::{single_link_stack, spawn_tcp_echo, spawn_udp_echo};
 
-use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome, SocketHints};
+use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
@@ -124,43 +126,6 @@ fn decode_ipv4_udp(raw: &[u8]) -> (SocketAddr, SocketAddr, Vec<u8>) {
     )
 }
 
-async fn spawn_tcp_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        let _ = sock.shutdown().await;
-                        break;
-                    }
-                    if sock.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    (addr, task)
-}
-
-async fn spawn_udp_echo(prefix: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = sock.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            let mut reply = Vec::with_capacity(prefix.len() + n);
-            reply.extend_from_slice(prefix);
-            reply.extend_from_slice(&buf[..n]);
-            let _ = sock.send_to(&reply, peer).await;
-        }
-    });
-    (addr, task)
-}
-
 #[tokio::test]
 async fn attached_interface_only_dials_while_its_stack_is_running() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
@@ -191,7 +156,6 @@ async fn attached_interface_only_dials_while_its_stack_is_running() {
     let direct = link.outbound().unwrap();
     let listener = stack
         .bind_both("192.0.2.1:0".parse().unwrap())
-        .await
         .unwrap()
         .into_inbound()
         .unwrap();
@@ -244,19 +208,13 @@ fn local_stack(
     plumbd_engine::Attached,
     memory::Interface,
 ) {
-    let mut builder = engine.ip_stack();
     let (peer, device) = memory::pair(8);
-    let link = builder
-        .attach(IpInterface::new("link", 1500, vec![device]))
-        .unwrap();
-    let mut routing = Routing::default();
-    routing
-        .add_address(
-            &link,
-            IpCidr::new(IpAddress::Ipv4([192, 0, 2, 1].into()), 24),
-        )
-        .unwrap();
-    (builder.start(routing).unwrap(), link, peer)
+    let (stack, link) = single_link_stack(
+        engine,
+        IpInterface::new("link", 1500, vec![device]),
+        "192.0.2.1:0".parse().unwrap(),
+    );
+    (stack, link, peer)
 }
 
 #[tokio::test]
@@ -267,7 +225,6 @@ async fn draining_a_listener_keeps_stack_outbounds_available() {
     let direct = link.outbound().unwrap();
     let listener = stack
         .bind_both("192.0.2.1:0".parse().unwrap())
-        .await
         .unwrap()
         .into_inbound()
         .unwrap();
@@ -330,7 +287,7 @@ async fn engine_drain_keeps_the_stack_running_for_a_prepared_socket() {
     let out = stack.outbound().unwrap();
     let local = "192.0.2.1:41234".parse().unwrap();
     let remote = "192.0.2.2:443".parse().unwrap();
-    let socket = stack.bind_tcp(local).await.unwrap();
+    let socket = stack.bind_tcp(local).unwrap();
     let mut conn = socket.prepare_connect(remote).unwrap();
     let draining = tokio::spawn({
         let engine = engine.clone();
@@ -374,7 +331,6 @@ async fn losing_the_interface_closes_stack_services() {
     let out = link.outbound().unwrap();
     let listener = stack
         .bind_both("192.0.2.1:0".parse().unwrap())
-        .await
         .unwrap()
         .into_inbound()
         .unwrap();
@@ -393,15 +349,15 @@ async fn partial_bind_failure_releases_only_the_new_reservation() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (stack, _, _peer) = local_stack(&engine);
     let addr = "192.0.2.1:53".parse().unwrap();
-    let udp = stack.bind_udp(addr).await.unwrap();
-    assert!(matches!(stack.bind_both(addr).await,
+    let udp = stack.bind_udp(addr).unwrap();
+    assert!(matches!(stack.bind_both(addr),
         Err(EngineError::Core(plumbd_core::CoreError::Io(error))) if error.kind() == std::io::ErrorKind::AddrInUse));
-    let tcp = stack.bind_tcp(addr).await.unwrap();
-    assert!(stack.bind_udp(addr).await.is_err());
+    let tcp = stack.bind_tcp(addr).unwrap();
+    assert!(stack.bind_udp(addr).is_err());
     drop(tcp);
     assert_eq!(udp.local_addr(), addr);
     drop(udp);
-    let both = stack.bind_both(addr).await.unwrap();
+    let both = stack.bind_both(addr).unwrap();
     stack.drain(None).await;
     assert!(matches!(both.into_inbound(), Err(EngineError::Closed)));
     assert_eq!(engine.resource_count(), 0);
@@ -417,7 +373,6 @@ async fn stack_abort_revokes_prepared_connections_and_serving_inputs() {
     let mut conn = out.dial_udp(&ctx, &target).await.unwrap();
     let listener = stack
         .bind_both("192.0.2.1:0".parse().unwrap())
-        .await
         .unwrap()
         .into_inbound()
         .unwrap();
@@ -514,7 +469,7 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
 
 #[tokio::test]
 async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_changes() {
-    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo().await;
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo(b"").await;
     let (udp_echo_addr, udp_echo_task) = spawn_udp_echo(b"tun:").await;
 
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
@@ -878,14 +833,6 @@ async fn external_tun_fd_survives_engine_restart() {
     }
 
     impl PlatformHost for ExternalTunPlatform {
-        fn configure_socket(
-            &self,
-            socket: &socket2::Socket,
-            hints: &SocketHints,
-        ) -> plumbd_core::Result<()> {
-            DefaultPlatformHost.configure_socket(socket, hints)
-        }
-
         fn external_tun_fd(
             &self,
             _config: &TunConfig,
@@ -1115,14 +1062,6 @@ async fn external_tun_fd_permission_denied_maps_to_core_io_error() {
 
     struct DeniedTunPlatform;
     impl PlatformHost for DeniedTunPlatform {
-        fn configure_socket(
-            &self,
-            socket: &socket2::Socket,
-            hints: &SocketHints,
-        ) -> plumbd_core::Result<()> {
-            DefaultPlatformHost.configure_socket(socket, hints)
-        }
-
         fn external_tun_fd(
             &self,
             _config: &TunConfig,
@@ -1162,14 +1101,6 @@ async fn external_tun_fd_unpollable_descriptor_fails_creation_without_leaking_re
 
     struct UnpollableFdPlatform;
     impl PlatformHost for UnpollableFdPlatform {
-        fn configure_socket(
-            &self,
-            socket: &socket2::Socket,
-            hints: &SocketHints,
-        ) -> plumbd_core::Result<()> {
-            DefaultPlatformHost.configure_socket(socket, hints)
-        }
-
         fn external_tun_fd(
             &self,
             _config: &TunConfig,

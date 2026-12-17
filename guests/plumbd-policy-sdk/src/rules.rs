@@ -70,13 +70,13 @@
 //! # async fn example(file: &Descriptor, response: Response) -> Result<(), FetchError> {
 //! let data = Blob::from_file(file, input_limit()).await?;
 //! let db = Geosite::load(&data).await?;
-//! let local = db.select(vec!["cn".into(), "google@cn".into()]).await?;
+//! let local = db.select(["cn", "google@cn"]).await?;
 //! if response.get_status_code() != 200 {
 //!     return Err(FetchError::Status(response.get_status_code()));
 //! }
 //! let data = Blob::from_response(response, input_limit()).await?;
 //! let extra = DomainSet::load(Format::Mrs, &data).await?;
-//! let direct = DomainSet::union(vec![&local, &extra]).await?;
+//! let direct = DomainSet::union([&local, &extra]).await?;
 //! let matched = direct.matches("www.example.org");
 //! # Ok(())
 //! # }
@@ -132,7 +132,11 @@ impl Geosite {
         raw::load_geosite(data).await.map(Self)
     }
 
-    pub async fn select(&self, categories: Vec<Selector>) -> Result<DomainSet, LoadError> {
+    pub async fn select(
+        &self,
+        categories: impl IntoIterator<Item = impl Into<Selector>>,
+    ) -> Result<DomainSet, LoadError> {
+        let categories = categories.into_iter().map(Into::into).collect();
         self.0.select(categories).await.map(DomainSet::new)
     }
 }
@@ -142,7 +146,11 @@ impl Geoip {
         raw::load_geoip(data).await.map(Self)
     }
 
-    pub async fn select(&self, categories: Vec<String>) -> Result<IpSet, LoadError> {
+    pub async fn select(
+        &self,
+        categories: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<IpSet, LoadError> {
+        let categories = categories.into_iter().map(Into::into).collect();
         self.0.select(categories).await.map(IpSet::new)
     }
 }
@@ -159,7 +167,7 @@ impl DomainSet {
         raw::load_domains(format, data).await.map(Self::new)
     }
 
-    pub async fn union(sets: Vec<&Self>) -> Result<Self, LoadError> {
+    pub async fn union<'a>(sets: impl IntoIterator<Item = &'a Self>) -> Result<Self, LoadError> {
         let inputs = sets.into_iter().map(|set| &set.raw).collect();
         raw::DomainSet::union(inputs).await.map(Self::new)
     }
@@ -182,7 +190,7 @@ impl IpSet {
         raw::load_ips(format, data).await.map(Self::new)
     }
 
-    pub async fn union(sets: Vec<&Self>) -> Result<Self, LoadError> {
+    pub async fn union<'a>(sets: impl IntoIterator<Item = &'a Self>) -> Result<Self, LoadError> {
         let inputs = sets.into_iter().map(|set| &set.raw).collect();
         raw::IpSet::union(inputs).await.map(Self::new)
     }

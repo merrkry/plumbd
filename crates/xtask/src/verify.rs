@@ -179,10 +179,20 @@ impl TestArgs {
             .packages
             .package
             .iter()
-            .any(|p| POLICIES.contains(&p.as_str()))
+            .any(|p| p == "plumbd-test-policy")
         {
             bail!(
-                "WASI policies run through host integration tests, use -p plumbd-policy --test policy"
+                "plumbd-test-policy runs through host integration tests, use -p plumbd-policy --test policy"
+            );
+        }
+        if self
+            .packages
+            .package
+            .iter()
+            .any(|p| p == "plumbd-e2e-policy")
+        {
+            bail!(
+                "plumbd-e2e-policy runs through e2e harnesses, use tun-test, interop, udp-conformance, or bench"
             );
         }
         let mut flags = Vec::new();
@@ -292,13 +302,13 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
             "plumbd-proto",
             &[
                 "",
+                "quinn",
                 "http-inbound",
                 "http-outbound",
                 "socks5-inbound",
                 "socks5-outbound",
             ][..],
         ),
-        ("plumbd-dns", &[""]),
         ("plumbd-ss2022", &["", "inbound", "outbound"]),
         ("plumbd-vless", &["", "inbound", "outbound"]),
         ("plumbd-anytls", &["", "inbound", "outbound"]),
@@ -394,27 +404,19 @@ fn cargo_tree_features(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn line_features(line: &str) -> impl Iterator<Item = &str> {
+    line.rfind('[')
+        .and_then(|start| line[start + 1..].split_once(']'))
+        .into_iter()
+        .flat_map(|(features, _)| features.split(',').map(str::trim))
+}
+
 fn line_has_feature(line: &str, feature: &str) -> bool {
-    let Some(bracket_start) = line.rfind('[') else {
-        return false;
-    };
-    let Some((features, _)) = line[bracket_start + 1..].split_once(']') else {
-        return false;
-    };
-    features.split(',').any(|f| f.trim() == feature)
+    line_features(line).any(|f| f == feature)
 }
 
 fn line_has_inbound_feature(line: &str) -> bool {
-    let Some(bracket_start) = line.rfind('[') else {
-        return false;
-    };
-    let Some((features, _)) = line[bracket_start + 1..].split_once(']') else {
-        return false;
-    };
-    features.split(',').any(|f| {
-        let f = f.trim();
-        f == "inbound" || f.ends_with("-inbound")
-    })
+    line_features(line).any(|f| f == "inbound" || f.ends_with("-inbound"))
 }
 
 fn verify_pulley_features(root: &Path) -> Result<()> {
