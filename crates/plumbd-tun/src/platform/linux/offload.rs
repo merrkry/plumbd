@@ -3,9 +3,11 @@
 use bytes::Bytes;
 use plumbd_ip::{
     IpMeta, PacketData, PacketSend, ReceiveBuffer, Received, SinglePacketReceive, TcpOffload,
-    TransportProtocol,
+    TransportProtocol, verify_tcp,
 };
-use plumbd_netstack::wire::{Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
+use plumbd_netstack::wire::{
+    IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket, checksum,
+};
 use std::{
     io::{self, IoSlice},
     num::NonZeroU16,
@@ -20,6 +22,7 @@ use tun_rs::{
 const MAX_IP_PACKET: usize = 65575;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 const RX_BUF_LEN: usize = MAX_IP_PACKET + VIRTIO_NET_HDR_LEN;
+const ZERO_VIRTIO_HDR: [u8; VIRTIO_NET_HDR_LEN] = [0; VIRTIO_NET_HDR_LEN];
 
 struct OffloadMetadata {
     checksum_verified: bool,
@@ -209,13 +212,36 @@ impl PacketSend for Sender {
         send_vectors(&self.device, &virtio, header, payload).await
     }
 
+    async fn send_packets(&mut self, packets: &mut Vec<PacketData>) -> io::Result<()> {
+        let mut i = 0;
+        let len = packets.len();
+        while i < len {
+            if self.caps.tcp_gso
+                && i + 1 < len
+                && let Some(run) = TcpRun::build(&packets[i..])
+            {
+                run.write(&self.device, &packets[i..]).await?;
+                i += run.count;
+                continue;
+            }
+            let slice = packets[i].as_slice();
+            write_vectors(
+                &self.device,
+                &[IoSlice::new(&ZERO_VIRTIO_HDR), IoSlice::new(slice)],
+            )
+            .await?;
+            i += 1;
+        }
+        packets.clear();
+        Ok(())
+    }
+
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let header = [0; VIRTIO_NET_HDR_LEN];
         loop {
             ready!(self.device.poll_writable(cx))?;
             match self
                 .device
-                .try_send_vectored(&[IoSlice::new(&header), IoSlice::new(bytes)])
+                .try_send_vectored(&[IoSlice::new(&ZERO_VIRTIO_HDR), IoSlice::new(bytes)])
             {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 result => {
@@ -226,6 +252,175 @@ impl PacketSend for Sender {
                 }
             }
         }
+    }
+}
+
+const MAX_SEGMENTS: usize = 64;
+const FIN_PSH: u8 = 0x01 | 0x08;
+const ACK: u8 = 0x10;
+
+struct Segment<'a> {
+    ip: &'a [u8],
+    tcp: TcpPacket<&'a [u8]>,
+    src: IpAddress,
+    dst: IpAddress,
+}
+
+impl<'a> Segment<'a> {
+    // Limit aggregation to plain IP headers and exact packet lengths so
+    // writev can borrow each payload without reparsing or copying it.
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (len, src, dst) = match bytes.first()? >> 4 {
+            4 => {
+                let ip = Ipv4Packet::new_checked(bytes).ok()?;
+                if ip.header_len() != 20
+                    || usize::from(ip.total_len()) != bytes.len()
+                    || ip.next_header() != IpProtocol::Tcp
+                    || ip.more_frags()
+                    || ip.frag_offset() != 0
+                    || !ip.verify_checksum()
+                {
+                    return None;
+                }
+                (20, ip.src_addr().into(), ip.dst_addr().into())
+            }
+            6 => {
+                let ip = Ipv6Packet::new_checked(bytes).ok()?;
+                if ip.total_len() != bytes.len() || ip.next_header() != IpProtocol::Tcp {
+                    return None;
+                }
+                (40, ip.src_addr().into(), ip.dst_addr().into())
+            }
+            _ => return None,
+        };
+        let (ip, payload) = bytes.split_at(len);
+        let tcp = TcpPacket::new_checked(payload).ok()?;
+        // Only combine established data. Leave unusual flag combinations
+        // to the receiving stack as separate segments.
+        if tcp.payload().is_empty() || payload[13] & !FIN_PSH != ACK {
+            return None;
+        }
+        Some(Self { ip, tcp, src, dst })
+    }
+
+    fn header(&self) -> &[u8] {
+        &self.tcp.as_ref()[..usize::from(self.tcp.header_len())]
+    }
+
+    fn compatible(&self, next: &Self, index: usize) -> bool {
+        let (a, b) = (self.ip, next.ip);
+        if a.len() != b.len() {
+            return false;
+        }
+        if a.len() == 40 {
+            if a[..4] != b[..4] || a[6..] != b[6..] {
+                return false;
+            }
+        } else {
+            // Fragmentable IPv4 datagrams require consecutive IDs.
+            if a[..2] != b[..2] || a[6..10] != b[6..10] || a[12..] != b[12..] {
+                return false;
+            }
+            if a[6] & 0x40 == 0
+                && u16::from_be_bytes([a[4], a[5]]).wrapping_add(index as u16)
+                    != u16::from_be_bytes([b[4], b[5]])
+            {
+                return false;
+            }
+        }
+        // Only sequence number, checksum and final FIN/PSH can differ.
+        let (a, b) = (self.header(), next.header());
+        a[..4] == b[..4] && a[8..13] == b[8..13] && a[14..16] == b[14..16] && a[18..] == b[18..]
+    }
+}
+
+/// Consecutive verified segments represented by one virtio GSO header.
+struct TcpRun {
+    header: [u8; 40 + 60],
+    offload: TcpOffload,
+    count: usize,
+}
+
+impl TcpRun {
+    fn build(packets: &[PacketData]) -> Option<Self> {
+        let bytes = packets.first()?.as_slice();
+        let first = Segment::parse(bytes)?;
+        let mut flags = first.header()[13];
+        if flags & FIN_PSH != 0 {
+            return None;
+        }
+        let mss = first.tcp.payload().len();
+        let mut count = 1;
+        let mut total = bytes.len();
+        let header_len = total - mss;
+        for packet in packets.iter().take(MAX_SEGMENTS).skip(1) {
+            let Some(next) = Segment::parse(packet.as_slice()) else {
+                break;
+            };
+            let size = next.tcp.payload().len();
+            if size > mss
+                || total + size > usize::from(u16::MAX)
+                || first.tcp.seq_number() + (total - header_len) != next.tcp.seq_number()
+                || !first.compatible(&next, count)
+            {
+                break;
+            }
+            // Offload replaces checksums. Never repair corrupt input by merging it.
+            if count == 1 && !verify_tcp(&first.tcp, &first.src, &first.dst) {
+                return None;
+            }
+            if !verify_tcp(&next.tcp, &next.src, &next.dst) {
+                break;
+            }
+            count += 1;
+            total += size;
+            flags = next.header()[13];
+            if size < mss || flags & FIN_PSH != 0 {
+                break;
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+
+        let mut header = [0; 40 + 60];
+        header[..header_len].copy_from_slice(&bytes[..header_len]);
+        let (ip, tcp) = header.split_at_mut(first.ip.len());
+        let tcp_len = total - ip.len();
+        let is_ipv6 = ip.len() == 40;
+        if is_ipv6 {
+            Ipv6Packet::new_unchecked(ip).set_payload_len(tcp_len as u16);
+        } else {
+            let mut ip = Ipv4Packet::new_unchecked(ip);
+            ip.set_total_len(total as u16);
+            ip.fill_checksum();
+        }
+        tcp[13] = flags;
+        let seed = checksum::pseudo_header(&first.src, &first.dst, IpProtocol::Tcp, tcp_len as u32);
+        tcp[16..18].copy_from_slice(&seed.to_be_bytes());
+        let offload = TcpOffload {
+            ip_header_len: first.ip.len() as u8,
+            tcp_header_len: first.tcp.header_len(),
+            is_ipv6,
+            segment_size: NonZeroU16::new(mss as u16),
+        };
+        Some(Self {
+            header,
+            offload,
+            count,
+        })
+    }
+
+    async fn write(&self, device: &AsyncDevice, packets: &[PacketData]) -> io::Result<()> {
+        let virtio = tcp_offload_header(self.offload)?;
+        let len = usize::from(self.offload.ip_header_len + self.offload.tcp_header_len);
+        let mut slices = [IoSlice::new(&[]); MAX_SEGMENTS + 2];
+        slices[0] = IoSlice::new(&virtio);
+        slices[1] = IoSlice::new(&self.header[..len]);
+        for (slot, packet) in slices[2..].iter_mut().zip(&packets[..self.count]) {
+            *slot = IoSlice::new(&packet.as_slice()[len..]);
+        }
+        write_vectors(device, &slices[..self.count + 2]).await
     }
 }
 
@@ -538,4 +733,68 @@ fn normalizes_tcp_and_udp_gso_and_rejects_malformed_frames() {
     .encode(&mut udp_frame[..VIRTIO_NET_HDR_LEN])
     .unwrap();
     assert!(normalize(&mut udp_frame).is_err());
+}
+
+#[test]
+fn tcp_run_stops_before_gaps_corruption_and_after_a_short_fin() {
+    use plumbd_netstack::wire::TcpSeqNumber;
+    for ip_len in [20, 40] {
+        let segment = |seq: i32, len: usize, flags: u8, corrupt: bool| -> PacketData {
+            let mut data = vec![0; ip_len + 20 + len];
+            let (header, payload) = data.split_at_mut(ip_len);
+            let (src, dst) = if ip_len == 20 {
+                let mut ip = Ipv4Packet::new_unchecked(header);
+                ip.set_version(4);
+                ip.set_header_len(20);
+                ip.set_total_len((40 + len) as u16);
+                ip.set_dont_frag(true);
+                ip.set_next_header(IpProtocol::Tcp);
+                ip.set_hop_limit(64);
+                ip.fill_checksum();
+                (ip.src_addr().into(), ip.dst_addr().into())
+            } else {
+                let mut ip = Ipv6Packet::new_unchecked(header);
+                ip.set_version(6);
+                ip.set_payload_len((20 + len) as u16);
+                ip.set_next_header(IpProtocol::Tcp);
+                ip.set_hop_limit(64);
+                (ip.src_addr().into(), ip.dst_addr().into())
+            };
+            payload[13] = flags;
+            let mut tcp = TcpPacket::new_unchecked(payload);
+            tcp.set_header_len(20);
+            tcp.set_seq_number(TcpSeqNumber(seq));
+            tcp.fill_checksum(&src, &dst);
+            if corrupt {
+                data[ip_len + 20] ^= 1;
+            }
+            Bytes::from(data).into()
+        };
+        let pair = [
+            segment(-64, 64, ACK, false),
+            segment(0, 7, ACK | 1, false),
+            segment(7, 64, ACK, false),
+        ];
+        let run = TcpRun::build(&pair).unwrap();
+        assert_eq!(run.count, 2);
+        assert_eq!(run.offload.segment_size, NonZeroU16::new(64));
+        assert_eq!(run.header[ip_len + 13], ACK | 1);
+        assert_eq!(run.offload.is_ipv6, ip_len == 40);
+        if ip_len == 40 {
+            assert_eq!(Ipv6Packet::new_unchecked(&run.header).payload_len(), 91);
+        } else {
+            let ip = Ipv4Packet::new_unchecked(&run.header);
+            assert_eq!(ip.total_len(), 111);
+            assert!(ip.verify_checksum());
+        }
+        for tail in [
+            segment(65, 64, ACK, false),
+            segment(64, 64, ACK, true),
+            segment(64, 64, ACK | 2, false),
+        ] {
+            assert!(TcpRun::build(&[segment(0, 64, ACK, false), tail]).is_none());
+        }
+        assert!(TcpRun::build(&[segment(0, 64, ACK, true), segment(64, 64, ACK, false)]).is_none());
+        assert!(TcpRun::build(&[segment(0, 64, 0, false), segment(64, 64, 0, false)]).is_none());
+    }
 }
