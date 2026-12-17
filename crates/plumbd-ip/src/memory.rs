@@ -1,17 +1,44 @@
 //! Bounded, full-duplex IP links. Either end can drive a worker queue.
 
-use crate::{PacketSend, ReceiveBuffer, Received, SinglePacketReceive};
+use crate::{PacketData, PacketReceive, PacketSend, ReceiveBuffer, Received};
 use bytes::Bytes;
+use parking_lot::Mutex;
 use std::{
+    collections::VecDeque,
+    future::{Future, poll_fn},
     io,
-    task::{Context, Poll, ready},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker, ready},
 };
-use tokio::sync::mpsc;
-use tokio_util::sync::PollSender;
+use tokio::{
+    sync::{Notify, futures::OwnedNotified},
+    task::coop,
+};
 
-pub struct Receiver(mpsc::Receiver<Bytes>);
-#[derive(Clone)]
-pub struct Sender(PollSender<Bytes>);
+// The lock covers a whole batch. In particular neither publication nor
+// returning capacity needs a per-packet wakeup or semaphore operation.
+struct Queue {
+    packets: VecDeque<PacketData>,
+    capacity: usize,
+    reader: Option<Waker>,
+    closed: bool,
+}
+
+struct Link {
+    queue: Mutex<Queue>,
+    writable: Arc<Notify>,
+}
+
+pub struct Receiver(Arc<Link>);
+
+struct Writers(Arc<Link>);
+
+pub struct Sender {
+    writers: Arc<Writers>,
+    waiting: Option<Pin<Box<OwnedNotified>>>,
+}
+
 pub type Interface = (Receiver, Sender);
 
 /// Connect two interfaces with independent capacity in each direction, in packets.
@@ -22,56 +49,310 @@ pub fn pair(capacity: usize) -> (Interface, Interface) {
 }
 
 pub(crate) fn channel(capacity: usize) -> (Sender, Receiver) {
-    let (tx, rx) = mpsc::channel(capacity);
-    (Sender(PollSender::new(tx)), Receiver(rx))
+    assert!(capacity > 0);
+    let link = Arc::new(Link {
+        queue: Mutex::new(Queue {
+            packets: VecDeque::new(),
+            capacity,
+            reader: None,
+            closed: false,
+        }),
+        writable: Arc::default(),
+    });
+    let sender = Sender {
+        writers: Arc::new(Writers(link.clone())),
+        waiting: None,
+    };
+    (sender, Receiver(link))
 }
 
-impl Receiver {
-    pub async fn recv(&mut self) -> Option<Bytes> {
-        self.0.recv().await
+impl Clone for Sender {
+    fn clone(&self) -> Self {
+        Self {
+            writers: self.writers.clone(),
+            waiting: None,
+        }
     }
 }
 
-impl SinglePacketReceive for Receiver {
-    fn poll_frame(
+impl Drop for Writers {
+    fn drop(&mut self) {
+        let mut queue = self.0.queue.lock();
+        queue.closed = true;
+        let reader = queue.reader.take();
+        drop(queue);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        let mut queue = self.0.queue.lock();
+        queue.closed = true;
+        let packets = std::mem::take(&mut queue.packets);
+        let reader = queue.reader.take();
+        drop(queue);
+        self.0.writable.notify_waiters();
+        drop((packets, reader));
+    }
+}
+
+impl Receiver {
+    fn poll_read<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        read: impl FnOnce(&mut VecDeque<PacketData>) -> T,
+    ) -> Poll<Option<T>> {
+        let budget = ready!(coop::poll_proceed(cx));
+        let mut queue = self.0.queue.lock();
+        if queue.packets.is_empty() {
+            if queue.closed {
+                return Poll::Ready(None);
+            }
+            let previous = queue.reader.replace(cx.waker().clone());
+            drop(queue);
+            drop(previous);
+            return Poll::Pending;
+        }
+        let full = queue.packets.len() == queue.capacity;
+        let result = read(&mut queue.packets);
+        drop(queue);
+        if full {
+            self.0.writable.notify_waiters();
+        }
+        budget.made_progress();
+        Poll::Ready(Some(result))
+    }
+
+    fn poll_packet(&mut self, cx: &mut Context<'_>) -> Poll<Option<PacketData>> {
+        self.poll_read(cx, VecDeque::pop_front).map(Option::flatten)
+    }
+
+    pub async fn recv(&mut self) -> Option<Bytes> {
+        poll_fn(|cx| self.poll_packet(cx))
+            .await
+            .map(PacketData::into_bytes)
+    }
+
+    pub async fn recv_many(&mut self, out: &mut Vec<PacketData>, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        poll_fn(|cx| {
+            self.poll_read(cx, |packets| {
+                let count = packets.len().min(limit);
+                out.extend(packets.drain(..count));
+                count
+            })
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
+fn received(packet: PacketData) -> Received {
+    let size = packet.allocation_size();
+    Received::from_data(packet, size)
+}
+
+impl PacketReceive for Receiver {
+    fn poll_frames(
         &mut self,
         cx: &mut Context<'_>,
         _: &mut ReceiveBuffer,
-    ) -> Poll<io::Result<Received>> {
-        let bytes = ready!(self.0.poll_recv(cx)).ok_or(io::ErrorKind::UnexpectedEof)?;
-        let len = bytes.len();
-        Poll::Ready(Ok(Received::new(bytes, len)))
+        out: &mut Vec<Received>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.poll_read(cx, |packets| {
+            let count = packets.len().min(Self::BATCH_SIZE);
+            out.extend(packets.drain(..count).map(received));
+        }))
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Link {
+    fn push(&self, packets: &mut impl ExactSizeIterator<Item = PacketData>) -> io::Result<usize> {
+        let mut queue = self.queue.lock();
+        if queue.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let count = (queue.capacity - queue.packets.len()).min(packets.len());
+        if count == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        queue.packets.extend(packets.take(count));
+        let reader = queue.reader.take();
+        drop(queue);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+        Ok(count)
+    }
+
+    async fn write(
+        &self,
+        mut packets: impl ExactSizeIterator<Item = PacketData>,
+    ) -> io::Result<()> {
+        while packets.len() != 0 {
+            coop::consume_budget().await;
+            // Observe a full -> writable transition even if the receiver
+            // drains the queue between the failed push and the first poll.
+            let writable = self.writable.notified();
+            match self.push(&mut packets) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => writable.await,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 }
 
 impl Sender {
     pub fn try_send(&self, packet: Bytes) -> io::Result<()> {
-        self.0
-            .get_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
-            .try_send(packet)
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
-            })
+        self.writers
+            .0
+            .push(&mut std::iter::once(packet.into()))
+            .map(|_| ())
     }
 
     pub async fn send(&self, packet: Bytes) -> io::Result<()> {
-        self.0
-            .get_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
-            .send(packet)
-            .await
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        self.writers.0.write(std::iter::once(packet.into())).await
     }
 }
 
 impl PacketSend for Sender {
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        ready!(self.0.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        self.0
-            .send_item(Bytes::copy_from_slice(bytes))
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        Poll::Ready(Ok(bytes.len()))
+        let budget = ready!(coop::poll_proceed(cx));
+        let link = &self.writers.0;
+        loop {
+            let mut packet = std::iter::once_with(|| Bytes::copy_from_slice(bytes).into());
+            match link.push(&mut packet) {
+                Ok(_) => {
+                    self.waiting = None;
+                    budget.made_progress();
+                    return Poll::Ready(Ok(bytes.len()));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+            if let Some(waiting) = &mut self.waiting {
+                ready!(waiting.as_mut().poll(cx));
+                self.waiting = None;
+            } else {
+                // Register before rechecking capacity, just like async write.
+                self.waiting = Some(Box::pin(link.writable.clone().notified_owned()));
+            }
+        }
     }
+
+    fn batch_packet_vectors(&self) -> bool {
+        true
+    }
+
+    async fn send_packets(&mut self, packets: &mut Vec<PacketData>) -> io::Result<()> {
+        self.writers.0.write(packets.drain(..)).await
+    }
+}
+
+#[tokio::test]
+async fn batch_larger_than_link_capacity_makes_progress() {
+    let ((_, mut tx), (mut rx, _)) = pair(1);
+    let mut batch = vec![
+        Bytes::from_static(b"a").into(),
+        Bytes::from_static(b"b").into(),
+    ];
+    let (sent, received) = tokio::join!(tx.send_packets(&mut batch), async {
+        [rx.recv().await.unwrap(), rx.recv().await.unwrap()]
+    });
+    sent.unwrap();
+    assert!(batch.is_empty());
+    assert_eq!(received, [b"a".as_slice(), b"b".as_slice()]);
+    drop(rx);
+    assert_eq!(
+        tx.try_send(Bytes::new()).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[tokio::test]
+async fn partial_batch_preserves_fifo_and_drains_after_last_writer() {
+    let (tx, mut rx) = channel(2);
+    let mut other = tx.clone();
+    tx.try_send(Bytes::from_static(b"first")).unwrap();
+    let mut batch = vec![
+        Bytes::from_static(b"second").into(),
+        Bytes::from_static(b"overflow").into(),
+    ];
+    // Cancelling a blocked batch leaves the accepted prefix on the link.
+    {
+        let mut send = std::pin::pin!(other.send_packets(&mut batch));
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+    assert!(batch.is_empty());
+    assert_eq!(
+        tx.try_send(Bytes::new()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(tx);
+    assert_eq!(rx.recv().await.unwrap(), b"first".as_slice());
+    other.send(Bytes::from_static(b"third")).await.unwrap();
+    drop(other);
+    assert_eq!(rx.recv_many(&mut batch, 4).await, 2);
+    assert_eq!(batch[0].as_slice(), b"second");
+    assert_eq!(batch[1].as_slice(), b"third");
+    assert_eq!(rx.recv_many(&mut batch, 4).await, 0);
+}
+
+#[test]
+fn closing_the_link_wakes_all_waiting_writers_and_the_last_reader() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::Wake,
+    };
+    #[derive(Default)]
+    struct Wakes(AtomicBool);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (mut tx, rx) = channel(1);
+    let other = tx.clone();
+    let [sender, writer, reader] = std::array::from_fn(|_| Arc::new(Wakes::default()));
+    let [send_waker, write_waker, read_waker] =
+        [&sender, &writer, &reader].map(|w| Waker::from(w.clone()));
+    let mut send_cx = Context::from_waker(&send_waker);
+    let mut write_cx = Context::from_waker(&write_waker);
+    let mut read_cx = Context::from_waker(&read_waker);
+    tx.try_send(Bytes::new()).unwrap();
+    let mut send = std::pin::pin!(other.send(Bytes::new()));
+    assert!(send.as_mut().poll(&mut send_cx).is_pending());
+    assert!(tx.poll_send(&mut write_cx, b"full").is_pending());
+    drop(rx);
+    assert!(sender.0.load(Ordering::Relaxed));
+    assert!(writer.0.load(Ordering::Relaxed));
+    assert!(
+        matches!(send.as_mut().poll(&mut send_cx), Poll::Ready(Err(e)) if e.kind()==io::ErrorKind::BrokenPipe)
+    );
+    assert!(
+        matches!(tx.poll_send(&mut write_cx, b"closed"), Poll::Ready(Err(e)) if e.kind()==io::ErrorKind::BrokenPipe)
+    );
+
+    let (tx, mut rx) = channel(1);
+    let last = tx.clone();
+    assert!(rx.poll_packet(&mut read_cx).is_pending());
+    drop(tx);
+    assert!(rx.poll_packet(&mut read_cx).is_pending());
+    drop(last);
+    assert!(reader.0.load(Ordering::Relaxed));
+    assert!(matches!(rx.poll_packet(&mut read_cx), Poll::Ready(None)));
 }

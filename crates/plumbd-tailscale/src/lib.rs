@@ -204,22 +204,28 @@ async fn bridge(
     (outgoing, incoming): &mut memory::Interface,
     updates: &watch::Receiver<Snapshot>,
 ) -> io::Result<()> {
+    let mut out_batch = Vec::with_capacity(64);
     loop {
         tokio::select! {
-            packet = outgoing.recv() => match packet {
-                Some(packet) if matches!(updates.borrow().network.state, State::Ready { .. }) => overlay.send(packet)?,
-                Some(_) => continue,
-                None => return Ok(()),
-            },
+            count = outgoing.recv_many(&mut out_batch, 64) => {
+                if count == 0 {
+                    return Ok(());
+                }
+                let ready = matches!(updates.borrow().network.state, State::Ready { .. });
+                for packet in out_batch.drain(..) {
+                    if ready {
+                        overlay.send(packet.into_bytes())?;
+                    }
+                }
+            }
             batch = overlay.recv() => {
                 let batch = batch.ok_or(io::ErrorKind::BrokenPipe)?;
                 if !matches!(updates.borrow().network.state, State::Ready { .. }) { continue; }
+                // A full ingress queue must not stall egress.
                 for packet in batch {
-                    // A full ingress queue must not stall egress.
-                    if let Err(err) = incoming.try_send(Bytes::from_owner(packet))
-                        && err.kind() != io::ErrorKind::WouldBlock
-                    {
-                        return Err(err);
+                    match incoming.try_send(Bytes::from_owner(packet)) {
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        result => result?,
                     }
                 }
             }

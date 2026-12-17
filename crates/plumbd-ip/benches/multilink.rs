@@ -2,8 +2,8 @@
 //! Append `-- --switch` to replace both routes during a continuous TCP transfer.
 use plumbd_core::{BoxStream, Context};
 use plumbd_ip::{
-    Handler, InterfaceId, IpCidr, IpInterface, IpStack, PacketSend, Route, RouteTable, Router,
-    Routing, TableId, memory,
+    Handler, InterfaceId, IpCidr, IpInterface, IpStack, PacketData, PacketSend, Route, RouteTable,
+    Router, Routing, TableId, memory,
 };
 use std::{
     io,
@@ -35,6 +35,20 @@ impl PacketSend for Sender {
             self.packets.fetch_add(1, Ordering::Relaxed);
         }
         result
+    }
+
+    fn batch_packet_vectors(&self) -> bool {
+        self.inner.batch_packet_vectors()
+    }
+
+    async fn send_packets(&mut self, packets: &mut Vec<PacketData>) -> io::Result<()> {
+        let count = packets.len();
+        self.inner.send_packets(packets).await?;
+        // Keep instrumentation cost per packet identical to poll_send.
+        for _ in 0..count {
+            self.packets.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -167,7 +181,7 @@ async fn main() -> io::Result<()> {
         // from the post-change throughput and path checks.
         let (_, longest_gap) = rx.phase(WARMUP, change).await?;
         let counts = [upload.counts(), replies.counts()];
-        let (after, _) = rx.phase(SAMPLE, Instant::now()).await?;
+        let (after, after_gap) = rx.phase(SAMPLE, Instant::now()).await?;
         let active = usize::from(switch);
         for (path, initial) in [&upload, &replies].into_iter().zip(counts) {
             let sent = path.counts();
@@ -182,10 +196,11 @@ async fn main() -> io::Result<()> {
             );
         }
         println!(
-            "switch={switch} before_mib_s={:.2} max_block_gap_us={} after_mib_s={:.2} upload_packets={:?} reply_packets={:?}",
+            "switch={switch} before_mib_s={:.2} max_block_gap_us={} after_mib_s={:.2} max_after_gap_us={} upload_packets={:?} reply_packets={:?}",
             rate(before),
             longest_gap.as_micros(),
             rate(after),
+            after_gap.as_micros(),
             upload.counts(),
             replies.counts()
         );
