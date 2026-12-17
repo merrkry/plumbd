@@ -125,6 +125,7 @@ impl Worker {
     }
 
     pub(super) fn drive_tcp(&mut self, key: TcpKey, generation: u64, now: Instant) {
+        let contended = self.tcp.len() + self.udp.len() > 1;
         let Some(entry) = self
             .tcp
             .get_mut(&key)
@@ -157,9 +158,10 @@ impl Worker {
                 return;
             }
         }
-        let turn = entry
-            .connection
-            .poll(now, self.stopping, path.output, &mut self.arena);
+        let turn =
+            entry
+                .connection
+                .poll(now, self.stopping, contended, path.output, &mut self.arena);
 
         if let Some(stream) = turn.accepted {
             debug_assert!(entry.pending.is_some());

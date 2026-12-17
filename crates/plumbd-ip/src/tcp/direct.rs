@@ -44,7 +44,8 @@ impl Drop for Cancellation {
 struct State {
     attachment: Attachment,
     buffer: ChunkBuffer,
-    prefix: Bytes,
+    prefix_len: usize,
+    vectored: bool,
     upload: VecDeque<Bytes>,
     download: Bytes,
     needs_consume: bool,
@@ -60,18 +61,23 @@ pub(super) struct Direct {
 impl Direct {
     pub fn new(mut attachment: Attachment, waker: Waker) -> Self {
         let mut upload = VecDeque::new();
-        let prefix = std::mem::take(&mut attachment.prefix);
+        let prefix_len = attachment.prefix.len();
+        if prefix_len != 0 {
+            upload.push_back(std::mem::take(&mut attachment.prefix));
+        }
         let head = std::mem::take(&mut attachment.head);
         if !head.is_empty() {
             upload.push_back(head);
         }
+        let vectored = attachment.peer.is_write_vectored();
         let needs_consume = attachment.peer.needs_consume_chunk();
         Self {
             waker,
             state: State {
                 attachment,
                 buffer: ChunkBuffer::default(),
-                prefix,
+                prefix_len,
+                vectored,
                 upload,
                 download: Bytes::new(),
                 needs_consume,
@@ -135,62 +141,35 @@ impl State {
                 .map_err(io::Error::other)?;
         }
 
-        if !self.prefix.is_empty() || !self.upload.is_empty() {
-            let mut vectors = [IoSlice::new(&[]); 32];
-            let mut vec_len = 0usize;
-            if !self.prefix.is_empty() {
-                vectors[0] = IoSlice::new(&self.prefix);
-                vec_len = 1;
-            }
-            for bytes in &self.upload {
-                if vec_len == vectors.len() {
-                    break;
-                }
-                debug_assert!(!bytes.is_empty());
-                vectors[vec_len] = IoSlice::new(bytes);
-                vec_len += 1;
-            }
-            let count = ready!(
-                self.attachment
-                    .peer
-                    .as_mut()
-                    .poll_write_vectored(cx, &vectors[..vec_len])
-            )?;
-            if count == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            debug_assert!(
-                count <= self.prefix.len() + self.upload.iter().map(Bytes::len).sum::<usize>()
-            );
-
-            let from_prefix = count.min(self.prefix.len());
-            if from_prefix > 0 {
-                self.prefix.advance(from_prefix);
-            }
-            let from_upload = count - from_prefix;
-            let mut remaining = from_upload;
-            while remaining > 0 {
-                #[expect(
-                    clippy::expect_used,
-                    reason = "AsyncWrite accepted a prefix of the offered vectors still held in upload"
-                )]
-                let front = self.upload.front_mut().expect("accepted upload block");
-                let consumed = remaining.min(front.len());
-                front.advance(consumed);
-                remaining -= consumed;
+        for _ in 0..32 {
+            let Some(front) = self.upload.front_mut() else {
+                break;
+            };
+            let count = if self.vectored {
+                ready!(self.write_vectors(cx))?
+            } else {
+                // A stream without writev would consume only the first slice.
+                // Give it a chance to take the storage as well.
+                let n = ready!(self.attachment.peer.as_mut().poll_write_chunk(cx, front))?;
                 if front.is_empty() {
                     self.upload.pop_front();
                 }
+                n
+            };
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            Self::release_upload_credit(shared, from_upload);
+            // Sniffed bytes have already returned their receive credit.
+            let prefix = count.min(self.prefix_len);
+            self.prefix_len -= prefix;
+            Self::release_upload_credit(shared, count - prefix);
             self.attachment.counters.add_tx_bytes(count as u64);
+            if self.vectored {
+                break;
+            }
         }
 
-        if !self.prefix.is_empty()
-            || !self.upload.is_empty()
-            || socket.can_recv()
-            || !shared.incoming.is_empty()
-        {
+        if !self.upload.is_empty() || socket.can_recv() || !shared.incoming.is_empty() {
             shared.wake();
         } else if !socket.may_recv() {
             ready!(self.attachment.peer.as_mut().poll_shutdown(cx))?;
@@ -200,6 +179,33 @@ impl State {
             ready!(self.attachment.peer.as_mut().poll_flush(cx))?;
         }
         Poll::Pending
+    }
+
+    fn write_vectors(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let mut vectors = [IoSlice::new(&[]); 32];
+        debug_assert!(self.upload.len() <= vectors.len());
+        for (slot, bytes) in vectors.iter_mut().zip(&self.upload) {
+            debug_assert!(!bytes.is_empty());
+            *slot = IoSlice::new(bytes);
+        }
+        let count = ready!(
+            self.attachment
+                .peer
+                .as_mut()
+                .poll_write_vectored(cx, &vectors[..self.upload.len()])
+        )?;
+        let mut remaining = count;
+        while let Some(front) = self.upload.front_mut() {
+            if remaining < front.len() {
+                front.advance(remaining);
+                remaining = 0;
+                break;
+            }
+            remaining -= front.len();
+            self.upload.pop_front();
+        }
+        debug_assert_eq!(remaining, 0);
+        Poll::Ready(Ok(count))
     }
 
     fn download(
@@ -266,6 +272,9 @@ impl State {
                 self.attachment.peer.as_mut().consume_chunk(count);
             }
             rx_bytes += count as u64;
+            if rx_bytes >= 256 * 1024 {
+                break;
+            }
         }
         self.attachment.counters.add_rx_bytes(rx_bytes);
         shared.wake();

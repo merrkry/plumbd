@@ -5,6 +5,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use plumbd_core::pool::Pool;
 use plumbd_netstack::socket::tcp::Buffer;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     ops::Range,
     sync::{
@@ -80,6 +81,10 @@ impl RxBlock {
 }
 
 pub(crate) struct RxStorage {
+    /// Contiguous in-order prefix covering `head .. contiguous_end`.
+    contiguous: VecDeque<RxBlock>,
+    contiguous_end: usize,
+    /// Out-of-order segments strictly at or beyond `contiguous_end`.
     blocks: BTreeMap<usize, RxBlock>,
     head: usize,
     length: usize,
@@ -91,6 +96,8 @@ pub(crate) struct RxStorage {
 impl RxStorage {
     pub fn new(pool: Pool, counters: Arc<Counters>) -> Self {
         Self {
+            contiguous: VecDeque::new(),
+            contiguous_end: 0,
             blocks: BTreeMap::new(),
             head: 0,
             length: 0,
@@ -100,24 +107,68 @@ impl RxStorage {
         }
     }
 
+    /// Release retained heap storage once the socket enters TIME_WAIT.
+    pub fn release_memory(&mut self) {
+        self.clear();
+        self.contiguous = VecDeque::new();
+        self.blocks = BTreeMap::new();
+        self.source = None;
+    }
+
+    fn promote_contiguous(&mut self) {
+        while let Some((&start, _)) = self.blocks.first_key_value() {
+            if start != self.contiguous_end {
+                break;
+            }
+            #[expect(
+                clippy::expect_used,
+                reason = "first_key_value confirmed this entry exists"
+            )]
+            let block = self.blocks.pop_first().expect("contiguous OOO block").1;
+            let len = block.len();
+            if let Some(back) = self.contiguous.back_mut()
+                && back.len() + len <= COALESCE_MAX
+                && (back.is_small() || block.is_small())
+            {
+                back.append(block.as_slice());
+            } else {
+                self.contiguous.push_back(block);
+            }
+            self.contiguous_end += len;
+        }
+    }
+
+    fn spill_contiguous_to_blocks(&mut self) {
+        let mut cursor = self.head;
+        while let Some(block) = self.contiguous.pop_front() {
+            let len = block.len();
+            self.blocks.insert(cursor, block);
+            cursor += len;
+        }
+        debug_assert_eq!(cursor, self.contiguous_end);
+        self.contiguous_end = self.head;
+    }
+
     pub fn take(&mut self) -> Option<Bytes> {
         if self.length == 0 {
             return None;
+        }
+        if self.contiguous.is_empty() {
+            self.promote_contiguous();
         }
         #[expect(
             clippy::expect_used,
             reason = "enqueue_unallocated only publishes ranges proven contiguous by TCP's assembler"
         )]
-        let (start, block) = self
-            .blocks
-            .pop_first()
+        let block = self
+            .contiguous
+            .pop_front()
             .expect("TCP contiguous storage missing");
-        debug_assert_eq!(start, self.head);
         let mut bytes = block.into_bytes();
         let count = bytes.len().min(self.length);
         if count < bytes.len() {
             let suffix = bytes.split_off(count);
-            self.blocks.insert(start + count, RxBlock::Frozen(suffix));
+            self.contiguous.push_front(RxBlock::Frozen(suffix));
         }
         self.head += count;
         self.length -= count;
@@ -125,6 +176,31 @@ impl RxStorage {
     }
 
     fn insert(&mut self, start: usize, data: &[u8], view: Option<Bytes>) {
+        // Fast path: in-order append with no out-of-order holes ahead.
+        if start == self.contiguous_end && self.blocks.is_empty() {
+            let small_input = view.is_none() || data.len() <= COALESCE_SMALL;
+            if let Some(back) = self.contiguous.back_mut()
+                && back.len() + data.len() <= COALESCE_MAX
+                && (small_input || back.is_small())
+            {
+                back.append(data);
+            } else {
+                let bytes = view.unwrap_or_else(|| self.pool.copy(data));
+                self.contiguous.push_back(RxBlock::Frozen(bytes));
+            }
+            self.contiguous_end += data.len();
+            return;
+        }
+
+        // Slow path: out-of-order arrival or retransmit overlap.
+        if start < self.contiguous_end {
+            self.spill_contiguous_to_blocks();
+        }
+        self.insert_ooo(start, data, view);
+        self.promote_contiguous();
+    }
+
+    fn insert_ooo(&mut self, start: usize, data: &[u8], view: Option<Bytes>) {
         let end = start + data.len();
         let small_input = view.is_none() || data.len() <= COALESCE_SMALL;
 
@@ -224,20 +300,18 @@ impl RxStorage {
         if offset >= self.length {
             return &[];
         }
-        let pos = self.head + offset;
-        #[expect(
-            clippy::expect_used,
-            reason = "offsets below length belong to the contiguous published prefix"
-        )]
-        let (&start, block) = self
-            .blocks
-            .range(..=pos)
-            .next_back()
-            .expect("TCP RX block missing");
-        let bytes = block.as_slice();
-        let local = pos - start;
-        debug_assert!(local < bytes.len());
-        &bytes[local..bytes.len().min(local + size.min(self.length - offset))]
+        let mut rem = offset;
+        for block in &self.contiguous {
+            let bytes = block.as_slice();
+            if rem < bytes.len() {
+                return &bytes[rem..bytes.len().min(rem + size.min(self.length - offset))];
+            }
+            rem -= bytes.len();
+        }
+        unreachable!(
+            "TCP RX block missing for offset {offset} within length {}",
+            self.length
+        )
     }
 
     fn read_allocated(&self, offset: usize, out: &mut [u8]) -> usize {
@@ -263,30 +337,35 @@ impl RxStorage {
 
     fn dequeue_allocated(&mut self, count: usize) {
         debug_assert!(count <= self.length);
-        let end = self.head + count;
-        while let Some((&start, _)) = self.blocks.first_key_value() {
-            if start >= end {
-                break;
-            }
+        let mut remaining = count;
+        while remaining > 0 {
             #[expect(
                 clippy::expect_used,
-                reason = "first_key_value found this entry and this worker exclusively owns it"
+                reason = "count <= self.length and contiguous covers head..head+length"
             )]
-            let bytes = self
-                .blocks
-                .remove(&start)
-                .expect("TCP RX block missing")
-                .into_bytes();
-            if start + bytes.len() > end {
-                self.blocks
-                    .insert(end, RxBlock::Frozen(bytes.slice(end - start..)));
+            let front = self.contiguous.front().expect("TCP RX block missing");
+            if front.len() <= remaining {
+                remaining -= front.len();
+                self.contiguous.pop_front();
+            } else {
+                #[expect(clippy::expect_used, reason = "front was just inspected above")]
+                let bytes = self
+                    .contiguous
+                    .pop_front()
+                    .expect("TCP RX block missing")
+                    .into_bytes();
+                self.contiguous
+                    .push_front(RxBlock::Frozen(bytes.slice(remaining..)));
+                remaining = 0;
             }
         }
-        self.head = end;
+        self.head += count;
         self.length -= count;
     }
 
     fn clear(&mut self) {
+        self.contiguous.clear();
+        self.contiguous_end = 0;
         self.blocks.clear();
         self.head = 0;
         self.length = 0;
@@ -297,6 +376,7 @@ pub(crate) struct TxStorage {
     blocks: VecDeque<(Bytes, u64)>,
     head_offset: u64,
     length: usize,
+    last_idx: Cell<usize>,
     pub counters: Arc<Counters>,
     pool: Pool,
 }
@@ -307,9 +387,15 @@ impl TxStorage {
             blocks: VecDeque::new(),
             head_offset: 0,
             length: 0,
+            last_idx: Cell::new(0),
             counters,
             pool,
         }
+    }
+
+    pub fn release_memory(&mut self) {
+        self.clear();
+        self.blocks = VecDeque::new();
     }
 
     pub fn push(&mut self, bytes: Bytes) -> usize {
@@ -322,14 +408,34 @@ impl TxStorage {
         len
     }
 
+    #[inline]
     fn locate(&self, offset: usize) -> usize {
         debug_assert!(offset < self.length);
         let target = self.head_offset + offset as u64;
         if self.blocks.front().is_some_and(|&(_, end)| end > target) {
+            self.last_idx.set(0);
             return 0;
         }
+        let len = self.blocks.len();
+        let hint = self.last_idx.get();
+        if hint < len {
+            let (ref block, end) = self.blocks[hint];
+            let start = end - block.len() as u64;
+            if target >= start && target < end {
+                return hint;
+            }
+            if hint + 1 < len {
+                let (ref next_block, next_end) = self.blocks[hint + 1];
+                let next_start = next_end - next_block.len() as u64;
+                if target >= next_start && target < next_end {
+                    self.last_idx.set(hint + 1);
+                    return hint + 1;
+                }
+            }
+        }
         let idx = self.blocks.partition_point(|&(_, end)| end <= target);
-        debug_assert!(idx < self.blocks.len());
+        debug_assert!(idx < len);
+        self.last_idx.set(idx);
         idx
     }
 
@@ -421,6 +527,7 @@ impl TxStorage {
     fn dequeue_allocated(&mut self, count: usize) {
         debug_assert!(count <= self.length);
         let mut remaining = count;
+        let mut popped = 0usize;
         while remaining > 0 {
             #[expect(
                 clippy::expect_used,
@@ -430,6 +537,7 @@ impl TxStorage {
             if front.len() <= remaining {
                 remaining -= front.len();
                 self.blocks.pop_front();
+                popped += 1;
             } else {
                 front.advance(remaining);
                 remaining = 0;
@@ -438,8 +546,11 @@ impl TxStorage {
         self.length -= count;
         if self.blocks.is_empty() {
             self.head_offset = 0;
+            self.last_idx.set(0);
         } else {
             self.head_offset += count as u64;
+            self.last_idx
+                .set(self.last_idx.get().saturating_sub(popped));
         }
         if count != 0 {
             let old = self.counters.outstanding.fetch_sub(count, Ordering::AcqRel);
@@ -572,7 +683,12 @@ impl Buffer for Storage {
     }
 
     fn enqueue_unallocated(&mut self, count: usize) {
-        self.as_rx_mut().length += count;
+        let rx = self.as_rx_mut();
+        rx.length += count;
+        if rx.contiguous_end < rx.head + rx.length {
+            rx.promote_contiguous();
+        }
+        debug_assert!(rx.contiguous_end >= rx.head + rx.length);
     }
 
     fn dequeue_allocated(&mut self, count: usize) {

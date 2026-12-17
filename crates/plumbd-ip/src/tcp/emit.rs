@@ -49,20 +49,21 @@ pub(super) fn emit_scattered(
         debug_assert!(segment_size.is_none());
         return emit(arena, output, ip, repr);
     }
-    let count = storage.segment_count(range.clone());
-    let scattered = segment_size.is_some() || (ip.buffer_len() > 4096 && count <= 64);
+    let count = (segment_size.is_some() || ip.buffer_len() > 4096)
+        .then(|| storage.segment_count(range.clone()))
+        .filter(|&n| segment_size.is_some() || n <= 64);
     let offload_checksum = offload.uses_checksum_offload();
     let ip_header_len = ip.header_len();
     let tcp_header_len = repr.header_len();
     let header_len = ip_header_len + tcp_header_len;
-    let cost = if scattered {
+    let cost = if let Some(count) = count {
         crate::storage::charge(header_len) + range.len() + count * std::mem::size_of::<Bytes>()
     } else {
         crate::storage::charge(ip.buffer_len())
     };
     let permit = output.try_reserve(cost).map_err(|e| (e, cost))?;
-    let parts = scattered.then(|| storage.segments(range.clone(), count));
-    let len = if scattered {
+    let parts = count.map(|count| storage.segments(range.clone(), count));
+    let len = if parts.is_some() {
         header_len
     } else {
         ip.buffer_len()

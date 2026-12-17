@@ -19,6 +19,63 @@ fn run(stack: IpStack) -> (IpSockets, Running) {
     (stack.sockets(), Running::start(stack))
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_tcp_replays_a_prefix_and_streams_across_receive_windows() -> std::io::Result<()> {
+    let flow = test_flow(false, 443, 8080);
+    let (a, b) = memory::pair(8);
+    // Both stacks own a device. Keep the link up until both have drained
+    // so the first stack to exit cannot signal device EOF to the other.
+    let link = (a.1.clone(), b.1.clone());
+    let (client, left) = run(stack(flow.source, vec![a]));
+    let (server, right) = run(stack(flow.destination, vec![b]));
+    let dialer = client.routed_dialer();
+    let mut listener = server.bind_tcp(flow.destination)?.listen()?;
+    let (mut source, mut first) =
+        tokio::try_join!(dialer.connect(flow.destination), listener.accept())?;
+    let (mut sink, second) = tokio::try_join!(dialer.connect(flow.destination), listener.accept())?;
+
+    source.write_all(b"prefix and tail").await?;
+    let mut sniffed = [0; 6];
+    first.stream.read_exact(&mut sniffed).await?;
+    let counters = plumbd_core::TrafficCounters::new();
+    let relay = first
+        .stream
+        .as_mut()
+        .take_over(
+            &mut Bytes::copy_from_slice(&sniffed),
+            &mut Some(second.stream),
+            &counters,
+        )
+        .unwrap();
+    let payload: Vec<u8> = (0..=255).cycle().take(512 * 1024 + 7).collect();
+    let send = async {
+        source.write_all(&payload).await?;
+        source.shutdown().await?;
+        let mut reply = Vec::new();
+        source.read_to_end(&mut reply).await?;
+        assert_eq!(reply, b"ack");
+        Ok(())
+    };
+    let receive = async {
+        let mut data = Vec::new();
+        sink.read_to_end(&mut data).await?;
+        assert_eq!(data.strip_prefix(b"prefix and tail"), Some(&payload[..]));
+        sink.write_all(b"ack").await?;
+        sink.shutdown().await
+    };
+    tokio::try_join!(relay, send, receive)?;
+    let stats = counters.snapshot();
+    assert_eq!(
+        stats.tx_bytes,
+        (b"prefix and tail".len() + payload.len()) as u64
+    );
+    assert_eq!(stats.rx_bytes, 3);
+    drop((source, sink, listener));
+    tokio::join!(left.drain(), right.drain());
+    drop(link);
+    Ok(())
+}
+
 #[test]
 fn ports_are_scoped_by_stack_address_and_transport() {
     let flow = test_flow(false, 8080, 0);

@@ -6,8 +6,8 @@ publish.workspace = true
 
 [dependencies]
 ahash.workspace = true
+blake3.workspace = true
 bytes.workspace = true
-crossbeam-queue.workspace = true
 fearless_simd.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true

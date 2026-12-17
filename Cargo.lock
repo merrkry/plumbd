@@ -3132,8 +3132,8 @@ name = "plumbd-ip"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "blake3",
  "bytes",
- "crossbeam-queue",
  "fearless_simd",
  "futures-util",
  "parking_lot 0.13.0",
