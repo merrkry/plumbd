@@ -23,13 +23,15 @@ impl<C> Outcome<C> {
     pub fn hijack_dns(handler: &types::DnsHandler) -> Self {
         Self::HijackDns(engine::DnsTarget::Handler(handler.clone()))
     }
+}
 
-    fn into_wire(self, wrap: fn(C) -> engine::Connection) -> engine::RouteDecision {
+impl<C: Connection> Outcome<C> {
+    fn into_wire(self) -> engine::RouteDecision {
         engine::RouteDecision::Complete(match self {
             Self::Forward(outbound, destination) => {
                 return engine::RouteDecision::Forward((outbound, destination));
             }
-            Self::Relay(c) => engine::Outcome::Relay(wrap(c)),
+            Self::Relay(c) => engine::Outcome::Relay(c.into_connection()),
             Self::HijackDns(dns) => engine::Outcome::HijackDns(dns),
             Self::Reject => engine::Outcome::Reject,
             Self::Drop => engine::Outcome::Drop,
@@ -63,17 +65,22 @@ pub trait Connection: wire::Transport {}
 impl Connection for TcpConnection {}
 impl Connection for UdpConnection {}
 
-mod wire {
+pub(crate) mod wire {
     use super::{Result, TcpConnection, UdpConnection, engine, types};
 
     pub trait Transport: Sized {
         fn as_input(&self) -> engine::RequestInput<'_>;
+        fn into_connection(self) -> engine::Connection;
         fn from_relay(conn: engine::Connection) -> Result<Self>;
     }
 
     impl Transport for TcpConnection {
         fn as_input(&self) -> engine::RequestInput<'_> {
             engine::RequestInput::Tcp(self)
+        }
+
+        fn into_connection(self) -> engine::Connection {
+            engine::Connection::Tcp(self)
         }
 
         fn from_relay(conn: engine::Connection) -> Result<Self> {
@@ -87,6 +94,10 @@ mod wire {
     impl Transport for UdpConnection {
         fn as_input(&self) -> engine::RequestInput<'_> {
             engine::RequestInput::Udp(self)
+        }
+
+        fn into_connection(self) -> engine::Connection {
+            engine::Connection::Udp(self)
         }
 
         fn from_relay(conn: engine::Connection) -> Result<Self> {
@@ -180,9 +191,7 @@ pub fn tcp_handler(
     callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<Outcome<TcpConnection>> + 'static,
 ) -> Result<types::SessionHandler> {
     register_handler(types::Transports::Tcp, async move |info, request| {
-        Ok(callback(info, request)
-            .await?
-            .into_wire(engine::Connection::Tcp))
+        Ok(callback(info, request).await?.into_wire())
     })
 }
 
@@ -190,9 +199,7 @@ pub fn udp_handler(
     callback: impl AsyncFn(SessionInfo, IncomingRequest<'_>) -> Result<Outcome<UdpConnection>> + 'static,
 ) -> Result<types::SessionHandler> {
     register_handler(types::Transports::Udp, async move |info, request| {
-        Ok(callback(info, request)
-            .await?
-            .into_wire(engine::Connection::Udp))
+        Ok(callback(info, request).await?.into_wire())
     })
 }
 
@@ -204,12 +211,8 @@ pub fn handler(
     register_handler(
         types::Transports::Both,
         async move |info, request| match info.protocol {
-            types::TransportProtocol::Tcp => {
-                Ok(tcp(info, request).await?.into_wire(engine::Connection::Tcp))
-            }
-            types::TransportProtocol::Udp => {
-                Ok(udp(info, request).await?.into_wire(engine::Connection::Udp))
-            }
+            types::TransportProtocol::Tcp => Ok(tcp(info, request).await?.into_wire()),
+            types::TransportProtocol::Udp => Ok(udp(info, request).await?.into_wire()),
         },
     )
 }

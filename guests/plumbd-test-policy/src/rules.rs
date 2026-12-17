@@ -29,10 +29,7 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, FetchEr
         .await
         .map_err(|e| LoadError::Io(format!("{e:?}")))?;
     let data = Blob::from_file(&file, input_limit()).await?;
-    let ips = Geoip::load(&data)
-        .await?
-        .select(vec!["test".into()])
-        .await?;
+    let ips = Geoip::load(&data).await?.select(["test"]).await?;
 
     let db = Remote::new(&format!("http://{authority}/geosite.dat"))?
         .via(outbound)
@@ -46,21 +43,18 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, FetchEr
         truncated,
         Err(FetchError::Storage(StorageError::Io(_)))
     ));
-    let first = db.select(vec!["one".into()]).await?;
-    let second = db.select(vec!["two".into()]).await?;
+    let first = db.select(["one"]).await?;
+    let second = db.select(["two"]).await?;
     assert!(first.matches("a.local"));
     assert!(!second.matches("a.local"));
-    let domains = DomainSet::union(vec![&first, &second]).await?;
+    let domains = DomainSet::union([&first, &second]).await?;
     assert!(domains.matches("a.local"));
     Ok(Allow { domains, ips })
 }
 
 pub async fn updates(outbound: &Outbound, url: &str, phase: &str) -> Result<(), FetchError> {
     let mut feed = Subscription::cached("sites", async |source| {
-        Geosite::load(source)
-            .await?
-            .select(vec!["one".into()])
-            .await
+        Geosite::load(source).await?.select(["one"]).await
     })?;
     if phase == "offline" {
         let Some(restored) = feed.restore().await? else {
@@ -76,7 +70,7 @@ pub async fn updates(outbound: &Outbound, url: &str, phase: &str) -> Result<(), 
         });
         let blob = Blob::read(reader, input_limit()).await?;
         let db = Geosite::load(&blob).await?;
-        assert!(db.select(vec!["one".into()]).await?.matches("c.local"));
+        assert!(db.select(["one"]).await?.matches("c.local"));
         let installed = feed.install(&blob).await?;
         assert!(installed.matches("c.local"));
         assert!(

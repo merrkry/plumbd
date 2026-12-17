@@ -1,4 +1,8 @@
-use crate::{DomainEndpoint, engine, spawn_local, types};
+use crate::{
+    Connection, DomainEndpoint,
+    address::{ipv6_from_parts, ipv6_to_parts},
+    engine, spawn_local, types,
+};
 use std::{future::Future, net::SocketAddr, pin::pin, rc::Rc};
 use wit_bindgen::{StreamReader, StreamResult};
 type Result<T> = std::result::Result<T, types::EngineError>;
@@ -180,10 +184,9 @@ impl Dialer {
     }
 }
 
-fn opener<T: 'static>(
+fn opener<T: Connection + 'static>(
     mut requests: StreamReader<engine::Dial>,
     open: impl AsyncFnOnce(types::Endpoint) -> Result<T> + 'static,
-    wrap: fn(T) -> engine::Connection,
 ) {
     spawn_local(async move {
         if let Some(engine::Dial {
@@ -193,7 +196,7 @@ fn opener<T: 'static>(
         }) = requests.next().await
             && let Some(result) = until_cancelled(open(destination), || request.cancelled()).await
         {
-            engine::finish_dial(request, result.map(wrap));
+            engine::finish_dial(request, result.map(T::into_connection));
         }
     });
 }
@@ -241,7 +244,7 @@ impl TcpConnection {
         open: impl AsyncFnOnce(types::Endpoint) -> Result<Self> + 'static,
     ) -> Result<Self> {
         let lazy = engine::lazy_tcp(&target)?;
-        opener(lazy.requests, open, engine::Connection::Tcp);
+        opener(lazy.requests, open);
         Ok(lazy.conn)
     }
 
@@ -260,7 +263,7 @@ impl UdpConnection {
         open: impl AsyncFnOnce(types::Endpoint) -> Result<Self> + 'static,
     ) -> Result<Self> {
         let lazy = engine::lazy_udp(&target)?;
-        opener(lazy.requests, open, engine::Connection::Udp);
+        opener(lazy.requests, open);
         Ok(lazy.conn)
     }
 
@@ -313,15 +316,12 @@ impl From<SocketAddr> for types::SocketAddress {
     fn from(addr: SocketAddr) -> Self {
         match addr {
             SocketAddr::V4(a) => Self::Ipv4((u32::from(*a.ip()), a.port())),
-            SocketAddr::V6(a) => {
-                let ip = u128::from(*a.ip());
-                Self::Ipv6(types::Ipv6SocketAddress {
-                    address: ((ip >> 64) as u64, ip as u64),
-                    port: a.port(),
-                    flow_info: a.flowinfo(),
-                    scope_id: a.scope_id(),
-                })
-            }
+            SocketAddr::V6(a) => Self::Ipv6(types::Ipv6SocketAddress {
+                address: ipv6_to_parts(*a.ip()),
+                port: a.port(),
+                flow_info: a.flowinfo(),
+                scope_id: a.scope_id(),
+            }),
         }
     }
 }
@@ -332,15 +332,12 @@ impl From<types::SocketAddress> for SocketAddr {
             types::SocketAddress::Ipv4((ip, port)) => {
                 Self::new(std::net::Ipv4Addr::from(ip).into(), port)
             }
-            types::SocketAddress::Ipv6(a) => {
-                let ip = u128::from(a.address.0) << 64 | u128::from(a.address.1);
-                Self::V6(std::net::SocketAddrV6::new(
-                    ip.into(),
-                    a.port,
-                    a.flow_info,
-                    a.scope_id,
-                ))
-            }
+            types::SocketAddress::Ipv6(a) => Self::V6(std::net::SocketAddrV6::new(
+                ipv6_from_parts(a.address),
+                a.port,
+                a.flow_info,
+                a.scope_id,
+            )),
         }
     }
 }

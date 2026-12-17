@@ -2,7 +2,7 @@ pub use crate::types::Endpoint;
 use crate::types::{self, EngineError, HostAddr};
 pub use plumbd_address::DomainEndpoint;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
 };
 
@@ -12,14 +12,26 @@ impl From<std::net::AddrParseError> for EngineError {
     }
 }
 
+impl From<ipnet::AddrParseError> for EngineError {
+    fn from(error: ipnet::AddrParseError) -> Self {
+        Self::InvalidConfig(error.to_string())
+    }
+}
+
+pub(crate) fn ipv6_to_parts(ip: Ipv6Addr) -> (u64, u64) {
+    let bits = ip.to_bits();
+    ((bits >> 64) as u64, bits as u64)
+}
+
+pub(crate) fn ipv6_from_parts((hi, lo): (u64, u64)) -> Ipv6Addr {
+    Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo))
+}
+
 impl From<IpAddr> for types::IpAddress {
     fn from(ip: IpAddr) -> Self {
         match ip {
             IpAddr::V4(ip) => Self::V4(ip.to_bits()),
-            IpAddr::V6(ip) => {
-                let bits = ip.to_bits();
-                Self::V6(((bits >> 64) as u64, bits as u64))
-            }
+            IpAddr::V6(ip) => Self::V6(ipv6_to_parts(ip)),
         }
     }
 }
@@ -27,11 +39,39 @@ impl From<IpAddr> for types::IpAddress {
 impl From<types::IpAddress> for IpAddr {
     fn from(ip: types::IpAddress) -> Self {
         match ip {
-            types::IpAddress::V4(bits) => std::net::Ipv4Addr::from_bits(bits).into(),
-            types::IpAddress::V6((hi, lo)) => {
-                std::net::Ipv6Addr::from_bits((u128::from(hi) << 64) | u128::from(lo)).into()
-            }
+            types::IpAddress::V4(bits) => Ipv4Addr::from_bits(bits).into(),
+            types::IpAddress::V6(parts) => ipv6_from_parts(parts).into(),
         }
+    }
+}
+
+impl From<ipnet::IpNet> for types::IpPrefix {
+    fn from(net: ipnet::IpNet) -> Self {
+        Self {
+            address: net.addr().to_string(),
+            prefix: net.prefix_len(),
+        }
+    }
+}
+
+impl From<ipnet::Ipv4Net> for types::IpPrefix {
+    fn from(net: ipnet::Ipv4Net) -> Self {
+        ipnet::IpNet::V4(net).into()
+    }
+}
+
+impl From<ipnet::Ipv6Net> for types::IpPrefix {
+    fn from(net: ipnet::Ipv6Net) -> Self {
+        ipnet::IpNet::V6(net).into()
+    }
+}
+
+/// Parse a CIDR prefix, preserving host bits (for example interface addresses).
+impl FromStr for types::IpPrefix {
+    type Err = EngineError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(raw.parse::<ipnet::IpNet>()?.into())
     }
 }
 
@@ -165,5 +205,32 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn ip_prefixes_validate_and_preserve_host_bits() -> Result<(), EngineError> {
+        let v4: types::IpPrefix = "198.18.0.1/24".parse()?;
+        assert_eq!(v4.address, "198.18.0.1");
+        assert_eq!(v4.prefix, 24);
+
+        let v6: types::IpPrefix = "2001:db8::1/64".parse()?;
+        assert_eq!(v6.address, "2001:db8::1");
+        assert_eq!(v6.prefix, 64);
+
+        for raw in [
+            "192.0.2.1",
+            "192.0.2.1/33",
+            "2001:db8::1/129",
+            "not-an-ip/24",
+        ] {
+            assert!(
+                matches!(
+                    raw.parse::<types::IpPrefix>(),
+                    Err(EngineError::InvalidConfig(_))
+                ),
+                "{raw}"
+            );
+        }
+        Ok(())
     }
 }

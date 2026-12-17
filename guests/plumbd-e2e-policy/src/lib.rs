@@ -4,7 +4,7 @@
 use plumbd_policy_sdk::{
     PolicyHandler, credentials, engine, export_policy, forward, handler, system, types,
 };
-use std::env;
+use std::{env, fmt::Display, str::FromStr};
 
 mod wireguard;
 
@@ -12,6 +12,20 @@ struct E2ePolicy;
 
 fn env_var(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn env_parse<T>(key: &str) -> Result<Option<T>, types::EngineError>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    env_var(key)
+        .map(|raw| {
+            raw.parse::<T>().map_err(|e| {
+                types::EngineError::InvalidConfig(format!("invalid {key} `{raw}`: {e}"))
+            })
+        })
+        .transpose()
 }
 
 fn require_env(key: &str) -> Result<String, types::EngineError> {
@@ -40,19 +54,11 @@ fn parse_credentials(user_key: &str, pass_key: &str) -> Option<types::Credential
 }
 
 fn parse_ip_prefixes(raw: &str) -> Result<Vec<types::IpPrefix>, types::EngineError> {
-    let mut out = Vec::new();
-    for item in raw.split(',').filter(|s| !s.is_empty()) {
-        let (addr, prefix_str) = item.split_once('/').ok_or_else(|| {
-            types::EngineError::InvalidConfig(format!("invalid IP prefix `{item}`"))
-        })?;
-        let prefix: u8 = prefix_str.parse().map_err(|e| {
-            types::EngineError::InvalidConfig(format!("invalid prefix length `{prefix_str}`: {e}"))
-        })?;
-        out.push(types::IpPrefix {
-            address: addr.to_owned(),
-            prefix,
-        });
-    }
+    let out: Vec<types::IpPrefix> = raw
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
     if out.is_empty() {
         return Err(types::EngineError::InvalidConfig(
             "expected at least one IP/PREFIX entry".into(),
@@ -98,7 +104,7 @@ fn xhttp() -> Result<Option<types::XhttpConfig>, types::EngineError> {
 }
 
 fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
-    let system = plumbd_policy_sdk::system().outbound()?;
+    let system = system().outbound()?;
     let kind = env_var("OUTBOUND_KIND").unwrap_or_else(|| "system".to_owned());
     match kind.as_str() {
         "system" => Ok(system),
@@ -153,8 +159,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
                     password,
                     server_name: env_var("OUTBOUND_SNI"),
                     ca_pem: env_var("OUTBOUND_CA_PEM").map(String::into_bytes),
-                    idle_session_timeout_ms: env_var("OUTBOUND_IDLE_TIMEOUT_MS")
-                        .and_then(|v| v.parse().ok()),
+                    idle_session_timeout_ms: env_parse("OUTBOUND_IDLE_TIMEOUT_MS")?,
                     carrier: &system,
                 },
             ))
@@ -169,8 +174,7 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
                     server_name: env_var("OUTBOUND_SNI"),
                     ca_pem: env_var("OUTBOUND_CA_PEM").map(String::into_bytes),
                     obfs_password: env_var("OUTBOUND_OBFS_PASSWORD"),
-                    idle_session_timeout_ms: env_var("OUTBOUND_IDLE_TIMEOUT_MS")
-                        .and_then(|v| v.parse().ok()),
+                    idle_session_timeout_ms: env_parse("OUTBOUND_IDLE_TIMEOUT_MS")?,
                     carrier: &system,
                 },
             ))
@@ -183,12 +187,9 @@ fn setup_outbound() -> Result<types::Outbound, types::EngineError> {
 
 fn tun_config() -> Result<types::TunConfig, types::EngineError> {
     let name = env_var("TUN_NAME").unwrap_or_else(|| "ptest0".to_owned());
-    let mtu: u16 = env_var("TUN_MTU")
-        .unwrap_or_else(|| "1500".to_owned())
-        .parse()
-        .map_err(|e| types::EngineError::InvalidConfig(format!("invalid TUN_MTU: {e}")))?;
+    let mtu = env_parse("TUN_MTU")?.unwrap_or(1500);
     let addresses = parse_ip_prefixes(&require_env("TUN_ADDRESSES")?)?;
-    let udp_idle_timeout_ms = env_var("TUN_UDP_IDLE_TIMEOUT_MS").and_then(|v| v.parse().ok());
+    let udp_idle_timeout_ms = env_parse("TUN_UDP_IDLE_TIMEOUT_MS")?;
     let congestion_control = match env_var("TUN_CONGESTION_CONTROL").as_deref() {
         None => None,
         Some("none") => Some(types::TunCongestionControl::None),

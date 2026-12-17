@@ -1,29 +1,21 @@
-use super::types;
+use super::{http_send, types};
 use plumbd_policy_sdk::{
-    Connection, DnsQuery, HttpRequest, IncomingRequest, Outcome, dns::record_type, engine, forward,
-    http_types, spawn_local, tcp_handler,
+    Connection, DnsQuery, IncomingRequest, Outcome, dns::record_type, engine, forward, http_types,
+    spawn_local, tcp_handler,
 };
 use std::cell::Cell;
 
 type Result<T> = std::result::Result<T, types::EngineError>;
 
 pub(super) async fn get(outbound: &types::Outbound, authority: &str, path: &str) -> Result<()> {
-    let request = HttpRequest::new(
+    let (status, _) = http_send(
         http_types::Method::Get,
-        http_types::Scheme::Http,
+        Some(outbound),
         authority,
         path,
+        None,
     )
-    .body(None)
-    .map_err(|e| types::EngineError::Other(format!("build request: {e:?}")))?;
-    let response = engine::send_http(outbound, request)
-        .await
-        .map_err(|e| types::EngineError::Other(format!("send request: {e:?}")))?;
-    let status = response.get_status_code();
-    response
-        .read_body(1024)
-        .await
-        .map_err(|e| types::EngineError::Other(format!("read response: {e:?}")))?;
+    .await?;
     assert_eq!(status, 200);
     Ok(())
 }

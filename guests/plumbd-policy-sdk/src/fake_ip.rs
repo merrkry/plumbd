@@ -64,12 +64,6 @@ mod pool;
 
 type Result<T> = std::result::Result<T, EngineError>;
 
-impl From<ipnet::AddrParseError> for EngineError {
-    fn from(error: ipnet::AddrParseError) -> Self {
-        Self::InvalidConfig(error.to_string())
-    }
-}
-
 /// Each enabled family has its own pool. Host bits in the CIDRs are ignored.
 /// IPv4 skips network and broadcast addresses on prefixes shorter than /31.
 /// IPv6 skips the subnet address on prefixes shorter than /127.
@@ -187,13 +181,7 @@ impl FakeIp {
         [&self.0.ipv4, &self.0.ipv6]
             .into_iter()
             .flatten()
-            .map(|pool| {
-                let net = pool.borrow().net;
-                IpPrefix {
-                    address: net.network().to_string(),
-                    prefix: net.prefix_len(),
-                }
-            })
+            .map(|pool| IpPrefix::from(pool.borrow().net.trunc()))
     }
 
     /// Answer an IN query selected by policy. Return `None` for unsupported
