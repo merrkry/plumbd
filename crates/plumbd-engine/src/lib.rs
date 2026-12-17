@@ -260,48 +260,6 @@ impl Engine {
         self.inner.registry.reset_pools();
     }
 
-    /// Stop accepting new resources and drain all entry points (inbounds and
-    /// already-accepted sessions, including in-flight policy routing calls) while
-    /// keeping service resources (outbounds) alive.
-    ///
-    /// Returns `true` if all entry points drained before `timeout`, or `false` if
-    /// `timeout` elapsed first or the engine was aborted.
-    pub async fn drain_entry_points(&self, timeout: Option<Duration>) -> bool {
-        if matches!(self.phase(), EnginePhase::Aborting | EnginePhase::Stopped) {
-            return false;
-        }
-        self.inner.registry.stop_accepting();
-        self.inner.phase.send_if_modified(|p| {
-            if *p == EnginePhase::Running {
-                *p = EnginePhase::Draining;
-                true
-            } else {
-                false
-            }
-        });
-
-        let mut phase_rx = self.inner.phase.subscribe();
-        let drain_fut = self.inner.drain_inputs();
-        let aborted_fut = async {
-            let _ = phase_rx
-                .wait_for(|p| matches!(*p, EnginePhase::Aborting | EnginePhase::Stopped))
-                .await;
-        };
-        let sleep_fut = async {
-            match timeout {
-                Some(dur) => tokio::time::sleep(dur).await,
-                None => std::future::pending().await,
-            }
-        };
-
-        tokio::select! {
-            biased;
-            () = aborted_fut => false,
-            () = drain_fut => !matches!(self.phase(), EnginePhase::Aborting | EnginePhase::Stopped),
-            () = sleep_fut => false,
-        }
-    }
-
     /// Drain entry points before services. An earlier timeout tightens an
     /// in-progress drain, escalating to abort when the deadline expires.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {

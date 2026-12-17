@@ -27,8 +27,8 @@ impl Storage {
         let work = startup
             .track()
             .map_err(|_| PolicyError::Startup("startup cancelled before opening storage".into()))?;
-        // Always join the open. If the host aborts setup on timeout, the
-        // detached result must drop the database before releasing the guard.
+        // If startup is cancelled, the detached result must drop the database
+        // before releasing the work guard.
         let (storage, _work) = spawn_blocking(move || (Self::open_blocking(path), work))
             .await
             .map_err(|err| PolicyError::Startup(format!("storage task failed: {err}")))?;

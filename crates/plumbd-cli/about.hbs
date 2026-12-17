@@ -1,0 +1,16 @@
+{{#each licenses}}
+{{id}}
+
+{{#each used_by}}
+{{crate.name}} {{crate.version}}
+{{#if (eq ../id "MPL-2.0")}}
+Source: https://crates.io/api/v1/crates/{{crate.name}}/{{crate.version}}/download
+{{/if}}
+{{/each}}
+
+{{#unless source_path}}
+Standard license text supplied by cargo-about
+{{/unless}}
+{{{text}}}
+
+{{/each}}

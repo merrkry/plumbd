@@ -15,7 +15,6 @@ members = [
   "crates/plumbd-vless",
   "crates/plumbd-hysteria2",
   "crates/plumbd-engine",
-  "crates/plumbd-host",
   "crates/plumbd-policy",
   "crates/plumbd-cli",
   "crates/plumbd-tun-traffic",
@@ -55,6 +54,7 @@ h3-quinn = "0.0.12"
 hdrhistogram = { version = "7.6.0", default-features = false }
 hickory-proto = { version = "0.26.4", default-features = false }
 is = "0.12.1"
+humantime = "2.4.0"
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
@@ -74,7 +74,6 @@ plumbd-core = { path = "crates/plumbd-core" }
 plumbd-dns = { path = "crates/plumbd-dns" }
 plumbd-address = { path = "crates/plumbd-address" }
 plumbd-engine = { path = "crates/plumbd-engine" }
-plumbd-host = { path = "crates/plumbd-host" }
 plumbd-hysteria2 = { path = "crates/plumbd-hysteria2" }
 plumbd-ip = { path = "crates/plumbd-ip" }
 plumbd-netstack = { path = "crates/plumbd-netstack" }

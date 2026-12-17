@@ -9,7 +9,6 @@ anyhow.workspace = true
 clap.workspace = true
 plumbd-core.workspace = true
 plumbd-engine.workspace = true
-plumbd-host.workspace = true
 tokio = { workspace = true, features = [
   "io-util",
   "macros",

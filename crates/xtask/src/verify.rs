@@ -271,7 +271,6 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
         "plumbd-anytls",
         "plumbd-hysteria2",
         "plumbd-engine",
-        "plumbd-host",
         "plumbd-policy",
     ];
     for name in &packages.package {
@@ -328,9 +327,6 @@ pub fn features(root: &Path, packages: &Packages) -> Result<()> {
     if packages.includes("plumbd-policy") {
         verify_pulley_features(root)?;
     }
-    if packages.includes("plumbd-host") {
-        verify_host_features(root)?;
-    }
     Ok(())
 }
 
@@ -370,7 +366,7 @@ fn minimal_tests(root: &Path) -> Result<()> {
             "plumbd-policy",
             "--no-default-features",
             "--features",
-            "cranelift,host",
+            "cranelift",
             "--test",
             "policy",
             "--",
@@ -458,31 +454,9 @@ fn verify_pulley_features(root: &Path) -> Result<()> {
                     line.trim()
                 );
             }
-            if line.contains("plumbd-host ") {
-                bail!(
-                    "mobile Pulley build unexpectedly depends on `plumbd-host`: {}",
-                    line.trim()
-                );
-            }
         }
     }
 
-    Ok(())
-}
-
-fn verify_host_features(root: &Path) -> Result<()> {
-    let host_tree = cargo_tree_features(
-        root,
-        &["tree", "--locked", "-p", "plumbd-host", "-f", "{p} [{f}]"],
-    )?;
-    for line in host_tree.lines() {
-        if line.contains("plumbd-") && line_has_inbound_feature(line) {
-            bail!(
-                "plumbd-host unexpectedly enabled an inbound feature: {}",
-                line.trim()
-            );
-        }
-    }
     Ok(())
 }
 
@@ -519,7 +493,7 @@ mod tests {
 
     #[test]
     fn host_test_targets_and_features_do_not_select_sdk_tests() {
-        for args in [["--test", "host"], ["--features", "http-inbound"]] {
+        for args in [["--test", "engine"], ["--features", "http-inbound"]] {
             let Task::Test(test) =
                 Cli::parse_from(["xtask", "test"].into_iter().chain(args)).command
             else {

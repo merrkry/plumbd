@@ -24,7 +24,7 @@ runs:
           prefix="deps-cargo-$platform-$GITHUB_JOB"
           hash="${{ hashFiles('Cargo.lock', 'guests/Cargo.lock') }}"
         else
-          rust_version="$(mise exec rust -- rustc --version | cut -d ' ' -f 2)"
+          rust_version="$(mise exec -- rustc --version | cut -d ' ' -f 2)"
           prefix="build-$platform-$rust_version-$SCOPE"
           if [[ "$SCOPE" == guests ]]; then
             paths=(guests/target '!guests/target/wasm32-wasip3/doc')

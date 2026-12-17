@@ -3,10 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use plumbd_core::{Endpoint, TunConfig};
 use plumbd_engine::{
-    Engine, Forward, IpCidr, Protocol, Routing, Rule, Server, TableId, Transports, WireGuard,
-    WireGuardConfig, WireGuardPeer,
+    Engine, Forward, Inbound, IpCidr, IpStack, Protocol, Routing, Rule, Server, TableId,
+    Transports, WireGuard, WireGuardConfig, WireGuardPeer,
 };
-use plumbd_host::{Lifetime, hold_until_shutdown};
+
 use std::{env, net::Ipv4Addr};
 
 fn cidr(prefix: &str) -> Result<IpCidr> {
@@ -47,7 +47,11 @@ async fn link(engine: &Engine, mtu: u16, side: &str, id: u8) -> Result<WireGuard
     )?)
 }
 
-pub(super) async fn start(engine: &Engine, config: TunConfig, path: &str) -> Result<Lifetime> {
+pub(super) async fn start(
+    engine: &Engine,
+    config: TunConfig,
+    path: &str,
+) -> Result<(IpStack, Option<Inbound>)> {
     ensure!(
         crate::netns::in_isolated_netns()?,
         "WireGuard fixture requires an isolated namespace"
@@ -100,5 +104,5 @@ pub(super) async fn start(engine: &Engine, config: TunConfig, path: &str) -> Res
         None
     };
     tracing::info!("WireGuard path ready");
-    Ok(hold_until_shutdown((stack, listener)))
+    Ok((stack, listener))
 }

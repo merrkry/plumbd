@@ -30,7 +30,7 @@ const PARENT_NETNS_ENV: &str = "PLUMBD_TUN_PARENT_NETNS";
 /// Selects how TUN tests and benchmarks launch the Plumbd datapath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum RunnerMode {
-    /// Full end-to-end `plumbd run --policy <plumbd_e2e_policy.wasm>` including
+    /// Full end-to-end `plumbd <plumbd_e2e_policy.wasm>` including
     /// WASI 0.3 async handoff and `plumbd-policy-sdk` guest routing.
     Wasi,
     /// Native Rust `xtask tun-fixture` driving `plumbd-engine` directly without WASI.
@@ -304,7 +304,7 @@ pub enum TunPath<'a> {
     WireGuard(&'a [(&'static str, String)]),
 }
 
-/// Managed Plumbd daemon process (`plumbd run --policy <wasm>` or `xtask tun-fixture`)
+/// Managed Plumbd daemon process (`plumbd <wasm>` or `xtask tun-fixture`)
 /// with structured JSON stderr event reader and `SIGKILL` cleanup on drop.
 pub struct PlumbdDaemon {
     child: Child,
@@ -334,12 +334,8 @@ impl PlumbdDaemon {
                 c.args([
                     "--log-format",
                     "json",
-                    "run",
-                    "--policy",
-                    &artifacts.e2e_policy_wasm.to_string_lossy(),
-                    "--no-subprocess",
                     "--shutdown-timeout",
-                    &shutdown_timeout.to_string(),
+                    &format!("{shutdown_timeout}s"),
                     "--env",
                     "INBOUND_KIND=tun",
                     "--env",
@@ -367,6 +363,7 @@ impl PlumbdDaemon {
                         }
                     }
                 }
+                c.arg(&artifacts.e2e_policy_wasm);
                 c
             }
             RunnerMode::Native => {
@@ -400,7 +397,7 @@ impl PlumbdDaemon {
         Self::spawn_with_cmd(cmd.env("RUST_LOG", rust_log))
     }
 
-    /// Spawn `plumbd --log-format json run --policy <wasm>` with explicit `--env` pairs.
+    /// Spawn `plumbd --log-format json <wasm>` with explicit `--env` pairs.
     pub fn spawn_policy(
         plumbd_bin: &Path,
         policy_wasm: &Path,
@@ -412,17 +409,13 @@ impl PlumbdDaemon {
         cmd.args([
             "--log-format",
             "json",
-            "run",
-            "--policy",
-            &policy_wasm.to_string_lossy(),
-            "--no-subprocess",
             "--shutdown-timeout",
-            &shutdown_timeout.to_string(),
+            &format!("{shutdown_timeout}s"),
         ]);
         for (k, v) in envs {
             cmd.args(["--env", &format!("{k}={v}")]);
         }
-        cmd.env("RUST_LOG", rust_log);
+        cmd.arg(policy_wasm).env("RUST_LOG", rust_log);
         Self::spawn_with_cmd(&mut cmd)
     }
 

@@ -44,6 +44,12 @@ struct TestPolicy;
 
 impl PolicyHandler for TestPolicy {
     async fn run() -> Result<(), types::EngineError> {
+        if env_var("PLUMBD_PRINT_ARGS").is_some() {
+            for arg in std::env::args() {
+                println!("{arg}");
+            }
+            return Ok(());
+        }
         if env_var("PLUMBD_SPIN").as_deref() == Some("1") {
             let mut acc = 0u64;
             loop {

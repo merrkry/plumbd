@@ -46,7 +46,7 @@ pub struct TunTestArgs {
     /// Test profile: `quick` (MTU 1500/9000) or `stress` (MTU 1280/1500/9000/65535).
     #[arg(long, value_enum, default_value_t = TunProfile::Quick)]
     pub profile: TunProfile,
-    /// Runner mode: `wasi` (real `plumbd run --policy <wasm>`) or `native` (`xtask tun-fixture`).
+    /// Runner mode: `wasi` (real `plumbd <wasm>`) or `native` (`xtask tun-fixture`).
     #[arg(long, value_enum, default_value_t = RunnerMode::Wasi)]
     pub runner: RunnerMode,
     /// Build and test release binaries instead of debug binaries.
