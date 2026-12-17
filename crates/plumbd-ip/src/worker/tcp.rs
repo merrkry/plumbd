@@ -3,7 +3,7 @@ use crate::{
     endpoint::IpContext,
     packet::{FlowId, FlowKey, Packet, RouteKey, TcpKey},
     sockets::{Connect, Listener, TcpOwner, TcpSocket},
-    stack::Ingress,
+    stack::{Ingress, QueueOwner},
     tcp,
     transmit::Transmit,
 };
@@ -22,6 +22,7 @@ enum Pending {
 pub(super) struct TcpEntry {
     _session: Option<crate::fragments::Session>,
     _owner: Option<TcpOwner>,
+    queue_owner: Option<QueueOwner>,
     wait: Option<BoxFuture<'static, io::Result<()>>>,
     pub connection: tcp::Connection,
     pub generation: u64,
@@ -67,10 +68,16 @@ struct TcpPath<'a> {
 }
 
 impl Ingress {
-    fn tcp_path(&self, id: usize, key: TcpKey, port: Option<&TcpSocket>) -> TcpPath<'_> {
+    fn tcp_path(
+        &self,
+        id: usize,
+        key: TcpKey,
+        port: Option<&TcpSocket>,
+        routes: &mut crate::routing::RouteCache,
+    ) -> TcpPath<'_> {
         let index = if key.local {
             port.and_then(|p| p.bound)
-                .or_else(|| self.ports.router.egress(key.flow.source.ip()).ok())
+                .or_else(|| routes.get().egress(key.flow.source.ip().into()))
         } else {
             Some(self.index)
         };
@@ -98,21 +105,26 @@ impl Worker {
     pub(super) fn abort_all_tcp(&mut self, now: Instant) {
         self.clear_udp();
         for (key, mut entry) in self.tcp.drain() {
-            let path = self
-                .context
-                .ingress
-                .tcp_path(self.id, key, entry.port.as_ref());
+            let path =
+                self.context
+                    .ingress
+                    .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
             entry.connection.set_link(path.link);
             entry
                 .connection
                 .abort_and_emit(now, path.output, &mut self.arena);
         }
         self.half_open_tcp = 0;
+        self.intercepted_tcp = 0;
         self.timers.clear();
     }
 
     pub(super) fn remove_tcp(&mut self, key: &TcpKey) -> Option<TcpEntry> {
         let entry = self.tcp.remove(key)?;
+        if !key.local {
+            debug_assert!(self.intercepted_tcp > 0);
+            self.intercepted_tcp -= 1;
+        }
         if entry.pending.is_some() {
             debug_assert!(self.half_open_tcp > 0);
             self.half_open_tcp -= 1;
@@ -124,7 +136,13 @@ impl Worker {
         Some(entry)
     }
 
-    pub(super) fn drive_tcp(&mut self, key: TcpKey, generation: u64, now: Instant) {
+    pub(super) fn drive_tcp(
+        &mut self,
+        key: TcpKey,
+        generation: u64,
+        now: Instant,
+        from_runnable: bool,
+    ) {
         let contended = self.tcp.len() + self.udp.len() > 1;
         let Some(entry) = self
             .tcp
@@ -139,12 +157,14 @@ impl Worker {
         self.blocked.remove(entry.blocked.take());
 
         entry.wait = None;
-        let path = self
-            .context
-            .ingress
-            .tcp_path(self.id, key, entry.port.as_ref());
+        let path =
+            self.context
+                .ingress
+                .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
         entry.connection.set_link(path.link);
-        entry.connection.begin_turn();
+        if from_runnable {
+            entry.connection.consume_ready();
+        }
         if let Some(Pending::Dial(result)) = &mut entry.pending {
             let waker = entry.connection.waker();
             if result
@@ -189,6 +209,11 @@ impl Worker {
 
         match turn.progress {
             tcp::Progress::Idle(deadline) => {
+                if entry.connection.is_time_wait()
+                    && let Some(owner) = &mut entry.queue_owner
+                {
+                    owner.mark_idle();
+                }
                 entry.deadline = deadline;
                 if let Some(at) = deadline {
                     self.timers.insert((at, generation), key);
@@ -246,6 +271,10 @@ impl Worker {
             || self.tcp.len() >= self.limits.max_tcp_flows
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path TCP worker dispatch passes parsed packet metadata directly"
+    )]
     fn insert_tcp(
         &mut self,
         key: TcpKey,
@@ -254,10 +283,16 @@ impl Worker {
         pending: Pending,
         port: Option<TcpSocket>,
         owner: Option<TcpOwner>,
+        queue_owner: Option<QueueOwner>,
     ) {
         debug_assert_eq!(key.local, owner.is_some());
         debug_assert!(!self.tcp.contains_key(&key));
         self.half_open_tcp += 1;
+        self.intercepted_tcp += usize::from(!key.local);
+        debug_assert_eq!(
+            queue_owner.is_some(),
+            self.context.ingress.link().is_multi_queue()
+        );
         self.tcp.insert(
             key,
             TcpEntry {
@@ -267,6 +302,7 @@ impl Worker {
                         .register(crate::TransportProtocol::Tcp, key.flow)
                 }),
                 _owner: owner,
+                queue_owner,
                 wait: None,
                 connection,
                 generation,
@@ -280,7 +316,12 @@ impl Worker {
     }
 
     pub(super) fn open_tcp(&mut self, request: Connect, now: Instant) {
-        let Connect { flow, port, result } = request;
+        let Connect {
+            flow,
+            port,
+            result,
+            queue_owner,
+        } = request;
         let key = TcpKey { flow, local: true };
         if self.stopping || result.is_closed() {
             return;
@@ -295,7 +336,10 @@ impl Worker {
             return;
         };
         let generation = self.next_generation();
-        let path = self.context.ingress.tcp_path(self.id, key, Some(&port));
+        let path = self
+            .context
+            .ingress
+            .tcp_path(self.id, key, Some(&port), &mut self.routes);
         if path.output.is_none() {
             let _ = result.send(Err(io::ErrorKind::NetworkUnreachable.into()));
             return;
@@ -303,7 +347,7 @@ impl Worker {
         match tcp::Connection::new(
             key,
             path.link,
-            self.ready.clone(),
+            self.events.clone(),
             generation,
             self.pool.clone(),
             tcp::Open::Active,
@@ -316,8 +360,9 @@ impl Worker {
                     Pending::Dial(result),
                     Some(port),
                     Some(owner),
+                    queue_owner,
                 );
-                self.drive_tcp(key, generation, now);
+                self.drive_tcp(key, generation, now, false);
             }
             Err(error) => {
                 let _ = result.send(Err(error));
@@ -325,6 +370,10 @@ impl Worker {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path TCP worker dispatch passes parsed packet metadata directly"
+    )]
     pub(super) fn handle_tcp(
         &mut self,
         packet: Packet<'_>,
@@ -332,21 +381,32 @@ impl Worker {
         verified: bool,
         handler: Option<crate::Handler>,
         local: bool,
+        mut queue_owner: Option<QueueOwner>,
         now: Instant,
     ) -> std::io::Result<bool> {
         let Some((flow, repr)) = packet.tcp_with_checksum(verified) else {
             return Ok(false);
         };
-        let ingress = &self.context.ingress;
-        let owner = ingress.link().owner(RouteKey::tcp(flow));
-        if owner != self.id {
-            self.forward_packet(packet, owner);
-            return Ok(false);
+        let route_key = RouteKey::tcp(flow);
+        if self.context.ingress.link().is_multi_queue()
+            && queue_owner.is_none()
+            && !self.owns_flow(route_key)
+        {
+            let (owner, assigned) = self
+                .context
+                .ingress
+                .link()
+                .assign_owner(route_key, Some(self.id));
+            if owner != self.id {
+                self.forward_packet(packet, owner, assigned);
+                return Ok(false);
+            }
+            queue_owner = assigned;
         }
         let key = TcpKey { flow, local };
         let backing = packet
             .owned_bytes()
-            .or_else(|| frame.map(|frame| &frame.bytes));
+            .or_else(|| frame.and_then(|frame| frame.as_bytes()));
 
         // A pending burst already identifies the worker for this tuple.
         // Its recipient still checks the connection before consuming it.
@@ -358,9 +418,13 @@ impl Worker {
             return Ok(false);
         }
 
-        self.receive_segment(key, &packet.ip, repr, backing, handler, now)
+        self.receive_segment(key, &packet.ip, repr, backing, handler, queue_owner, now)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path TCP worker dispatch passes parsed packet metadata directly"
+    )]
     fn receive_segment(
         &mut self,
         key: TcpKey,
@@ -368,8 +432,27 @@ impl Worker {
         repr: TcpRepr<'_>,
         backing: Option<&Bytes>,
         handler: Option<crate::Handler>,
+        mut queue_owner: Option<QueueOwner>,
         now: Instant,
     ) -> io::Result<bool> {
+        // Pin a reused tuple across removal of its old TIME_WAIT entry.
+        if repr.control == TcpControl::Syn
+            && repr.ack_number.is_none()
+            && queue_owner.is_none()
+            && self.context.ingress.link().is_multi_queue()
+        {
+            let (queue, assigned) = self
+                .context
+                .ingress
+                .link()
+                .assign_owner(RouteKey::tcp(key.flow), Some(self.id));
+            if queue != self.id {
+                // A stale forwarded SYN arrived after the original flow closed.
+                self.stats.forwarding_drops += 1;
+                return Ok(false);
+            }
+            queue_owner = assigned;
+        }
         if !self.stopping
             && repr.control == TcpControl::Syn
             && repr.ack_number.is_none()
@@ -385,7 +468,7 @@ impl Worker {
             && self.half_open_tcp < self.limits.max_half_open_tcp
             && let Some(entry) = self.tcp.get(&key).filter(|e| e.connection.is_time_wait())
         {
-            self.drive_tcp(key, entry.generation, now);
+            self.drive_tcp(key, entry.generation, now, false);
             initial_sequence = self
                 .tcp
                 .get(&key)
@@ -410,7 +493,10 @@ impl Worker {
             } else {
                 None
             };
-            let path = self.context.ingress.tcp_path(self.id, key, None);
+            let path = self
+                .context
+                .ingress
+                .tcp_path(self.id, key, None, &mut self.routes);
             let Some(output) = path.output else {
                 return Ok(false);
             };
@@ -439,22 +525,30 @@ impl Worker {
             let connection = tcp::Connection::new(
                 key,
                 link,
-                self.ready.clone(),
+                self.events.clone(),
                 generation,
                 self.pool.clone(),
                 tcp::Open::Passive { initial_sequence },
             )?;
-            self.insert_tcp(key, connection, generation, pending, None, owner);
+            self.insert_tcp(
+                key,
+                connection,
+                generation,
+                pending,
+                None,
+                owner,
+                queue_owner,
+            );
             #[expect(
                 clippy::expect_used,
                 reason = "only this worker mutates its TCP entries"
             )]
             self.tcp.get_mut(&key).expect("just inserted TCP entry")
         };
-        let path = self
-            .context
-            .ingress
-            .tcp_path(self.id, key, entry.port.as_ref());
+        let path =
+            self.context
+                .ingress
+                .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
         entry.connection.set_link(path.link);
         entry.connection.input_owned(
             ip,
@@ -573,7 +667,11 @@ impl Worker {
             return;
         };
         let link = &self.context.ingress.ports.links[index];
-        let tx = &link.inboxes[link.owner(RouteKey::tcp(batch.flow))];
+        let route_key = RouteKey::tcp(batch.flow);
+        let queue = link
+            .lookup_owner(route_key)
+            .unwrap_or_else(|| link.owner(route_key));
+        let tx = &link.inboxes[queue];
         let total = batch.segments.len();
         let sent = batch.send(tx);
         self.stats.forwarded_packets += sent as u64;
@@ -595,10 +693,10 @@ impl Worker {
             .all(|s| s.header.control != TcpControl::Syn)
             && let Some(entry) = self.tcp.get_mut(&key)
         {
-            let path = self
-                .context
-                .ingress
-                .tcp_path(self.id, key, entry.port.as_ref());
+            let path =
+                self.context
+                    .ingress
+                    .tcp_path(self.id, key, entry.port.as_ref(), &mut self.routes);
             entry.connection.set_link(path.link);
             for segment in batch.segments {
                 entry.connection.input_owned(
@@ -618,6 +716,7 @@ impl Worker {
                     &segment.ip,
                     segment.repr(),
                     Some(&segment.payload),
+                    None,
                     None,
                     now,
                 )? {

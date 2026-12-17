@@ -12,6 +12,7 @@ use crate::{
     packet::{FlowId, TcpKey},
     storage::PacketArena,
     transmit::Transmit,
+    worker::{FlowEvent, FlowWake},
 };
 use bytes::Bytes;
 use futures_util::task::AtomicWaker;
@@ -148,9 +149,7 @@ struct Shared {
     abort: AtomicBool,
     reset: AtomicBool,
     retired: AtomicBool,
-    queued: AtomicBool,
-    ready: mpsc::UnboundedSender<FlowId>,
-    id: FlowId,
+    ready: FlowWake,
     pool: Pool,
 }
 
@@ -165,9 +164,7 @@ impl std::task::Wake for Shared {
 
 impl Shared {
     pub(super) fn wake(&self) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            let _ = self.ready.send(self.id);
-        }
+        self.ready.schedule();
     }
 }
 
@@ -260,7 +257,7 @@ impl Connection {
     pub fn new(
         key: TcpKey,
         link: Link,
-        ready: mpsc::UnboundedSender<FlowId>,
+        ready: mpsc::UnboundedSender<FlowEvent>,
         generation: u64,
         pool: Pool,
         open: Open,
@@ -282,9 +279,7 @@ impl Connection {
             abort: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             retired: AtomicBool::new(false),
-            queued: AtomicBool::new(false),
-            ready,
-            id: FlowId::Tcp(key, generation),
+            ready: FlowWake::new(FlowId::Tcp(key, generation), ready),
             pool: pool.clone(),
         });
         let rx = Storage::rx(pool.clone(), rx_counters);
@@ -410,8 +405,8 @@ impl Connection {
         self.socket.time_wait_reuse(ip, repr)
     }
 
-    pub fn begin_turn(&self) {
-        self.shared.queued.store(false, Ordering::Release);
+    pub fn consume_ready(&self) {
+        self.shared.ready.consume();
     }
 
     fn refresh(&mut self, now: Instant) {

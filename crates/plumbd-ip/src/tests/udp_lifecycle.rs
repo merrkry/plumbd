@@ -90,7 +90,7 @@ async fn paired_interfaces_reassemble_both_ways_and_report_peer_shutdown() {
     let key = test_flow(true, 42000, 3478);
     // Both workers accept incoming traffic. Seed the first datagram before
     // giving the transmit queue to the client worker.
-    let seed = udp::Encoder::new(1280)
+    let seed = udp::Encoder::new(1280, 1)
         .encode(key.source, key.destination, b"start")
         .unwrap();
     client.1.send(seed[0].clone()).await.unwrap();
@@ -157,7 +157,7 @@ async fn replay(actions: &[Action], ipv6: bool, direct: bool, idle: Duration) {
         test_flow(ipv6, 42000, 3479),
         test_flow(ipv6, 42001, 3478),
     ];
-    let encoder = udp::Encoder::new(1500);
+    let encoder = udp::Encoder::new(1500, 1);
     let mut decoder = Decoder::default();
     let mut live: [Option<Live>; 3] = [None, None, None];
     let mut retired: [Option<UdpFlow>; 3] = [None, None, None];

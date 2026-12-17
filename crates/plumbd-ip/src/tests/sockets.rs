@@ -142,7 +142,7 @@ async fn assigning_an_address_enables_local_delivery_and_socket_binding() {
     dialer.with_source(local.ip()).unwrap();
     let _listener = sockets.bind_tcp(local).unwrap().listen().unwrap();
     let udp = sockets.bind_udp(local).unwrap();
-    for frame in udp::Encoder::new(1280)
+    for frame in udp::Encoder::new(1280, 1)
         .encode(flow.source, local, b"local")
         .unwrap()
     {
@@ -256,7 +256,7 @@ async fn addressed_udp_keeps_one_local_port_across_peers() {
         assert_eq!(data, b"request");
     }
 
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     for peer in peers.into_iter().rev() {
         for frame in encoder.encode(peer, local, b"reply").unwrap() {
             input.send(frame).await.unwrap();
@@ -292,7 +292,7 @@ async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
     assert!(payload.is_empty());
     assert_eq!(sent.source.ip(), flow.destination.ip());
     assert_eq!(sent.destination, flow.source);
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     for (port, data) in [(54, &b"wrong"[..]), (53, &b""[..]), (53, &b"ok"[..])] {
         let peer = SocketAddr::new(flow.source.ip(), port);
         for packet in encoder.encode(peer, sent.source, data).unwrap() {
@@ -464,7 +464,7 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
     let (sockets, running) = run(IpStack::new(vec![left, right]).unwrap());
     running.router.apply(&routing).unwrap();
     let socket = sockets.bind_udp(flow.destination).unwrap();
-    let encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280, 1);
     for packet in encoder
         .encode(flow.source, flow.destination, b"left")
         .unwrap()

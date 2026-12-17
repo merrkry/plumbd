@@ -2,7 +2,8 @@
 
 use bytes::Bytes;
 use plumbd_ip::{
-    IpMeta, PacketReceive, PacketSend, ReceiveBuffer, Received, TcpOffload, TransportProtocol,
+    IpMeta, PacketData, PacketSend, ReceiveBuffer, Received, SinglePacketReceive, TcpOffload,
+    TransportProtocol,
 };
 use plumbd_netstack::wire::{Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::{
@@ -18,6 +19,7 @@ use tun_rs::{
 
 const MAX_IP_PACKET: usize = 65575;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+const RX_BUF_LEN: usize = MAX_IP_PACKET + VIRTIO_NET_HDR_LEN;
 
 struct OffloadMetadata {
     checksum_verified: bool,
@@ -111,27 +113,27 @@ pub(crate) fn queues(
         .collect())
 }
 
-impl PacketReceive for Receiver {
+impl SinglePacketReceive for Receiver {
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
         buffer: &mut ReceiveBuffer,
     ) -> Poll<io::Result<Received>> {
-        let length = MAX_IP_PACKET + VIRTIO_NET_HDR_LEN;
         loop {
-            let bytes = buffer.prepare(length);
-            let len = ready!(self.device.poll_recv(cx, bytes))?;
-            let metadata = match normalize(&mut bytes[..len]) {
+            let bytes = buffer.prepare(RX_BUF_LEN);
+            let frame_end = ready!(self.device.poll_recv(cx, bytes))?;
+            let metadata = match normalize(&mut bytes[..frame_end]) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     tracing::debug!(%error, "dropped unsupported offloaded TUN frame");
                     continue;
                 }
             };
-            let (bytes, allocation_size) = buffer.publish_range(VIRTIO_NET_HDR_LEN..len);
+            let buf = buffer.publish(VIRTIO_NET_HDR_LEN..frame_end);
+            let allocation_size = buf.capacity();
             return Poll::Ready(Ok(Received {
                 allocation_size,
-                bytes,
+                data: PacketData::Owned(buf),
                 checksum_verified: metadata.checksum_verified,
                 tcp_segment_size: metadata.tcp_segment_size,
                 udp_segment_size: metadata.udp_segment_size,

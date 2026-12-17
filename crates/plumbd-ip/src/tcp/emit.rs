@@ -126,7 +126,7 @@ pub(super) fn emit_scattered(
     } else if let Some(payload) = parts {
         Transmit::PacketVectors { packet, payload }
     } else {
-        Transmit::Packet(packet)
+        Transmit::Packet(packet.into())
     });
     Ok(())
 }
@@ -148,6 +148,6 @@ pub(super) fn emit(
         repr.emit(&mut tcp, &ip.src_addr(), &ip.dst_addr(), &checksums);
         crate::checksum::fill_tcp(&mut tcp, &ip.src_addr(), &ip.dst_addr());
     });
-    permit.send(Transmit::Packet(packet));
+    permit.send(Transmit::Packet(packet.into()));
     Ok(())
 }

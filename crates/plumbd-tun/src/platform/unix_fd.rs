@@ -6,8 +6,7 @@
 //! deregisters on shutdown.
 
 use crate::Result;
-use plumbd_ip::IpInterface;
-use plumbd_ip::{PacketReceive, PacketSend, ReceiveBuffer, Received};
+use plumbd_ip::{IpInterface, PacketSend, ReceiveBuffer, Received, SinglePacketReceive};
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{Errno, read, write, writev},
@@ -42,7 +41,7 @@ struct ExternalSender {
     fd: Arc<AsyncFd<SharedFd>>,
 }
 
-impl PacketReceive for ExternalReceiver {
+impl SinglePacketReceive for ExternalReceiver {
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
@@ -50,7 +49,8 @@ impl PacketReceive for ExternalReceiver {
     ) -> Poll<io::Result<Received>> {
         loop {
             let mut guard = ready!(self.fd.poll_read_ready(cx))?;
-            match read(&*self.fd.get_ref().0, buffer.prepare(65535)) {
+            let bytes = buffer.prepare(65535);
+            match read(&*self.fd.get_ref().0, bytes) {
                 Ok(0) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -58,8 +58,9 @@ impl PacketReceive for ExternalReceiver {
                     )));
                 }
                 Ok(len) => {
-                    let (bytes, allocation_size) = buffer.publish_range(0..len);
-                    return Poll::Ready(Ok(Received::new(bytes, allocation_size)));
+                    let buf = buffer.publish(0..len);
+                    let size = buf.capacity();
+                    return Poll::Ready(Ok(Received::from_data(buf.into(), size)));
                 }
                 Err(Errno::AGAIN | Errno::INTR) => {
                     guard.clear_ready();

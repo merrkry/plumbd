@@ -1,18 +1,15 @@
 //! Configuration is compiled before publication. Packet lookup and socket
 //! source selection each read one consistent view of the stack.
 use crate::{Handler, InterfaceId, IpCidr, stack::Decision, unicast};
-use parking_lot::RwLock;
 use plumbd_netstack::wire::IpAddress;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
+use tokio::sync::watch;
 
 /// Validate incoming source addresses against the stack's current originated routes.
 /// Loose accepts any unicast return path. Strict requires the receiving interface.
@@ -234,21 +231,82 @@ impl<H> Routing<H> {
     }
 }
 
-struct Compiled {
+#[derive(Clone, Copy, PartialEq)]
+enum CompiledOrigin {
+    All,
+    From(usize),
+    Originated,
+}
+
+#[derive(Clone, Copy)]
+enum CompiledPrefix {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl CompiledPrefix {
+    fn from_cidr(cidr: IpCidr) -> Self {
+        match cidr.address() {
+            IpAddress::Ipv4(ip) => {
+                let len = cidr.prefix_len();
+                let mask = if len == 0 { 0 } else { !0u32 << (32 - len) };
+                Self::V4 {
+                    net: u32::from(ip) & mask,
+                    mask,
+                }
+            }
+            IpAddress::Ipv6(ip) => {
+                let len = cidr.prefix_len();
+                let mask = if len == 0 { 0 } else { !0u128 << (128 - len) };
+                Self::V6 {
+                    net: u128::from(ip) & mask,
+                    mask,
+                }
+            }
+        }
+    }
+
+    fn matches(self, addr: IpAddress) -> bool {
+        match (self, addr) {
+            (Self::V4 { net, mask }, IpAddress::Ipv4(ip)) => u32::from(ip) & mask == net,
+            (Self::V6 { net, mask }, IpAddress::Ipv6(ip)) => u128::from(ip) & mask == net,
+            _ => false,
+        }
+    }
+}
+
+enum CompiledAction {
+    LookupLocal,
+    LookupTable(usize),
+    Noop,
+    Intercept(Handler),
+    Drop,
+}
+
+struct CompiledRule {
+    origin: CompiledOrigin,
+    destination: Option<CompiledPrefix>,
+    action: CompiledAction,
+}
+
+pub(crate) struct Compiled {
     filters: Vec<RpFilter>,
     addresses: Vec<Vec<IpAddress>>,
-    tables: BTreeMap<TableId, Vec<(IpCidr, usize)>>,
-    rules: Vec<Rule<Handler>>,
+    local: Vec<IpAddress>,
+    tables: Vec<Vec<(CompiledPrefix, usize)>>,
+    rules: Vec<CompiledRule>,
+    can_reject: bool,
 }
 
 impl Compiled {
-    fn egress(&self, peer: IpAddress) -> Option<usize> {
-        match self.lookup(Origin::Originated, peer) {
+    pub(crate) fn egress(&self, peer: IpAddress) -> Option<usize> {
+        match self.lookup(CompiledOrigin::Originated, peer) {
             Decision::Forward(index) => Some(index),
             _ => None,
         }
     }
 
+    #[inline]
     fn accepts(&self, ingress: usize, source: IpAddress) -> bool {
         match self.filters[ingress] {
             RpFilter::Disabled => true,
@@ -257,63 +315,103 @@ impl Compiled {
         }
     }
 
-    fn lookup(&self, origin: Origin, destination: IpAddress) -> Decision {
+    #[inline]
+    pub(crate) fn ingress(
+        &self,
+        ingress: usize,
+        source: IpAddress,
+        destination: IpAddress,
+    ) -> Decision {
+        if !self.accepts(ingress, source) {
+            return Decision::Reject;
+        }
+        self.lookup(CompiledOrigin::From(ingress), destination)
+    }
+
+    #[inline]
+    pub(crate) fn rejects_interception(
+        &self,
+        ingress: usize,
+        source: IpAddress,
+        destination: IpAddress,
+    ) -> bool {
+        self.can_reject && matches!(self.ingress(ingress, source, destination), Decision::Reject)
+    }
+
+    fn lookup(&self, origin: CompiledOrigin, destination: IpAddress) -> Decision {
         for rule in &self.rules {
-            if (rule.origin != Origin::All && rule.origin != origin)
-                || rule
-                    .destination
-                    .is_some_and(|p| !p.contains_addr(&destination))
+            if (rule.origin != CompiledOrigin::All && rule.origin != origin)
+                || rule.destination.is_some_and(|p| !p.matches(destination))
             {
                 continue;
             }
             match &rule.action {
-                Action::Drop => return Decision::Reject,
-                Action::Intercept(handler) => return Decision::Intercept(handler.clone()),
-                Action::Lookup(TableId::LOCAL) => {
-                    if self
-                        .addresses
-                        .iter()
-                        .any(|addresses| addresses.contains(&destination))
-                    {
-                        return Decision::Local;
-                    }
+                CompiledAction::Drop => return Decision::Reject,
+                CompiledAction::Intercept(handler) => return Decision::Intercept(handler.clone()),
+                CompiledAction::LookupLocal if self.local.contains(&destination) => {
+                    return Decision::Local;
                 }
-                Action::Lookup(id) => {
-                    if let Some((_, index)) = self.tables.get(id).and_then(|routes| {
-                        routes
-                            .iter()
-                            .find(|(prefix, _)| prefix.contains_addr(&destination))
-                    }) {
+                CompiledAction::LookupTable(slot) => {
+                    if let Some((_, index)) = self.tables[*slot]
+                        .iter()
+                        .find(|(prefix, _)| prefix.matches(destination))
+                    {
                         return Decision::Forward(*index);
                     }
                 }
+                CompiledAction::LookupLocal | CompiledAction::Noop => {}
             }
         }
         Decision::Drop
     }
 }
 
+// Use the same publication for socket wakeups and worker snapshots. A hit
+// only checks the watch version, and never holds a read lock across I/O.
+pub(crate) struct RouteCache {
+    updates: watch::Receiver<Arc<Compiled>>,
+    compiled: Arc<Compiled>,
+}
+
+impl RouteCache {
+    pub(crate) fn new(router: &Router) -> Self {
+        let mut updates = router.current.subscribe();
+        let compiled = updates.borrow_and_update().clone();
+        Self { updates, compiled }
+    }
+
+    pub(crate) fn get(&mut self) -> &Compiled {
+        if self.updates.has_changed().unwrap_or(false) {
+            self.compiled = self.updates.borrow_and_update().clone();
+        }
+        &self.compiled
+    }
+
+    // Idle workers must release handlers removed by a policy update too.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Compiled>> {
+        self.updates.clone()
+    }
+}
+
 #[derive(Clone)]
 pub struct Router {
     interfaces: Arc<[InterfaceId]>,
-    current: Arc<RwLock<Compiled>>,
-    can_reject: Arc<AtomicBool>,
-    changes: tokio::sync::watch::Sender<()>,
+    current: watch::Sender<Arc<Compiled>>,
 }
 
 impl Router {
     pub(crate) fn new(interfaces: Arc<[InterfaceId]>) -> Self {
-        let current = Compiled {
+        let current = Arc::new(Compiled {
             filters: vec![RpFilter::Disabled; interfaces.len()],
             addresses: vec![Vec::new(); interfaces.len()],
-            tables: BTreeMap::new(),
+            local: Vec::new(),
+            tables: Vec::new(),
             rules: Vec::new(),
-        };
+            can_reject: false,
+        });
         Self {
             interfaces,
-            current: Arc::new(RwLock::new(current)),
-            can_reject: Arc::new(AtomicBool::new(false)),
-            changes: tokio::sync::watch::Sender::new(()),
+            current: watch::Sender::new(current),
         }
     }
 
@@ -339,109 +437,111 @@ impl Router {
             self.index(id)
                 .ok_or_else(|| format!("unknown IP interface {}", id.get()))
         };
-        let mut next = Compiled {
-            filters: vec![RpFilter::Disabled; self.interfaces.len()],
-            addresses: vec![Vec::new(); self.interfaces.len()],
-            tables: BTreeMap::new(),
-            rules: Vec::with_capacity(routing.rules.len()),
-        };
+        let mut filters = vec![RpFilter::Disabled; self.interfaces.len()];
+        let mut addresses = vec![Vec::new(); self.interfaces.len()];
+        let mut local = Vec::new();
+        let mut raw_tables: BTreeMap<TableId, Vec<(IpCidr, usize)>> = BTreeMap::new();
+        let mut rules = Vec::with_capacity(routing.rules.len());
+
         for (&id, &filter) in &routing.filters {
-            next.filters[index(id)?] = filter;
+            filters[index(id)?] = filter;
         }
         for (&id, table) in &routing.tables {
             if id == TableId::LOCAL {
                 return Err("the local table is derived from assigned addresses".into());
             }
-            let entries = next.tables.entry(id).or_default();
+            let entries = raw_tables.entry(id).or_default();
             for route in table.routes() {
                 entries.push((route.destination, index(route.interface)?));
             }
         }
         for &(id, prefix) in &routing.addresses {
             let i = index(id)?;
-            next.addresses[i].push(prefix.address());
-            next.tables
+            let addr = prefix.address();
+            addresses[i].push(addr);
+            local.push(addr);
+            raw_tables
                 .entry(TableId::MAIN)
                 .or_default()
                 .push((prefix, i));
         }
-        for entries in next.tables.values_mut() {
+
+        let mut table_slots = HashMap::with_capacity(raw_tables.len());
+        let mut tables = Vec::with_capacity(raw_tables.len());
+        for (id, mut entries) in raw_tables {
             entries.sort_by_key(|(prefix, _)| Reverse(prefix.prefix_len()));
+            let compiled = entries
+                .into_iter()
+                .map(|(prefix, index)| (CompiledPrefix::from_cidr(prefix), index))
+                .collect();
+            table_slots.insert(id, tables.len());
+            tables.push(compiled);
         }
+
         for rule in routing.rules() {
-            if let Origin::From(id) = rule.origin {
-                index(id)?;
-            }
+            let origin = match rule.origin {
+                Origin::All => CompiledOrigin::All,
+                Origin::Originated => CompiledOrigin::Originated,
+                Origin::From(id) => CompiledOrigin::From(index(id)?),
+            };
+            let destination = rule.destination.map(CompiledPrefix::from_cidr);
             let action = match &rule.action {
-                Action::Lookup(id) => Action::Lookup(*id),
-                Action::Drop => Action::Drop,
+                Action::Lookup(TableId::LOCAL) => CompiledAction::LookupLocal,
+                Action::Lookup(id) => table_slots
+                    .get(id)
+                    .copied()
+                    .map_or(CompiledAction::Noop, CompiledAction::LookupTable),
+                Action::Drop => CompiledAction::Drop,
                 Action::Intercept(handler) => match rule.origin {
                     Origin::Originated => {
                         return Err("only incoming packets can be intercepted".into());
                     }
                     Origin::All => {
-                        next.rules.extend(self.interfaces().map(|id| Rule {
-                            origin: Origin::From(id),
-                            destination: rule.destination,
-                            action: Action::Intercept(bind(handler, id)),
+                        rules.extend(self.interfaces().enumerate().map(|(i, id)| CompiledRule {
+                            origin: CompiledOrigin::From(i),
+                            destination,
+                            action: CompiledAction::Intercept(bind(handler, id)),
                         }));
                         continue;
                     }
-                    Origin::From(id) => Action::Intercept(bind(handler, id)),
+                    Origin::From(id) => CompiledAction::Intercept(bind(handler, id)),
                 },
             };
-            next.rules.push(Rule {
-                origin: rule.origin,
-                destination: rule.destination,
+            rules.push(CompiledRule {
+                origin,
+                destination,
                 action,
             });
         }
-        let can_reject = next.filters.iter().any(|f| *f != RpFilter::Disabled)
-            || next
-                .rules
+        let can_reject = filters.iter().any(|f| *f != RpFilter::Disabled)
+            || rules
                 .iter()
-                .any(|rule| matches!(rule.action, Action::Drop));
-        let old = {
-            let mut current = self.current.write();
-            let old = std::mem::replace(&mut *current, next);
-            // Publish under the same lock so concurrent updates cannot reorder the flag.
-            self.can_reject.store(can_reject, Ordering::Release);
-            old
-        };
-        self.changes.send_replace(());
-        drop(old);
+                .any(|rule| matches!(rule.action, CompiledAction::Drop));
+        let next = Arc::new(Compiled {
+            filters,
+            addresses,
+            local,
+            tables,
+            rules,
+            can_reject,
+        });
+        self.current.send_replace(next);
         Ok(())
     }
 
-    /// Only explicit drops and source validation can override a live interception.
-    pub(crate) fn rejects_interception(
-        &self,
-        ingress: usize,
-        ip: &plumbd_netstack::wire::IpRepr,
-    ) -> bool {
-        self.can_reject.load(Ordering::Acquire)
-            && matches!(
-                self.ingress(ingress, ip.src_addr(), ip.dst_addr()),
-                Decision::Reject
-            )
-    }
-
+    #[cfg(test)]
     pub(crate) fn ingress(
         &self,
         ingress: usize,
         source: IpAddress,
         destination: IpAddress,
     ) -> Decision {
-        let config = self.current.read();
-        if !config.accepts(ingress, source) {
-            return Decision::Reject;
-        }
-        config.lookup(Origin::From(self.interfaces[ingress]), destination)
+        self.current.borrow().ingress(ingress, source, destination)
     }
 
     pub(crate) fn egress(&self, peer: IpAddr) -> io::Result<usize> {
         self.current
-            .read()
+            .borrow()
             .egress(peer.into())
             .ok_or(io::ErrorKind::NetworkUnreachable.into())
     }
@@ -455,7 +555,7 @@ impl Router {
         routed_peer: Option<IpAddr>,
         index: Option<usize>,
     ) -> plumbd_core::BoxFuture<'static, io::Result<()>> {
-        let mut changes = self.changes.subscribe();
+        let mut changes = self.current.subscribe();
         if let Some(peer) = routed_peer
             && self.egress(peer).ok() != index
         {
@@ -471,14 +571,14 @@ impl Router {
 
     pub(crate) fn owner(&self, ip: IpAddr) -> Option<usize> {
         self.current
-            .read()
+            .borrow()
             .addresses
             .iter()
             .position(|a| a.contains(&ip.into()))
     }
 
     pub(crate) fn has_address(&self, index: usize, ip: IpAddr) -> bool {
-        self.current.read().addresses[index].contains(&ip.into())
+        self.current.borrow().addresses[index].contains(&ip.into())
     }
 
     pub(crate) fn select(
@@ -487,7 +587,7 @@ impl Router {
         peer: IpAddr,
         preferred: Option<IpAddr>,
     ) -> io::Result<(usize, IpAddr)> {
-        let current = self.current.read();
+        let current = self.current.borrow();
         let index = match bound {
             Some(index) => index,
             None => current

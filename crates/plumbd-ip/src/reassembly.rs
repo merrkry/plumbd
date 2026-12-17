@@ -5,7 +5,7 @@ use plumbd_core::queue::{Capacity, INITIAL_BYTES};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::{sync::watch, time::Instant};
 
-pub(crate) const DEFAULT_BYTES: usize = 4 * INITIAL_BYTES;
+const DEFAULT_BYTES: usize = 4 * INITIAL_BYTES;
 
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Shared>);

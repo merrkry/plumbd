@@ -1,6 +1,6 @@
 //! Bounded, full-duplex IP links. Either end can drive a worker queue.
 
-use crate::{PacketReceive, PacketSend, ReceiveBuffer, Received};
+use crate::{PacketSend, ReceiveBuffer, Received, SinglePacketReceive};
 use bytes::Bytes;
 use std::{
     io,
@@ -32,7 +32,7 @@ impl Receiver {
     }
 }
 
-impl PacketReceive for Receiver {
+impl SinglePacketReceive for Receiver {
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
