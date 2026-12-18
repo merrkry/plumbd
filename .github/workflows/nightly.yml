@@ -143,4 +143,4 @@ jobs:
         run: |
           set -euo pipefail
           mise exec -- cargo check --workspace --exclude plumbd-tun-traffic --locked
-          mise exec -- cargo test --locked -p plumbd-address -p plumbd-core -p plumbd-rules -p plumbd-netstack -p plumbd-ip -p plumbd-tun -p plumbd-proto -p plumbd-dns -p plumbd-ss2022 -p plumbd-anytls -p plumbd-vless -p plumbd-hysteria2
+          mise exec -- cargo test --locked --all-features -p plumbd-address -p plumbd-core -p plumbd-rules -p plumbd-netstack -p plumbd-ip -p plumbd-tun -p plumbd-proto -p plumbd-dns -p plumbd-ss2022 -p plumbd-anytls -p plumbd-vless -p plumbd-hysteria2

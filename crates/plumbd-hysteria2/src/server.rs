@@ -1021,7 +1021,14 @@ mod tests {
             quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(raw_tls)).unwrap();
         let mut raw_cfg = quinn::ClientConfig::new(Arc::new(raw_quic));
         raw_cfg.transport_config(crate::quinn_transport_config(256, 32 * 1024 * 1024));
-        let mut raw_ep = quinn::Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+        // Endpoint::client requests dual-stack mode, which Windows rejects on ::1.
+        let mut raw_ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std::net::UdpSocket::bind((addr.ip(), 0)).unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
         raw_ep.set_default_client_config(raw_cfg);
         let raw_conn = raw_ep.connect(addr, "hy2.test").unwrap().await.unwrap();
         let (mut stall_send, _stall_recv) = raw_conn.open_bi().await.unwrap();
