@@ -20,9 +20,10 @@ use plumbd_engine::{
     TcpSession, UdpHandler, UdpSession,
 };
 use std::{
+    future::poll_fn,
     pin::Pin,
     sync::Arc,
-    task::{Context as TaskContext, Poll},
+    task::{Context as TaskContext, Poll, Waker},
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use wasmtime::{
@@ -81,6 +82,16 @@ enum ExchangePhase {
 struct State {
     connection: ConnState,
     phase: ExchangePhase,
+    route_waker: Option<Waker>,
+    guest_waiters: usize,
+}
+
+struct GuestWaiterGuard<'a>(&'a Exchange);
+
+impl Drop for GuestWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().guest_waiters -= 1;
+    }
 }
 
 impl State {
@@ -142,14 +153,39 @@ impl Exchange {
             state: Mutex::new(State {
                 connection,
                 phase: ExchangePhase::Open { command: None },
+                route_waker: None,
+                guest_waiters: 0,
             }),
             changed: Notify::new(),
         })
     }
 
+    fn finish_reply(&self, reply: plumbd_engine::Result<RouteReply>) {
+        let (cancelled, waker, notify_guests) = {
+            let mut state = self.state.lock();
+            let cancelled = state.set_reply(reply);
+            (cancelled, state.route_waker.take(), state.guest_waiters > 0)
+        };
+        drop(cancelled);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if notify_guests {
+            self.changed.notify_waiters();
+        }
+    }
+
     // Create the listener before checking state. notify_waiters covers
     // concurrent guest operations, including those waiting for the same slot.
     async fn wait<T>(&self, mut check: impl FnMut(&mut State) -> Option<T>) -> T {
+        {
+            let mut state = self.state.lock();
+            if let Some(value) = check(&mut state) {
+                return value;
+            }
+            state.guest_waiters += 1;
+        }
+        let _guard = GuestWaiterGuard(self);
         loop {
             let changed = self.changed.notified();
             if let Some(value) = check(&mut self.state.lock()) {
@@ -159,36 +195,64 @@ impl Exchange {
         }
     }
 
+    async fn wait_route<T>(&self, mut check: impl FnMut(&mut State) -> Option<T>) -> T {
+        poll_fn(|cx| {
+            let mut state = self.state.lock();
+            if let Some(value) = check(&mut state) {
+                return Poll::Ready(value);
+            }
+            if !state
+                .route_waker
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                state.route_waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
     async fn send_command(&self, command: Command) -> Result<(), ()> {
         let mut command = Some(command);
-        self.wait(|state| match &mut state.phase {
-            ExchangePhase::Open {
-                command: slot @ None,
-            } => {
-                *slot = command.take();
-                Some(Ok(()))
-            }
-            ExchangePhase::Open { command: Some(_) } => None,
-            ExchangePhase::Decided(_) | ExchangePhase::Closed => Some(Err(())),
-        })
-        .await?;
-        self.changed.notify_waiters();
+        let waker = self
+            .wait(|state| match &mut state.phase {
+                ExchangePhase::Open {
+                    command: slot @ None,
+                } => {
+                    *slot = command.take();
+                    Some(Ok(state.route_waker.take()))
+                }
+                ExchangePhase::Open { command: Some(_) } => None,
+                ExchangePhase::Decided(_) | ExchangePhase::Closed => Some(Err(())),
+            })
+            .await?;
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         Ok(())
     }
 
     async fn decide(&self, incoming: &mut Incoming<'_, '_>) -> plumbd_engine::Result<RouteReply> {
         loop {
-            // A plain decision needs only one listener. During inspection the
-            // reply must still be able to interrupt a blocked sniff or accept.
-            let event = self.wait(State::take_event).await;
+            // A plain decision uses a single inline waker without touching Notify.
+            // During inspection the reply must still interrupt a blocked sniff or accept.
+            let (event, notify_guests) = self
+                .wait_route(|state| {
+                    let event = state.take_event()?;
+                    Some((event, state.guest_waiters > 0))
+                })
+                .await;
             let command = match event {
                 RouteEvent::Reply(reply) => return reply,
                 RouteEvent::Inspect(command) => command,
             };
-            self.changed.notify_waiters();
+            if notify_guests {
+                self.changed.notify_waiters();
+            }
             tokio::select! {
                 biased;
-                reply = self.wait(State::take_reply) => return reply,
+                reply = self.wait_route(State::take_reply) => return reply,
                 () = incoming.execute(command, self) => {}
             }
         }
@@ -201,9 +265,16 @@ impl Drop for Route {
     fn drop(&mut self) {
         // The guest may still have operations borrowing the incoming handle.
         if Arc::get_mut(&mut self.0).is_none() {
-            let prev = std::mem::replace(&mut self.0.state.lock().phase, ExchangePhase::Closed);
+            let (prev, stale_waker, notify_guests) = {
+                let mut state = self.0.state.lock();
+                let prev = std::mem::replace(&mut state.phase, ExchangePhase::Closed);
+                (prev, state.route_waker.take(), state.guest_waiters > 0)
+            };
             drop(prev);
-            self.0.changed.notify_waiters();
+            drop(stale_waker);
+            if notify_guests {
+                self.0.changed.notify_waiters();
+            }
         }
     }
 }
@@ -223,19 +294,15 @@ pub struct Request {
 
 impl Request {
     pub(crate) fn respond(mut self, reply: plumbd_engine::Result<RouteReply>) {
-        let cancelled = self.shared.state.lock().set_reply(reply);
-        drop(cancelled);
         self.responded = true;
-        self.shared.changed.notify_waiters();
+        self.shared.finish_reply(reply);
     }
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
         if !self.responded {
-            let cancelled = self.shared.state.lock().set_reply(Err(EngineError::Closed));
-            drop(cancelled);
-            self.shared.changed.notify_waiters();
+            self.shared.finish_reply(Err(EngineError::Closed));
         }
     }
 }
@@ -641,6 +708,84 @@ mod tests {
         }
         assert!(queued.await.is_err());
         assert!(waiting.await.is_err());
+        assert_eq!(shared.state.lock().guest_waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn route_reply_wakes_inline_waiter_and_drop_clears_stale_waker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // 1. Reply wakes the inline route_waker and delivers the decision.
+        let shared = Exchange::new(ConnState::Established);
+        let route = Route(shared.clone());
+        let req = Request {
+            affinity: None,
+            shared: shared.clone(),
+            responded: false,
+        };
+
+        let route_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let route_waker = Waker::from(route_wakes.clone());
+        let route_wait = shared.wait_route(State::take_event);
+        tokio::pin!(route_wait);
+
+        let mut route_cx = TaskContext::from_waker(&route_waker);
+        assert!(route_wait.as_mut().poll(&mut route_cx).is_pending());
+        assert_eq!(route_wakes.0.load(Ordering::Relaxed), 0);
+
+        req.respond(Ok(RouteReply::Complete(Outcome::Reject)));
+        assert_eq!(route_wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            route_wait.await,
+            RouteEvent::Reply(Ok(RouteReply::Complete(Outcome::Reject)))
+        ));
+        drop(route);
+
+        // 2. Dropping a cancelled Route while guest holds Request releases
+        //    route_waker and wakes a guest waiting on cancellation.
+        let shared = Exchange::new(ConnState::Established);
+        let route = Route(shared.clone());
+        let _held_request = Request {
+            affinity: None,
+            shared: shared.clone(),
+            responded: false,
+        };
+        let cancel_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let cancel_waker = Waker::from(cancel_wakes.clone());
+        let guest_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+        let guest_waker = Waker::from(guest_wakes.clone());
+        let guest_wait = shared.wait(|state| state.is_closed().then_some(()));
+        tokio::pin!(guest_wait);
+        {
+            let wait = shared.wait_route(State::take_event);
+            tokio::pin!(wait);
+            let mut cx = TaskContext::from_waker(&cancel_waker);
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+        let mut guest_cx = TaskContext::from_waker(&guest_waker);
+        assert!(guest_wait.as_mut().poll(&mut guest_cx).is_pending());
+        drop(cancel_waker);
+        assert_eq!(Arc::strong_count(&cancel_wakes), 2);
+        assert_eq!(shared.state.lock().guest_waiters, 1);
+        assert_eq!(guest_wakes.0.load(Ordering::Relaxed), 0);
+
+        drop(route);
+        assert_eq!(Arc::strong_count(&cancel_wakes), 1);
+        assert!(shared.state.lock().route_waker.is_none());
+        assert_eq!(guest_wakes.0.load(Ordering::Relaxed), 1);
+        guest_wait.await;
+        assert_eq!(shared.state.lock().guest_waiters, 0);
     }
 
     #[tokio::test]
