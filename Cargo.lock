@@ -3180,6 +3180,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "blake3",
  "bytes",
  "flate2",
  "parking_lot 0.13.0",
