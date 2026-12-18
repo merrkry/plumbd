@@ -1039,9 +1039,13 @@ mod tests {
     async fn dual_stack_socks5_reports_canonical_ipv4_to_ipv4_clients() {
         let (root, _cancel) = Context::root();
         let graceful = Graceful::new(&root);
-        let Ok(listener) = tokio::net::TcpListener::bind("[::]:0").await else {
+        let Ok(socket) = tokio::net::TcpSocket::new_v6() else {
             return;
         };
+        // Windows defaults to IPv6-only listeners. This test needs mapped IPv4 peers.
+        socket2::SockRef::from(&socket).set_only_v6(false).unwrap();
+        socket.bind("[::]:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(16).unwrap();
         let listen = listener.local_addr().unwrap();
         Arc::new(server::Server::new(None, std::time::Duration::from_secs(10)).unwrap())
             .accept(listener, &graceful, Arc::new(EchoHandler))

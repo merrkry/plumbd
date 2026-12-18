@@ -34,6 +34,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]
+socket2.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "test-util"] }
 tokio-rustls.workspace = true
 
