@@ -32,8 +32,8 @@ struct Cli {
     /// Use a dedicated directory for persistent policy maps and blobs.
     #[arg(long, value_name = "DIR")]
     storage: Option<PathBuf>,
-    /// Time to allow for graceful shutdown after SIGINT or SIGTERM.
-    #[arg(long, default_value = "30s", value_parser = humantime::parse_duration)]
+    /// Grace period after SIGINT or SIGTERM. Use hours or smaller units (e.g. 1m30s or 0s).
+    #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     shutdown_timeout: Duration,
     /// Host log format on stderr. RUST_LOG controls filtering.
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
@@ -47,6 +47,10 @@ struct Cli {
 enum LogFormat {
     Text,
     Json,
+}
+
+fn parse_timeout(raw: &str) -> Result<Duration, jiff::Error> {
+    jiff::fmt::friendly::SpanParser::new().parse_unsigned_duration(raw)
 }
 
 fn parse_key_val(raw: &str) -> Result<(String, String), String> {
@@ -236,4 +240,18 @@ fn main() -> ExitCode {
     };
     runtime.shutdown_background();
     exit
+}
+
+#[test]
+fn shutdown_timeout_accepts_fixed_durations() {
+    let parse = |arg: &str| {
+        Cli::try_parse_from(["plumbd", arg, "policy.wasm"]).map(|cli| cli.shutdown_timeout)
+    };
+    assert_eq!(parse("--shutdown-timeout=0s").unwrap(), Duration::ZERO);
+    assert_eq!(
+        parse("--shutdown-timeout=1s250ms").unwrap(),
+        Duration::from_millis(1250)
+    );
+    assert!(parse("--shutdown-timeout=-1s").is_err());
+    assert!(parse("--shutdown-timeout=1d").is_err());
 }

@@ -55,12 +55,12 @@ http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 httparse = "1.10.1"
-humantime = "2.4.0"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 ip_network = "0.4.1"
 ip_network_table = "0.2.0"
 is = "0.12.1"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 libc = "0.2.191"
 md-5 = { version = "0.11.0", default-features = false }
 memchr = "2.8.4"
@@ -127,15 +127,15 @@ ts_transport = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8df
 ts_tunnel = { git = "https://github.com/merrkry/tailscale-rs.git", rev = "8dfd4d4a88fc41a8050cdb3b16a3055d8c357865" }
 tun-rs = "2.8.21"
 uuid = { version = "1.29.3", features = ["v4", "v5"] }
-wasmtime = { version = "51.0.1", default-features = false, features = [
+wasmtime = { version = "51.0.2", default-features = false, features = [
   "async",
   "component-model",
   "component-model-async",
   "runtime",
   "std",
 ] }
-wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p3"] }
-wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = ["p3"] }
+wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p3"] }
+wasmtime-wasi-http = { version = "51.0.2", default-features = false, features = ["p3"] }
 webpki-roots = "1.0.12"
 x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
 zeroize = "1.9.2"
