@@ -24,7 +24,7 @@ use std::{
     },
     task::{Poll, Wake},
 };
-use tcp::TcpEntry;
+use tcp::{RetiredTcp, TcpEntry};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -131,11 +131,14 @@ pub(super) struct BlockedToken {
     bytes: usize,
 }
 
+const MAX_HEAD_BYPASSES: u8 = 4;
+
 #[derive(Default)]
 pub(super) struct BlockedQueue {
     by_seq: BTreeMap<u64, (FlowId, usize)>,
     by_size: BTreeMap<(usize, u64), FlowId>,
     next_seq: u64,
+    head_bypasses: u8,
 }
 
 impl BlockedQueue {
@@ -149,36 +152,86 @@ impl BlockedQueue {
 
     pub fn remove(&mut self, token: Option<BlockedToken>) {
         if let Some(BlockedToken { seq, bytes }) = token {
+            let was_head = self
+                .by_seq
+                .first_key_value()
+                .is_some_and(|(&head, _)| head == seq);
             self.by_seq.remove(&seq);
             self.by_size.remove(&(bytes, seq));
+            if was_head {
+                self.head_bypasses = 0;
+            }
+        }
+    }
+
+    pub fn holding_head(&self) -> bool {
+        self.head_bypasses >= MAX_HEAD_BYPASSES
+    }
+
+    pub fn note_bypass(&mut self) {
+        if !self.by_seq.is_empty() {
+            self.head_bypasses = self.head_bypasses.saturating_add(1);
         }
     }
 
     pub fn min_bytes(&self) -> Option<usize> {
+        if self.holding_head() {
+            return self.by_seq.first_key_value().map(|(_, &(_, bytes))| bytes);
+        }
         self.by_size.first_key_value().map(|(&(bytes, _), _)| bytes)
     }
 
     pub fn pop_ready(&mut self, output: &queue::Sender<Transmit>) -> Option<FlowId> {
         let (&head_seq, &(head_id, head_bytes)) = self.by_seq.first_key_value()?;
-        #[expect(
-            clippy::expect_used,
-            reason = "by_seq and by_size always contain the exact same entries"
-        )]
-        let (&(min_bytes, min_seq), &min_id) = self
-            .by_size
-            .first_key_value()
-            .expect("blocked size index out of sync");
-        if head_seq == min_seq || head_bytes == min_bytes || output.try_reserve(head_bytes).is_ok()
-        {
-            self.by_seq.remove(&head_seq);
-            self.by_size.remove(&(head_bytes, head_seq));
-            Some(head_id)
+        let (seq, bytes, id) = if output.try_reserve(head_bytes).is_ok() {
+            (head_seq, head_bytes, head_id)
         } else {
-            self.by_seq.remove(&min_seq);
-            self.by_size.remove(&(min_bytes, min_seq));
-            Some(min_id)
+            let (&(bytes, seq), &id) = self.by_size.first_key_value()?;
+            if self.holding_head() || bytes == head_bytes || output.try_reserve(bytes).is_err() {
+                return None;
+            }
+            self.note_bypass();
+            (seq, bytes, id)
+        };
+        self.remove(Some(BlockedToken { seq, bytes }));
+        Some(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DriveSource {
+    Runnable,
+    Blocked,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct DriveOutcome {
+    pub produced: usize,
+    pub blocked: bool,
+}
+
+const MAX_FLOW_TURNS: usize = 32;
+const UDP_YIELD_THRESHOLD: usize = 32;
+
+// Stop polling new flows on backpressure. When retrying blocked flows the
+// queue can still pick a smaller ready reservation, so finish the bounded pass.
+fn drain_flows(
+    outcomes: impl Iterator<Item = DriveOutcome>,
+    source: DriveSource,
+    turns: &mut usize,
+) -> bool {
+    let mut produced = 0;
+    let mut blocked = false;
+    for (i, outcome) in outcomes.take(MAX_FLOW_TURNS).enumerate() {
+        *turns += usize::from(i != 0);
+        produced += outcome.produced;
+        blocked |= outcome.blocked;
+        if produced >= UDP_YIELD_THRESHOLD || (blocked && source == DriveSource::Runnable) {
+            return true;
         }
     }
+    blocked
 }
 
 // Wake the worker once for a burst of flow events, including UDP handoffs
@@ -255,6 +308,7 @@ struct Worker {
     shared: Arc<Shared>,
     limits: FlowLimits,
     tcp: HashMap<TcpKey, TcpEntry>,
+    retired_tcp: HashMap<u64, RetiredTcp>,
     remote: Option<(usize, tcp::Batch)>,
     transit: crate::forward::Batch,
     woke_peer: bool,
@@ -274,31 +328,6 @@ struct Worker {
 }
 
 impl Worker {
-    fn pop_blocked(&mut self) -> Option<FlowId> {
-        let id = self.blocked.pop_ready(&self.output)?;
-        match id {
-            FlowId::Tcp(flow, generation) => {
-                if let Some(entry) = self
-                    .tcp
-                    .get_mut(&flow)
-                    .filter(|e| e.generation == generation)
-                {
-                    entry.clear_blocked();
-                }
-            }
-            FlowId::Udp(flow, generation) => {
-                if let Some(entry) = self
-                    .udp
-                    .get_mut(&flow)
-                    .filter(|e| e.generation == generation)
-                {
-                    entry.blocked = None;
-                }
-            }
-        }
-        Some(id)
-    }
-
     pub(super) fn claim_queue_owner(
         &self,
         route_key: RouteKey,
@@ -329,12 +358,15 @@ impl Worker {
         for entry in self.tcp.values() {
             entry.connection.wake();
         }
+        for retired in self.retired_tcp.values() {
+            retired.connection.wake();
+        }
         self.pool.trim();
     }
 
-    fn handle_event(&mut self, event: FlowEvent, now: Instant) -> bool {
+    fn handle_event(&mut self, event: FlowEvent, now: Instant) -> DriveOutcome {
         match event {
-            FlowEvent::Ready(id) => return self.drive(id, now, true),
+            FlowEvent::Ready(id) => return self.drive(id, now, DriveSource::Runnable),
             FlowEvent::UdpClosed(flow, generation) => {
                 if self
                     .udp
@@ -346,16 +378,16 @@ impl Worker {
             }
             FlowEvent::UdpTransfer(transfer) => self.install_udp_transfer(*transfer),
         }
-        false
+        DriveOutcome::default()
     }
 
-    fn drive(&mut self, id: FlowId, now: Instant, from_runnable: bool) -> bool {
+    fn drive(&mut self, id: FlowId, now: Instant, source: DriveSource) -> DriveOutcome {
         match id {
             FlowId::Tcp(flow, generation) => {
-                self.drive_tcp(flow, generation, now, from_runnable);
-                false
+                self.drive_tcp(flow, generation, now, source);
+                DriveOutcome::default()
             }
-            FlowId::Udp(flow, generation) => self.drive_udp(flow, generation, now, from_runnable),
+            FlowId::Udp(flow, generation) => self.drive_udp(flow, generation, now, source),
         }
     }
 
@@ -842,6 +874,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         shared: shared.clone(),
         limits,
         tcp: HashMap::new(),
+        retired_tcp: HashMap::new(),
         remote: None,
         transit: crate::forward::Batch::default(),
         woke_peer: false,
@@ -872,6 +905,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     debug_assert!(R::BATCH_SIZE > 0);
     let mut rx_frames = Vec::with_capacity(R::BATCH_SIZE);
     let mut turns = 0;
+    let mut ingress_skip = 0u8;
     let mut reported_drained = false;
 
     // Keep a reservation pending across select turns. A different minimum
@@ -888,7 +922,12 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     tokio::pin!(stop, stopping, pressure, updates, writable);
 
     loop {
-        if worker.stopping && worker.tcp.is_empty() && inbox.is_empty() && !reported_drained {
+        if worker.stopping
+            && worker.tcp.is_empty()
+            && worker.retired_tcp.is_empty()
+            && inbox.is_empty()
+            && !reported_drained
+        {
             let _ = shared.drained.send(id);
             reported_drained = true;
         }
@@ -903,6 +942,16 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         if blocked != requested {
             writable.set(output.reserve(blocked.unwrap_or_default()));
             requested = blocked;
+        }
+        // Prefer draining ready single-consumer flow work over admitting new
+        // ingress batches so a post-stall TUN backlog cannot flood reply queues
+        // before existing replies drain. Cap consecutive skips so ingress stays live.
+        let has_internal_work = !pending.is_empty() || !inbox.is_empty();
+        let admit_ingress = !has_internal_work || ingress_skip >= 4;
+        if admit_ingress {
+            ingress_skip = 0;
+        } else {
+            ingress_skip += 1;
         }
         let event = tokio::select! {
             _ = &mut stop => {
@@ -937,16 +986,15 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             },
             Some(first) = pending.recv() => {
                 let now = Instant::now();
-                let events = std::iter::once(first).chain(std::iter::from_fn(|| pending.try_recv().ok()));
-                for (i, event) in events.take(32).enumerate() {
-                    turns += usize::from(i != 0);
-                    // One UDP burst can fill the output queue. Give TX a turn
-                    // before producing more output from another ready flow.
-                    if worker.handle_event(event, now) {
-                        tokio::task::yield_now().await;
-                        turns = 0;
-                        break;
-                    }
+                // Exclude self-wakes queued while this batch is being processed.
+                let limit = pending.len() + 1;
+                let events = std::iter::once(first)
+                    .chain(std::iter::from_fn(|| pending.try_recv().ok()))
+                    .take(limit)
+                    .map(|event| worker.handle_event(event, now));
+                if drain_flows(events, DriveSource::Runnable, &mut turns) {
+                    tokio::task::yield_now().await;
+                    turns = 0;
                 }
                 continue;
             },
@@ -961,7 +1009,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                         break;
                     }
                     let ((_, generation), flow) = entry.remove_entry();
-                    worker.drive(FlowId::Tcp(flow, generation), now, false);
+                    worker.drive(FlowId::Tcp(flow, generation), now, DriveSource::Other);
                     turns += 1;
                 }
                 continue;
@@ -970,27 +1018,18 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 requested = None;
                 drop(permit?);
                 let now = Instant::now();
-                if let Some(id) = worker.pop_blocked() {
-                    worker.drive(id, now, false);
-                    for _ in 0..31 {
-                        let Some(min_bytes) = worker.blocked.min_bytes() else {
-                            break;
-                        };
-                        let Ok(permit) = worker.output.try_reserve(min_bytes) else {
-                            break;
-                        };
-                        drop(permit);
-                        let Some(next) = worker.pop_blocked() else {
-                            break;
-                        };
-                        worker.drive(next, now, false);
-                        turns += 1;
-                    }
+                let retries = std::iter::from_fn(|| {
+                    let id = worker.blocked.pop_ready(&worker.output)?;
+                    Some(worker.drive(id, now, DriveSource::Blocked))
+                });
+                if drain_flows(retries, DriveSource::Blocked, &mut turns) {
+                    tokio::task::yield_now().await;
+                    turns = 0;
                 }
                 continue;
             },
             Some(forwarded) = inbox.recv() => Input::Forwarded(forwarded),
-            read = poll_fn(|cx| device.poll_frames(cx, &mut buffer, &mut rx_frames)) => Input::ReadBatch(read),
+            read = poll_fn(|cx| device.poll_frames(cx, &mut buffer, &mut rx_frames)), if admit_ingress => Input::ReadBatch(read),
         };
 
         let now = Instant::now();
@@ -1028,5 +1067,75 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             yield_to_peer().await;
             turns = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_yields_at_reply_threshold_and_bounds_empty_turns() {
+        for source in [DriveSource::Runnable, DriveSource::Blocked] {
+            let mut turns = 1;
+            let burst = [31, 1, 1].into_iter().map(|produced| DriveOutcome {
+                produced,
+                blocked: false,
+            });
+            assert!(drain_flows(burst, source, &mut turns));
+            assert_eq!(turns, 2);
+
+            turns = 1;
+            assert!(!drain_flows(
+                std::iter::repeat(DriveOutcome::default()),
+                source,
+                &mut turns
+            ));
+            assert_eq!(turns, MAX_FLOW_TURNS);
+        }
+    }
+
+    fn udp_id(port: u16) -> FlowId {
+        FlowId::Udp(
+            FlowKey {
+                source: ([192, 0, 2, 1], port).into(),
+                destination: ([198, 51, 100, 1], 3478).into(),
+            },
+            u64::from(port),
+        )
+    }
+
+    #[test]
+    fn blocked_queue_bounds_small_bypasses_of_larger_head() {
+        let large = 8_168;
+        let small = 176;
+        let (output, mut rx) = queue::channel(large + 1024, Transmit::size);
+        let fill = output.try_reserve(large).unwrap();
+        let mut queue = BlockedQueue::default();
+        let head = udp_id(1);
+        let _head_tok = queue.insert(head, large);
+
+        // Allow up to MAX_HEAD_BYPASSES smaller reservations when head cannot fit.
+        for i in 0..MAX_HEAD_BYPASSES {
+            let small_id = udp_id(10 + u16::from(i));
+            let _tok = queue.insert(small_id, small);
+            assert_eq!(queue.min_bytes(), Some(small));
+            assert_eq!(queue.pop_ready(&output), Some(small_id));
+        }
+
+        // After MAX_HEAD_BYPASSES, min_bytes switches to head_bytes and smaller
+        // entries can no longer bypass head until head fits.
+        let extra_small = udp_id(99);
+        let _extra_tok = queue.insert(extra_small, small);
+        assert_eq!(queue.min_bytes(), Some(large));
+        assert_eq!(queue.pop_ready(&output), None);
+
+        // Releasing capacity lets head pop and resets bypass accounting.
+        drop(fill);
+        let _ = rx.try_recv();
+        assert_eq!(queue.pop_ready(&output), Some(head));
+        assert_eq!(queue.min_bytes(), Some(small));
+        assert_eq!(queue.pop_ready(&output), Some(extra_small));
+        assert_eq!(queue.min_bytes(), None);
     }
 }

@@ -257,19 +257,34 @@ pub(crate) struct Connection {
     tx_capacity: Capacity,
     tx_wake_pending: bool,
     closed_normally: bool,
+    pending_reply: Option<(IpRepr, TcpRepr<'static>)>,
 }
 
 pub(crate) enum Progress {
     Idle(Option<Instant>),
     Again,
-    Blocked(usize),
+    Blocked {
+        bytes: usize,
+        expiry: Option<Instant>,
+    },
+    /// The TCP socket closed normally, while an attached direct relay is still
+    /// flushing staged payload or shutting down its peer.
+    Retired,
     Closed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Emit<'a> {
+    Send(&'a queue::Sender<Transmit>),
+    Defer,
+    Drop,
 }
 
 pub(crate) struct Turn {
     pub progress: Progress,
     /// Delivered once to the listener, proxy handler or dialer after the handshake.
     pub accepted: Option<Stream>,
+    pub emitted: bool,
 }
 
 impl Connection {
@@ -346,6 +361,7 @@ impl Connection {
             tx_capacity: Capacity::new(INITIAL),
             tx_wake_pending: false,
             closed_normally: false,
+            pending_reply: None,
         })
     }
 
@@ -361,6 +377,32 @@ impl Connection {
         !self.attachment.is_admitted() && now >= self.epoch + HANDSHAKE_TIMEOUT
     }
 
+    fn expiry_deadline(&self, now: Instant) -> Option<Instant> {
+        let socket = self
+            .socket
+            .expiry_at()
+            .map(|at| self.epoch + Duration::from_micros(at.total_micros().max(0) as u64));
+        let handshake = (!self.attachment.is_admitted()).then_some(self.epoch + HANDSHAKE_TIMEOUT);
+        match (socket, handshake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .filter(|&at| at > now)
+    }
+
+    fn blocked_progress(&mut self, bytes: usize, now: Instant) -> Progress {
+        // Keep draining buffered RX chunks into Stream while output stays
+        // blocked or deferred so acknowledged data and EOF are never stalled
+        // behind output pressure or TIME-WAIT retirement.
+        if !self.attachment.is_handed_over() && self.socket.can_recv() {
+            self.wake();
+        }
+        Progress::Blocked {
+            bytes,
+            expiry: self.expiry_deadline(now),
+        }
+    }
+
     pub fn is_time_wait(&self) -> bool {
         self.socket.state() == State::TimeWait
     }
@@ -373,6 +415,14 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.socket.state() == State::Closed
+    }
+
+    pub fn needs_retired_drain(&self) -> bool {
+        self.socket.state() == State::Closed
+            && self.closed_normally
+            && (self.attachment.is_direct_active()
+                || (!self.attachment.is_handed_over()
+                    && self.shared.has_attachment.load(Ordering::Acquire)))
     }
 
     /// Abort an in-flight connection during forced teardown, releasing any
@@ -396,12 +446,19 @@ impl Connection {
         }
         self.refresh(now);
         self.socket.abort();
-        let Some(output) = output else { return };
+        if let Some(output) = output {
+            self.send_reset(output, arena);
+        }
+    }
+
+    fn send_reset(&mut self, output: &queue::Sender<Transmit>, arena: &mut PacketArena) -> bool {
+        debug_assert!(self.is_closed());
+        let mut sent = false;
         let checksum_offload = self.checksum_offload;
         let _ = self.socket.dispatch_scattered(
             &mut self.host,
             |_, meta, (ip, repr), storage, range| {
-                emit::emit_scattered(
+                let result = emit::emit_scattered(
                     arena,
                     output,
                     ip,
@@ -409,9 +466,12 @@ impl Connection {
                     emit::Offload::for_packet(meta.segmentation_offload_size, checksum_offload),
                     storage.as_tx(),
                     range,
-                )
+                );
+                sent = result.is_ok();
+                result
             },
         );
+        sent
     }
 
     pub fn reuse_sequence(&self, ip: &IpRepr, repr: &TcpRepr<'_>) -> Option<TcpSeqNumber> {
@@ -464,18 +524,18 @@ impl Connection {
         ip: &IpRepr,
         repr: &TcpRepr<'_>,
         now: Instant,
-        output: Option<&queue::Sender<Transmit>>,
+        emit: Emit<'_>,
         arena: &mut PacketArena,
-    ) {
+    ) -> bool {
         self.refresh(now);
         if !self.socket.accepts(&mut self.host, ip, repr) {
-            return;
+            return false;
         }
         let previous = self.socket.state();
-        if let Some((ip, repr)) = self.socket.process(&mut self.host, ip, repr)
-            && let Some(output) = output
-        {
-            let _ = emit::emit(arena, output, ip, repr);
+        let mut emitted = false;
+        if let Some(reply) = self.socket.process(&mut self.host, ip, repr) {
+            self.pending_reply = Some(reply);
+            emitted = self.flush_reply(emit, arena).unwrap_or(false);
         }
         if self.socket.state() == State::TimeWait
             || (previous == State::LastAck
@@ -490,7 +550,32 @@ impl Connection {
         if self.started && self.socket.state() == State::Listen {
             self.socket.abort();
         }
+        if self.socket.state() == State::Closed {
+            self.pending_reply = None;
+        }
         self.wake();
+        emitted
+    }
+
+    // A newer immediate reply supersedes any deferred ACK. Keep it only
+    // while the output queue can still become writable.
+    fn flush_reply(
+        &mut self,
+        emit: Emit<'_>,
+        arena: &mut PacketArena,
+    ) -> Result<bool, (queue::Error, usize)> {
+        let Some((ip, repr)) = self.pending_reply.take() else {
+            return Ok(false);
+        };
+        let result = match emit {
+            Emit::Send(output) => emit::emit(arena, output, ip.clone(), repr),
+            Emit::Defer => Err((queue::Error::Full, 1)),
+            Emit::Drop => return Ok(false),
+        };
+        if matches!(result, Err((queue::Error::Full, _))) {
+            self.pending_reply = Some((ip, repr));
+        }
+        result.map(|()| true)
     }
 
     pub fn input_owned(
@@ -499,14 +584,39 @@ impl Connection {
         repr: &TcpRepr<'_>,
         source: Option<Bytes>,
         now: Instant,
-        output: Option<&queue::Sender<Transmit>>,
+        emit: Emit<'_>,
         arena: &mut PacketArena,
-    ) {
+    ) -> bool {
         self.socket
             .receive_context(|storage| storage.as_rx_mut().source = source);
-        self.input(ip, repr, now, output, arena);
+        let emitted = self.input(ip, repr, now, emit, arena);
         self.socket
             .receive_context(|storage| storage.as_rx_mut().source = None);
+        emitted
+    }
+
+    fn drain_stream_rx(&mut self, limit: usize) {
+        if !self.socket.can_recv() {
+            return;
+        }
+        let shared = &self.shared;
+        let _ = self.socket.recv_buffer(|buffer| {
+            let rx = buffer.as_rx_mut();
+            let mut count = 0;
+            for _ in 0..limit {
+                let Some(bytes) = rx.take() else {
+                    break;
+                };
+                count += bytes.len();
+                shared
+                    .rx
+                    .outstanding
+                    .fetch_add(bytes.len(), Ordering::Release);
+                shared.incoming.push(bytes);
+            }
+            (count, ())
+        });
+        self.shared.reader.wake();
     }
 
     pub fn poll(
@@ -514,14 +624,15 @@ impl Connection {
         now: Instant,
         stopping: bool,
         contended: bool,
-        output: Option<&queue::Sender<Transmit>>,
+        emit: Emit<'_>,
         arena: &mut PacketArena,
     ) -> Turn {
         self.refresh(now);
-        if self.shared.abort.load(Ordering::Acquire)
-            || (!self.attachment.is_admitted() && stopping)
-            || self.handshake_expired(now)
-        {
+        let aborted = self.shared.abort.load(Ordering::Acquire);
+        let expired = self.handshake_expired(now) || self.socket.is_timed_out(self.host.now);
+        if aborted || (!self.attachment.is_admitted() && stopping) || expired {
+            self.pending_reply = None;
+            self.closed_normally = false;
             self.socket.abort();
         }
         if !self.attachment.is_handed_over()
@@ -576,26 +687,7 @@ impl Connection {
                     self.socket.close();
                 }
             }
-            if self.socket.can_recv() {
-                let shared = &self.shared;
-                let _ = self.socket.recv_buffer(|buffer| {
-                    let rx = buffer.as_rx_mut();
-                    let mut count = 0;
-                    for _ in 0..32 {
-                        let Some(bytes) = rx.take() else {
-                            break;
-                        };
-                        count += bytes.len();
-                        shared
-                            .rx
-                            .outstanding
-                            .fetch_add(bytes.len(), Ordering::Release);
-                        shared.incoming.push(bytes);
-                    }
-                    (count, ())
-                });
-                self.shared.reader.wake();
-            }
+            self.drain_stream_rx(32);
             if self.attachment.is_admitted()
                 && !self.socket.may_recv()
                 && (self.socket.state() != State::Closed || self.closed_normally)
@@ -613,9 +705,37 @@ impl Connection {
                 self.shared.writer.wake();
             }
         }
+        if self.socket.state() == State::Closed {
+            self.pending_reply = None;
+        }
         let checksum_offload = self.checksum_offload;
         const MAX_EMIT_BYTES_PER_TURN: usize = 256 * 1024;
         let mut emitted_bytes = 0usize;
+        if expired {
+            let emitted = matches!(emit, Emit::Send(output) if self.send_reset(output, arena));
+            return Turn {
+                progress: Progress::Closed,
+                accepted,
+                emitted,
+            };
+        }
+        let mut emitted = match self.flush_reply(emit, arena) {
+            Ok(sent) => sent,
+            Err((error, bytes)) => {
+                let progress = match error {
+                    queue::Error::Full => {
+                        self.socket.start_timeout(self.host.now);
+                        self.blocked_progress(bytes, now)
+                    }
+                    queue::Error::Closed => Progress::Closed,
+                };
+                return Turn {
+                    progress,
+                    accepted,
+                    emitted: false,
+                };
+            }
+        };
         for _ in 0..32 {
             let mut sent = false;
             let mut seg_bytes = 0usize;
@@ -624,7 +744,11 @@ impl Connection {
                 |_, meta, (ip, repr), storage, range| {
                     // A missing route loses this segment. TCP can retransmit
                     // after the route returns without changing its endpoints.
-                    let Some(output) = output else { return Ok(()) };
+                    let output = match emit {
+                        Emit::Send(output) => output,
+                        Emit::Defer => return Err((queue::Error::Full, 1)),
+                        Emit::Drop => return Ok(()),
+                    };
                     seg_bytes = range.len();
                     let result = emit::emit_scattered(
                         arena,
@@ -642,28 +766,60 @@ impl Connection {
             match result {
                 Err((queue::Error::Full, bytes)) => {
                     return Turn {
-                        progress: Progress::Blocked(bytes),
+                        progress: self.blocked_progress(bytes, now),
                         accepted,
+                        emitted,
                     };
                 }
                 Err((queue::Error::Closed, _)) => {
                     return Turn {
                         progress: Progress::Closed,
                         accepted,
+                        emitted,
                     };
                 }
                 Ok(()) => {}
             }
+            emitted |= sent;
             // During drain we can skip the TIME_WAIT interval once the final
-            // ACK is queued. A full transmit queue still needs a retry.
-            if self.socket.state() == State::Closed
-                || (stopping
-                    && self.socket.state() == State::TimeWait
-                    && !self.attachment.is_direct_active())
+            // ACK is queued and all received payload has drained to the stream.
+            // Detach a normally retired socket into retired relay draining when
+            // an active Direct relay still has staged payload or peer shutdown.
+            if self.socket.state() == State::Closed {
+                if !self.attachment.is_handed_over() {
+                    if self.closed_normally {
+                        self.drain_stream_rx(usize::MAX);
+                        if self.attachment.is_admitted() {
+                            self.shared.eof.store(true, Ordering::Release);
+                            self.shared.reader.wake();
+                        }
+                    } else {
+                        self.shared.reset.store(true, Ordering::Release);
+                        self.shared.reader.wake();
+                    }
+                    self.tx_wake_pending = false;
+                    self.shared.writer.wake();
+                }
+                let progress = if self.closed_normally && self.attachment.is_direct_active() {
+                    Progress::Retired
+                } else {
+                    Progress::Closed
+                };
+                return Turn {
+                    progress,
+                    accepted,
+                    emitted,
+                };
+            }
+            if stopping
+                && self.socket.state() == State::TimeWait
+                && !self.attachment.is_direct_active()
+                && !self.socket.can_recv()
             {
                 return Turn {
                     progress: Progress::Closed,
                     accepted,
+                    emitted,
                 };
             }
             if !sent {
@@ -674,6 +830,7 @@ impl Connection {
                 return Turn {
                     progress: Progress::Again,
                     accepted,
+                    emitted,
                 };
             }
         }
@@ -683,6 +840,7 @@ impl Connection {
             return Turn {
                 progress: Progress::Again,
                 accepted,
+                emitted,
             };
         }
         if self.socket.state() == State::TimeWait
@@ -706,6 +864,7 @@ impl Connection {
                 return Turn {
                     progress: Progress::Again,
                     accepted,
+                    emitted,
                 };
             }
             PollAt::Time(at) => {
@@ -723,6 +882,7 @@ impl Connection {
         Turn {
             progress: Progress::Idle(deadline),
             accepted,
+            emitted,
         }
     }
 }
@@ -754,3 +914,6 @@ pub(crate) fn reject(
     let (ip, repr) = tcp::rst_reply(ip, repr);
     emit::emit(arena, output, ip, repr).map_err(|(error, _)| error)
 }
+
+#[cfg(test)]
+mod tests;

@@ -696,6 +696,33 @@ impl<B: Buffer> Socket<B> {
         self.timeout
     }
 
+    /// Return the earliest deadline at which the connection itself expires
+    /// (inactivity timeout or TIME-WAIT close), independent of transmit-pacing
+    /// timers such as keep-alive, delayed ACK, or retransmission.
+    pub fn expiry_at(&self) -> Option<Instant> {
+        match self.state {
+            State::Closed | State::Listen => None,
+            State::TimeWait => match self.timer {
+                Timer::Close { expires_at } => Some(expires_at),
+                _ => None,
+            },
+            _ => self.inactivity_deadline(),
+        }
+    }
+
+    /// Return whether the connection's inactivity timeout has elapsed.
+    pub fn is_timed_out(&self, now: Instant) -> bool {
+        self.inactivity_deadline().is_some_and(|at| now >= at)
+    }
+
+    /// Start the inactivity timeout clock if the socket is active and
+    /// `remote_last_ts` was cleared by a newly populated transmit buffer.
+    pub fn start_timeout(&mut self, now: Instant) {
+        if self.is_active() && self.remote_last_ts.is_none() {
+            self.remote_last_ts = Some(now);
+        }
+    }
+
     /// Return the ACK delay duration.
     ///
     /// See also the [set_ack_delay](#method.set_ack_delay) method.
@@ -2372,11 +2399,9 @@ impl<B: Buffer> Socket<B> {
         }
     }
 
-    fn timed_out(&self, timestamp: Instant) -> bool {
-        match (self.remote_last_ts, self.timeout) {
-            (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
-            (_, _) => false,
-        }
+    fn inactivity_deadline(&self) -> Option<Instant> {
+        self.is_active()
+            .then_some(self.remote_last_ts? + self.timeout?)
     }
 
     fn seq_to_transmit(&self, cx: &mut impl TcpContext) -> bool {
@@ -2580,7 +2605,7 @@ impl<B: Buffer> Socket<B> {
             .pre_transmit(cx.now());
 
         // Check if any state needs to be changed because of a timer.
-        if self.timed_out(cx.now()) {
+        if self.is_timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
@@ -2656,7 +2681,17 @@ impl<B: Buffer> Socket<B> {
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
-            self.reset();
+            if self.can_recv() {
+                // Retire the wire-facing socket while keeping unread acknowledged
+                // payload available for an already-attached consumer to drain.
+                self.set_state(State::Closed);
+                self.timer = Timer::new();
+                self.tuple = None;
+                self.tx_buffer.clear();
+                self.assembler = Assembler::new();
+            } else {
+                self.reset();
+            }
             return Ok(());
         } else {
             return Ok(());
@@ -3009,13 +3044,9 @@ impl<B: Buffer> Socket<B> {
                 (true, AckDelayTimer::Immediate) => PollAt::Now,
             };
 
-            let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
-                // If we're transmitting or retransmitting data, we need to poll at the moment
-                // when the timeout would expire.
-                (Some(remote_last_ts), Some(timeout)) => PollAt::Time(remote_last_ts + timeout),
-                // Otherwise we have no timeout.
-                (_, _) => PollAt::Ingress,
-            };
+            let timeout_poll_at = self
+                .inactivity_deadline()
+                .map_or(PollAt::Ingress, PollAt::Time);
 
             // We wait for the earliest of our timers to fire.
             *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]

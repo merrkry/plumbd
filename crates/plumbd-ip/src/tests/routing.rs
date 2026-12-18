@@ -650,3 +650,340 @@ fn reverse_path_validation_follows_originated_rules_without_selecting_a_source()
         assert!(matches!(incoming(1), Decision::Reject));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn retired_direct_relay_does_not_reclaim_routing_or_block_tuple_reuse() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct SlowDirectHandler {
+        peers: parking_lot::Mutex<std::collections::VecDeque<tokio::io::DuplexStream>>,
+    }
+
+    impl plumbd_core::InboundHandler for SlowDirectHandler {
+        fn handle_tcp(
+            &self,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
+        ) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
+            let peer = self.peers.lock().pop_front().unwrap();
+            let mut attached: Option<BoxStream> = Some(Box::pin(peer));
+            Box::pin(async move {
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
+                let done = stream
+                    .as_mut()
+                    .take_over(
+                        &mut Bytes::new(),
+                        &mut attached,
+                        &plumbd_core::TrafficCounters::new(),
+                    )
+                    .unwrap();
+                let _ = done.await;
+            })
+        }
+
+        fn handle_udp(
+            &self,
+            _: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            _: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+    }
+
+    // Case 1: Switching interception to forwarding after a Direct peer stalls
+    // in TIME-WAIT must keep forwarding fresh SYNs both before and after
+    // TIME-WAIT expiry, while still draining the retired relay cleanly.
+    {
+        let ((mut replies, input), a) = link("a");
+        let ((mut transit, _other), b) = link("b");
+        let (a_id, b_id) = (a.id(), b.id());
+        let flow = test_flow(false, 48000, 443);
+        let marker = test_flow(false, 48001, 443);
+        let (peer, mut reader) = tokio::io::duplex(1);
+        reader.shutdown().await.unwrap();
+        let handler: Handler = Arc::new(SlowDirectHandler {
+            peers: parking_lot::Mutex::new(std::collections::VecDeque::from([peer])),
+        });
+        let running = start(
+            IpStack::new(vec![a, b]).unwrap(),
+            Routing::intercept_all(handler),
+        );
+
+        input
+            .send(build_tcp_segment(flow, 10, None, TcpControl::Syn, &[]))
+            .await
+            .unwrap();
+        let (_, synack) = recv_tcp(&mut replies).await;
+        let seq = synack.seq_number.0.wrapping_add(1);
+        input
+            .send(build_tcp_segment(
+                flow,
+                11,
+                Some(seq),
+                TcpControl::None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        loop {
+            if recv_tcp(&mut replies).await.1.control == TcpControl::Fin {
+                break;
+            }
+        }
+        input
+            .send(build_tcp_segment(
+                flow,
+                11,
+                Some(seq.wrapping_add(1)),
+                TcpControl::Fin,
+                b"ab",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_tcp(&mut replies).await.1.ack_number,
+            Some(TcpSeqNumber(14))
+        );
+
+        running.router.apply(&forward(&[(a_id, b_id)])).unwrap();
+        for secs in [0u64, 11] {
+            tokio::time::advance(Duration::from_secs(secs)).await;
+            for _ in 0..2 {
+                input
+                    .send(build_tcp_segment(marker, 1, None, TcpControl::Syn, &[]))
+                    .await
+                    .unwrap();
+                assert_eq!(recv_tcp(&mut transit).await.0, marker);
+            }
+            input
+                .send(build_tcp_segment(flow, 100_000, None, TcpControl::Syn, &[]))
+                .await
+                .unwrap();
+            input
+                .send(build_tcp_segment(marker, 1, None, TcpControl::Syn, &[]))
+                .await
+                .unwrap();
+            assert_eq!(recv_tcp(&mut transit).await.0, flow);
+            assert_eq!(recv_tcp(&mut transit).await.0, marker);
+        }
+
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"ab");
+        running.drain().await;
+    }
+
+    // Case 2: Under continued interception, a fresh SYN on the same 4-tuple
+    // after TIME-WAIT expiry opens a new connection even when more than 32
+    // unread segments remain behind a stalled Direct peer, while the retired
+    // Direct relay still flushes every byte independently.
+    {
+        const SEGMENTS: i32 = 40;
+        const LEN: usize = 600;
+
+        let ((mut replies, input), a) = link("a");
+        let flow = test_flow(false, 48002, 443);
+        let (peer1, mut reader1) = tokio::io::duplex(1);
+        let (peer2, mut reader2) = tokio::io::duplex(64);
+        reader1.shutdown().await.unwrap();
+        reader2.shutdown().await.unwrap();
+        let handler: Handler = Arc::new(SlowDirectHandler {
+            peers: parking_lot::Mutex::new(std::collections::VecDeque::from([peer1, peer2])),
+        });
+        let running = start(
+            IpStack::new(vec![a]).unwrap(),
+            Routing::intercept_all(handler),
+        );
+
+        input
+            .send(build_tcp_segment(flow, 10, None, TcpControl::Syn, &[]))
+            .await
+            .unwrap();
+        let (_, synack) = recv_tcp(&mut replies).await;
+        let seq = synack.seq_number.0.wrapping_add(1);
+        input
+            .send(build_tcp_segment(
+                flow,
+                11,
+                Some(seq),
+                TcpControl::None,
+                &[],
+            ))
+            .await
+            .unwrap();
+        loop {
+            if recv_tcp(&mut replies).await.1.control == TcpControl::Fin {
+                break;
+            }
+        }
+        let chunk = [7u8; LEN];
+        for i in 0..SEGMENTS {
+            let control = if i + 1 == SEGMENTS {
+                TcpControl::Fin
+            } else {
+                TcpControl::None
+            };
+            input
+                .send(build_tcp_segment(
+                    flow,
+                    11 + i * LEN as i32,
+                    Some(seq.wrapping_add(1)),
+                    control,
+                    &chunk,
+                ))
+                .await
+                .unwrap();
+        }
+        let expected_ack = TcpSeqNumber(11 + SEGMENTS * LEN as i32 + 1);
+        loop {
+            if recv_tcp(&mut replies).await.1.ack_number == Some(expected_ack) {
+                break;
+            }
+        }
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        input
+            .send(build_tcp_segment(flow, 200_000, None, TcpControl::Syn, &[]))
+            .await
+            .unwrap();
+        let (got_flow, synack2) = recv_tcp(&mut replies).await;
+        assert_eq!(got_flow.source, flow.destination);
+        assert_eq!(got_flow.destination, flow.source);
+        assert_eq!(synack2.control, TcpControl::Syn);
+        assert_eq!(synack2.ack_number, Some(TcpSeqNumber(200_001)));
+        let seq2 = synack2.seq_number.0.wrapping_add(1);
+        input
+            .send(build_tcp_segment(
+                flow,
+                200_001,
+                Some(seq2),
+                TcpControl::Fin,
+                b"cd",
+            ))
+            .await
+            .unwrap();
+
+        let mut received1 = Vec::new();
+        reader1.read_to_end(&mut received1).await.unwrap();
+        assert_eq!(received1, vec![7u8; SEGMENTS as usize * LEN]);
+
+        let mut received2 = Vec::new();
+        reader2.read_to_end(&mut received2).await.unwrap();
+        assert_eq!(received2, b"cd");
+        running.drain().await;
+    }
+
+    // Case 3: A local active-open TCP socket with >32 unread segments behind
+    // a stalled Direct peer releases its local port when TIME-WAIT expires
+    // so the port can be rebound immediately while the retired relay drains.
+    {
+        const SEGMENTS: i32 = 40;
+        const LEN: usize = 600;
+
+        let flow = test_flow(false, 48003, 443);
+        let ((mut wire_rx, wire_tx), a) = link("a");
+        let a_id = a.id();
+        let mut routing = Routing::default();
+        routing
+            .add_address(a_id, host_address(flow.source.ip()))
+            .unwrap();
+        let mut main = RouteTable::new();
+        main.add(Route::default_v4(a_id));
+        routing.replace_table(TableId::MAIN, main);
+        let stack = IpStack::new(vec![a]).unwrap();
+        let sockets = stack.sockets();
+        let running = start(stack, routing);
+
+        let bound = sockets.bind_tcp(flow.source).unwrap();
+        let connect = tokio::spawn(async move { bound.connect(flow.destination).await });
+        let (syn_flow, syn) = recv_tcp(&mut wire_rx).await;
+        assert_eq!(syn_flow, flow);
+        assert_eq!(syn.control, TcpControl::Syn);
+        let peer_flow = FlowKey {
+            source: flow.destination,
+            destination: flow.source,
+        };
+        wire_tx
+            .send(build_tcp_segment(
+                peer_flow,
+                100,
+                Some(syn.seq_number.0.wrapping_add(1)),
+                TcpControl::Syn,
+                &[],
+            ))
+            .await
+            .unwrap();
+        let (_, ack) = recv_tcp(&mut wire_rx).await;
+        assert_eq!(ack.ack_number, Some(TcpSeqNumber(101)));
+
+        let mut stream = connect.await.unwrap().unwrap();
+        let (peer, mut reader) = tokio::io::duplex(1);
+        reader.shutdown().await.unwrap();
+        let mut attached: Option<BoxStream> = Some(Box::pin(peer));
+        let done = stream
+            .as_mut()
+            .take_over(
+                &mut Bytes::new(),
+                &mut attached,
+                &plumbd_core::TrafficCounters::new(),
+            )
+            .unwrap();
+        let fin_seq = loop {
+            let (_, seg) = recv_tcp(&mut wire_rx).await;
+            if seg.control == TcpControl::Fin {
+                break seg.seq_number.0;
+            }
+        };
+        let chunk = [9u8; LEN];
+        for i in 0..SEGMENTS {
+            let control = if i + 1 == SEGMENTS {
+                TcpControl::Fin
+            } else {
+                TcpControl::None
+            };
+            wire_tx
+                .send(build_tcp_segment(
+                    peer_flow,
+                    101 + i * LEN as i32,
+                    Some(fin_seq.wrapping_add(1)),
+                    control,
+                    &chunk,
+                ))
+                .await
+                .unwrap();
+        }
+        let expected_ack = TcpSeqNumber(101 + SEGMENTS * LEN as i32 + 1);
+        loop {
+            if recv_tcp(&mut wire_rx).await.1.ack_number == Some(expected_ack) {
+                break;
+            }
+        }
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let marker = FlowKey {
+            source: flow.destination,
+            destination: SocketAddr::new(flow.source.ip(), 48099),
+        };
+        for _ in 0..2 {
+            wire_tx
+                .send(build_tcp_segment(marker, 1, None, TcpControl::Syn, &[]))
+                .await
+                .unwrap();
+            let (_, rst) = recv_tcp(&mut wire_rx).await;
+            assert_eq!(rst.control, TcpControl::Rst);
+        }
+        let rebound = sockets
+            .bind_tcp(flow.source)
+            .expect("retired TIME-WAIT local socket must release its port");
+        drop(rebound);
+
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, vec![9u8; SEGMENTS as usize * LEN]);
+        done.await.unwrap();
+        running.drain().await;
+    }
+}
