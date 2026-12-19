@@ -520,6 +520,8 @@ where
 
 #[cfg(feature = "socks5-inbound")]
 pub mod server {
+    mod replies;
+
     use super::*;
     use ahash::AHashMap;
     use plumbd_core::{
@@ -880,25 +882,12 @@ pub mod server {
                         let _ = flow_ctx.spawn_unaborted(async move {
                             let _claim = claim;
                             let _cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                            let reply_loop = async {
-                                let mut batch = Vec::with_capacity(32);
-                                while out_rx.recv_many(&mut batch, 32).await != 0 {
-                                    for reply_payload in batch.drain(..) {
-                                        let Ok(wire) = encode_udp_packet(&dest_for_reply, &reply_payload) else {
-                                            continue;
-                                        };
-                                        if sock.send_to(&wire, raw_from).await.is_ok() {
-                                            activity.record();
-                                        }
-                                    }
-                                }
-                            };
                             let watch = async {
                                 tokio::select! {
                                     biased;
                                     _ = admission.cancelled() => {}
                                     () = activity.until_idle(idle_timeout) => {}
-                                    () = reply_loop => {}
+                                    () = replies::send(sock.as_ref(), raw_from, &dest_for_reply, &mut out_rx, &activity) => {}
                                 }
                                 flow_cancel.cancel();
                             };
