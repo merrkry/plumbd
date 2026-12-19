@@ -476,6 +476,7 @@ pub fn serve_udp(
 #[cfg(feature = "outbound")]
 mod tests {
     mod batches;
+    mod tcp;
 
     use plumbd_core::{BoxStream, ScopedStream};
     use tokio::net::{TcpListener, UdpSocket};
