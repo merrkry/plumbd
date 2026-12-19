@@ -62,7 +62,7 @@ impl DomainSet {
     }
 
     pub fn union(sets: &[Self]) -> Self {
-        Self(Index::union(sets.iter().map(|set| &set.0)))
+        Self(Index::union(sets, |set| &set.0))
     }
 
     /// Accepts DNS names with an optional final dot. No DNS or IDNA conversion.
@@ -78,7 +78,7 @@ impl IpSet {
     }
 
     pub fn union(sets: &[Self]) -> Self {
-        Self(Index::union(sets.iter().map(|set| &set.0)))
+        Self(Index::union(sets, |set| &set.0))
     }
 
     pub fn matches(&self, ip: IpAddr) -> bool {
@@ -87,20 +87,44 @@ impl IpSet {
     }
 }
 
-// Unions share compiled roots and never introduce additional nesting.
-struct Index<T: 'static>(Arc<[Arc<Compiled<T>>]>);
+type Roots<T> = Arc<[Arc<Compiled<T>>]>;
+
+// A union retains the original roots for cache sharing and deduplication
+// when building further unions. Queries can use a shorter list.
+struct Index<T: 'static> {
+    roots: Roots<T>,
+    lookup: Roots<T>,
+}
 
 impl<T> Clone for Index<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            roots: self.roots.clone(),
+            lookup: self.lookup.clone(),
+        }
     }
 }
 
-impl<T> Index<T> {
-    fn union<'a>(sets: impl Iterator<Item = &'a Self>) -> Self {
+trait Merge: Sized {
+    // None leaves this rule on the ordinary matching path.
+    fn mergeable_entries(&self) -> Option<usize>;
+    fn merge(leaves: &[&Self], count: usize) -> Self;
+}
+
+impl<T: Merge> Index<T> {
+    fn new(roots: Roots<T>) -> Self {
+        let lookup = Compiled::combine(&roots).unwrap_or_else(|| roots.clone());
+        Self { roots, lookup }
+    }
+
+    fn union<S>(sets: &[S], index: impl Fn(&S) -> &Self) -> Self {
+        if let [only] = sets {
+            return index(only).clone();
+        }
         let mut seen = AHashSet::new();
-        Self(
-            sets.flat_map(|set| set.0.iter())
+        Self::new(
+            sets.iter()
+                .flat_map(|set| index(set).roots.iter())
                 .filter(|root| seen.insert(Arc::as_ptr(root)))
                 .cloned()
                 .collect(),
@@ -108,7 +132,7 @@ impl<T> Index<T> {
     }
 
     fn matches(&self, test: impl Fn(&T) -> bool) -> bool {
-        self.0.iter().any(|root| root.rule.matches(&test))
+        self.lookup.iter().any(|root| root.rule.matches(&test))
     }
 }
 
@@ -140,33 +164,64 @@ impl<T> Rule<T> {
 
 #[derive(Default)]
 struct Domain {
-    exact: AHashSet<Box<str>>,
-    suffix: AHashSet<Box<str>>,
+    exact: AHashSet<Arc<str>>,
+    suffix: AHashSet<Arc<str>>,
     suffix_dots: u64,
     trie: Option<Trie>,
-    keywords: Option<AhoCorasick>,
-    regex: Option<RegexSet>,
+    patterns: Vec<Arc<Pattern>>,
+}
+
+enum Pattern {
+    Keywords(AhoCorasick),
+    Regex(RegexSet),
+}
+
+impl Merge for Domain {
+    fn mergeable_entries(&self) -> Option<usize> {
+        let names = self.exact.len() + self.suffix.len();
+        (self.trie.is_none() && names > 0).then_some(names)
+    }
+
+    fn merge(leaves: &[&Self], count: usize) -> Self {
+        let exact = leaves.iter().map(|leaf| leaf.exact.len()).sum();
+        let mut names = Self {
+            exact: AHashSet::with_capacity(exact),
+            suffix: AHashSet::with_capacity(count - exact),
+            ..Self::default()
+        };
+        for leaf in leaves {
+            names.exact.extend(leaf.exact.iter().cloned());
+            names.suffix.extend(leaf.suffix.iter().cloned());
+            names.suffix_dots |= leaf.suffix_dots;
+            names.patterns.extend(leaf.patterns.iter().cloned());
+        }
+        names.exact.shrink_to_fit();
+        names.suffix.shrink_to_fit();
+        names
+    }
 }
 
 impl Domain {
     fn insert_exact(&mut self, value: String) {
-        self.exact.insert(value.into_boxed_str());
+        self.exact.insert(value.into());
     }
 
     fn insert_suffix(&mut self, value: String) {
         let dots = value.bytes().filter(|&b| b == b'.').count().min(63);
         self.suffix_dots |= 1u64 << dots;
-        self.suffix.insert(value.into_boxed_str());
+        self.suffix.insert(value.into());
     }
 
     fn compile(mut self, keywords: Vec<String>, patterns: Vec<String>) -> Result<Self> {
         if !keywords.is_empty() {
-            self.keywords =
-                Some(AhoCorasick::new(keywords).map_err(|_| Error::Limit("keyword automaton"))?);
+            let matcher =
+                AhoCorasick::new(keywords).map_err(|_| Error::Limit("keyword automaton"))?;
+            self.patterns.push(Arc::new(Pattern::Keywords(matcher)));
         }
         if !patterns.is_empty() {
             // Go's Perl character classes (such as \w) are ASCII.
-            self.regex = Some(RegexSetBuilder::new(patterns).unicode(false).build()?);
+            let matcher = RegexSetBuilder::new(patterns).unicode(false).build()?;
+            self.patterns.push(Arc::new(Pattern::Regex(matcher)));
         }
         self.exact.shrink_to_fit();
         self.suffix.shrink_to_fit();
@@ -194,11 +249,10 @@ impl Domain {
                 part = rest;
             }
         }
-        self.keywords.as_ref().is_some_and(|kw| kw.is_match(name))
-            || self
-                .regex
-                .as_ref()
-                .is_some_and(|re| re.is_match(name.as_bytes()))
+        self.patterns.iter().any(|pattern| match &**pattern {
+            Pattern::Keywords(kw) => kw.is_match(name),
+            Pattern::Regex(re) => re.is_match(name.as_bytes()),
+        })
     }
 }
 
@@ -228,6 +282,23 @@ fn contains_range<T: Ord + Copy>(ranges: &[(T, T)], value: T) -> bool {
     i != 0 && value <= ranges[i - 1].1
 }
 
+impl Merge for Ips {
+    fn mergeable_entries(&self) -> Option<usize> {
+        Some(self.v4.len() + self.v6.len())
+    }
+
+    fn merge(leaves: &[&Self], count: usize) -> Self {
+        let v4_count = leaves.iter().map(|leaf| leaf.v4.len()).sum();
+        let mut v4 = Vec::with_capacity(v4_count);
+        let mut v6 = Vec::with_capacity(count - v4_count);
+        for leaf in leaves {
+            v4.extend_from_slice(&leaf.v4);
+            v6.extend_from_slice(&leaf.v6);
+        }
+        Self::from_ranges(v4, v6)
+    }
+}
+
 impl Ips {
     fn new(ranges: Vec<(IpAddr, IpAddr)>) -> Self {
         let mut v4 = Vec::new();
@@ -239,6 +310,10 @@ impl Ips {
                 _ => debug_assert!(false, "mixed IP address families in range"),
             }
         }
+        Self::from_ranges(v4, v6)
+    }
+
+    fn from_ranges(v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> Self {
         Self {
             v4: compact_ranges(v4, |v| v.saturating_add(1)),
             v6: compact_ranges(v6, |v| v.saturating_add(1)),
