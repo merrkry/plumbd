@@ -3,6 +3,8 @@ use crate::{
     Handler, InterfaceId, IpCidr, IpMeta, Route, RouteTable, Rule, TableId, transmit::Transmit,
 };
 use plumbd_core::queue;
+use proptest::prelude::*;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn link(name: &str) -> (memory::Interface, IpInterface) {
     let (peer, device) = memory::pair(32);
@@ -46,6 +48,89 @@ fn opaque(flow: FlowKey, hops: u8, size: usize) -> Bytes {
     packet.into()
 }
 
+fn populated_table(link: InterfaceId) -> RouteTable {
+    let mut table = RouteTable::new();
+    for i in 0..=255 {
+        let addr = Ipv4Addr::new(10, 0, 0, i);
+        table.add(Route::new(IpCidr::new(addr.into(), 32), link));
+    }
+    table
+}
+
+#[test]
+fn nested_and_adjacent_routes_restore_the_parent_up_to_the_last_address() {
+    let (_, a) = link("a");
+    let (_, b) = link("b");
+    let ids = [a.id(), b.id()];
+    let stack = IpStack::new(vec![a, b]).unwrap();
+    let router = stack.router();
+    for width in [32, 128] {
+        let address = |last: u8| -> IpAddr {
+            if width == 32 {
+                Ipv4Addr::new(255, 255, 255, last).into()
+            } else {
+                Ipv6Addr::from((u128::MAX << 8) | u128::from(last)).into()
+            }
+        };
+        let mut table = populated_table(ids[0]);
+        for (start, host_bits, index) in [(240, 2, 1), (240, 4, 0), (244, 1, 1), (255, 0, 1)] {
+            let prefix = IpCidr::new(address(start).into(), width - host_bits);
+            table.add(Route::new(prefix, ids[index]));
+        }
+        let mut routing = Routing::default();
+        routing.replace_table(TableId::MAIN, table);
+        router.apply(&routing).unwrap();
+        assert_eq!(
+            router.egress(address(239)).unwrap_err().kind(),
+            std::io::ErrorKind::NetworkUnreachable
+        );
+        for last in 240..=255 {
+            let expected = usize::from(last <= 245 || last == 255);
+            assert_eq!(router.egress(address(last)).unwrap(), expected);
+        }
+    }
+}
+
+fn prefix() -> impl Strategy<Value = IpCidr> {
+    prop_oneof![
+        (any::<Ipv4Addr>(), 0..=32u8).prop_map(|(addr, len)| IpCidr::new(addr.into(), len)),
+        (any::<Ipv6Addr>(), 0..=128u8).prop_map(|(addr, len)| IpCidr::new(addr.into(), len)),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn route_lookup_uses_the_first_longest_matching_prefix(
+        entries in prop::collection::vec((prefix(), any::<bool>()), 0..32),
+        probe in any::<IpAddr>(),
+    ) {
+        let (_, a) = link("a");
+        let (_, b) = link("b");
+        let ids = [a.id(), b.id()];
+        let stack = IpStack::new(vec![a, b]).unwrap();
+        let router = stack.router();
+        for mut table in [RouteTable::new(), populated_table(ids[0])] {
+            for &(prefix, second) in &entries {
+                table.add(Route::new(prefix, ids[usize::from(second)]));
+                table.add(Route::new(prefix, ids[usize::from(!second)]));
+            }
+            let mut routing = Routing::default();
+            routing.replace_table(TableId::MAIN, table);
+            router.apply(&routing).unwrap();
+            let table = routing.table(TableId::MAIN).unwrap();
+            let peers = entries.iter().map(|(prefix, _)| IpAddr::from(prefix.address()));
+            for peer in peers.chain([probe]) {
+                let expected = table.routes().iter()
+                    .filter(|route| route.destination.contains_addr(&peer.into()))
+                    .min_by_key(|route| std::cmp::Reverse(route.destination.prefix_len()))
+                    .map(|route| route.interface);
+                let actual = router.egress(peer).ok().map(|index| ids[index]);
+                prop_assert_eq!(actual, expected, "peer {}, {} routes", peer, table.routes().len());
+            }
+        }
+    }
+}
+
 #[test]
 fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit() {
     use crate::stack::Decision;
@@ -57,7 +142,7 @@ fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit
     for ipv6 in [false, true] {
         let source = test_flow(ipv6, 0, 0).source.ip().into();
         let local = test_flow(ipv6, 0, 0).destination.ip();
-        let peer: std::net::IpAddr = if ipv6 { "2001:db8::8" } else { "198.51.100.8" }
+        let peer: IpAddr = if ipv6 { "2001:db8::8" } else { "198.51.100.8" }
             .parse()
             .unwrap();
         let prefix = IpCidr::new(local.into(), if ipv6 { 64 } else { 24 });
@@ -74,18 +159,24 @@ fn assigned_addresses_create_local_and_connected_routes_without_enabling_transit
         ));
         assert_eq!(router.select(None, peer, None).unwrap(), (1, local));
 
-        let mut explicit = RouteTable::new();
-        explicit.add(Route::new(prefix, a_id));
-        config.replace_table(TableId::MAIN, explicit);
         config.replace_rules([
             Rule::all().lookup(TableId::LOCAL),
             Rule::all().lookup(TableId::MAIN),
         ]);
-        router.apply(&config).unwrap();
-        assert!(matches!(
-            router.ingress(1, source, peer.into()),
-            Decision::Forward(0)
-        ));
+        // An explicit route wins even if its host bits differ from the
+        // assigned address that supplied the same network.
+        for mut explicit in [RouteTable::new(), populated_table(b_id)] {
+            explicit.add(Route::new(
+                IpCidr::new(peer.into(), prefix.prefix_len()),
+                a_id,
+            ));
+            config.replace_table(TableId::MAIN, explicit);
+            router.apply(&config).unwrap();
+            assert!(matches!(
+                router.ingress(1, source, peer.into()),
+                Decision::Forward(0)
+            ));
+        }
         config.replace_table(TableId::MAIN, RouteTable::new());
         router.apply(&config).unwrap();
         assert!(matches!(

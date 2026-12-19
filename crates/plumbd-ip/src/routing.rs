@@ -275,6 +275,95 @@ impl CompiledPrefix {
     }
 }
 
+enum CompiledTable {
+    Linear(Box<[(CompiledPrefix, usize)]>),
+    Indexed { v4: Ranges<u32>, v6: Ranges<u128> },
+}
+
+// Each boundary records the selected interface until the next boundary.
+// None marks an unrouted gap, where policy lookup continues with the next rule.
+struct Ranges<T>(Box<[(T, Option<usize>)]>);
+
+impl<T: Ord + Copy> Ranges<T> {
+    fn new(mut boundaries: Vec<(T, Option<usize>)>) -> Self {
+        // CIDRs are disjoint or nested. End old prefixes before starting
+        // new ones at the same address, preserving the order of starts.
+        boundaries.sort_by_key(|&(addr, route)| (addr, route.is_some()));
+        let mut active = Vec::new();
+        let mut ranges = Vec::with_capacity(boundaries.len());
+        for group in boundaries.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, route) in group {
+                if let Some(index) = route {
+                    active.push(index);
+                } else {
+                    let removed = active.pop();
+                    debug_assert!(removed.is_some());
+                }
+            }
+            ranges.push((group[0].0, active.last().copied()));
+        }
+        Self(ranges.into_boxed_slice())
+    }
+
+    fn lookup(&self, addr: T) -> Option<usize> {
+        let end = self.0.partition_point(|&(start, _)| start <= addr);
+        self.0[..end].last()?.1
+    }
+}
+
+impl CompiledTable {
+    fn new(mut entries: Vec<(IpCidr, usize)>) -> Self {
+        entries.sort_by_key(|(prefix, _)| Reverse(prefix.prefix_len()));
+        // Short scans avoid the extra loads of a binary search.
+        if entries.len() <= 32 {
+            return Self::Linear(
+                entries
+                    .into_iter()
+                    .map(|(prefix, index)| (CompiledPrefix::from_cidr(prefix), index))
+                    .collect(),
+            );
+        }
+
+        // At a shared start, push the longest prefix last. Reverse traversal
+        // also puts the first route on top for identical networks.
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for (prefix, index) in entries.into_iter().rev() {
+            match CompiledPrefix::from_cidr(prefix) {
+                CompiledPrefix::V4 { net, mask } => {
+                    v4.push((net, Some(index)));
+                    if let Some(after) = (net | !mask).checked_add(1) {
+                        v4.push((after, None));
+                    }
+                }
+                CompiledPrefix::V6 { net, mask } => {
+                    v6.push((net, Some(index)));
+                    if let Some(after) = (net | !mask).checked_add(1) {
+                        v6.push((after, None));
+                    }
+                }
+            }
+        }
+        Self::Indexed {
+            v4: Ranges::new(v4),
+            v6: Ranges::new(v6),
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, destination: IpAddress) -> Option<usize> {
+        match self {
+            Self::Linear(entries) => entries
+                .iter()
+                .find_map(|&(prefix, index)| prefix.matches(destination).then_some(index)),
+            Self::Indexed { v4, v6 } => match destination {
+                IpAddress::Ipv4(ip) => v4.lookup(ip.to_bits()),
+                IpAddress::Ipv6(ip) => v6.lookup(ip.to_bits()),
+            },
+        }
+    }
+}
+
 enum CompiledAction {
     LookupLocal,
     LookupTable(usize),
@@ -293,7 +382,7 @@ pub(crate) struct Compiled {
     filters: Vec<RpFilter>,
     addresses: Vec<Vec<IpAddress>>,
     local: Vec<IpAddress>,
-    tables: Vec<Vec<(CompiledPrefix, usize)>>,
+    tables: Vec<CompiledTable>,
     rules: Vec<CompiledRule>,
     can_reject: bool,
 }
@@ -352,11 +441,8 @@ impl Compiled {
                     return Decision::Local;
                 }
                 CompiledAction::LookupTable(slot) => {
-                    if let Some((_, index)) = self.tables[*slot]
-                        .iter()
-                        .find(|(prefix, _)| prefix.matches(destination))
-                    {
-                        return Decision::Forward(*index);
+                    if let Some(index) = self.tables[*slot].lookup(destination) {
+                        return Decision::Forward(index);
                     }
                 }
                 CompiledAction::LookupLocal | CompiledAction::Noop => {}
@@ -468,14 +554,9 @@ impl Router {
 
         let mut table_slots = HashMap::with_capacity(raw_tables.len());
         let mut tables = Vec::with_capacity(raw_tables.len());
-        for (id, mut entries) in raw_tables {
-            entries.sort_by_key(|(prefix, _)| Reverse(prefix.prefix_len()));
-            let compiled = entries
-                .into_iter()
-                .map(|(prefix, index)| (CompiledPrefix::from_cidr(prefix), index))
-                .collect();
+        for (id, entries) in raw_tables {
             table_slots.insert(id, tables.len());
-            tables.push(compiled);
+            tables.push(CompiledTable::new(entries));
         }
 
         for rule in routing.rules() {
