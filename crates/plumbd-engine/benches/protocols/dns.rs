@@ -27,6 +27,7 @@ use std::{
 use tokio::{net::UdpSocket, runtime::Runtime, sync::oneshot, task::JoinSet, time::timeout};
 
 const HOST: &str = "cache.example.test.";
+const LOOKUPS: u16 = 50_000;
 const V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
 
@@ -119,8 +120,28 @@ fn check(msg: &Message, id: u16, question: &Query) {
     assert_eq!(msg.answers[0].data, RData::A(A(V4)));
 }
 
+async fn exchange() -> Result<f64> {
+    let net = Network::bind()?;
+    net.serve()?;
+    let ctx = Context::root().0;
+    let mut request = query(0)?;
+    let warmup = net.client.exchange_dns(&ctx, request.clone()).await?;
+    check(&warmup, 0, &request.queries[0]);
+    assert_eq!(net.calls(), 1);
+
+    let start = Instant::now();
+    for id in 1..=LOOKUPS {
+        request.metadata.id = id;
+        let reply = net.client.exchange_dns(&ctx, request.clone()).await?;
+        check(&reply, id, &request.queries[0]);
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(net.calls(), 1);
+    net.engine.abort().await;
+    Ok(f64::from(LOOKUPS) / elapsed.as_secs_f64() / 1000.)
+}
+
 async fn resolver() -> Result<f64> {
-    const LOOKUPS: usize = 50_000;
     let net = Network::bind()?;
     net.serve()?;
     let ctx = Context::root().0;
@@ -148,7 +169,7 @@ async fn resolver() -> Result<f64> {
     assert_eq!(held.next().await, None);
     assert_eq!(net.calls(), 2);
     net.engine.abort().await;
-    Ok(LOOKUPS as f64 / elapsed.as_secs_f64() / 1000.)
+    Ok(f64::from(LOOKUPS) / elapsed.as_secs_f64() / 1000.)
 }
 
 async fn udp() -> Result<f64> {
@@ -240,6 +261,7 @@ async fn burst() -> Result<f64> {
 }
 
 pub(super) fn benchmarks(suite: &mut Suite, rt: &Runtime) -> Result {
+    suite.measure("dns-exchange-cache-hit", "Kqps", || rt.block_on(exchange()))?;
     suite.measure("dns-resolver-cache-hit", "Kqps", || rt.block_on(resolver()))?;
     suite.measure("dns-server-udp-cache-hit", "Kqps", || {
         rt.block_on(async { timeout(Duration::from_secs(10), udp()).await? })
