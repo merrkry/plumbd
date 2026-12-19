@@ -1,5 +1,7 @@
 //! Run with `cargo bench -p plumbd-ip --bench multilink`.
 //! Append `-- --switch` to replace both routes during a continuous TCP transfer.
+mod support;
+
 use plumbd_core::{BoxStream, Context};
 use plumbd_ip::{
     Handler, InterfaceId, IpCidr, IpInterface, IpStack, PacketData, PacketSend, Route, RouteTable,
@@ -135,6 +137,8 @@ async fn main() -> io::Result<()> {
     let switch = std::env::args().any(|arg| arg == "--switch");
     let (a0, b0) = memory::pair(256);
     let (a1, b1) = memory::pair(256);
+    let a_tx = [a0.1.clone(), a1.1.clone()];
+    let b_tx = [b0.1.clone(), b1.1.clone()];
     let client = Ipv4Addr::new(192, 0, 2, 1);
     let server = Ipv4Addr::new(192, 0, 2, 2);
     let (mut upload, a) = Path::new(client, [a0, a1])?;
@@ -145,8 +149,7 @@ async fn main() -> io::Result<()> {
         .bind_tcp(SocketAddr::new(server.into(), 8080))?
         .listen()?;
     let (ctx, cancel) = Context::root();
-    let left = tokio::spawn(a.start(ctx.clone(), ctx.clone())?);
-    let right = tokio::spawn(b.start(ctx.clone(), ctx)?);
+    let stacks = support::start_pair(&ctx, (a, a_tx), (b, b_tx))?;
     let (mut tx, accepted) =
         tokio::try_join!(dialer.connect(listener.local_addr()), listener.accept())?;
     assert_eq!(accepted.peer.map(|addr| addr.ip()), Some(client.into()));
@@ -208,7 +211,6 @@ async fn main() -> io::Result<()> {
     };
     tokio::try_join!(write, read)?;
     cancel.cancel();
-    left.await??;
-    right.await??;
+    stacks.await?;
     Ok(())
 }

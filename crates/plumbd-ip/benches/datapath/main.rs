@@ -4,6 +4,8 @@ mod bench;
 mod routing;
 #[path = "../../../bench/stream.rs"]
 mod stream;
+#[path = "../support/mod.rs"]
+mod support;
 mod udp;
 mod wan;
 
