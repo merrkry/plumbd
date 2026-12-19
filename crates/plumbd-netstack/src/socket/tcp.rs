@@ -2365,38 +2365,29 @@ impl<B: Buffer> Socket<B> {
             tcp_trace!("assembler: {}", self.assembler);
         }
 
-        // Handle delayed acks
-        if let Some(ack_delay) = self.ack_delay
-            && self.ack_to_transmit()
-        {
-            self.ack_delay_timer = match self.ack_delay_timer {
-                AckDelayTimer::Idle => {
-                    tcp_trace!("starting delayed ack timer");
-                    AckDelayTimer::Waiting(cx.now() + ack_delay)
-                }
-                AckDelayTimer::Waiting(_) if self.immediate_ack_to_transmit() => {
-                    tcp_trace!("delayed ack timer already started, forcing expiry");
-                    AckDelayTimer::Immediate
-                }
-                timer @ AckDelayTimer::Waiting(_) => {
-                    tcp_trace!("waiting until delayed ack timer expires");
-                    timer
-                }
-                AckDelayTimer::Immediate => {
-                    tcp_trace!("delayed ack timer already force-expired");
-                    AckDelayTimer::Immediate
-                }
-            };
-        }
-
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
-        if !self.assembler.is_empty() || !assembler_was_empty || fin_consumed {
-            // Note that we change the transmitter state here.
-            // This is fine because the TCP socket assumes that it can always transmit zero or one
-            // packets for every packet it receives.
+        let mut reply_now = !self.assembler.is_empty() || !assembler_was_empty || fin_consumed;
+        if !reply_now
+            && let Some(delay) = self.ack_delay
+            && self.ack_to_transmit()
+        {
+            let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
+            if self.immediate_ack_to_transmit(local_mss) {
+                // Dispatch can follow an entire batch of incoming segments.
+                // Preserve the sender's ACK clock on paths longer than the
+                // delayed ACK interval. Short paths can coalesce until dispatch.
+                reply_now = self.rtte.smoothed_rtt() > delay;
+                self.ack_delay_timer = AckDelayTimer::Immediate;
+            } else if self.ack_delay_timer == AckDelayTimer::Idle {
+                self.ack_delay_timer = AckDelayTimer::Waiting(cx.now() + delay);
+            }
+        }
+
+        if reply_now {
             tcp_trace!("ACKing incoming segment");
+            self.ack_delay_timer = AckDelayTimer::Idle;
             Some(self.ack_reply(ip_repr, repr))
         } else {
             None
@@ -2509,9 +2500,10 @@ impl<B: Buffer> Socket<B> {
     /// In practice, we follow the Linux kernel's empirical value of sending an ACK for every RMSS
     /// byte of new data. For details, see
     /// <https://elixir.bootlin.com/linux/v6.11.4/source/net/ipv4/tcp_input.c#L5747>.
-    fn immediate_ack_to_transmit(&self) -> bool {
+    fn immediate_ack_to_transmit(&self, local_mss: usize) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
-            remote_last_ack + self.remote_mss < self.remote_seq_no + self.rx_buffer.len()
+            remote_last_ack + self.remote_mss.min(local_mss)
+                < self.remote_seq_no + self.rx_buffer.len()
         } else {
             false
         }
