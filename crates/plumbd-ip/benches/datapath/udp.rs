@@ -1,4 +1,4 @@
-use super::{CLIENT, Result, SERVER, host};
+use super::{CLIENT, Result, SERVER, host, support};
 use bytes::Bytes;
 use plumbd_core::{
     Context, TcpCongestionControl, UdpDialer, UdpIoReceiver, UdpIoSender,
@@ -20,14 +20,14 @@ pub(super) enum Direction {
 
 pub(super) async fn connected(direction: Direction) -> Result<f64> {
     let (a, b) = memory::pair(512);
+    let (a_tx, b_tx) = (a.1.clone(), b.1.clone());
     let client = host(CLIENT, a, TcpCongestionControl::default())?;
     let server = host(SERVER, b, TcpCongestionControl::default())?;
     let addr = SocketAddr::new(SERVER.into(), 9000);
     let dialer = client.sockets().routed_dialer();
     let socket = server.sockets().bind_udp(addr)?;
     let (ctx, cancel) = Context::root();
-    let left = tokio::spawn(client.start(ctx.clone(), ctx.clone())?);
-    let right = tokio::spawn(server.start(ctx.clone(), ctx.clone())?);
+    let stacks = support::start_pair(&ctx, (client, [a_tx]), (server, [b_tx]))?;
     let (tx, rx) = dialer
         .dial_udp(&ctx, &addr)
         .await?
@@ -48,8 +48,7 @@ pub(super) async fn connected(direction: Direction) -> Result<f64> {
         }
     };
     cancel.cancel();
-    left.await??;
-    right.await??;
+    stacks.await?;
     Ok((packets.len() * BATCHES) as f64 / elapsed.as_secs_f64() / 1e3)
 }
 

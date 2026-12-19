@@ -1,4 +1,4 @@
-use super::{CLIENT, Result, host, stream};
+use super::{CLIENT, Result, host, stream, support};
 use bytes::Bytes;
 use plumbd_core::{
     BoxFuture, Context, Endpoint, InboundHandler, IncomingTcp, TcpCongestionControl, UdpFlow,
@@ -125,6 +125,7 @@ impl InboundHandler for Intercept {
 
 pub(super) async fn intercept(count: u32) -> Result<f64> {
     let (a, b) = memory::pair(512);
+    let (a_tx, b_tx) = (a.1.clone(), b.1.clone());
     let client = host(address(count - 1), a, TcpCongestionControl::Cubic)?;
     let interface = IpInterface::new("proxy", 1500, vec![b]);
     let id = interface.id();
@@ -141,13 +142,11 @@ pub(super) async fn intercept(count: u32) -> Result<f64> {
     proxy.router().apply(&routing)?;
     let dialer = client.sockets().routed_dialer();
     let (ctx, cancel) = Context::root();
-    let left = tokio::spawn(client.start(ctx.clone(), ctx.clone())?);
-    let right = tokio::spawn(proxy.start(ctx.clone(), ctx)?);
+    let stacks = support::start_pair(&ctx, (client, [a_tx]), (proxy, [b_tx]))?;
     let client = dialer.connect("198.18.0.1:443".parse()?).await?;
     let peer = accepted.recv().await.ok_or("interceptor exited early")??;
     let rate = stream::mib_per_second(client, peer, Duration::ZERO, Duration::from_secs(1)).await?;
     cancel.cancel();
-    left.await??;
-    right.await??;
+    stacks.await?;
     Ok(rate)
 }
