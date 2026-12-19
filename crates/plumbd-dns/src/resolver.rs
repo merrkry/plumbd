@@ -1,6 +1,9 @@
 //! Hostname resolution over a DNS message client.
 
-use crate::{DnsClient, DnsError, Result, cache::CacheHandle};
+use crate::{
+    DnsClient, DnsError, Result,
+    cache::{CacheHandle, NameKey},
+};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{Name, RData, RecordType},
@@ -10,6 +13,20 @@ use std::{net::IpAddr, sync::Arc};
 
 #[derive(Clone)]
 pub struct DnsResolver(pub(crate) DnsClient);
+
+impl Resolver for DnsResolver {
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        Some(Arc::new(self.0.clone()))
+    }
+
+    fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return ResolveStream::from_ips(vec![ip]);
+        }
+        self.resolve_host(ctx, host)
+            .unwrap_or_else(|err| ResolveStream::from_error(err.to_string()))
+    }
+}
 
 impl DnsResolver {
     async fn query_family(
@@ -24,29 +41,25 @@ impl DnsResolver {
             .await?;
         addresses(&msg, rtype)
     }
-}
 
-impl Resolver for DnsResolver {
-    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
-        Some(Arc::new(self.0.clone()))
-    }
-
-    fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return ResolveStream::from_ips(vec![ip]);
+    fn resolve_host(&self, ctx: &Context, host: &str) -> Result<ResolveStream> {
+        let mut parsed = None;
+        let cache = self.0.cache();
+        if cache.is_enabled() && !ctx.is_cancelled() {
+            let key = match NameKey::from_plain_host(host) {
+                Some(key) => key,
+                None => NameKey::from_name(parsed.insert(parse_fqdn(host)?)),
+            };
+            if let Some(stream) = cached_stream(&cache, key) {
+                return Ok(stream.until_cancelled(ctx));
+            }
         }
-        let fqdn = match parse_fqdn(host) {
-            Ok(name) => name,
-            Err(err) => return ResolveStream::from_error(err.to_string()),
+
+        // Misses and partial hits use the same parsed name for both queries.
+        let fqdn = match parsed {
+            Some(name) => name,
+            None => parse_fqdn(host)?,
         };
-        // Only a complete cache hit can finish without starting work.
-        // Leave partial hits on the incremental path.
-        if !ctx.is_cancelled()
-            && let Some(stream) = cached_stream(&self.0.cache(), &fqdn)
-        {
-            return stream.until_cancelled(ctx);
-        }
-
         let (query_ctx, tx, stream) = ResolveStream::scoped_channel(ctx, 4);
         for rtype in [RecordType::AAAA, RecordType::A] {
             let client = self.clone();
@@ -64,11 +77,11 @@ impl Resolver for DnsResolver {
                 }
             });
         }
-        stream
+        Ok(stream)
     }
 }
 
-fn cached_stream(cache: &CacheHandle, name: &Name) -> Option<ResolveStream> {
+fn cached_stream(cache: &CacheHandle, name: NameKey) -> Option<ResolveStream> {
     let [v6, v4] = cache.address_responses(name)?;
     Some(
         [(RecordType::AAAA, v6), (RecordType::A, v4)]
@@ -133,7 +146,7 @@ mod tests {
     async fn cached_resolution_requires_both_families_and_keeps_negative_results() {
         let cache = ResponseCache::new(16);
         let name = parse_fqdn("Example.TEST").unwrap();
-        let cached = || cached_stream(&cache.snapshot(), &name);
+        let cached = || cached_stream(&cache.snapshot(), NameKey::from_name(&name));
         let query = build_query(name.clone(), RecordType::AAAA);
         let mut negative = query.clone();
         negative.metadata.message_type = MessageType::Response;
