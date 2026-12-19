@@ -4,7 +4,7 @@
 )]
 use flate2::{Compression, write::ZlibEncoder};
 use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, Selector};
-use std::io::Write;
+use std::{io::Write, net::Ipv4Addr};
 
 fn mrs(behavior: u8, count: u64, body: &[u8]) -> Vec<u8> {
     let mut bytes = b"MRS\x01".to_vec();
@@ -155,18 +155,50 @@ fn selected_attributes_are_local_to_each_category_and_survive_union() {
     }
 }
 
+fn ipv4_set(ranges: &[(u32, u32)]) -> IpSet {
+    let count = ranges.len() as u64;
+    let mut body = vec![1];
+    body.extend(count.to_be_bytes());
+    for &(start, end) in ranges {
+        for addr in [start, end] {
+            body.extend(Ipv4Addr::from_bits(addr).to_ipv6_mapped().octets());
+        }
+    }
+    IpSet::load(Format::Mrs, &mrs(1, count, &body)).unwrap()
+}
+
+#[test]
+fn ipv4_ranges_preserve_gaps_and_spanning_intervals_at_both_address_extremes() {
+    let mut ranges: Vec<_> = (0..=u16::MAX)
+        .step_by(97)
+        .filter(|start| !(40_000..50_000).contains(start))
+        .map(|start| (start, start.saturating_add(start % 31)))
+        .collect();
+    ranges.extend([(3800, 14_300), (14_000, 17_000), (u16::MAX, u16::MAX)]);
+    let mut expected = vec![false; 1 << 16];
+    for &(start, end) in &ranges {
+        expected[usize::from(start)..=usize::from(end)].fill(true);
+    }
+
+    // Cover two dense /16s and the same ranges spread across all of IPv4.
+    for (base, stride) in [(0, 1), (0xffff_0000, 1), (0, 0x0001_0001)] {
+        let address = |i: u16| base + u32::from(i) * stride;
+        let mapped: Vec<_> = ranges
+            .iter()
+            .map(|&(a, b)| (address(a), address(b)))
+            .collect();
+        let set = ipv4_set(&mapped);
+        for i in 0..=u16::MAX {
+            let ip = Ipv4Addr::from_bits(address(i));
+            assert_eq!(set.matches(ip.into()), expected[usize::from(i)], "{ip}");
+        }
+    }
+}
+
 #[test]
 fn both_address_families_ranges_and_inverse_categories() {
-    let mut body = vec![1];
-    body.extend(1u64.to_be_bytes());
-    for addr in [10, 20] {
-        body.extend(
-            std::net::Ipv4Addr::new(192, 0, 2, addr)
-                .to_ipv6_mapped()
-                .octets(),
-        );
-    }
-    let mrs = IpSet::load(Format::Mrs, &mrs(1, 1, &body)).unwrap();
+    let address = |last| Ipv4Addr::new(192, 0, 2, last).to_bits();
+    let mrs = ipv4_set(&[(address(10), address(20))]);
     let srs = IpSet::load(
         Format::Srs,
         &srs(
