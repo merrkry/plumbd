@@ -1,0 +1,102 @@
+use super::{CLIENT, Result, SERVER, host, stream};
+use plumbd_core::Context;
+use plumbd_ip::{PacketData, PacketSend, memory};
+use plumbd_netstack::wire::{Ipv4Packet, TcpPacket};
+use std::{io, net::SocketAddr, time::Duration};
+use tokio::{
+    sync::mpsc,
+    time::{Instant as Deadline, sleep_until},
+};
+
+const LOSS_INTERVAL: usize = 1000;
+
+// Timestamp batches on entry. Waiting before reading the next batch would
+// turn a propagation delay into a throughput limit of one batch per RTT.
+async fn propagate(
+    input: &mut memory::Receiver,
+    output: &mut memory::Sender,
+    delay: Duration,
+    mut loss: Option<&mut usize>,
+) -> io::Result<()> {
+    let (tx, mut rx) = mpsc::channel::<(Deadline, Vec<PacketData>)>(2048);
+    let enqueue = async move {
+        loop {
+            let mut batch = Vec::with_capacity(64);
+            if input.recv_many(&mut batch, 64).await == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if let Some(data_packets) = loss.as_deref_mut() {
+                batch.retain(|packet| {
+                    let ip = Ipv4Packet::new_unchecked(packet.as_slice());
+                    let tcp = TcpPacket::new_unchecked(ip.payload());
+                    if tcp.payload().is_empty() {
+                        return true;
+                    }
+                    *data_packets += 1;
+                    !data_packets.is_multiple_of(LOSS_INTERVAL)
+                });
+            }
+            tx.send((Deadline::now() + delay, batch))
+                .await
+                .map_err(io::Error::other)?;
+        }
+    };
+    let deliver = async {
+        while let Some((at, mut packets)) = rx.recv().await {
+            if at > Deadline::now() {
+                sleep_until(at).await;
+            }
+            output.send_packets(&mut packets).await?;
+        }
+        Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+    };
+    tokio::select! { result = enqueue => result, result = deliver => result }
+}
+
+pub(super) async fn tcp(rtt_ms: u64, loss: bool) -> Result<f64> {
+    let (a, (mut from_a, mut to_a)) = memory::pair(512);
+    let (b, (mut from_b, mut to_b)) = memory::pair(512);
+    let client = host(CLIENT, a)?;
+    let server = host(SERVER, b)?;
+    let dialer = client.sockets().routed_dialer();
+    let mut listener = server
+        .sockets()
+        .bind_tcp(SocketAddr::new(SERVER.into(), 8080))?
+        .listen()?;
+    let (ctx, cancel) = Context::root();
+    let left = tokio::spawn(client.start(ctx.clone(), ctx.clone())?);
+    let right = tokio::spawn(server.start(ctx.clone(), ctx)?);
+    let transfer = async {
+        let (tx, accepted) =
+            tokio::try_join!(dialer.connect(listener.local_addr()), listener.accept())?;
+        stream::mib_per_second(
+            tx,
+            accepted.stream,
+            Duration::from_secs(1),
+            Duration::from_secs(if loss { 3 } else { 2 }),
+        )
+        .await
+    };
+    let delay = Duration::from_millis(rtt_ms / 2);
+    let mut data_packets = 0;
+    let rate = tokio::select! {
+        result = propagate(&mut from_a, &mut to_b, delay, loss.then_some(&mut data_packets)) => {
+            result?;
+            return Err("uplink ended early".into());
+        }
+        result = propagate(&mut from_b, &mut to_a, delay, None) => {
+            result?;
+            return Err("downlink ended early".into());
+        }
+        result = transfer => result?,
+    };
+    cancel.cancel();
+    left.await??;
+    right.await??;
+    if loss {
+        let dropped = data_packets / LOSS_INTERVAL;
+        assert!(dropped > 0, "sample ended before any loss");
+        println!("tcp-wan-50ms-loss-cubic data_packets={data_packets} dropped={dropped}");
+    }
+    Ok(rate)
+}
