@@ -614,7 +614,7 @@ impl Buffer for Storage {
     }
 
     fn window_shift(&self) -> Option<u8> {
-        Some(7)
+        Some(super::window::WINDOW_SHIFT)
     }
 
     fn enqueue_slice(&mut self, data: &[u8]) -> usize {
