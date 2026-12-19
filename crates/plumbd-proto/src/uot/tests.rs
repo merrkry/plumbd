@@ -42,8 +42,14 @@ async fn sing_private_preserves_tcp_and_uses_connected_frames() {
     let (dest, mut peer) = opened.try_recv().unwrap();
     assert_eq!(dest, DomainEndpoint::new("sp.v2.udp-over-tcp.arpa", 0));
     expect_bytes(&mut peer, b"\x01\x03\x08dns.test\x00\x35").await;
-    flow.send(Bytes::from_static(b"q")).await.unwrap();
-    expect_bytes(&mut peer, b"\0\x01q").await;
+    for data in [
+        Bytes::new(),
+        Bytes::from(vec![0; 65536]),
+        Bytes::from_static(b"q"),
+    ] {
+        flow.send(data).await.unwrap();
+    }
+    expect_bytes(&mut peer, b"\0\0\0\x01q").await;
     peer.write_all(b"\0\0\0\x01r").await.unwrap();
     assert_eq!(flow.recv().await.unwrap(), Bytes::new());
     assert_eq!(flow.recv().await.unwrap(), b"r"[..]);
@@ -99,6 +105,7 @@ async fn xudp_first_sender_sets_default_and_end_retires_all_routes() {
         let dest = Endpoint::Ip(addr);
         let (mut inbound, claim) =
             scope.bind_association(7, &dest, UdpFlow::pair(1024).0, |_, _, _| unreachable!());
+        let affinity = inbound.affinity().unwrap();
         let conn = client
             .clone()
             .dial_udp(&ctx, &addr)
@@ -106,10 +113,10 @@ async fn xudp_first_sender_sets_default_and_end_retires_all_routes() {
             .unwrap()
             .with_resource_id(42);
         let flow = conn.into_relay(&ctx, &dest, &mut inbound).await.unwrap();
-        (claim, flow)
+        (claim, flow, affinity.mapping(42).unwrap())
     };
-    let (_a, mut a) = open("192.0.2.1:53".parse().unwrap()).await;
-    let (_b, mut b) = open("192.0.2.2:443".parse().unwrap()).await;
+    let (_a, mut a, mapping) = open("192.0.2.1:53".parse().unwrap()).await;
+    let (_b, mut b, _) = open("192.0.2.2:443".parse().unwrap()).await;
     let (dest, mut peer) = opened.try_recv().unwrap();
     assert_eq!(dest, DomainEndpoint::new("v1.mux.cool", 666));
     assert!(opened.try_recv().is_err());
@@ -120,12 +127,17 @@ async fn xudp_first_sender_sets_default_and_end_retires_all_routes() {
     expect_bytes(&mut peer, &[0, 20, 0, 0, 1, 1, 2, 1, 187, 1, 192, 0, 2, 2]).await;
     assert_ne!(peer.read_u64().await.unwrap(), 0);
     expect_bytes(&mut peer, &[0, 1, b'b']).await;
-    a.send(Bytes::from_static(b"a")).await.unwrap();
-    expect_bytes(
-        &mut peer,
-        &[0, 12, 0, 0, 2, 1, 2, 0, 53, 1, 192, 0, 2, 1, 0, 1, b'a'],
-    )
-    .await;
+    a.send(Bytes::from_static(b"aa")).await.unwrap();
+    a.send(Bytes::new()).await.unwrap();
+    a.send(Bytes::from_static(b"cc")).await.unwrap();
+    for data in [b"aa", b"cc"] {
+        expect_bytes(
+            &mut peer,
+            &[0, 12, 0, 0, 2, 1, 2, 0, 53, 1, 192, 0, 2, 1, 0, 2],
+        )
+        .await;
+        expect_bytes(&mut peer, data).await;
+    }
     peer.write_all(&[0, 12, 0, 0, 2, 1, 2, 0, 53, 1, 192, 0, 2, 1, 0, 1, b'A'])
         .await
         .unwrap();
@@ -134,9 +146,20 @@ async fn xudp_first_sender_sets_default_and_end_retires_all_routes() {
         .unwrap();
     assert_eq!(a.recv().await.unwrap(), b"A"[..]);
     assert_eq!(b.recv().await.unwrap(), b"B"[..]);
+    let traffic = mapping.traffic();
+    assert_eq!((traffic.tx_packets, traffic.tx_bytes), (3, 5));
+    // End the association partway through a frame larger than the pipe.
+    // The mapping only counts payloads flushed to the carrier.
+    b.send(Bytes::from(vec![0; 8192])).await.unwrap();
+    expect_bytes(
+        &mut peer,
+        &[0, 12, 0, 0, 2, 1, 2, 1, 187, 1, 192, 0, 2, 2, 32, 0],
+    )
+    .await;
     peer.write_all(&[0, 4, 0, 0, 3, 0]).await.unwrap();
     assert!(a.recv().await.is_none());
     assert!(b.recv().await.is_none());
+    assert_eq!(mapping.traffic(), traffic);
 }
 
 struct Echo;
