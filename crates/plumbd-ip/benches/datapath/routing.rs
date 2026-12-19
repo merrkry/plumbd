@@ -1,6 +1,8 @@
 use super::{CLIENT, Result, host, stream};
 use bytes::Bytes;
-use plumbd_core::{BoxFuture, Context, Endpoint, InboundHandler, IncomingTcp, UdpFlow};
+use plumbd_core::{
+    BoxFuture, Context, Endpoint, InboundHandler, IncomingTcp, TcpCongestionControl, UdpFlow,
+};
 use plumbd_ip::{
     InterfaceId, IpCidr, IpInterface, IpStack, Route, RouteTable, Routing, RpFilter, Rule, TableId,
     memory,
@@ -123,7 +125,7 @@ impl InboundHandler for Intercept {
 
 pub(super) async fn intercept(count: u32) -> Result<f64> {
     let (a, b) = memory::pair(512);
-    let client = host(address(count - 1), a)?;
+    let client = host(address(count - 1), a, TcpCongestionControl::Cubic)?;
     let interface = IpInterface::new("proxy", 1500, vec![b]);
     let id = interface.id();
     let proxy = IpStack::new(vec![interface])?;

@@ -5,6 +5,7 @@ mod direct;
 mod emit;
 mod storage;
 mod stream;
+mod window;
 
 pub(crate) use stream::Stream;
 
@@ -17,10 +18,7 @@ use crate::{
 use bytes::Bytes;
 use futures_util::task::AtomicWaker;
 use parking_lot::Mutex;
-use plumbd_core::{
-    pool::Pool,
-    queue::{self, Capacity},
-};
+use plumbd_core::{pool::Pool, queue};
 use plumbd_netstack::{
     socket::{
         PollAt,
@@ -41,9 +39,8 @@ use std::{
 };
 use storage::{Counters, Storage};
 use tokio::{sync::mpsc, time::Instant};
+use window::Window;
 
-const INITIAL: usize = 128 * 1024;
-const MAX_WINDOW: usize = (u16::MAX as usize) << 7;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Separate the sequence spaces of different four-tuples with a keyed
@@ -253,8 +250,8 @@ pub(crate) struct Connection {
     checksum_offload: bool,
     epoch: Instant,
     started: bool,
-    rx_capacity: Capacity,
-    tx_capacity: Capacity,
+    rx_window: Window,
+    tx_window: Window,
     tx_wake_pending: bool,
     closed_normally: bool,
     pending_reply: Option<(IpRepr, TcpRepr<'static>)>,
@@ -297,8 +294,8 @@ impl Connection {
         open: Open,
     ) -> io::Result<Self> {
         let flow = key.flow;
-        let rx_counters = Counters::new(INITIAL);
-        let tx_counters = Counters::new(INITIAL);
+        let rx_counters = Counters::new(queue::INITIAL_BYTES);
+        let tx_counters = Counters::new(queue::INITIAL_BYTES);
         let shared = Arc::new(Shared {
             attachment: Mutex::new(None),
             has_attachment: AtomicBool::new(false),
@@ -349,16 +346,17 @@ impl Connection {
                 host.initial_sequence = initial_sequence;
             }
         }
+        let epoch = Instant::now();
         Ok(Self {
             socket,
             shared,
             attachment: Attachment::Handshaking,
             host,
             checksum_offload: link.checksum_offload,
-            epoch: Instant::now(),
+            epoch,
             started: false,
-            rx_capacity: Capacity::new(INITIAL),
-            tx_capacity: Capacity::new(INITIAL),
+            rx_window: Window::new(epoch),
+            tx_window: Window::new(epoch),
             tx_wake_pending: false,
             closed_normally: false,
             pending_reply: None,
@@ -494,29 +492,9 @@ impl Connection {
         self.host.now = plumbd_netstack::time::Instant::from_micros(
             now.saturating_duration_since(self.epoch).as_micros() as i64,
         );
-        if self.shared.rx.released.load(Ordering::Relaxed) != 0 {
-            let released = self.shared.rx.released.swap(0, Ordering::AcqRel);
-            self.rx_capacity.complete(released, now);
-        }
-        if self.shared.tx.released.load(Ordering::Relaxed) != 0 {
-            let released = self.shared.tx.released.swap(0, Ordering::AcqRel);
-            self.tx_capacity.complete(released, now);
-            if released != 0 {
-                self.tx_wake_pending = true;
-            }
-        }
-        let rx_target = self.rx_capacity.target(now).min(MAX_WINDOW);
-        if rx_target != self.shared.rx.target.load(Ordering::Relaxed) {
-            self.shared.rx.target.store(rx_target, Ordering::Release);
-        }
-        let tx_target = self.tx_capacity.target(now).min(MAX_WINDOW);
-        let prev_tx_target = self.shared.tx.target.load(Ordering::Relaxed);
-        if tx_target != prev_tx_target {
-            self.shared.tx.target.store(tx_target, Ordering::Release);
-            if tx_target > prev_tx_target {
-                self.tx_wake_pending = true;
-            }
-        }
+        let rtt = self.socket.smoothed_rtt().into();
+        self.rx_window.update(now, rtt, &self.shared.rx);
+        self.tx_wake_pending |= self.tx_window.update(now, rtt, &self.shared.tx);
     }
 
     pub fn input(

@@ -744,6 +744,10 @@ impl<B: Buffer> Socket<B> {
         Duration::from_millis(self.rtte.initial_rto as u64)
     }
 
+    pub fn smoothed_rtt(&self) -> Duration {
+        self.rtte.smoothed_rtt()
+    }
+
     /// Return whether Nagle's Algorithm is enabled.
     ///
     /// See also the [set_nagle_enabled](#method.set_nagle_enabled) method.
