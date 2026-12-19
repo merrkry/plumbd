@@ -1,11 +1,17 @@
 use crate::{DatagramSocket, EngineError, Result, dispatch::EngineInboundHandler};
 use bytes::Bytes;
 use plumbd_core::{CancelCause, CancelHandle, Endpoint, ExpiringTable, Graceful, UdpFlow, queue};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 use tokio::{sync::mpsc, time::Instant};
 
 const MAX_UDP_SESSIONS: usize = 4096;
 const UDP_RECV_BUF_SIZE: usize = 65_535;
+const MAX_UDP_EVENTS: usize = 8;
 
 struct UdpPeerEntry {
     idle_timeout: Duration,
@@ -48,6 +54,8 @@ pub(crate) fn serve_udp(
         .spawn_unaborted(async move {
             let mut peers = ExpiringTable::<SocketAddr, UdpPeerEntry>::new();
             let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
+            let mut events = Vec::with_capacity(MAX_UDP_EVENTS);
+            let mut gso = true;
             let mut generation = 0u64;
             let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
 
@@ -70,8 +78,11 @@ pub(crate) fn serve_udp(
                             entry.cancel.cancel_with(CancelCause::DeadlineExceeded);
                         }
                     }
-                    Some(ev) = event_rx.recv() => {
-                        handle_udp_event(ev, &mut peers, socket.as_ref());
+                    count = event_rx.recv_many(&mut events, MAX_UDP_EVENTS) => {
+                        // The listener owns a sender. Only take events already available.
+                        debug_assert_ne!(count, 0);
+                        handle_udp_events(&events, &mut peers, socket.as_ref(), &mut gso);
+                        events.clear();
                     }
                     received = socket.recv_from(&mut buf) => {
                         let (n, peer) = match received {
@@ -171,33 +182,67 @@ pub(crate) fn serve_udp(
     Ok(())
 }
 
-fn handle_udp_event(
-    ev: UdpEvent,
-    peers: &mut ExpiringTable<SocketAddr, UdpPeerEntry>,
-    socket: &dyn DatagramSocket,
-) {
-    match ev {
-        UdpEvent::Reply {
-            peer,
-            generation: gen_id,
-            payload,
-        } => {
-            if let Some(entry) = peers.get_mut(&peer).filter(|e| e.generation == gen_id) {
-                let idle_timeout = entry.idle_timeout;
-                let now = Instant::now();
-                peers.get_and_touch(&peer, now + idle_timeout);
-                // Nonblocking send drops on OS backpressure so one stalled
-                // peer cannot block sibling ingress, expiry, or cancellation.
-                let _ = socket.try_send_to(&payload, peer);
+impl UdpEvent {
+    fn prepare(
+        &self,
+        peers: &mut ExpiringTable<SocketAddr, UdpPeerEntry>,
+    ) -> Option<(&[u8], SocketAddr)> {
+        match *self {
+            Self::Reply {
+                peer,
+                generation,
+                ref payload,
+            } => {
+                let entry = peers
+                    .get_mut(&peer)
+                    .filter(|e| e.generation == generation)?;
+                let expires_at = Instant::now() + entry.idle_timeout;
+                peers.get_and_touch(&peer, expires_at);
+                Some((payload, peer))
+            }
+            Self::Finished { peer, generation } => {
+                if peers
+                    .get_mut(&peer)
+                    .is_some_and(|e| e.generation == generation)
+                {
+                    peers.remove(&peer);
+                }
+                None
             }
         }
-        UdpEvent::Finished {
-            peer,
-            generation: gen_id,
-        } => {
-            if peers.get_mut(&peer).is_some_and(|e| e.generation == gen_id) {
-                peers.remove(&peer);
-            }
+    }
+}
+
+fn handle_udp_events(
+    events: &[UdpEvent],
+    peers: &mut ExpiringTable<SocketAddr, UdpPeerEntry>,
+    socket: &dyn DatagramSocket,
+    gso: &mut bool,
+) {
+    debug_assert!(events.len() <= MAX_UDP_EVENTS);
+    // Apply finishes in queue order. Only replies preceding a matching finish survive.
+    let mut replies = events.iter().filter_map(|event| event.prepare(peers));
+    let Some(first) = replies.next() else { return };
+    let mut packets = [first; MAX_UDP_EVENTS];
+    let mut count = 1;
+    for reply in replies {
+        packets[count] = reply;
+        count += 1;
+    }
+
+    let mut pending = &packets[..count];
+    while let Some((&(payload, peer), rest)) = pending.split_first() {
+        if pending.len() > 1
+            && let Poll::Ready(Ok(sent @ 1..)) =
+                socket.poll_send_batch(&mut Context::from_waker(Waker::noop()), pending, gso)
+        {
+            debug_assert!(sent <= pending.len());
+            pending = &pending[sent..];
+        } else {
+            // Pending can reflect Tokio's cooperative budget. Try one nonblocking
+            // send and drop only that datagram if this peer is blocked.
+            let _ = socket.try_send_to(payload, peer);
+            pending = rest;
         }
     }
 }
@@ -205,21 +250,16 @@ fn handle_udp_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::Context;
-    use tokio::net::UdpSocket;
+    use std::{io, sync::Mutex};
+    use tokio::io::ReadBuf;
 
-    #[tokio::test(start_paused = true)]
-    async fn stale_generation_events_do_not_extend_or_remove_active_peer() {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer = peer_sock.local_addr().unwrap();
-
-        let idle_timeout = Duration::from_secs(10);
-        let t0 = Instant::now();
-        let (_ctx, cancel) = Context::root();
+    fn add_peer(
+        peers: &mut ExpiringTable<SocketAddr, UdpPeerEntry>,
+        peer: SocketAddr,
+        idle_timeout: Duration,
+    ) {
+        let (_, cancel) = plumbd_core::Context::root();
         let (tx, _rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-
-        let mut peers = ExpiringTable::new();
         peers.insert(
             peer,
             UdpPeerEntry {
@@ -228,52 +268,143 @@ mod tests {
                 tx,
                 cancel,
             },
-            t0 + idle_timeout,
+            Instant::now() + idle_timeout,
         );
+    }
 
+    fn reply(peer: SocketAddr, generation: u64, data: &'static [u8]) -> UdpEvent {
+        UdpEvent::Reply {
+            peer,
+            generation,
+            payload: Bytes::from_static(data),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_generation_events_do_not_extend_or_remove_active_peer() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1000));
+        let idle_timeout = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let mut peers = ExpiringTable::new();
+        add_peer(&mut peers, peer, idle_timeout);
         tokio::time::advance(Duration::from_secs(8)).await;
 
-        // Stale generation 1 events must neither extend TTL nor remove generation 2.
-        handle_udp_event(
-            UdpEvent::Reply {
-                peer,
-                generation: 1,
-                payload: Bytes::from_static(b"stale"),
-            },
-            &mut peers,
-            &socket,
-        );
-        handle_udp_event(
-            UdpEvent::Finished {
-                peer,
-                generation: 1,
-            },
-            &mut peers,
-            &socket,
-        );
+        assert_eq!(reply(peer, 1, b"stale").prepare(&mut peers), None);
+        UdpEvent::Finished {
+            peer,
+            generation: 1,
+        }
+        .prepare(&mut peers);
         assert_eq!(peers.len(), 1);
         assert_eq!(peers.next_expiry(), Some(t0 + idle_timeout));
 
-        // Active generation 2 Reply refreshes expiry, and Finished removes the entry.
-        handle_udp_event(
-            UdpEvent::Reply {
-                peer,
-                generation: 2,
-                payload: Bytes::from_static(b"fresh"),
-            },
-            &mut peers,
-            &socket,
+        assert_eq!(
+            reply(peer, 2, b"fresh").prepare(&mut peers),
+            Some((&b"fresh"[..], peer))
         );
         assert_eq!(peers.next_expiry(), Some(Instant::now() + idle_timeout));
+        UdpEvent::Finished {
+            peer,
+            generation: 2,
+        }
+        .prepare(&mut peers);
+        assert!(peers.is_empty());
+    }
 
-        handle_udp_event(
+    #[derive(Default)]
+    struct Socket {
+        sent: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
+    }
+
+    impl DatagramSocket for Socket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            unreachable!()
+        }
+
+        fn poll_recv_from(
+            &self,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<SocketAddr>> {
+            unreachable!()
+        }
+
+        fn poll_send_to(
+            &self,
+            _: &mut Context<'_>,
+            _: &[u8],
+            _: SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            unreachable!()
+        }
+
+        fn try_send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+            if data == b"blocked" {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.sent.lock().unwrap().push((peer, data.to_vec()));
+            Ok(data.len())
+        }
+
+        fn poll_send_batch(
+            &self,
+            _: &mut Context<'_>,
+            packets: &[(&[u8], SocketAddr)],
+            gso: &mut bool,
+        ) -> Poll<io::Result<usize>> {
+            let (data, peer) = packets[0];
+            assert!(packets.len() > 1);
+            match data {
+                b"first" => {
+                    assert!(*gso);
+                    *gso = false;
+                    self.try_send_to(data, peer)?;
+                    Poll::Ready(Ok(1))
+                }
+                b"blocked" | b"pending" => Poll::Pending,
+                b"unsupported" => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
+                b"" => Poll::Ready(Ok(0)),
+                _ => panic!("unexpected batch"),
+            }
+        }
+    }
+
+    #[test]
+    fn partial_send_and_blocked_peer_preserve_other_replies_in_order() {
+        let a = SocketAddr::from(([127, 0, 0, 1], 1000));
+        let b = SocketAddr::from(([127, 0, 0, 1], 1001));
+        let mut peers = ExpiringTable::new();
+        for peer in [a, b] {
+            add_peer(&mut peers, peer, Duration::from_secs(10));
+        }
+        let socket = Socket::default();
+        let mut gso = true;
+        let events = [
+            reply(a, 2, b"first"),
+            reply(a, 2, b"blocked"),
             UdpEvent::Finished {
-                peer,
+                peer: a,
                 generation: 2,
             },
-            &mut peers,
-            &socket,
+            reply(a, 2, b"late"),
+            reply(b, 2, b"pending"),
+            reply(b, 2, b"unsupported"),
+            reply(b, 2, b""),
+            reply(b, 2, b"last"),
+        ];
+        handle_udp_events(&events, &mut peers, &socket, &mut gso);
+        assert!(!gso);
+        assert!(peers.get_mut(&a).is_none());
+        assert!(peers.get_mut(&b).is_some());
+        assert_eq!(
+            socket.sent.into_inner().unwrap(),
+            [
+                (a, b"first".to_vec()),
+                (b, b"pending".to_vec()),
+                (b, b"unsupported".to_vec()),
+                (b, Vec::new()),
+                (b, b"last".to_vec()),
+            ]
         );
-        assert!(peers.is_empty());
     }
 }
