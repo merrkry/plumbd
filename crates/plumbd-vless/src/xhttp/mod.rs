@@ -81,6 +81,8 @@ fn padding() -> String {
     "X".repeat(rand::random_range(100..=1000))
 }
 const CAPACITY: usize = 64 * 1024;
+const MAX_POST: usize = 1_000_000;
+const UPLOADS_PER_IP: usize = 64;
 
 // At 80 MiB/s and 50 ms RTT, 4 MiB can be in flight before a window
 // update arrives. Leave room for batching updates. A single stream can

@@ -22,7 +22,6 @@ use tokio::{
     sync::{Notify, mpsc},
 };
 
-const MAX_POST: usize = 1_000_000;
 const WINDOW: usize = 16;
 
 enum Upload {
@@ -35,7 +34,7 @@ pub(crate) struct Sessions(Arc<Registry>);
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            uploads: HandshakeLimiter::new(128, 64),
+            uploads: HandshakeLimiter::new(128, UPLOADS_PER_IP),
             entries: Mutex::default(),
             changed: Notify::new(),
         }
