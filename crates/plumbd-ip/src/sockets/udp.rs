@@ -1,7 +1,7 @@
 use super::{Datagram, IpSockets, closed};
 use crate::{
     packet::{FlowKey, RouteKey},
-    transmit::Transmit,
+    transmit::{MAX_UDP_BATCH_COST, Transmit},
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -69,19 +69,76 @@ impl Drop for UdpSocket {
     }
 }
 
+enum Batch<'a> {
+    Connected(&'a [Bytes]),
+    Addressed(&'a [(&'a [u8], SocketAddr)]),
+}
+
+impl Batch<'_> {
+    fn len_at(&self, index: usize, peer: SocketAddr) -> Option<usize> {
+        match self {
+            Self::Connected(packets) => packets.get(index).map(Bytes::len),
+            Self::Addressed(packets) => packets
+                .get(index)
+                .filter(|(_, addr)| *addr == peer)
+                .map(|p| p.0.len()),
+        }
+    }
+
+    fn payloads(&self, count: usize) -> Vec<Bytes> {
+        match self {
+            Self::Connected(packets) => packets[..count].to_vec(),
+            Self::Addressed(packets) => packets[..count]
+                .iter()
+                .map(|p| Bytes::copy_from_slice(p.0))
+                .collect(),
+        }
+    }
+}
+
 impl UdpSocket {
     fn send(
         &self,
-        mut cx: Option<&mut TaskContext<'_>>,
-        len: usize,
-        payload: impl FnOnce() -> Bytes,
+        cx: Option<&mut TaskContext<'_>>,
+        data: &[u8],
         peer: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        if peer.is_ipv4() != self.local.is_ipv4()
-            || !super::valid_peer(peer)
-            || len > crate::udp::max_payload(peer)
+        self.send_batch(cx, peer, Batch::Addressed(&[(data, peer)]))
+            .map_ok(|_| data.len())
+    }
+
+    fn send_batch(
+        &self,
+        mut cx: Option<&mut TaskContext<'_>>,
+        peer: SocketAddr,
+        packets: Batch<'_>,
+    ) -> Poll<io::Result<usize>> {
+        const MAX_PACKETS: usize = 16;
+        // Inspect only the prefix for this peer. Copy or clone the payloads
+        // once the transmit queue has accepted their combined cost.
+        let mut lengths = (0..MAX_PACKETS).map_while(|i| packets.len_at(i, peer));
+        let Some(first) = lengths.next() else {
+            return Poll::Ready(Ok(0));
+        };
+        let max_payload = crate::udp::max_payload(peer);
+        if peer.is_ipv4() != self.local.is_ipv4() || !super::valid_peer(peer) || first > max_payload
         {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        // Fit sixteen ordinary MTU-sized datagrams, but let the transmitter
+        // start before we copy a whole 64 KiB burst of larger packets.
+        let budget = MAX_UDP_BATCH_COST.min(24 * 1024);
+        // A single maximum-size datagram can exceed the batch budget.
+        let size = Transmit::datagram_size(first);
+        let mut cost = size;
+        let mut count = 1;
+        for len in lengths {
+            let next = Transmit::datagram_size(len);
+            if len > max_payload || cost + next > budget {
+                break;
+            }
+            cost += next;
+            count += 1;
         }
         let ports = self.sockets.ports()?;
 
@@ -91,7 +148,6 @@ impl UdpSocket {
         };
 
         let binding = self.binding.upgrade().ok_or_else(closed)?;
-        let size = Transmit::datagram_size(len);
         loop {
             let index = match binding.bound {
                 Some(index) => index,
@@ -100,17 +156,25 @@ impl UdpSocket {
             let link = &ports.links[index];
             let queue = link.owner(RouteKey::udp(flow));
             let tx = &link.queues[queue];
-            match tx.try_reserve(size) {
-                Ok(permit) => {
+            // Under pressure make progress with one packet and wait only
+            // for that packet's space, even if a larger batch is ready.
+            let reserved = match tx.try_reserve(cost) {
+                Err(queue::Error::Full) if count > 1 => tx.try_reserve(size).map(|p| (p, 1)),
+                result => result.map(|p| (p, count)),
+            };
+            match reserved {
+                Ok((permit, accepted)) => {
                     if cx.is_some() {
                         *binding.writable.lock() = None;
                     }
+                    let payload = packets.payloads(accepted);
+                    debug_assert_eq!(payload.len(), accepted);
                     permit.send(Transmit::Datagrams {
                         source: self.local,
                         destination: peer,
-                        payload: vec![payload()],
+                        payload,
                     });
-                    return Poll::Ready(Ok(len));
+                    return Poll::Ready(Ok(accepted));
                 }
                 Err(queue::Error::Closed) => return Poll::Ready(Err(closed())),
                 Err(queue::Error::Full) => {
@@ -161,7 +225,7 @@ impl DatagramSocket for UdpSocket {
         Poll::Ready(Ok(peer))
     }
     fn try_send_to(&self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        match self.send(None, data.len(), || Bytes::copy_from_slice(data), peer) {
+        match self.send(None, data, peer) {
             Poll::Ready(result) => result,
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
@@ -172,7 +236,18 @@ impl DatagramSocket for UdpSocket {
         data: &[u8],
         peer: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        self.send(Some(cx), data.len(), || Bytes::copy_from_slice(data), peer)
+        self.send(Some(cx), data, peer)
+    }
+    fn poll_send_batch(
+        &self,
+        cx: &mut TaskContext<'_>,
+        packets: &[(&[u8], SocketAddr)],
+        _gso: &mut bool,
+    ) -> Poll<io::Result<usize>> {
+        let Some(&(_, peer)) = packets.first() else {
+            return Poll::Ready(Ok(0));
+        };
+        self.send_batch(Some(cx), peer, Batch::Addressed(packets))
     }
 }
 
@@ -196,10 +271,7 @@ impl PacketIo for Connected {
         cx: &mut TaskContext<'_>,
         packets: &[Bytes],
     ) -> Poll<io::Result<usize>> {
-        let Some(first) = packets.first() else {
-            return Poll::Ready(Ok(0));
-        };
-        ready!(self.0.send(Some(cx), first.len(), || first.clone(), self.1))?;
-        Poll::Ready(Ok(1))
+        self.0
+            .send_batch(Some(cx), self.1, Batch::Connected(packets))
     }
 }
