@@ -10,6 +10,13 @@ use tokio::{
 
 const LOSS_INTERVAL: usize = 1000;
 
+#[derive(Clone, Copy)]
+pub(super) enum Sample {
+    Clean,
+    Loss,
+    SustainedLoss,
+}
+
 // Timestamp batches on entry. Waiting before reading the next batch would
 // turn a propagation delay into a throughput limit of one batch per RTT.
 async fn propagate(
@@ -53,7 +60,18 @@ async fn propagate(
     tokio::select! { result = enqueue => result, result = deliver => result }
 }
 
-pub(super) async fn tcp(rtt_ms: u64, loss: bool, congestion: TcpCongestionControl) -> Result<f64> {
+pub(super) async fn tcp(
+    rtt_ms: u64,
+    sample: Sample,
+    congestion: TcpCongestionControl,
+) -> Result<f64> {
+    let (warmup, measure, mut data_packets) = match sample {
+        Sample::Clean => (1, 2, None),
+        Sample::Loss => (1, 3, Some(0)),
+        // Faster startup can move the first few losses into warmup.
+        // Measure a second interval after repeated loss and recovery.
+        Sample::SustainedLoss => (8, 8, Some(0)),
+    };
     let (a, (mut from_a, mut to_a)) = memory::pair(512);
     let (b, (mut from_b, mut to_b)) = memory::pair(512);
     let client = host(CLIENT, a, congestion)?;
@@ -72,15 +90,14 @@ pub(super) async fn tcp(rtt_ms: u64, loss: bool, congestion: TcpCongestionContro
         stream::mib_per_second(
             tx,
             accepted.stream,
-            Duration::from_secs(1),
-            Duration::from_secs(if loss { 3 } else { 2 }),
+            Duration::from_secs(warmup),
+            Duration::from_secs(measure),
         )
         .await
     };
     let delay = Duration::from_millis(rtt_ms / 2);
-    let mut data_packets = 0;
     let rate = tokio::select! {
-        result = propagate(&mut from_a, &mut to_b, delay, loss.then_some(&mut data_packets)) => {
+        result = propagate(&mut from_a, &mut to_b, delay, data_packets.as_mut()) => {
             result?;
             return Err("uplink ended early".into());
         }
@@ -93,10 +110,12 @@ pub(super) async fn tcp(rtt_ms: u64, loss: bool, congestion: TcpCongestionContro
     cancel.cancel();
     left.await??;
     right.await??;
-    if loss {
+    if let Some(data_packets) = data_packets {
         let dropped = data_packets / LOSS_INTERVAL;
         assert!(dropped > 0, "sample ended before any loss");
-        println!("tcp-wan-50ms-loss-cubic data_packets={data_packets} dropped={dropped}");
+        println!(
+            "rtt_ms={rtt_ms} warmup_s={warmup} sample_s={measure} data_packets={data_packets} dropped={dropped}"
+        );
     }
     Ok(rate)
 }

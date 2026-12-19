@@ -1,5 +1,5 @@
 use crate::{
-    socket::tcp::RttEstimator,
+    socket::tcp::{DEFAULT_MSS, RttEstimator},
     time::{Duration, Instant},
 };
 
@@ -12,7 +12,11 @@ const C: f64 = 0.4;
 // RFC 9438 §4.3: α_cubic = 3(1-β)/(1+β). ~0.5294 for β=0.7.
 const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
 
-const DEFAULT_MSS: usize = 1024;
+// RFC 6928 §2. Use the payload size we can send, including on jumbo links.
+fn initial_window(mss: usize) -> usize {
+    debug_assert!((1..=usize::from(u16::MAX)).contains(&mss));
+    (10 * mss).min((2 * mss).max(14_600))
+}
 
 #[derive(Debug)]
 pub struct Cubic {
@@ -36,15 +40,20 @@ pub struct Cubic {
 
 impl Cubic {
     pub fn new() -> Cubic {
+        Self::with_mss(DEFAULT_MSS)
+    }
+
+    fn with_mss(mss: usize) -> Self {
+        let window = initial_window(mss);
         let mut cubic = Cubic {
-            w_max: DEFAULT_MSS * 2,
-            cwnd: DEFAULT_MSS * 2,
-            mss: DEFAULT_MSS,
-            rwnd: DEFAULT_MSS.saturating_mul(64),
+            w_max: window,
+            cwnd: window,
+            mss,
+            rwnd: 64 * 1024,
             ssthresh: usize::MAX,
             k: 0.0,
-            w_est: (DEFAULT_MSS * 2) as f64,
-            cwnd_prior: DEFAULT_MSS * 2,
+            w_est: window as f64,
+            cwnd_prior: window,
 
             recovery_start: None,
             in_fast_recovery: false,
@@ -90,8 +99,6 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
-
         self.absorb_idle(now);
 
         if in_flight == 0 {
@@ -116,16 +123,22 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
+            // RFC 3465 §2.2: count both segments of a delayed ACK in
+            // initial slow start. After a timeout, limit growth to one.
+            let limit = if self.ssthresh == usize::MAX {
+                2 * self.mss
+            } else {
+                self.mss
+            };
             self.cwnd = self
                 .cwnd
-                .saturating_add(segment)
+                .saturating_add(len.min(limit))
                 .min(self.rwnd)
                 .max(self.mss);
             return;
         }
 
-        // ca: RFC 9438 §4.2 and §4.3: Calculate W_cubic and W_est. Use whichever grows faster.
+        // RFC 9438 §4.2 and §4.3: calculate W_cubic and W_est.
         let recovery_start = match self.recovery_start {
             Some(t) => t,
             None => {
@@ -152,7 +165,8 @@ impl Controller for Cubic {
                 ALPHA_CUBIC
             };
 
-            self.w_est += alpha * self.mss as f64 * segment as f64 / self.cwnd as f64;
+            // W_est counts all newly acknowledged bytes, including delayed ACKs.
+            self.w_est += alpha * self.mss as f64 * len as f64 / self.cwnd as f64;
             self.w_est
         };
 
@@ -173,13 +187,18 @@ impl Controller for Cubic {
 
         // TODO: clamps to 0 on small w_cubic_target (i.e. close to plateau)
         // add additional counter (linux `cwnd_cnt`?) to track "lost" bytes
+        let segment = len.min(self.mss);
         let increment = (w_cubic_target as usize).saturating_sub(self.cwnd) * segment / self.cwnd;
         self.cwnd = (self.cwnd + increment).min(self.rwnd).max(self.mss);
     }
 
     fn on_dup_ack(&mut self, _now: Instant, len: usize, _in_flight: usize) {
         if self.in_fast_recovery {
-            self.cwnd = self.cwnd.saturating_add(len).min(self.rwnd).max(self.mss);
+            self.cwnd = self
+                .cwnd
+                .saturating_add(len.min(self.mss))
+                .min(self.rwnd)
+                .max(self.mss);
         }
     }
 
@@ -235,6 +254,15 @@ impl Controller for Cubic {
     }
 
     fn set_mss(&mut self, mss: usize) {
+        if self.ssthresh == usize::MAX && self.cwnd == initial_window(self.mss) {
+            *self = Self::with_mss(mss);
+            return;
+        }
+        if self.in_rto_recovery {
+            // The SYN timed out before we learned the peer's MSS.
+            self.cwnd = mss;
+            self.ssthresh = 2 * mss;
+        }
         self.mss = mss;
         self.recompute_k();
     }
@@ -317,11 +345,63 @@ mod test {
     const MSS: usize = 1024;
 
     fn ack(cubic: &mut Cubic, len: usize, now: Instant) {
-        cubic.on_ack(now, len, cubic.window().saturating_sub(MSS), &rtte())
+        cubic.on_ack(now, len, cubic.window().saturating_sub(len), &rtte())
     }
 
     fn rtte() -> RttEstimator {
         RttEstimator::default()
+    }
+
+    #[test]
+    fn initial_window_scales_with_the_send_mss() {
+        for (mss, window) in [(536, 5360), (1460, 14_600), (2000, 14_600), (8960, 17_920)] {
+            let mut cubic = Cubic::new();
+            cubic.set_mss(mss);
+            assert_eq!(cubic.window(), window);
+            ack(&mut cubic, 0, Instant::ZERO);
+            assert_eq!(cubic.window(), window);
+            ack(&mut cubic, mss, Instant::ZERO);
+            cubic.set_mss(mss);
+            assert_eq!(cubic.window(), window + mss);
+        }
+    }
+
+    #[test]
+    fn initial_slow_start_credits_at_most_two_segments() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        let initial = cubic.window();
+        ack(&mut cubic, MSS / 2, Instant::ZERO);
+        assert_eq!(cubic.window(), initial + MSS / 2);
+        ack(&mut cubic, MSS * 2, Instant::ZERO);
+        assert_eq!(cubic.window(), initial + MSS / 2 + MSS * 2);
+        ack(&mut cubic, MSS * 8, Instant::ZERO);
+        assert_eq!(cubic.window(), initial + MSS / 2 + MSS * 4);
+    }
+
+    #[test]
+    fn reno_estimate_counts_the_bytes_covered_by_delayed_acks() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.on_rto(Instant::ZERO, 2 * MSS);
+        ack(&mut cubic, MSS, Instant::ZERO);
+        assert_eq!(cubic.window(), cubic.ssthresh);
+        assert_eq!(cubic.window(), 2 * MSS);
+
+        // A single ACK covers the whole first flight in congestion avoidance.
+        ack(&mut cubic, 2 * MSS, Instant::ZERO);
+        assert_eq!(cubic.window(), 3 * MSS);
+    }
+
+    #[test]
+    fn syn_retransmission_does_not_restore_the_initial_window() {
+        let mut cubic = Cubic::new();
+        cubic.on_rto(Instant::ZERO, 1);
+        cubic.set_mss(512);
+        ack(&mut cubic, 0, Instant::ZERO);
+        assert_eq!(cubic.window(), 512);
+        ack(&mut cubic, 1024, Instant::ZERO);
+        assert_eq!(cubic.window(), 1024);
     }
 
     #[test]
@@ -378,7 +458,7 @@ mod test {
 
         // we enter fast recovery upon minor loss (three duplicate ACKs).
         // ssthresh = flight_size * beta_cubic, cwnd = ssthresh + 3*MSS, recovery_start = now.
-        // w_max = cwnd since the prior w_max (initial 2*MSS) is below cwnd.
+        // w_max = cwnd since the prior w_max is below cwnd.
         let in_flight = initial_cwnd / 2;
         let expected_ssthresh = (in_flight as f64 * BETA_CUBIC) as usize;
         cubic.on_loss(Instant::from_millis(0), in_flight);
@@ -388,12 +468,12 @@ mod test {
         assert!(cubic.in_fast_recovery);
         assert_eq!(cubic.recovery_start, Some(Instant::from_millis(0)));
 
-        // in fast recovery, each dup-ACK should increase the cwnd by 1 MSS
+        // A peer may advertise a larger MSS than we can send.
         let initial_cwnd = cubic.window();
         for i in 0..3 {
-            for _ in 0..3 {
+            for peer_mss in [MSS, 2 * MSS, usize::from(u16::MAX)] {
                 let initial_cwnd = cubic.window();
-                cubic.on_dup_ack(Instant::from_millis(i), MSS, initial_cwnd);
+                cubic.on_dup_ack(Instant::from_millis(i), peer_mss, initial_cwnd);
                 assert_eq!(cubic.window(), initial_cwnd + MSS);
             }
 

@@ -81,23 +81,30 @@ async fn connected_udp() -> Result<f64> {
 }
 
 fn main() -> Result {
+    use wan::Sample;
+
     let mut suite = Suite::new()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
-    for (name, rtt, loss) in [
-        ("tcp-wan-50ms-cubic", 50, false),
-        ("tcp-wan-100ms-cubic", 100, false),
-        ("tcp-wan-50ms-loss-cubic", 50, true),
+    for (name, rtt, sample) in [
+        ("tcp-wan-50ms-cubic", 50, Sample::Clean),
+        ("tcp-wan-100ms-cubic", 100, Sample::Clean),
+        ("tcp-wan-50ms-loss-cubic", 50, Sample::Loss),
+        (
+            "tcp-wan-50ms-sustained-loss-cubic",
+            50,
+            Sample::SustainedLoss,
+        ),
     ] {
         suite.measure(name, "MiB/s", || {
-            rt.block_on(wan::tcp(rtt, loss, TcpCongestionControl::Cubic))
+            rt.block_on(wan::tcp(rtt, sample, TcpCongestionControl::Cubic))
         })?;
     }
     // Isolate TCP flow control from congestion control on the in-memory link.
     suite.measure("tcp-wan-100ms-flow-control", "MiB/s", || {
-        rt.block_on(wan::tcp(100, false, TcpCongestionControl::None))
+        rt.block_on(wan::tcp(100, Sample::Clean, TcpCongestionControl::None))
     })?;
     for (label, count) in [("1-route", 1), ("10k-routes", 10_000)] {
         suite.measure(&format!("ip-forward-{label}"), "Kpps", || {
