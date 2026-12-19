@@ -119,11 +119,8 @@ impl DnsClient {
             return Ok(hit);
         }
         let deadline = Instant::now() + self.inner.timeout;
-        let response = self
-            .inner
-            .transport
-            .exchange(ctx, &request, deadline)
-            .await?;
+        // Keep the transport future out of the state carried by cache hits.
+        let response = Box::pin(self.inner.transport.exchange(ctx, &request, deadline)).await?;
         cache.insert(&request, &response);
         Ok(response)
     }
