@@ -259,11 +259,25 @@ impl PacketIo for Connected {
         cx: &mut TaskContext<'_>,
         out: &mut Vec<Bytes>,
     ) -> Poll<io::Result<usize>> {
-        let Some((bytes, _)) = ready!(self.0.incoming.get_mut().poll_recv(cx)) else {
-            return Poll::Ready(Ok(0));
-        };
-        out.push(bytes);
-        Poll::Ready(Ok(1))
+        const MAX_PACKETS: usize = 3;
+        const TARGET_BYTES: usize = 4096;
+
+        // Only wait for the first packet. A blocked consumer retains the batch,
+        // including the complete datagram that reaches the byte target.
+        let incoming = self.0.incoming.get_mut();
+        let mut next = ready!(incoming.poll_recv(cx));
+        let mut bytes = 0;
+        let mut count = 0;
+        while let Some((packet, _)) = next {
+            bytes += packet.len();
+            out.push(packet);
+            count += 1;
+            if count == MAX_PACKETS || bytes >= TARGET_BYTES {
+                break;
+            }
+            next = incoming.try_recv().ok();
+        }
+        Poll::Ready(Ok(count))
     }
 
     fn poll_send(
@@ -273,5 +287,87 @@ impl PacketIo for Connected {
     ) -> Poll<io::Result<usize>> {
         self.0
             .send_batch(Some(cx), self.1, Batch::Connected(packets))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IpInterface, IpStack, memory};
+
+    fn connected() -> (IpStack, Connected, queue::Sender<Datagram>) {
+        let (_, link) = memory::pair(1);
+        let stack = IpStack::new(vec![IpInterface::new("link", 1500, vec![link])]).unwrap();
+        let local = "192.0.2.1:5300".parse().unwrap();
+        let peer = "192.0.2.2:53".parse().unwrap();
+        let socket = stack.sockets().udp(None, local, Some(peer)).unwrap();
+        let sender = socket.binding.upgrade().unwrap().incoming.clone();
+        (stack, Connected(socket, peer), sender)
+    }
+
+    fn recv(socket: &mut Connected, out: &mut Vec<Bytes>) -> Poll<usize> {
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        socket.poll_recv(&mut cx, out).map(Result::unwrap)
+    }
+
+    #[test]
+    fn connected_receive_appends_only_ready_datagrams() {
+        let (stack, mut socket, sender) = connected();
+        let mut out = vec![Bytes::from_static(b"earlier")];
+        assert_eq!(recv(&mut socket, &mut out), Poll::Pending);
+        assert_eq!(out.len(), 1);
+        sender.try_send((Bytes::new(), socket.1)).unwrap();
+        sender
+            .try_send((Bytes::from_static(b"next"), socket.1))
+            .unwrap();
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(2));
+        assert_eq!(recv(&mut socket, &mut out), Poll::Pending);
+        drop(stack);
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(0));
+        assert_eq!(
+            out,
+            [
+                Bytes::from_static(b"earlier"),
+                Bytes::new(),
+                Bytes::from_static(b"next")
+            ]
+        );
+    }
+
+    #[test]
+    fn connected_receive_bounds_empty_and_large_bursts() {
+        let (_stack, mut socket, sender) = connected();
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            sender.try_send((Bytes::new(), socket.1)).unwrap();
+        }
+        let small = Bytes::from(vec![1; 4095]);
+        let large = Bytes::from(vec![7; crate::udp::max_payload(socket.1)]);
+        for data in [small.clone(), large.clone(), Bytes::from_static(b"last")] {
+            sender.try_send((data, socket.1)).unwrap();
+        }
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(3));
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(Bytes::is_empty));
+        out.clear();
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(2));
+        assert_eq!(out, [small, large]);
+        out.clear();
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(1));
+        assert_eq!(out, [Bytes::from_static(b"last")]);
+    }
+
+    #[test]
+    fn connected_receive_stops_at_the_combined_byte_target() {
+        let (_stack, mut socket, sender) = connected();
+        let mut out = Vec::new();
+        let half = Bytes::from(vec![1; 2048]);
+        for packet in [half.clone(), half.clone(), Bytes::new()] {
+            sender.try_send((packet, socket.1)).unwrap();
+        }
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(2));
+        assert_eq!(out, [half.clone(), half]);
+        assert_eq!(recv(&mut socket, &mut out), Poll::Ready(1));
+        assert!(out[2].is_empty());
     }
 }
