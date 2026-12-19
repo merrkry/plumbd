@@ -4,17 +4,13 @@ mod bench;
 mod routing;
 #[path = "../../../bench/stream.rs"]
 mod stream;
+mod udp;
 mod wan;
 
 use bench::{Result, Suite};
-use bytes::Bytes;
-use plumbd_core::{Context, TcpCongestionControl, UdpDialer, server::RecvSlot};
+use plumbd_core::TcpCongestionControl;
 use plumbd_ip::{IpCidr, IpInterface, IpStack, Route, RouteTable, Routing, TableId, memory};
-use std::{
-    future::poll_fn,
-    net::{Ipv4Addr, SocketAddr},
-    time::Instant,
-};
+use std::net::Ipv4Addr;
 
 const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -35,49 +31,6 @@ fn host(
     routing.replace_table(TableId::MAIN, table);
     stack.router().apply(&routing)?;
     Ok(stack)
-}
-
-async fn connected_udp() -> Result<f64> {
-    const BATCHES: usize = 4096;
-    let (a, b) = memory::pair(512);
-    let client = host(CLIENT, a, TcpCongestionControl::default())?;
-    let server = host(SERVER, b, TcpCongestionControl::default())?;
-    let addr = SocketAddr::new(SERVER.into(), 9000);
-    let dialer = client.sockets().routed_dialer();
-    let socket = server.sockets().bind_udp(addr)?;
-    let (ctx, cancel) = Context::root();
-    let left = tokio::spawn(client.start(ctx.clone(), ctx.clone())?);
-    let right = tokio::spawn(server.start(ctx.clone(), ctx.clone())?);
-    let (tx, _rx) = dialer
-        .dial_udp(&ctx, &addr)
-        .await?
-        .into_io(&ctx)
-        .await?
-        .split();
-    let mut slots: Vec<_> = (0..32).map(|_| RecvSlot::new(1500)).collect();
-    let packets: Vec<_> = (0..64).map(|i| Bytes::from(vec![i; 1200])).collect();
-    let start = Instant::now();
-    for _ in 0..BATCHES {
-        for packet in &packets {
-            tx.send(packet.clone()).await?;
-        }
-        let mut received = 0;
-        while received < packets.len() {
-            let count = poll_fn(|cx| socket.poll_recv_batch(cx, &mut slots)).await?;
-            assert!(count > 0);
-            for slot in &slots[..count] {
-                let meta = slot.meta.ok_or("missing UDP metadata")?;
-                assert_eq!(meta.peer.ip(), CLIENT);
-                assert_eq!(&slot.buffer[..meta.len], &packets[received][..]);
-                received += 1;
-            }
-        }
-    }
-    let elapsed = start.elapsed();
-    cancel.cancel();
-    left.await??;
-    right.await??;
-    Ok((packets.len() * BATCHES) as f64 / elapsed.as_secs_f64() / 1e3)
 }
 
 fn main() -> Result {
@@ -115,7 +68,10 @@ fn main() -> Result {
         })?;
     }
     suite.measure("ip-local-udp-connected", "Kpps", || {
-        rt.block_on(connected_udp())
+        rt.block_on(udp::connected(udp::Direction::Requests))
+    })?;
+    suite.measure("ip-local-udp-replies", "Kpps", || {
+        rt.block_on(udp::connected(udp::Direction::Replies))
     })?;
     suite.finish()
 }

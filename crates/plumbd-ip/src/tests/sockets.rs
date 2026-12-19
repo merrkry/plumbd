@@ -270,6 +270,103 @@ async fn addressed_udp_keeps_one_local_port_across_peers() {
 }
 
 #[tokio::test]
+async fn udp_batch_sends_only_a_valid_prefix_to_one_peer() {
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 53, 5300);
+        let ((mut wire, _input), queue) = memory::pair(8);
+        let (sockets, running) = run(stack(flow.destination, vec![queue]));
+        let socket = sockets.bind_udp(flow.destination).unwrap();
+        let a = flow.source;
+        let b = SocketAddr::new(a.ip(), 5353);
+        let oversized = vec![0; udp::max_payload(b) + 1];
+        let packets: &[(&[u8], SocketAddr)] = &[
+            (b"", a),
+            (b"one", a),
+            (b"two", b),
+            (b"three", b),
+            (&oversized, b),
+            (b"four", a),
+        ];
+        let mut gso = true;
+        let mut send = async |batch: &[(&[u8], SocketAddr)]| {
+            std::future::poll_fn(|cx| socket.poll_send_batch(cx, batch, &mut gso)).await
+        };
+        assert_eq!(send(&[]).await.unwrap(), 0);
+        assert_eq!(send(packets).await.unwrap(), 2);
+        assert_eq!(send(&packets[2..]).await.unwrap(), 2);
+        assert_eq!(
+            send(&packets[4..]).await.unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(send(&packets[5..]).await.unwrap(), 1);
+
+        let mut decoder = Decoder::default();
+        for &(expected, peer) in packets[..4].iter().chain(&packets[5..]) {
+            let frame = wire.recv().await.unwrap();
+            let packet = decoder.decode(&frame, Instant::now()).unwrap();
+            let (sent, payload) = packet.udp().unwrap();
+            assert_eq!(sent.source, flow.destination);
+            assert_eq!(sent.destination, peer);
+            assert_eq!(payload, expected);
+        }
+        running.drain().await;
+    }
+}
+
+#[test]
+fn udp_batch_budget_allows_one_maximum_datagram() {
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 53, 5300);
+        let (_wire, queue) = memory::pair(1);
+        let stack = stack(flow.destination, vec![queue]);
+        let socket = stack.sockets().bind_udp(flow.destination).unwrap();
+        let maximum = vec![0; udp::max_payload(flow.source)];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut gso = true;
+        let mut send = |data: &[u8]| {
+            let batch = [(data, flow.source); 3];
+            socket.poll_send_batch(&mut cx, &batch, &mut gso)
+        };
+        assert!(matches!(send(&maximum), std::task::Poll::Ready(Ok(1))));
+        assert!(matches!(
+            send(&maximum[..8192]),
+            std::task::Poll::Ready(Ok(2))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn udp_batch_uses_remaining_space_for_its_first_packet() {
+    let flow = test_flow(false, 53, 5300);
+    let (_wire, queue) = memory::pair(1);
+    let stack = stack(flow.destination, vec![queue]);
+    let socket = stack.sockets().bind_udp(flow.destination).unwrap();
+    // Leave room for a small datagram, but not another large one.
+    let large = vec![0; 16 * 1024];
+    loop {
+        if let Err(error) = socket.try_send_to(&large, flow.source) {
+            assert_eq!(error.kind(), ErrorKind::WouldBlock);
+            break;
+        }
+    }
+    let batch = [
+        (b"small".as_slice(), flow.source),
+        (&large[..], flow.source),
+    ];
+    let mut gso = true;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        socket.poll_send_batch(&mut cx, &batch, &mut gso),
+        std::task::Poll::Ready(Ok(1))
+    ));
+    let remaining = std::future::poll_fn(|cx| socket.poll_send_batch(cx, &batch[1..], &mut gso));
+    tokio::pin!(remaining);
+    assert!(remaining.as_mut().poll(&mut cx).is_pending());
+    drop(stack);
+    assert_eq!(remaining.await.unwrap_err().kind(), ErrorKind::NotConnected);
+}
+
+#[tokio::test]
 async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
     let flow = test_flow(false, 53, 0);
     let ((mut wire, input), queue) = memory::pair(8);
