@@ -195,6 +195,85 @@ fn test_delayed_ack_every_rmss_or_more() {
 }
 
 #[test]
+fn delayed_ack_does_not_wait_for_dispatch_on_a_long_path() {
+    let mss = BASE_MSS as usize;
+    let mut s = socket_established_with_buffer_sizes(64, 5 * mss);
+    s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+    s.rtte.sample(50);
+    // The peer can receive larger segments than we can.
+    s.remote_mss = u16::MAX as usize;
+
+    // Four packets arrive in one input batch, with no dispatch in between.
+    for i in 0..4 {
+        let reply = send(
+            &mut s,
+            Instant::from_millis(i as i64),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + i * mss,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[0; BASE_MSS as usize],
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(
+            reply,
+            (i % 2 == 1).then_some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + (i + 1) * mss),
+                window_len: ((4 - i) * mss) as u16,
+                ..RECV_TEMPL
+            })
+        );
+    }
+    recv_nothing!(s, time 3);
+
+    // The next short segment gets a fresh delay, independent of the batch.
+    send!(s, time 4, TcpRepr {
+        seq_number: REMOTE_SEQ + 1 + 4 * mss,
+        ack_number: Some(LOCAL_SEQ + 1),
+        payload: b"x",
+        ..SEND_TEMPL
+    });
+    recv_nothing!(s, time 13);
+    recv!(s, time 14, Ok(TcpRepr {
+        seq_number: LOCAL_SEQ + 1,
+        ack_number: Some(REMOTE_SEQ + 2 + 4 * mss),
+        window_len: (mss - 1) as u16,
+        ..RECV_TEMPL
+    }));
+}
+
+#[test]
+fn coalesced_data_can_expire_an_idle_ack_timer() {
+    let data = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ + 1),
+        payload: &[0; 2 * DEFAULT_MSS],
+        ..SEND_TEMPL
+    };
+    let ack = TcpRepr {
+        seq_number: LOCAL_SEQ + 1,
+        ack_number: Some(REMOTE_SEQ + 1 + 2 * DEFAULT_MSS),
+        window_len: DEFAULT_MSS as u16,
+        ..RECV_TEMPL
+    };
+    for (rtt, inline) in [(None, false), (Some(25), false), (Some(26), true)] {
+        let mut s = socket_established_with_buffer_sizes(64, DEFAULT_MSS * 3);
+        s.set_ack_delay(Some(Duration::from_millis(25)));
+        if let Some(sample) = rtt {
+            s.rtte.sample(sample);
+        }
+        if inline {
+            send!(s, data, Some(ack));
+        } else {
+            send!(s, data);
+            recv!(s, Ok(ack));
+        }
+        recv_nothing!(s, time 25);
+    }
+}
+
+#[test]
 fn test_nagle() {
     let mut s = socket_established();
     s.remote_mss = 6;
