@@ -258,7 +258,65 @@ impl Domain {
 
 struct Ips {
     v4: Box<[(u32, u32)]>,
+    buckets: Option<Ipv4Buckets>,
     v6: Box<[(u128, u128)]>,
+}
+
+// Each interior offset points to the last range starting at or before
+// a bucket boundary. Include it on both sides to cover spanning ranges.
+struct Ipv4Buckets {
+    base: u32,
+    shift: u32,
+    offsets: Box<[u32]>,
+}
+
+impl Ipv4Buckets {
+    fn new(ranges: &[(u32, u32)]) -> Option<Self> {
+        if ranges.len() < 64 {
+            return None;
+        }
+        // Fold the tails into the first and last buckets so a few
+        // isolated addresses cannot dictate the width of every bucket.
+        let tail = ranges.len() / 64;
+        let base = ranges[tail].0;
+        let span = ranges[ranges.len() - 1 - tail].1 - base;
+
+        // Round the width up to a power of two. Budget one u32 per
+        // four disjoint ranges plus a sentinel.
+        debug_assert!(ranges.len() <= MAX_ENTRIES);
+        let limit = ranges.len() as u32 / 4;
+        debug_assert!(span >= limit);
+        let shift = (span / limit).ilog2() + 1;
+        let count = (span >> shift) + 1;
+        debug_assert!(count <= limit);
+        let mut offsets = Vec::with_capacity(count as usize + 1);
+        offsets.push(0);
+        let mut cursor = 0;
+        for i in 1..count {
+            let start = base + (i << shift);
+            while cursor + 1 < ranges.len() && ranges[cursor + 1].0 <= start {
+                cursor += 1;
+            }
+            offsets.push(cursor as u32);
+        }
+        offsets.push(ranges.len() as u32 - 1);
+        // Keep the ordinary binary search if a bucket would still
+        // have to search more than a quarter of the table.
+        if offsets.windows(2).any(|pair| pair[1] - pair[0] >= limit) {
+            return None;
+        }
+        Some(Self {
+            base,
+            shift,
+            offsets: offsets.into_boxed_slice(),
+        })
+    }
+
+    fn candidates(&self, value: u32) -> std::ops::RangeInclusive<usize> {
+        let i = (value.saturating_sub(self.base) >> self.shift) as usize;
+        let i = i.min(self.offsets.len() - 2);
+        self.offsets[i] as usize..=self.offsets[i + 1] as usize
+    }
 }
 
 fn compact_ranges<T: Ord + Copy>(
@@ -314,15 +372,33 @@ impl Ips {
     }
 
     fn from_ranges(v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> Self {
+        let v4 = compact_ranges(v4, |v| v.saturating_add(1));
         Self {
-            v4: compact_ranges(v4, |v| v.saturating_add(1)),
+            buckets: Ipv4Buckets::new(&v4),
+            v4,
             v6: compact_ranges(v6, |v| v.saturating_add(1)),
         }
     }
 
+    fn matches_v4(&self, value: u32) -> bool {
+        let Some(buckets) = &self.buckets else {
+            return contains_range(&self.v4, value);
+        };
+        if value < self.v4[0].0 || value > self.v4[self.v4.len() - 1].1 {
+            return false;
+        }
+        let ranges = &self.v4[buckets.candidates(value)];
+        if ranges.len() <= 8 {
+            return ranges
+                .iter()
+                .any(|&(first, last)| first <= value && value <= last);
+        }
+        contains_range(ranges, value)
+    }
+
     fn matches(&self, ip: IpAddr) -> bool {
         match ip {
-            IpAddr::V4(ip) => contains_range(&self.v4, ip.to_bits()),
+            IpAddr::V4(ip) => self.matches_v4(ip.to_bits()),
             IpAddr::V6(ip) => contains_range(&self.v6, ip.to_bits()),
         }
     }
