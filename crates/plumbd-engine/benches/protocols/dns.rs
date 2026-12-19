@@ -177,12 +177,12 @@ async fn exchange(workers: usize) -> Result<f64> {
     Ok(f64::from(LOOKUPS) * workers as f64 / elapsed.as_secs_f64() / 1000.)
 }
 
-async fn resolver() -> Result<f64> {
+async fn resolver(host: &str) -> Result<f64> {
     let net = Network::bind()?;
     net.serve()?;
     let ctx = Context::root().0;
     let lookup = async || -> Result {
-        let got = net.client.resolve(&ctx, HOST).collect_ips(&ctx).await?;
+        let got = net.client.resolve(&ctx, host).collect_ips(&ctx).await?;
         assert_eq!(got.len(), 2);
         assert!(got.contains(&IpAddr::V4(V4)) && got.contains(&IpAddr::V6(V6)));
         Ok(())
@@ -197,10 +197,10 @@ async fn resolver() -> Result<f64> {
 
     // Even a ready cache hit belongs to both the caller and the client.
     let (caller, cancel) = ctx.child();
-    let mut cancelled = net.client.resolve(&caller, HOST);
+    let mut cancelled = net.client.resolve(&caller, host);
     cancel.cancel();
     assert_eq!(cancelled.next().await, None);
-    let mut held = net.client.resolve(&ctx, HOST);
+    let mut held = net.client.resolve(&ctx, host);
     net.client.abort().await;
     assert_eq!(held.next().await, None);
     assert_eq!(net.calls(), 2);
@@ -303,7 +303,14 @@ pub(super) fn benchmarks(suite: &mut Suite, rt: &Runtime) -> Result {
     suite.measure("dns-exchange-4-callers", "Kqps", || {
         rt.block_on(exchange(4))
     })?;
-    suite.measure("dns-resolver-cache-hit", "Kqps", || rt.block_on(resolver()))?;
+    suite.measure("dns-resolver-cache-hit", "Kqps", || {
+        rt.block_on(resolver(HOST))
+    })?;
+    suite.measure("dns-resolver-long-name", "Kqps", || {
+        rt.block_on(resolver(
+            "assets-0123456789abcdef0123456789abcdef.edge-cache.eu-central-1.production.example.test.",
+        ))
+    })?;
     suite.measure("dns-server-udp-cache-hit", "Kqps", || {
         rt.block_on(async { timeout(Duration::from_secs(10), udp()).await? })
     })?;
