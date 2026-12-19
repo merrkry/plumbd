@@ -19,3 +19,7 @@ zstd.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "rules"
+harness = false

@@ -72,3 +72,8 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "policy"
+harness = false
+required-features = ["cranelift"]

@@ -2,7 +2,8 @@
 //! interoperability suites via `plumbd`.
 
 use plumbd_policy_sdk::{
-    PolicyHandler, credentials, engine, export_policy, handler, relay, system, types,
+    FakeIp, FakeIpConfig, PolicyHandler, credentials, dns_handler, engine, export_policy, handler,
+    relay, system, types,
 };
 use std::{env, fmt::Display, str::FromStr};
 
@@ -212,6 +213,13 @@ fn tun_config() -> Result<types::TunConfig, types::EngineError> {
 async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError> {
     let kind = require_env("INBOUND_KIND")?;
     let cfg = match kind.as_str() {
+        "fakeip-dns" => {
+            let fake = FakeIp::new(FakeIpConfig::default(), Some("bench")).await?;
+            let dns = dns_handler(async move |query| fake.answer(&query).await)?;
+            let server =
+                engine::create_dns_server(types::Transports::Udp, engine::DnsTarget::Handler(dns))?;
+            return listen(&server).await;
+        }
         "tun" => {
             let link = engine::create_tun(&tun_config()?)?;
             let builder = engine::new_ip_stack()?;
@@ -291,9 +299,19 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
         }
     };
     let server = engine::create_server(&cfg, handler)?;
+    listen(&server).await
+}
+
+async fn listen(server: &engine::Server) -> Result<(), types::EngineError> {
     let inbound = system()
-        .listen(require_env("INBOUND_LISTEN")?.parse()?, &server)
+        .listen(require_env("INBOUND_LISTEN")?.parse()?, server)
         .await?;
+    if let Some(observer) = env_parse("INBOUND_NOTIFY")? {
+        let socket = system().bind_udp("127.0.0.1:0".parse()?).await?;
+        socket
+            .send_to(&inbound.local_addr()?.port().to_be_bytes(), observer)
+            .await?;
+    }
     engine::shutdown_requested().await;
     inbound.drain(None).await;
     Ok(())

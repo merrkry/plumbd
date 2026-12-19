@@ -76,3 +76,19 @@ rustix = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "protocols"
+harness = false
+required-features = [
+  "socks5-inbound",
+  "socks5-outbound",
+  "ss2022-inbound",
+  "ss2022-outbound",
+  "vless-inbound",
+  "vless-outbound",
+  "anytls-inbound",
+  "anytls-outbound",
+  "hysteria2-inbound",
+  "hysteria2-outbound",
+]

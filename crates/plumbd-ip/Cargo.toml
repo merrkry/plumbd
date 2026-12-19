@@ -27,3 +27,7 @@ workspace = true
 [[bench]]
 name = "multilink"
 harness = false
+
+[[bench]]
+name = "datapath"
+harness = false
