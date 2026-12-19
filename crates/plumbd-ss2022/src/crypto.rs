@@ -6,11 +6,12 @@ use aes::{
     Aes128, Aes256,
     cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
 };
-use chacha20poly1305::{AeadInOut, XChaCha20Poly1305};
+use chacha20::{R20, XNonce, cipher::consts::U16, hchacha};
 use ring::aead::{
     AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 const SESSION_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
 const IDENTITY_SUBKEY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
@@ -94,12 +95,16 @@ pub(crate) struct StreamAead(LessSafeKey);
 
 impl StreamAead {
     pub(crate) fn new(method: CipherMethod, subkey: &RawKey) -> Result<Self> {
+        Self::from_bytes(method, subkey.as_bytes())
+    }
+
+    fn from_bytes(method: CipherMethod, subkey: &[u8]) -> Result<Self> {
         let alg = match method {
             CipherMethod::Aes128Gcm => &AES_128_GCM,
             CipherMethod::Aes256Gcm => &AES_256_GCM,
             CipherMethod::ChaCha20Poly1305 => &CHACHA20_POLY1305,
         };
-        let key = UnboundKey::new(alg, subkey.as_bytes())
+        let key = UnboundKey::new(alg, subkey)
             .map_err(|_| ProtoError::InvalidConfig(format!("invalid {} key", method.as_str())))?;
         Ok(Self(LessSafeKey::new(key)))
     }
@@ -172,16 +177,30 @@ impl CounterNonce {
     }
 }
 
+// XChaCha20-Poly1305 (draft-arciszewski-xchacha-03, section 2) uses the
+// first 16 nonce bytes for HChaCha20 and prepends four zero bytes to the rest.
+fn xchacha_params(key: &RawKey, nonce: &[u8; 24]) -> Result<(StreamAead, [u8; 12])> {
+    let key = key
+        .as_bytes()
+        .try_into()
+        .map_err(|_| ProtoError::InvalidConfig("invalid XChaCha20 key".into()))?;
+    let nonce: &XNonce = nonce.into();
+    let (prefix, suffix) = nonce.split_ref::<U16>();
+    let mut subkey = hchacha::<R20>(key, prefix);
+    let cipher = StreamAead::from_bytes(CipherMethod::ChaCha20Poly1305, &subkey);
+    subkey.as_mut_slice().zeroize();
+    let mut iv = [0; 12];
+    iv[4..].copy_from_slice(suffix);
+    Ok((cipher?, iv))
+}
+
 pub(crate) fn xchacha_seal_in_place(
     key: &RawKey,
     nonce: &[u8; 24],
     buf: &mut Vec<u8>,
 ) -> Result<()> {
-    let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
-        .map_err(|_| ProtoError::InvalidConfig("invalid XChaCha20 key".into()))?;
-    cipher
-        .encrypt_in_place(nonce.into(), b"", buf)
-        .map_err(|_| ProtoError::AuthFailed)
+    let (cipher, iv) = xchacha_params(key, nonce)?;
+    cipher.seal_in_place(&iv, buf)
 }
 
 pub(crate) fn xchacha_open_in_place(
@@ -192,11 +211,8 @@ pub(crate) fn xchacha_open_in_place(
     if buf.len() < AEAD_TAG_LEN {
         return Err(ProtoError::AuthFailed);
     }
-    let cipher = XChaCha20Poly1305::new_from_slice(key.as_bytes())
-        .map_err(|_| ProtoError::InvalidConfig("invalid XChaCha20 key".into()))?;
-    cipher
-        .decrypt_in_place(nonce.into(), b"", buf)
-        .map_err(|_| ProtoError::AuthFailed)
+    let (cipher, iv) = xchacha_params(key, nonce)?;
+    cipher.open_vec_in_place(&iv, buf)
 }
 
 pub(crate) fn unix_timestamp_secs() -> u64 {
@@ -211,4 +227,61 @@ pub(crate) fn validate_timestamp(ts: u64) -> Result<()> {
         return Err(ProtoError::AuthFailed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chacha20poly1305::{AeadInOut, XChaCha20Poly1305};
+
+    #[test]
+    fn xchacha_matches_rustcrypto_for_udp_payloads() {
+        const MAX_PLAINTEXT: usize = 65_507 - 24 - AEAD_TAG_LEN;
+        let secret: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let key = RawKey::from_slice(CipherMethod::ChaCha20Poly1305, &secret).unwrap();
+        let reference = XChaCha20Poly1305::new((&secret).into());
+        for len in [0, 1, 15, 16, 17, 63, 64, 65, 1200, MAX_PLAINTEXT] {
+            let mut nonce: [u8; 24] = std::array::from_fn(|i| 0x80 + i as u8);
+            nonce[20..].copy_from_slice(&(len as u32).to_be_bytes());
+            let payload: Vec<u8> = (0..=u8::MAX).cycle().take(len).collect();
+            let mut expected = payload.clone();
+            reference
+                .encrypt_in_place((&nonce).into(), b"", &mut expected)
+                .unwrap();
+            let mut packet = payload.clone();
+            xchacha_seal_in_place(&key, &nonce, &mut packet).unwrap();
+            assert!(packet == expected, "ciphertext mismatch at length {len}");
+            xchacha_open_in_place(&key, &nonce, &mut expected).unwrap();
+            assert!(expected == payload, "plaintext mismatch at length {len}");
+        }
+    }
+
+    #[test]
+    fn xchacha_rejects_changed_nonce_payload_and_tag() {
+        let key = RawKey::from_slice(CipherMethod::ChaCha20Poly1305, &[0x42; 32]).unwrap();
+        let nonce = [0x53; 24];
+        let mut packet = b"response".to_vec();
+        xchacha_seal_in_place(&key, &nonce, &mut packet).unwrap();
+        for i in [0, 15, 16, 23] {
+            let mut changed = nonce;
+            changed[i] ^= 1;
+            assert!(matches!(
+                xchacha_open_in_place(&key, &changed, &mut packet.clone()),
+                Err(ProtoError::AuthFailed)
+            ));
+        }
+        for i in [0, packet.len() - 1] {
+            let mut changed = packet.clone();
+            changed[i] ^= 1;
+            assert!(matches!(
+                xchacha_open_in_place(&key, &nonce, &mut changed),
+                Err(ProtoError::AuthFailed)
+            ));
+        }
+        packet.truncate(AEAD_TAG_LEN - 1);
+        assert!(matches!(
+            xchacha_open_in_place(&key, &nonce, &mut packet),
+            Err(ProtoError::AuthFailed)
+        ));
+    }
 }
