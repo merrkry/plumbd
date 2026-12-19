@@ -3,8 +3,7 @@ use crate::{AEAD_TAG_LEN, KeyChain};
 use plumbd_core::box_stream;
 use tokio::io;
 
-async fn pair(response_limit: u64) -> (Ss2022TcpStream, Ss2022TcpStream) {
-    let method = CipherMethod::Aes128Gcm;
+async fn pair(method: CipherMethod, response_limit: u64) -> (Ss2022TcpStream, Ss2022TcpStream) {
     let keys = KeyChain::parse(method, &random_key_b64(method)).unwrap();
     let users = UserDirectory::build(method, &[]).unwrap();
     let salts = SaltFilter::new();
@@ -20,26 +19,45 @@ async fn pair(response_limit: u64) -> (Ss2022TcpStream, Ss2022TcpStream) {
 }
 
 #[tokio::test]
-async fn fragmented_frames_survive_short_reads_and_half_close() {
-    let (mut client, mut server) = pair(u64::MAX).await;
+async fn fragmented_frames_survive_backpressure_short_reads_and_half_close() {
+    use std::{pin::Pin, task::Waker};
+    use tokio::io::AsyncWrite;
+
     let payload: Vec<u8> = (0..=250).cycle().take(65_537).collect();
-    let transfer = async |writer: &mut Ss2022TcpStream, reader: &mut Ss2022TcpStream| {
-        let send = async {
-            writer.write_all(&payload).await.unwrap();
-            writer.shutdown().await.unwrap();
+    let transfer =
+        async |writer: &mut Ss2022TcpStream, reader: &mut Ss2022TcpStream, cap: usize| {
+            let send = async {
+                assert_eq!(writer.write(&[]).await.unwrap(), 0);
+                let first = writer.write(&payload).await.unwrap();
+                assert_eq!(first, 16 * 1024);
+                // The 128-byte pipe cannot drain the first frame until the reader runs.
+                let mut cx = std::task::Context::from_waker(Waker::noop());
+                let pending = Pin::new(&mut *writer).poll_write(&mut cx, b"discard");
+                assert!(pending.is_pending());
+                let next = writer.write(&payload[first..]).await.unwrap();
+                assert_eq!(next, cap);
+                writer.write_all(&payload[first + next..]).await.unwrap();
+                writer.shutdown().await.unwrap();
+            };
+            let receive = async {
+                let mut buf = [0; 73];
+                for expected in payload.chunks(buf.len()) {
+                    reader.read_exact(&mut buf[..expected.len()]).await.unwrap();
+                    assert_eq!(&buf[..expected.len()], expected);
+                }
+                assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+            };
+            tokio::join!(send, receive);
         };
-        let receive = async {
-            let mut buf = [0; 73];
-            for expected in payload.chunks(buf.len()) {
-                reader.read_exact(&mut buf[..expected.len()]).await.unwrap();
-                assert_eq!(&buf[..expected.len()], expected);
-            }
-            assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
-        };
-        tokio::join!(send, receive);
-    };
-    transfer(&mut client, &mut server).await;
-    transfer(&mut server, &mut client).await;
+    for (method, response_limit) in [
+        (CipherMethod::Aes128Gcm, 32 * 1024),
+        (CipherMethod::Aes256Gcm, 32 * 1024),
+        (CipherMethod::ChaCha20Poly1305, 16 * 1024),
+    ] {
+        let (mut client, mut server) = pair(method, u64::MAX).await;
+        transfer(&mut client, &mut server, 32 * 1024).await;
+        transfer(&mut server, &mut client, response_limit).await;
+    }
 }
 
 #[tokio::test]
@@ -105,7 +123,7 @@ async fn truncated_response_does_not_expose_partial_plaintext() {
         header,
         header + payload.len() + AEAD_TAG_LEN - 1,
     ] {
-        let (mut client, mut server) = pair(cut as u64).await;
+        let (mut client, mut server) = pair(CipherMethod::Aes128Gcm, cut as u64).await;
         server.write_all(payload).await.unwrap();
         server.shutdown().await.unwrap();
 

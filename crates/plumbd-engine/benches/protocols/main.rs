@@ -296,6 +296,9 @@ fn main() -> Result {
         ("ss2022-udp-aes256", Ss(Aes256Gcm), Echo),
         ("ss2022-udp-chacha20", Ss(ChaCha20Poly1305), Echo),
         ("ss2022-tcp-aes256", Ss(Aes256Gcm), Download),
+        ("ss2022-tcp-upload-aes256", Ss(Aes256Gcm), Upload),
+        ("ss2022-tcp-chacha20", Ss(ChaCha20Poly1305), Download),
+        ("ss2022-tcp-upload-chacha20", Ss(ChaCha20Poly1305), Upload),
         ("vless-tcp-plain", Vless, Download),
         ("vless-tcp-encrypted", Encrypted, Download),
         (
