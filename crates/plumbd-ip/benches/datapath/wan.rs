@@ -1,5 +1,5 @@
 use super::{CLIENT, Result, SERVER, host, stream};
-use plumbd_core::Context;
+use plumbd_core::{Context, TcpCongestionControl};
 use plumbd_ip::{PacketData, PacketSend, memory};
 use plumbd_netstack::wire::{Ipv4Packet, TcpPacket};
 use std::{io, net::SocketAddr, time::Duration};
@@ -53,11 +53,11 @@ async fn propagate(
     tokio::select! { result = enqueue => result, result = deliver => result }
 }
 
-pub(super) async fn tcp(rtt_ms: u64, loss: bool) -> Result<f64> {
+pub(super) async fn tcp(rtt_ms: u64, loss: bool, congestion: TcpCongestionControl) -> Result<f64> {
     let (a, (mut from_a, mut to_a)) = memory::pair(512);
     let (b, (mut from_b, mut to_b)) = memory::pair(512);
-    let client = host(CLIENT, a)?;
-    let server = host(SERVER, b)?;
+    let client = host(CLIENT, a, congestion)?;
+    let server = host(SERVER, b, congestion)?;
     let dialer = client.sockets().routed_dialer();
     let mut listener = server
         .sockets()

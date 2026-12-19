@@ -19,9 +19,13 @@ use std::{
 const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 
-fn host(ip: Ipv4Addr, link: memory::Interface) -> Result<IpStack> {
+fn host(
+    ip: Ipv4Addr,
+    link: memory::Interface,
+    congestion: TcpCongestionControl,
+) -> Result<IpStack> {
     let mut iface = IpInterface::new("host", 1500, vec![link]);
-    iface.congestion_control = TcpCongestionControl::Cubic;
+    iface.congestion_control = congestion;
     let id = iface.id();
     let stack = IpStack::new(vec![iface])?;
     let mut routing = Routing::default();
@@ -36,8 +40,8 @@ fn host(ip: Ipv4Addr, link: memory::Interface) -> Result<IpStack> {
 async fn connected_udp() -> Result<f64> {
     const BATCHES: usize = 4096;
     let (a, b) = memory::pair(512);
-    let client = host(CLIENT, a)?;
-    let server = host(SERVER, b)?;
+    let client = host(CLIENT, a, TcpCongestionControl::default())?;
+    let server = host(SERVER, b, TcpCongestionControl::default())?;
     let addr = SocketAddr::new(SERVER.into(), 9000);
     let dialer = client.sockets().routed_dialer();
     let socket = server.sockets().bind_udp(addr)?;
@@ -87,8 +91,14 @@ fn main() -> Result {
         ("tcp-wan-100ms-cubic", 100, false),
         ("tcp-wan-50ms-loss-cubic", 50, true),
     ] {
-        suite.measure(name, "MiB/s", || rt.block_on(wan::tcp(rtt, loss)))?;
+        suite.measure(name, "MiB/s", || {
+            rt.block_on(wan::tcp(rtt, loss, TcpCongestionControl::Cubic))
+        })?;
     }
+    // Isolate TCP flow control from congestion control on the in-memory link.
+    suite.measure("tcp-wan-100ms-flow-control", "MiB/s", || {
+        rt.block_on(wan::tcp(100, false, TcpCongestionControl::None))
+    })?;
     for (label, count) in [("1-route", 1), ("10k-routes", 10_000)] {
         suite.measure(&format!("ip-forward-{label}"), "Kpps", || {
             rt.block_on(routing::forward(count))
