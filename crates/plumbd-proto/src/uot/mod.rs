@@ -7,6 +7,7 @@
 //! [`XudpServer`] per authenticated principal and reuse it across connections.
 mod server;
 mod sing;
+mod write;
 mod xudp;
 
 pub use server::{UotServer, serve_length_prefixed};
@@ -15,6 +16,7 @@ pub use xudp::{Xudp, XudpServer};
 
 use crate::{ProtoError, Result};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use plumbd_core::{
     AnyDialer, BoxFuture, BoxStream, ConnectionPool, Context, CoreError, DomainEndpoint, Endpoint,
     TcpConn, TcpDialer, UdpConn, UdpDialer,
@@ -28,7 +30,8 @@ use std::{
     net::SocketAddr,
     sync::Arc,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use write::{PacketBatch, ready_packets};
 
 /// Private dials accept replies from a single peer. Shared associations must
 /// preserve the source address even when it differs from the original target.
@@ -186,59 +189,24 @@ async fn read_payload(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> Re
     Ok(Bytes::from(buf))
 }
 
-struct PacketWriter<'a, W, C> {
-    stream: W,
-    codec: &'a C,
-    frame: Vec<u8>,
-}
-
-impl<'a, W: AsyncWrite + Unpin, C: DatagramCodec> PacketWriter<'a, W, C> {
-    fn new(stream: W, codec: &'a C) -> Self {
-        Self {
-            stream,
-            codec,
-            frame: Vec::with_capacity(32),
-        }
-    }
-
-    /// Invalid individual datagrams must not tear down other routes.
-    async fn send(&mut self, peer: &Endpoint, payload: &[u8]) -> std::io::Result<bool> {
-        let Ok(len) = u16::try_from(payload.len()) else {
-            return Ok(false);
-        };
-        self.frame.clear();
-        if self
-            .codec
-            .encode_header(peer, len, &mut self.frame)
-            .is_err()
-        {
-            return Ok(false);
-        }
-        // Avoid emitting a separate carrier frame for the header.
-        self.frame.extend_from_slice(payload);
-        self.stream.write_all(&self.frame).await?;
-        self.stream.flush().await?;
-        Ok(true)
-    }
-}
-
 async fn drive(
     stream: BoxStream,
     codec: impl DatagramCodec,
     mut uploads: Uploads,
     replies: ReturnPath,
 ) {
-    let (mut reader, writer) = tokio::io::split(stream);
-    let mut writer = PacketWriter::new(writer, &codec);
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let up = async {
-        while let Some((destination, payload)) = uploads.recv().await {
-            match writer.send(&destination, &payload).await {
-                Ok(true) => uploads.sent(payload.len()),
-                Ok(false) => continue,
-                Err(_) => break,
+        let mut batch = PacketBatch::new();
+        while let Some(first) = uploads.recv().await {
+            let packets = ready_packets(first, || uploads.recv().now_or_never().flatten());
+            batch.fill(&codec, packets, |(peer, data)| (peer, data));
+            let sent = |(_, data): &(Endpoint, Bytes)| uploads.sent(data.len());
+            if batch.flush(&mut writer, sent).await.is_err() {
+                break;
             }
         }
-        let _ = writer.stream.shutdown().await;
+        let _ = writer.shutdown().await;
     };
     let down = async {
         while let Ok(Some((source, payload))) = codec.read_packet(&mut reader).await {

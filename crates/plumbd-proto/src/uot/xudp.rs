@@ -201,6 +201,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partially_encoded_addresses_do_not_leak_into_other_frames() {
+        let client = XudpCodec {
+            role: Role::Client(None),
+            initial: OnceLock::new(),
+        };
+        let good = Endpoint::Ip("192.0.2.1:53".parse().unwrap());
+        let bad = Endpoint::domain("bad host", 80);
+        let packets = [
+            (bad.clone(), b"x"),
+            (good.clone(), b"a"),
+            (bad, b"y"),
+            (good, b"b"),
+        ];
+        let mut batch = crate::uot::PacketBatch::new();
+        batch.fill(&client, packets.into_iter(), |(addr, data)| (addr, *data));
+        let mut wire = Vec::new();
+        let mut sent = Vec::new();
+        batch
+            .flush(&mut wire, |(_, data)| sent.push(data[0]))
+            .await
+            .unwrap();
+        assert_eq!(sent, b"ab");
+        assert_eq!(
+            wire,
+            [
+                0, 12, 0, 0, NEW, DATA, UDP, 0, 53, 1, 192, 0, 2, 1, 0, 1, b'a', 0, 12, 0, 0, KEEP,
+                DATA, UDP, 0, 53, 1, 192, 0, 2, 1, 0, 1, b'b',
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn global_id_and_control_frames_preserve_datagram_boundaries() {
         let codec = server();
         let mut wire = &[

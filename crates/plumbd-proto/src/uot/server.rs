@@ -1,6 +1,7 @@
 //! Inbound adaptation after the carrier has authenticated a stream.
-use super::{DatagramCodec, PacketWriter};
+use super::{DatagramCodec, PacketBatch, ready_packets};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use plumbd_core::{
     BoxFuture, BoxStream, CancelCause, Context, Endpoint, InboundHandler, IncomingTcp, UdpFlow,
     UdpFlowSender, queue,
@@ -43,8 +44,7 @@ pub async fn serve_length_prefixed(
     let codec = super::sing::SingCodec(Some(target.clone()));
     let (ctx, cancel) = ctx.child();
     let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-    let (mut reader, writer) = tokio::io::split(stream);
-    let mut writer = PacketWriter::new(writer, &codec);
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (flow, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
     let (tx, mut rx) = drv.split();
     let up = async {
@@ -55,8 +55,15 @@ pub async fn serve_length_prefixed(
         }
     };
     let down = async {
-        while let Some(payload) = rx.recv().await {
-            if writer.send(&target, &payload).await.is_err() {
+        let mut batch = PacketBatch::new();
+        while let Some(first) = rx.recv().await {
+            let packets = ready_packets(first, || rx.recv().now_or_never().flatten());
+            batch.fill(
+                &codec,
+                packets.map(|data| (&target, data)),
+                |(peer, data)| (*peer, data),
+            );
+            if batch.flush(&mut writer, |_| {}).await.is_err() {
                 break;
             }
         }
@@ -102,7 +109,6 @@ impl Routes {
         mut first: Option<(Endpoint, Bytes)>,
     ) {
         let (mut reader, writer) = tokio::io::split(stream);
-        let mut writer = PacketWriter::new(writer, &codec);
         let Self {
             ctx,
             scope,
@@ -111,19 +117,7 @@ impl Routes {
             rx,
             ..
         } = self;
-        let write = async {
-            while let Some(reply) = rx.recv().await {
-                match writer.send(&reply.source, &reply.payload).await {
-                    Ok(true) => {
-                        if let Some(traffic) = reply.alternate {
-                            traffic.received(reply.payload.len());
-                        }
-                    }
-                    Ok(false) => continue,
-                    Err(_) => break,
-                }
-            }
-        };
+        let write = write_replies(rx, writer, &codec);
         let read = async {
             loop {
                 let (dest, payload) = if let Some(first) = first.take() {
@@ -200,6 +194,44 @@ struct Reply {
     alternate: Option<Arc<MappingTraffic>>,
 }
 
+struct ReplyBatch<'a> {
+    rx: &'a mut queue::Receiver<Reply>,
+    batch: PacketBatch<Reply>,
+}
+
+impl Drop for ReplyBatch<'_> {
+    fn drop(&mut self) {
+        // XUDP can replace a stream during a partial write. Leave the
+        // untouched suffix ahead of newer replies for the next stream.
+        self.rx.prepend(self.batch.take_unwritten());
+    }
+}
+
+async fn write_replies(
+    rx: &mut queue::Receiver<Reply>,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    codec: &impl DatagramCodec,
+) {
+    let mut pending = ReplyBatch {
+        rx,
+        batch: PacketBatch::new(),
+    };
+    while let Some(first) = pending.rx.recv().await {
+        let replies = ready_packets(first, || pending.rx.try_recv().ok());
+        pending
+            .batch
+            .fill(codec, replies, |reply| (&reply.source, &reply.payload));
+        let sent = |reply: &Reply| {
+            if let Some(traffic) = &reply.alternate {
+                traffic.received(reply.payload.len());
+            }
+        };
+        if pending.batch.flush(&mut writer, sent).await.is_err() {
+            return;
+        }
+    }
+}
+
 struct Handler<U> {
     protocol: Arc<U>,
     handler: Arc<dyn InboundHandler>,
@@ -229,5 +261,53 @@ impl<U: UotServer> InboundHandler for Handler<U> {
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()> {
         self.handler.handle_udp(ctx, source, destination, flow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uot::sing::SingCodec;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test]
+    async fn handover_keeps_replies_not_started_on_the_old_stream() {
+        let (tx, mut rx) = queue::channel(queue::INITIAL_BYTES, |r: &Reply| r.payload.len());
+        let source = Endpoint::Ip("192.0.2.1:53".parse().unwrap());
+        let codec = SingCodec(None);
+        let traffic = Arc::new(MappingTraffic::default());
+        let enqueue = |packet: &'static [u8]| {
+            tx.try_send(Reply {
+                source: source.clone(),
+                payload: Bytes::from_static(packet),
+                alternate: Some(traffic.clone()),
+            })
+            .unwrap();
+        };
+        enqueue(b"one");
+        enqueue(b"two");
+        enqueue(b"old");
+
+        // Room for one complete frame and the first byte of the next.
+        let (stream, mut peer) = duplex(13);
+        {
+            let writer = std::pin::pin!(write_replies(&mut rx, stream, &codec));
+            assert!(writer.now_or_never().is_none());
+            enqueue(b"new");
+        }
+        drop(tx);
+        let mut old = Vec::new();
+        peer.read_to_end(&mut old).await.unwrap();
+        assert_eq!(old, b"\0\xc0\0\x02\x01\0\x35\0\x03one\0");
+        assert_eq!(traffic.snapshot().rx_packets, 1);
+
+        let mut replacement = Vec::new();
+        write_replies(&mut rx, &mut replacement, &codec).await;
+        assert_eq!(
+            replacement,
+            b"\0\xc0\0\x02\x01\0\x35\0\x03old\0\xc0\0\x02\x01\0\x35\0\x03new"
+        );
+        let received = traffic.snapshot();
+        assert_eq!((received.rx_packets, received.rx_bytes), (3, 9));
     }
 }
