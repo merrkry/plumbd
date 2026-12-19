@@ -163,6 +163,106 @@ fn test_listen_syn_zero_mss_is_ignored() {
 }
 
 #[test]
+fn cubic_initial_window_respects_both_mss_limits() {
+    for (advertised, mss) in [
+        (None, DEFAULT_MSS),
+        (Some(0), DEFAULT_MSS),
+        (Some(1), MIN_REMOTE_MSS),
+        (Some(1200), 1200),
+        (Some(u16::MAX), BASE_MSS as usize),
+    ] {
+        let mut s = socket_listen();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                max_seg_size: advertised,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.congestion_controller.inner().window(), 10 * mss);
+    }
+}
+
+#[test]
+fn cubic_first_flight_counts_timestamp_options() {
+    let mss = BASE_MSS as usize - 12;
+    let mut s = socket_syn_sent_with_buffer_sizes(11 * mss, 64);
+    s.set_tsval_generator(Some(|| 1));
+    recv!(
+        s,
+        Ok(TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: LOCAL_SEQ,
+            ack_number: None,
+            max_seg_size: Some(BASE_MSS),
+            window_scale: Some(0),
+            sack_permitted: true,
+            timestamp: Some(TcpTimestampRepr::new(1, 0)),
+            ..RECV_TEMPL
+        })
+    );
+    send!(s, time 50, TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: REMOTE_SEQ,
+        ack_number: Some(LOCAL_SEQ + 1),
+        window_len: u16::MAX,
+        max_seg_size: Some(u16::MAX),
+        timestamp: Some(TcpTimestampRepr::new(2, 1)),
+        ..SEND_TEMPL
+    });
+    let data = vec![0x5a; 11 * mss];
+    assert_eq!(s.send_slice(&data).unwrap(), data.len());
+    for i in 0..10 {
+        recv!(s, time 50, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + i * mss,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &data[..mss],
+            timestamp: Some(TcpTimestampRepr::new(1, 2)),
+            ..RECV_TEMPL
+        }));
+    }
+    recv_nothing!(s, time 50);
+}
+
+#[test]
+fn cubic_syn_timeout_is_confined_to_one_connection() {
+    let mut s = socket_syn_sent();
+    let syn = TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: LOCAL_SEQ,
+        ack_number: None,
+        max_seg_size: Some(BASE_MSS),
+        window_scale: Some(0),
+        sack_permitted: true,
+        ..RECV_TEMPL
+    };
+    recv!(s, time 0, Ok(syn));
+    recv!(s, time 1000, Ok(syn));
+    send!(s, time 1050, TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: REMOTE_SEQ,
+        ack_number: Some(LOCAL_SEQ + 1),
+        max_seg_size: Some(1200),
+        ..SEND_TEMPL
+    });
+    assert_eq!(s.congestion_controller.inner().window(), 1200);
+
+    s.abort();
+    s.listen(LOCAL_END).unwrap();
+    send!(s, time 1100, TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: REMOTE_SEQ,
+        ack_number: None,
+        max_seg_size: Some(1200),
+        ..SEND_TEMPL
+    });
+    assert_eq!(s.congestion_controller.inner().window(), 12_000);
+}
+
+#[test]
 fn test_listen_sanity() {
     let mut s = socket();
     s.listen(LOCAL_PORT).unwrap();
@@ -366,28 +466,33 @@ fn test_syn_received_fin() {
 fn test_syn_received_rst() {
     let mut s = socket_syn_received();
     s.listen_endpoint = LISTEN_END;
-    recv!(
-        s,
-        [TcpRepr {
-            control: TcpControl::Syn,
-            seq_number: LOCAL_SEQ,
-            ack_number: Some(REMOTE_SEQ + 1),
-            max_seg_size: Some(BASE_MSS),
-            ..RECV_TEMPL
-        }]
-    );
-    send!(
-        s,
-        TcpRepr {
-            control: TcpControl::Rst,
-            seq_number: REMOTE_SEQ + 1,
-            ack_number: Some(LOCAL_SEQ),
-            ..SEND_TEMPL
-        }
-    );
+    let syn_ack = TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: LOCAL_SEQ,
+        ack_number: Some(REMOTE_SEQ + 1),
+        max_seg_size: Some(BASE_MSS),
+        ..RECV_TEMPL
+    };
+    recv!(s, time 0, [syn_ack]);
+    recv!(s, time 1000, [syn_ack]);
+    send!(s, time 1050, TcpRepr {
+        control: TcpControl::Rst,
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ),
+        ..SEND_TEMPL
+    });
     assert_eq!(s.state, State::Listen);
     assert_eq!(s.listen_endpoint, LISTEN_END);
     assert_eq!(s.tuple, None);
+
+    send!(s, time 1100, TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: REMOTE_SEQ,
+        ack_number: None,
+        max_seg_size: Some(1200),
+        ..SEND_TEMPL
+    });
+    assert_eq!(s.congestion_controller.inner().window(), 12_000);
 }
 
 #[test]

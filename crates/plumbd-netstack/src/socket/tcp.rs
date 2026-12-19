@@ -988,6 +988,7 @@ impl<B: Buffer> Socket<B> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte.reset();
+        self.set_congestion_control(self.congestion_control());
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1957,6 +1958,7 @@ impl<B: Buffer> Socket<B> {
                 tcp_trace!("received RST");
                 self.tuple = None;
                 self.remote_fin_seq = None;
+                self.set_congestion_control(self.congestion_control());
                 self.set_state(State::Listen);
                 return None;
             }
@@ -1973,15 +1975,6 @@ impl<B: Buffer> Socket<B> {
             // SYN packets in the LISTEN state change it to SYN-RECEIVED.
             (State::Listen, TcpControl::Syn) => {
                 tcp_trace!("received SYN");
-                if let Some(max_seg_size) = repr.max_seg_size {
-                    // Treat a zero MSS as if the option were absent, like Linux does.
-                    if max_seg_size != 0 {
-                        self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
-                        self.congestion_controller
-                            .inner_mut()
-                            .set_mss(self.remote_mss);
-                    }
-                }
 
                 self.tuple = Some(Tuple {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
@@ -1990,16 +1983,7 @@ impl<B: Buffer> Socket<B> {
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
-                self.remote_has_sack = repr.sack_permitted;
-                self.remote_win_scale = repr.window_scale;
-                // Remote doesn't support window scaling, don't do it.
-                if self.remote_win_scale.is_none() {
-                    self.remote_win_shift = 0;
-                }
-                // Remote doesn't support timestamping, don't do it.
-                if repr.timestamp.is_none() {
-                    self.tsval_generator = None;
-                }
+                self.apply_syn_options(cx, ip_repr, repr);
                 self.set_state(State::SynReceived);
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
@@ -2027,29 +2011,11 @@ impl<B: Buffer> Socket<B> {
                 } else {
                     tcp_trace!("received SYN");
                 }
-                if let Some(max_seg_size) = repr.max_seg_size {
-                    // Treat a zero MSS as if the option were absent, like Linux does.
-                    if max_seg_size != 0 {
-                        self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
-                        self.congestion_controller
-                            .inner_mut()
-                            .set_mss(self.remote_mss);
-                    }
-                }
 
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no + 1;
                 self.remote_last_ack = Some(repr.seq_number);
-                self.remote_has_sack = repr.sack_permitted;
-                self.remote_win_scale = repr.window_scale;
-                // Remote doesn't support window scaling, don't do it.
-                if self.remote_win_scale.is_none() {
-                    self.remote_win_shift = 0;
-                }
-                // Remote doesn't support timestamping, don't do it.
-                if repr.timestamp.is_none() {
-                    self.tsval_generator = None;
-                }
+                self.apply_syn_options(cx, ip_repr, repr);
 
                 if repr.ack_number.is_some() {
                     self.set_state(State::Established);
@@ -2394,6 +2360,31 @@ impl<B: Buffer> Socket<B> {
         }
     }
 
+    fn apply_syn_options(&mut self, cx: &impl TcpContext, ip_repr: &IpRepr, repr: &TcpRepr) {
+        self.remote_has_sack = repr.sack_permitted;
+        self.remote_win_scale = repr.window_scale;
+        if self.remote_win_scale.is_none() {
+            self.remote_win_shift = 0;
+        }
+        if repr.timestamp.is_none() {
+            self.tsval_generator = None;
+        }
+
+        // Treat a zero MSS as if the option were absent, like Linux does.
+        self.remote_mss = match repr.max_seg_size {
+            None | Some(0) => DEFAULT_MSS,
+            Some(mss) => usize::from(mss).max(MIN_REMOTE_MSS),
+        };
+        let mss = self.send_mss(cx, ip_repr.header_len());
+        self.congestion_controller.inner_mut().set_mss(mss.max(1));
+    }
+
+    fn send_mss(&self, cx: &impl TcpContext, ip_header_len: usize) -> usize {
+        let options_len = if self.timestamp_enabled() { 12 } else { 0 };
+        let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
+        local_mss.min(self.remote_mss).saturating_sub(options_len)
+    }
+
     fn inactivity_deadline(&self) -> Option<Instant> {
         self.is_active()
             .then_some(self.remote_last_ts? + self.timeout?)
@@ -2413,15 +2404,7 @@ impl<B: Buffer> Socket<B> {
             IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
         };
 
-        // The effective max segment size, taking into account the options and the local and remote limits.
-        let options_len = if self.tsval_generator.is_some() {
-            12
-        } else {
-            0
-        };
-
-        let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
-        let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
+        let effective_mss = self.send_mss(cx, ip_header_len);
 
         // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
