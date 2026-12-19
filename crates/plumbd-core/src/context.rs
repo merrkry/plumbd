@@ -612,10 +612,28 @@ impl Context {
     }
 
     pub async fn run<T>(&self, work: impl Future<Output = T>) -> Result<T, CancelCause> {
-        tokio::select! {
-            biased;
-            cause = self.cancelled() => Err(cause),
-            output = work => Ok(output),
+        let mut work = std::pin::pin!(work);
+        loop {
+            // notify_waiters covers Notified from creation, even before its first poll.
+            let notified = self.node.cancel_notify.notified();
+            if let Some(cause) = self.cause() {
+                return Err(cause);
+            }
+
+            // Only pending work needs a waiter. On later polls, give cancellation
+            // priority even when work is also ready.
+            let run = std::future::poll_fn(|cx| {
+                if self.node.cancelled.load(Ordering::Acquire) {
+                    Poll::Pending
+                } else {
+                    work.as_mut().poll(cx)
+                }
+            });
+            tokio::select! {
+                biased;
+                output = run => return Ok(output),
+                _ = notified => {}
+            }
         }
     }
 
@@ -1456,6 +1474,52 @@ mod tests {
         drop(guard);
         waiter.await.unwrap();
         carrier.wait().await;
+    }
+
+    #[tokio::test]
+    async fn run_prioritizes_cancellation_even_when_work_becomes_ready() {
+        use futures_util::FutureExt;
+
+        let (ctx, cancel) = Context::root();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut running = std::pin::pin!(ctx.run(rx));
+        assert!(running.as_mut().now_or_never().is_none());
+        tx.send(()).unwrap();
+        cancel.cancel_with(CancelCause::Aborted);
+        assert!(matches!(running.await, Err(CancelCause::Aborted)));
+
+        let skipped = ctx.run::<()>(async { panic!("cancelled work ran") });
+        assert_eq!(skipped.await, Err(CancelCause::Aborted));
+    }
+
+    #[tokio::test]
+    async fn run_observes_cancellation_during_the_first_poll() {
+        let (ctx, cancel) = Context::root();
+        let result = ctx
+            .run(async {
+                cancel.cancel();
+                std::future::pending::<()>().await
+            })
+            .await;
+        assert_eq!(result, Err(CancelCause::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn run_wakes_pending_work_on_parent_cancellation() {
+        let (parent, cancel) = Context::root();
+        let (child, _) = parent.child();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            child
+                .run(async {
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await
+                })
+                .await
+        });
+        waiting.await.unwrap();
+        cancel.cancel_with(CancelCause::Draining);
+        assert_eq!(task.await.unwrap(), Err(CancelCause::Draining));
     }
 
     #[tokio::test]
