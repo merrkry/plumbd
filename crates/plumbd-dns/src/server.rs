@@ -550,6 +550,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_wire_labels_cannot_bypass_hostname_validation() {
+        let (root, _cancel) = Context::root();
+        let graceful = Graceful::new(&root);
+        let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
+            truncate_udp_txt: false,
+        })));
+        let addr = listen(&graceful, responder, true).await;
+        let client = DnsClient::new(
+            DnsConfig::new(DnsUpstream::Udp {
+                server: Endpoint::Ip(addr),
+            }),
+            direct_carrier_set(),
+            root.clone(),
+        )
+        .unwrap();
+
+        for label in ["a_b", "-bad", "xn--a"] {
+            let host = format!("{label}.example.");
+            let name = Name::from_labels([label.as_bytes(), b"example"]).unwrap();
+            for rtype in [RecordType::A, RecordType::AAAA] {
+                let mut request = Message::new(1, MessageType::Query, OpCode::Query);
+                request.metadata.recursion_desired = true;
+                request.add_query(hickory_proto::op::Query::query(name.clone(), rtype));
+                client
+                    .exchange_message(&root, request.clone())
+                    .await
+                    .unwrap();
+                assert!(client.cache().get(&request).is_some());
+            }
+            let err = resolve_ips(&client, &root, &host).await.unwrap_err();
+            assert!(err.to_string().contains("invalid domain"), "{host}: {err}");
+        }
+        graceful.drain(Some(Duration::from_secs(2))).await;
+    }
+
+    #[tokio::test]
     async fn udp_with_tc_tcp_fallback_and_muxed_tcp_and_resolve_ips() {
         let (root, _cancel) = Context::root();
         let graceful = Graceful::new(&root);

@@ -21,7 +21,7 @@ struct EdnsKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    name: Box<[u8]>,
+    name: NameKey,
     query_type: RecordType,
     query_class: DNSClass,
     recursion_desired: bool,
@@ -76,6 +76,10 @@ pub(crate) struct CacheHandle {
 }
 
 impl CacheHandle {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.cache.is_some()
+    }
+
     fn lookup(&self, key: &CacheKey) -> Option<(Arc<Message>, Duration)> {
         let cache = self.cache.as_ref()?;
         let entry = cache.get(key)?;
@@ -98,13 +102,12 @@ impl CacheHandle {
         Some(response)
     }
 
-    pub(crate) fn address_responses(&self, fqdn: &Name) -> Option<[Arc<Message>; 2]> {
+    pub(crate) fn address_responses(&self, name: NameKey) -> Option<[Arc<Message>; 2]> {
         self.cache.as_ref()?;
-        debug_assert!(fqdn.is_fqdn());
         // The resolver sends plain recursive IN queries. It consumes only
         // response codes and addresses, so it can share the unaged messages.
         let mut key = CacheKey {
-            name: name_key(fqdn),
+            name,
             query_type: RecordType::AAAA,
             query_class: DNSClass::IN,
             recursion_desired: true,
@@ -204,17 +207,44 @@ impl ResponseCache {
     }
 }
 
-fn name_key(name: &Name) -> Box<[u8]> {
-    // Lengths preserve label boundaries, including literal dots inside labels.
-    // They never exceed 63, so ASCII case folding leaves them unchanged.
-    let mut bytes = Vec::with_capacity(name.len());
-    for label in name.iter() {
-        debug_assert!(label.len() <= 63);
-        bytes.push(label.len() as u8);
-        bytes.extend_from_slice(label);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NameKey(Box<[u8]>);
+
+impl NameKey {
+    pub(crate) fn from_name(name: &Name) -> Self {
+        Self::from_labels(name.len(), name.iter())
     }
-    bytes.make_ascii_lowercase();
-    bytes.into_boxed_slice()
+
+    pub(crate) fn from_plain_host(host: &str) -> Option<Self> {
+        // Check for special labels before walking the full hostname. Endpoint
+        // validation accepts underscores and doesn't apply IDNA to xn-- labels.
+        if host.len() >= Name::MAX_LENGTH
+            || !host.is_ascii()
+            || host.as_bytes().contains(&b'_')
+            || host.contains("--")
+            || !plumbd_core::is_valid_hostname(host)
+        {
+            return None;
+        }
+        let host = host.strip_suffix('.').unwrap_or(host);
+        Some(Self::from_labels(
+            host.len() + 1,
+            host.as_bytes().split(|b| *b == b'.'),
+        ))
+    }
+
+    fn from_labels<'a>(capacity: usize, labels: impl Iterator<Item = &'a [u8]>) -> Self {
+        // Lengths preserve label boundaries, including literal dots inside labels.
+        // They never exceed 63, so ASCII case folding leaves them unchanged.
+        let mut bytes = Vec::with_capacity(capacity);
+        for label in labels {
+            debug_assert!((1..=63).contains(&label.len()));
+            bytes.push(label.len() as u8);
+            bytes.extend_from_slice(label);
+        }
+        bytes.make_ascii_lowercase();
+        Self(bytes.into_boxed_slice())
+    }
 }
 
 fn cache_key(request: &Message) -> Option<CacheKey> {
@@ -245,7 +275,7 @@ fn cache_key(request: &Message) -> Option<CacheKey> {
     };
     let query = &request.queries[0];
     Some(CacheKey {
-        name: name_key(query.name()),
+        name: NameKey::from_name(query.name()),
         query_type: query.query_type(),
         query_class: query.query_class(),
         recursion_desired: request.metadata.recursion_desired,
@@ -314,6 +344,31 @@ mod tests {
             rtype,
         ));
         m
+    }
+
+    #[test]
+    fn plain_host_keys_match_parsed_names() {
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        for host in ["a", "App-1.Example", "APP-1.example.", &longest] {
+            let parsed = Name::from_utf8(host).unwrap();
+            assert_eq!(
+                NameKey::from_plain_host(host),
+                Some(NameKey::from_name(&parsed))
+            );
+        }
+        for host in [
+            "a_b.test",
+            "XN--bcher-kva.test",
+            "bücher.test",
+            r"a\.b.test",
+            "a..b",
+            "-a.test",
+            &"a".repeat(64),
+            &format!("{longest}b"),
+        ] {
+            assert!(NameKey::from_plain_host(host).is_none(), "{host}");
+        }
     }
 
     #[test]
