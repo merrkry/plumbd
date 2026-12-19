@@ -103,17 +103,7 @@ impl ContextNode {
         Self::new(None, Box::new([]), None)
     }
 
-    fn new_child(parent: &Arc<Self>, added_trackers: &[Arc<ContextNode>]) -> Arc<Self> {
-        let mut combined: Vec<Arc<ContextNode>> =
-            Vec::with_capacity(parent.extra_trackers.len() + added_trackers.len());
-        combined.extend(parent.extra_trackers.iter().cloned());
-        for extra in added_trackers {
-            if !combined.iter().any(|existing| Arc::ptr_eq(existing, extra)) {
-                combined.push(extra.clone());
-            }
-        }
-        let extra_trackers = combined.into_boxed_slice();
-
+    fn new_child(parent: &Arc<Self>, extra_trackers: Box<[Arc<Self>]>) -> Arc<Self> {
         if let Some(cause) = Self::chain_cause(parent) {
             return Self::new(Some((parent.clone(), 0)), extra_trackers, Some(cause));
         }
@@ -199,32 +189,10 @@ impl ContextNode {
         }
     }
 
-    fn for_each_tracked(&self, mut f: impl FnMut(&ContextNode)) {
-        f(self);
-        let mut cursor = self.parent.as_ref().map(|(p, _)| p);
-        while let Some(node) = cursor {
-            f(node);
-            cursor = node.parent.as_ref().map(|(p, _)| p);
-        }
-        for extra in &self.extra_trackers {
-            f(extra);
-        }
-    }
-
-    fn collect_ancestors(start: &Arc<Self>) -> Vec<Arc<Self>> {
-        let mut out = Vec::new();
-        out.push(start.clone());
-        let mut cursor = start.parent.as_ref().map(|(p, _)| p);
-        while let Some(node) = cursor {
-            out.push(node.clone());
-            cursor = node.parent.as_ref().map(|(p, _)| p);
-        }
-        for extra in &start.extra_trackers {
-            if !out.iter().any(|n| Arc::ptr_eq(n, extra)) {
-                out.push(extra.clone());
-            }
-        }
-        out
+    // Inherited trackers are unique and exclude the parent chain.
+    fn tracked(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
+        std::iter::successors(Some(self), |node| node.parent.as_ref().map(|(p, _)| p))
+            .chain(&self.extra_trackers)
     }
 
     fn cancel_subtree(root: &Arc<Self>, cause: CancelCause) {
@@ -407,7 +375,9 @@ pub struct WorkGuard {
 
 impl Drop for WorkGuard {
     fn drop(&mut self) {
-        self.node.for_each_tracked(ContextNode::finish_work);
+        for node in self.node.tracked() {
+            node.finish_work();
+        }
     }
 }
 
@@ -436,27 +406,31 @@ impl Context {
         (Self { node }, handle)
     }
 
-    pub fn child(&self) -> (Self, CancelHandle) {
-        let node = ContextNode::new_child(&self.node, &[]);
+    fn child_with_trackers(&self, trackers: Box<[Arc<ContextNode>]>) -> (Self, CancelHandle) {
+        let node = ContextNode::new_child(&self.node, trackers);
         let handle = CancelHandle { node: node.clone() };
         (Self { node }, handle)
+    }
+
+    pub fn child(&self) -> (Self, CancelHandle) {
+        self.child_with_trackers(self.node.extra_trackers.clone())
     }
 
     /// Create a child context whose cancellation follows `self` while its work
     /// and descendant work also count toward `caller.wait()`.
     pub fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
-        let own_ancestors = ContextNode::collect_ancestors(&self.node);
-        let extra: Vec<Arc<ContextNode>> = ContextNode::collect_ancestors(&caller.node)
-            .into_iter()
-            .filter(|n| {
-                !own_ancestors
-                    .iter()
-                    .any(|existing| Arc::ptr_eq(existing, n))
-            })
-            .collect();
-        let node = ContextNode::new_child(&self.node, &extra);
-        let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        // Keep identities together so each comparison avoids another walk up
+        // the parent chain. Both contexts retain their nodes throughout.
+        let own: Vec<_> = self.node.tracked().map(Arc::as_ptr).collect();
+        let additional = caller
+            .node
+            .tracked()
+            .filter(|node| !own.contains(&Arc::as_ptr(node)));
+        let inherited = &self.node.extra_trackers;
+        let mut trackers = Vec::with_capacity(inherited.len() + caller.node.tracked().count());
+        trackers.extend_from_slice(inherited);
+        trackers.extend(additional.cloned());
+        self.child_with_trackers(trackers.into_boxed_slice())
     }
 
     pub fn with_timeout(&self, duration: Duration) -> (Self, CancelHandle) {
@@ -557,9 +531,9 @@ impl Context {
     }
 
     pub fn track(&self) -> Result<WorkGuard, CancelCause> {
-        self.node.for_each_tracked(|node| {
+        for node in self.node.tracked() {
             node.active_work.fetch_add(1, Ordering::SeqCst);
-        });
+        }
         let guard = WorkGuard {
             node: self.node.clone(),
         };
@@ -1474,6 +1448,34 @@ mod tests {
         drop(guard);
         waiter.await.unwrap();
         carrier.wait().await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_trackers_count_each_ancestor_once() {
+        let (root, _) = Context::root();
+        let (left, left_cancel) = root.child();
+        let (right, _) = root.child();
+        let (other, _) = Context::root();
+        let (owner, _) = right.child_also_tracked_by(&other);
+        let (caller, _) = left.child_also_tracked_by(&owner);
+        let (nested, _) = owner.child_also_tracked_by(&caller);
+        let (child, _) = nested.child();
+
+        let contexts = [
+            &root, &left, &right, &other, &owner, &caller, &nested, &child,
+        ];
+        let guard = child.track().unwrap();
+        for ctx in contexts {
+            assert_eq!(ctx.node.active_work.load(Ordering::SeqCst), 1);
+        }
+        left_cancel.cancel();
+        assert!(caller.is_cancelled());
+        assert!(!child.is_cancelled());
+        drop(guard);
+        for ctx in contexts {
+            assert_eq!(ctx.node.active_work.load(Ordering::SeqCst), 0);
+            ctx.wait().await;
+        }
     }
 
     #[tokio::test]
