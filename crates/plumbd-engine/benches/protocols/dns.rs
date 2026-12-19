@@ -24,7 +24,13 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, runtime::Runtime, sync::oneshot, task::JoinSet, time::timeout};
+use tokio::{
+    net::UdpSocket,
+    runtime::Runtime,
+    sync::{Barrier, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
 
 const HOST: &str = "cache.example.test.";
 const LOOKUPS: u16 = 50_000;
@@ -120,25 +126,55 @@ fn check(msg: &Message, id: u16, question: &Query) {
     assert_eq!(msg.answers[0].data, RData::A(A(V4)));
 }
 
-async fn exchange() -> Result<f64> {
+async fn exchange_batch(
+    client: &DnsClientHandle,
+    ctx: &Context,
+    mut request: Message,
+) -> plumbd_engine::Result<()> {
+    for id in 1..=LOOKUPS {
+        request.metadata.id = id;
+        let reply = client.exchange_dns(ctx, request.clone()).await?;
+        check(&reply, id, &request.queries[0]);
+    }
+    Ok(())
+}
+
+async fn exchange(workers: usize) -> Result<f64> {
     let net = Network::bind()?;
     net.serve()?;
     let ctx = Context::root().0;
-    let mut request = query(0)?;
+    let request = query(0)?;
     let warmup = net.client.exchange_dns(&ctx, request.clone()).await?;
     check(&warmup, 0, &request.queries[0]);
     assert_eq!(net.calls(), 1);
 
-    let start = Instant::now();
-    for id in 1..=LOOKUPS {
-        request.metadata.id = id;
-        let reply = net.client.exchange_dns(&ctx, request.clone()).await?;
-        check(&reply, id, &request.queries[0]);
-    }
-    let elapsed = start.elapsed();
+    let elapsed = if workers == 1 {
+        let start = Instant::now();
+        exchange_batch(&net.client, &ctx, request).await?;
+        start.elapsed()
+    } else {
+        let mut tasks = JoinSet::new();
+        let ready = Arc::new(Barrier::new(workers + 1));
+        for _ in 0..workers {
+            let client = net.client.clone();
+            let request = request.clone();
+            let ready = ready.clone();
+            tasks.spawn(async move {
+                let caller = Context::root().0;
+                ready.wait().await;
+                exchange_batch(&client, &caller, request).await
+            });
+        }
+        let start = Instant::now();
+        ready.wait().await;
+        while let Some(done) = tasks.join_next().await {
+            done??;
+        }
+        start.elapsed()
+    };
     assert_eq!(net.calls(), 1);
     net.engine.abort().await;
-    Ok(f64::from(LOOKUPS) / elapsed.as_secs_f64() / 1000.)
+    Ok(f64::from(LOOKUPS) * workers as f64 / elapsed.as_secs_f64() / 1000.)
 }
 
 async fn resolver() -> Result<f64> {
@@ -261,7 +297,12 @@ async fn burst() -> Result<f64> {
 }
 
 pub(super) fn benchmarks(suite: &mut Suite, rt: &Runtime) -> Result {
-    suite.measure("dns-exchange-cache-hit", "Kqps", || rt.block_on(exchange()))?;
+    suite.measure("dns-exchange-cache-hit", "Kqps", || {
+        rt.block_on(exchange(1))
+    })?;
+    suite.measure("dns-exchange-4-callers", "Kqps", || {
+        rt.block_on(exchange(4))
+    })?;
     suite.measure("dns-resolver-cache-hit", "Kqps", || rt.block_on(resolver()))?;
     suite.measure("dns-server-udp-cache-hit", "Kqps", || {
         rt.block_on(async { timeout(Duration::from_secs(10), udp()).await? })
