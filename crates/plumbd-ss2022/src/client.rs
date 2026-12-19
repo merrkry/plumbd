@@ -1,11 +1,12 @@
 //! Shadowsocks 2022 outbound connector (TCP + UDP).
 
 use crate::{
-    CipherMethod, HANDSHAKE_TIMEOUT, KeyChain, Result,
+    CipherMethod, HANDSHAKE_TIMEOUT, KeyChain, RawKey, Result,
     tcp::Ss2022TcpStream,
-    udp::{decode_server_udp_packet, encode_client_udp_packet},
+    udp::{UdpSession, decode_server_udp_packet, encode_client_udp_packet},
     window::{PACKET_LIMIT, PacketWindowFilter},
 };
+use bytes::Bytes;
 use plumbd_core::{
     AnyDialer, BoxStream, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint, NoTransport,
     TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
@@ -17,26 +18,48 @@ use std::sync::Arc;
 
 const MAX_SERVER_WINDOWS: usize = 64;
 
-/// MRU table of server UDP session replay windows (bounded to 64 active server sessions).
-struct ServerWindows {
-    entries: Vec<(u64, PacketWindowFilter)>,
+/// A server can rotate sessions while the client keeps one association.
+/// Keep each receive key with its replay window, scoped to this client.
+struct ServerWindows<'a> {
+    method: CipherMethod,
+    key: &'a RawKey,
+    client_id: u64,
+    entries: Vec<(UdpSession, PacketWindowFilter)>,
 }
 
-impl ServerWindows {
-    fn new() -> Self {
+impl<'a> ServerWindows<'a> {
+    fn new(method: CipherMethod, key: &'a RawKey, client_id: u64) -> Self {
         Self {
+            method,
+            key,
+            client_id,
             entries: Vec::new(),
         }
     }
 
-    fn check_and_record(&mut self, server_session_id: u64, packet_id: u64) -> bool {
+    fn accept(&mut self, wire: &[u8]) -> Option<(Endpoint, Bytes)> {
+        let packet = decode_server_udp_packet(self.method, self.key, wire, |id| {
+            self.entries
+                .iter()
+                .find(|(session, _)| session.id() == id)
+                .map(|(session, _)| session.clone())
+        })
+        .ok()?;
+        if packet.client_session_id != self.client_id
+            || !self.check_and_record(packet.session, packet.packet_id)
+        {
+            return None;
+        }
+        Some((packet.source, packet.payload))
+    }
+
+    fn check_and_record(&mut self, session: UdpSession, packet_id: u64) -> bool {
         if let Some(pos) = self
             .entries
             .iter()
-            .position(|(sid, _)| *sid == server_session_id)
+            .position(|(known, _)| known.id() == session.id())
         {
-            let entry = self.entries.remove(pos);
-            self.entries.insert(0, entry);
+            self.entries[..=pos].rotate_right(1);
             return self.entries[0].1.check_and_record(packet_id);
         }
         let mut filter = PacketWindowFilter::new();
@@ -46,7 +69,7 @@ impl ServerWindows {
         if self.entries.len() >= MAX_SERVER_WINDOWS {
             self.entries.pop();
         }
-        self.entries.insert(0, (server_session_id, filter));
+        self.entries.insert(0, (session, filter));
         true
     }
 }
@@ -227,9 +250,9 @@ where
                     .into_datapath(&flow_ctx)
                     .await?;
                 let (carrier_tx, mut carrier_rx) = carrier_flow.split();
-                let client_session_id: u64 = rand::rng().random();
                 let keys = inner.keys.clone();
                 let method = inner.method;
+                let session = UdpSession::new(method, keys.session_key(), rand::rng().random())?;
                 Ok(async move {
                     let up = async {
                         let mut packet_id: u64 = 1;
@@ -238,12 +261,7 @@ where
                                 break;
                             }
                             let Ok(wire) = encode_client_udp_packet(
-                                method,
-                                &keys,
-                                client_session_id,
-                                packet_id,
-                                &target,
-                                &payload,
+                                method, &keys, &session, packet_id, &target, &payload,
                             ) else {
                                 continue;
                             };
@@ -255,22 +273,12 @@ where
                         }
                     };
                     let down = async {
-                        let mut windows = ServerWindows::new();
+                        let mut windows =
+                            ServerWindows::new(method, keys.session_key(), session.id());
                         while let Some(wire) = carrier_rx.recv().await {
-                            let Ok(decoded) =
-                                decode_server_udp_packet(method, keys.session_key(), &wire)
-                            else {
-                                continue;
-                            };
-                            if decoded.client_session_id != client_session_id {
-                                continue;
+                            if let Some((source, payload)) = windows.accept(&wire) {
+                                replies.deliver(source, payload).await;
                             }
-                            if !windows
-                                .check_and_record(decoded.server_session_id, decoded.packet_id)
-                            {
-                                continue;
-                            }
-                            replies.deliver(decoded.source, decoded.payload).await;
                         }
                     };
                     tokio::select! {
@@ -358,6 +366,41 @@ mod tests {
     use super::*;
     use plumbd_core::BoxFuture;
     use std::net::SocketAddr;
+
+    #[cfg(feature = "inbound")]
+    #[test]
+    fn rotating_server_sessions_keep_independent_replay_windows() {
+        let method = CipherMethod::Aes128Gcm;
+        let key = RawKey::from_slice(method, &[0x35; 16]).unwrap();
+        let target = Endpoint::Ip("192.0.2.1:53".parse().unwrap());
+        let first = UdpSession::new(method, &key, 1).unwrap();
+        let second = UdpSession::new(method, &key, 2).unwrap();
+        let reply = |session, id, client, data: &'static [u8]| {
+            crate::udp::encode_server_udp_packet(method, &key, session, id, client, &target, data)
+                .unwrap()
+        };
+        let mut windows = ServerWindows::new(method, &key, 3);
+        let old = reply(&first, 1, 3, b"old");
+        let new = reply(&second, 1, 3, b"new");
+        assert_eq!(windows.accept(&old).unwrap().1, b"old"[..]);
+        assert_eq!(windows.accept(&new).unwrap().1, b"new"[..]);
+        assert!(windows.accept(&old).is_none());
+        // A valid reply for another client must not advance our replay window.
+        assert!(
+            windows
+                .accept(&reply(&first, 10_000, 4, b"other"))
+                .is_none()
+        );
+        let next = reply(&first, 2, 3, b"next");
+        let mut damaged = next.to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(windows.accept(&damaged).is_none());
+        assert_eq!(
+            windows.accept(&next),
+            Some((target, Bytes::from_static(b"next")))
+        );
+        assert!(windows.accept(&new).is_none());
+    }
 
     #[derive(Clone, Copy)]
     struct TypedOnlyCarrier;

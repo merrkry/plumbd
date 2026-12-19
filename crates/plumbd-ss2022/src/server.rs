@@ -4,7 +4,7 @@ use crate::{
     CipherMethod, HANDSHAKE_TIMEOUT, ProtoError, RawKey, Result,
     crypto::user_key_hash,
     tcp::Ss2022TcpStream,
-    udp::{decode_client_udp_packet, encode_server_udp_packet},
+    udp::{UdpSession, decode_client_udp_packet, encode_server_udp_packet},
     window::{PACKET_LIMIT, PacketWindowFilter, salt::SaltFilter},
 };
 use ahash::AHashMap;
@@ -119,7 +119,8 @@ struct UdpAssociation {
     service: Arc<UdpService>,
     peer: SocketAddr,
     session_key: RawKey,
-    server_session_id: u64,
+    client_session: UdpSession,
+    server_session: UdpSession,
     next_reply_packet_id: u64,
     replay_filter: PacketWindowFilter,
     /// Active per-destination app flows for this client session.
@@ -175,8 +176,25 @@ impl Server {
         })
     }
 
-    fn decode(&self, packet: &[u8]) -> Result<crate::udp::DecodedClientPacket> {
-        decode_client_udp_packet(self.method, &self.outer_psk, &self.users, packet)
+    fn decode(
+        &self,
+        packet: &[u8],
+        associations: &mut ExpiringTable<AssocKey, UdpAssociation>,
+    ) -> Result<crate::udp::DecodedClientPacket> {
+        // The header is not authenticated yet. A lookup must not refresh an
+        // association or update its peer, even if the session ID is familiar.
+        decode_client_udp_packet(
+            self.method,
+            &self.outer_psk,
+            &self.users,
+            packet,
+            |hash, id, key| {
+                let assoc = associations.get_mut(&(hash, id))?;
+                (assoc.service.server.method == self.method
+                    && bool::from(assoc.session_key.as_bytes().ct_eq(key.as_bytes())))
+                .then(|| assoc.client_session.clone())
+            },
+        )
     }
 }
 
@@ -276,7 +294,7 @@ pub fn serve_udp(
                                 let now = Instant::now();
                                 let mut exhaust = false;
                                 if let Some(assoc) = associations.get_mut(&assoc_key)
-                                    && assoc.server_session_id == server_session_id
+                                    && assoc.server_session.id() == server_session_id
                                 {
                                     if assoc.next_reply_packet_id >= PACKET_LIMIT {
                                         exhaust = true;
@@ -286,7 +304,7 @@ pub fn serve_udp(
                                         if let Ok(wire) = encode_server_udp_packet(
                                             assoc.service.server.method,
                                             &assoc.session_key,
-                                            assoc.server_session_id,
+                                            &assoc.server_session,
                                             pkt_id,
                                             assoc_key.1,
                                             &source,
@@ -334,18 +352,18 @@ pub fn serve_udp(
                         let packet = &recv_buf[..n];
                         // Retired keys may authenticate an existing association, including
                         // a migrated peer, but cannot open a new association.
-                        let (decoded, retired) = match current.server.decode(packet) {
+                        let (decoded, retired) = match current.server.decode(packet, &mut associations) {
                             Ok(decoded) => (decoded, false),
                             Err(_) => {
                                 generations.retain(|weak| weak.strong_count() != 0);
                                 let Some(decoded) = generations.iter().filter_map(|weak| weak.upgrade())
                                     .filter(|old| !Arc::ptr_eq(old, &current))
-                                    .find_map(|old| old.server.decode(packet).ok()) else { continue };
+                                    .find_map(|old| old.server.decode(packet, &mut associations).ok()) else { continue };
                                 (decoded, true)
                             }
                         };
                         let now = Instant::now();
-                        let assoc_key = (user_key_hash(&decoded.session_key), decoded.client_session_id);
+                        let assoc_key = (decoded.user_hash, decoded.session.id());
                         if associations.get_mut(&assoc_key).is_none() {
                             if retired { continue; }
                             let retention = current.server.retention;
@@ -364,6 +382,9 @@ pub fn serve_udp(
                                     continue;
                                 }
                             }
+                            let Ok(server_session) = UdpSession::new(
+                                current.server.method, &decoded.session_key, rand::rng().random(),
+                            ) else { continue };
                             associations.insert(
                                 assoc_key,
                                 UdpAssociation {
@@ -371,7 +392,8 @@ pub fn serve_udp(
                                     service: current,
                                     peer,
                                     session_key: decoded.session_key.clone(),
-                                    server_session_id: rand::rng().random(),
+                                    client_session: decoded.session,
+                                    server_session,
                                     next_reply_packet_id: 1,
                                     replay_filter: PacketWindowFilter::new(),
                                     flows: AHashMap::new(),
@@ -432,7 +454,7 @@ pub fn serve_udp(
                             },
                         );
 
-                        let server_session_id = assoc.server_session_id;
+                        let server_session_id = assoc.server_session.id();
                         let reply_events = event_tx.clone();
                         let reply_src = dest.clone();
                         let _ = flow_ctx.spawn(async move {
@@ -684,11 +706,11 @@ mod tests {
                 .into_datapath(&root)
                 .await
                 .unwrap();
-            udp.send(Bytes::from_static(b"hello-udp")).await.unwrap();
-            assert_eq!(
-                udp.recv().await.unwrap(),
-                b"udp:dns.example:53:hello-udp"[..]
-            );
+            for payload in [b"hello-udp".as_slice(), b"", b"third"] {
+                udp.send(Bytes::from_static(payload)).await.unwrap();
+                let expected = [b"udp:dns.example:53:".as_slice(), payload].concat();
+                assert_eq!(udp.recv().await.unwrap(), expected);
+            }
             drop(udp);
 
             assert_eq!(
@@ -774,10 +796,11 @@ mod tests {
 
         // Replaying the exact same UDP wire packet is dropped by replay filter.
         let keys = crate::KeyChain::parse(method, &format!("{ipsk}:{upsk}")).unwrap();
+        let alice = UdpSession::new(method, keys.session_key(), 0x1234_5678).unwrap();
         let raw_pkt = crate::udp::encode_client_udp_packet(
             method,
             &keys,
-            0x1234_5678,
+            &alice,
             1,
             &Endpoint::Ip("127.0.0.1:53".parse().unwrap()),
             b"once",
@@ -791,16 +814,18 @@ mod tests {
             .unwrap()
             .unwrap();
         let first =
-            crate::udp::decode_server_udp_packet(method, keys.session_key(), &rbuf[..n]).unwrap();
+            crate::udp::decode_server_udp_packet(method, keys.session_key(), &rbuf[..n], |_| None)
+                .unwrap();
         assert_eq!(first.payload, b"udp:127.0.0.1:53:once"[..]);
 
         // User Bob reusing Alice's exact client_session_id with a high packet_id must NOT
         // poison Alice's replay window or hijack Alice's return address.
         let bob_keys = crate::KeyChain::parse(method, &format!("{ipsk}:{bob_upsk}")).unwrap();
+        let bob = UdpSession::new(method, bob_keys.session_key(), alice.id()).unwrap();
         let bob_pkt = crate::udp::encode_client_udp_packet(
             method,
             &bob_keys,
-            0x1234_5678,
+            &bob,
             10_000,
             &Endpoint::Ip("127.0.0.1:53".parse().unwrap()),
             b"bob",
@@ -812,31 +837,43 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let bob_reply =
-            crate::udp::decode_server_udp_packet(method, bob_keys.session_key(), &rbuf[..bn])
-                .unwrap();
+        let bob_reply = crate::udp::decode_server_udp_packet(
+            method,
+            bob_keys.session_key(),
+            &rbuf[..bn],
+            |_| None,
+        )
+        .unwrap();
         assert_eq!(bob_reply.payload, b"udp:127.0.0.1:53:bob"[..]);
 
-        // Send a replayed packet #1 immediately followed by a fresh packet #2 on Alice's socket;
-        // the server must drop the replay so the next reply carries "alice-2", not "once".
+        // Neither the replay nor a failed authentication may consume Alice's
+        // next packet number, even with both sessions already established.
         let alice_pkt2 = crate::udp::encode_client_udp_packet(
             method,
             &keys,
-            0x1234_5678,
+            &alice,
             2,
             &Endpoint::Ip("127.0.0.1:53".parse().unwrap()),
             b"alice-2",
         )
         .unwrap();
         sock.send_to(&raw_pkt, addr).await.unwrap();
+        let mut damaged = alice_pkt2.to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        sock.send_to(&damaged, addr).await.unwrap();
         sock.send_to(&alice_pkt2, addr).await.unwrap();
         let (an, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rbuf))
             .await
             .unwrap()
             .unwrap();
         let alice_reply =
-            crate::udp::decode_server_udp_packet(method, keys.session_key(), &rbuf[..an]).unwrap();
+            crate::udp::decode_server_udp_packet(method, keys.session_key(), &rbuf[..an], |id| {
+                assert_eq!(id, first.session.id());
+                Some(first.session)
+            })
+            .unwrap();
         assert_eq!(alice_reply.payload, b"udp:127.0.0.1:53:alice-2"[..]);
+        assert_eq!(alice_reply.packet_id, first.packet_id + 1);
 
         assert_eq!(
             graceful.drain(Some(Duration::from_secs(2))).await,
