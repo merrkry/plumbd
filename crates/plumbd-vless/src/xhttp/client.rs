@@ -74,7 +74,10 @@ async fn upload(
 pub async fn open(ctx: &Context, io: BoxStream, config: &XhttpConfig) -> Result<BoxStream> {
     let (ctx, cancel) = ctx.child();
     let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-    let (mut sender, connection) = http2::handshake(Executor(ctx.clone()), TokioIo::new(io))
+    let (mut sender, connection) = http2::Builder::new(Executor(ctx.clone()))
+        .initial_connection_window_size(H2_WINDOW)
+        .initial_stream_window_size(H2_WINDOW)
+        .handshake(TokioIo::new(io))
         .await
         .map_err(io::Error::other)?;
     ctx.spawn(async move {

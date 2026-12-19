@@ -304,6 +304,11 @@ fn main() -> Result {
             Upload,
         ),
         (
+            "vless-xhttp-stream-up-wan50ms",
+            Xhttp(XhttpMode::StreamUp),
+            Upload,
+        ),
+        (
             "vless-xhttp-stream-one-wan50ms",
             Xhttp(XhttpMode::StreamOne),
             Download,

@@ -285,6 +285,8 @@ pub(crate) async fn serve(conn: Connection, io: BoxStream, h2: bool) {
     let io = TokioIo::new(io);
     if h2 {
         let connection = http2::Builder::new(Executor(ctx))
+            .initial_connection_window_size(H2_WINDOW)
+            .initial_stream_window_size(H2_WINDOW)
             .max_concurrent_streams(128)
             .serve_connection(io, service);
         tokio::pin!(connection);
