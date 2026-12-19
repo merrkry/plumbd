@@ -38,7 +38,7 @@ struct Client<D> {
     id: [u8; 16],
     tls: TlsConnector,
     sni: ServerName<'static>,
-    xhttp: Option<XhttpConfig>,
+    xhttp: Option<Arc<xhttp::client::Client>>,
     encryption: Option<encryption::Client>,
 }
 
@@ -70,7 +70,7 @@ impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
             id: user_id(&config.id)?,
             tls,
             sni,
-            xhttp: config.xhttp,
+            xhttp: config.xhttp.map(xhttp::client::Client::new),
             encryption: encryption::Client::new(&config.encryption)?,
         })))
     }

@@ -223,6 +223,10 @@ impl InteropCtx {
             // Warm up the ticket cache before parallel dials on 0-RTT profiles.
             verify_tcp_streams(entry, 1, 1).await?;
             verify_tcp_streams(entry, 4, 64 * 1024).await?;
+            if xray_server && mode == VlessMode::PacketUp {
+                // Span several full POSTs and reuse their sequence slots.
+                verify_tcp_streams(entry, 4, 4 * 1024 * 1024).await?;
+            }
             verify_udp_datagrams(entry, &[1, 1200, 4096]).await?;
             child.ensure_running()?;
             Ok::<_, anyhow::Error>(())
