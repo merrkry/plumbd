@@ -1,11 +1,11 @@
 //! Hostname resolution over a DNS message client.
 
-use crate::{DnsClient, DnsError, Result};
+use crate::{DnsClient, DnsError, Result, cache::CacheHandle};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{Name, RData, RecordType},
 };
-use plumbd_core::{ConnectionPool, Context, ResolveStream, Resolver};
+use plumbd_core::{ConnectionPool, Context, ResolveEvent, ResolveStream, Resolver};
 use std::{net::IpAddr, sync::Arc};
 
 #[derive(Clone)]
@@ -22,26 +22,7 @@ impl DnsResolver {
             .0
             .exchange_message(ctx, build_query(fqdn, rtype))
             .await?;
-        if msg.metadata.truncation {
-            return Err(DnsError::Protocol(
-                "DNS response was truncated and TCP fallback is unavailable".into(),
-            ));
-        }
-        if msg.metadata.response_code != ResponseCode::NoError {
-            return Err(DnsError::Protocol(format!(
-                "DNS {rtype} query failed with rcode {}",
-                msg.metadata.response_code
-            )));
-        }
-        Ok(msg
-            .answers
-            .iter()
-            .filter_map(|record| match &record.data {
-                RData::A(v4) => Some(IpAddr::V4(v4.0)),
-                RData::AAAA(v6) => Some(IpAddr::V6(v6.0)),
-                _ => None,
-            })
-            .collect())
+        addresses(&msg, rtype)
     }
 }
 
@@ -58,6 +39,13 @@ impl Resolver for DnsResolver {
             Ok(name) => name,
             Err(err) => return ResolveStream::from_error(err.to_string()),
         };
+        // Only a complete cache hit can finish without starting work.
+        // Leave partial hits on the incremental path.
+        if !ctx.is_cancelled()
+            && let Some(stream) = cached_stream(&self.0.cache(), &fqdn)
+        {
+            return stream.until_cancelled(ctx);
+        }
 
         let (query_ctx, tx, stream) = ResolveStream::scoped_channel(ctx, 4);
         for rtype in [RecordType::AAAA, RecordType::A] {
@@ -80,6 +68,43 @@ impl Resolver for DnsResolver {
     }
 }
 
+fn cached_stream(cache: &CacheHandle, name: &Name) -> Option<ResolveStream> {
+    let [v6, v4] = cache.address_responses(name)?;
+    Some(
+        [(RecordType::AAAA, v6), (RecordType::A, v4)]
+            .into_iter()
+            .filter_map(|(rtype, msg)| match addresses(&msg, rtype) {
+                Ok(ips) if ips.is_empty() => None,
+                Ok(ips) => Some(ResolveEvent::Addresses(ips)),
+                Err(err) => Some(ResolveEvent::Error(err.to_string())),
+            })
+            .collect(),
+    )
+}
+
+fn addresses(msg: &Message, rtype: RecordType) -> Result<Vec<IpAddr>> {
+    if msg.metadata.truncation {
+        return Err(DnsError::Protocol(
+            "DNS response was truncated and TCP fallback is unavailable".into(),
+        ));
+    }
+    if msg.metadata.response_code != ResponseCode::NoError {
+        return Err(DnsError::Protocol(format!(
+            "DNS {rtype} query failed with rcode {}",
+            msg.metadata.response_code
+        )));
+    }
+    Ok(msg
+        .answers
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::A(v4) => Some(IpAddr::V4(v4.0)),
+            RData::AAAA(v6) => Some(IpAddr::V6(v6.0)),
+            _ => None,
+        })
+        .collect())
+}
+
 fn parse_fqdn(host: &str) -> Result<Name> {
     let mut fqdn = Name::from_utf8(host)
         .map_err(|err| DnsError::InvalidConfig(format!("invalid domain '{host}': {err}")))?;
@@ -92,4 +117,66 @@ fn build_query(name: Name, rtype: RecordType) -> Message {
     msg.metadata.recursion_desired = true;
     msg.add_query(Query::query(name, rtype));
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::ResponseCache;
+    use hickory_proto::rr::{
+        Record,
+        rdata::{A, SOA},
+    };
+    use std::{net::Ipv4Addr, time::Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_resolution_requires_both_families_and_keeps_negative_results() {
+        let cache = ResponseCache::new(16);
+        let name = parse_fqdn("Example.TEST").unwrap();
+        let cached = || cached_stream(&cache.snapshot(), &name);
+        let query = build_query(name.clone(), RecordType::AAAA);
+        let mut negative = query.clone();
+        negative.metadata.message_type = MessageType::Response;
+        negative.metadata.response_code = ResponseCode::NXDomain;
+        negative.add_authority(Record::from_rdata(
+            name.clone(),
+            60,
+            RData::SOA(SOA::new(Name::root(), Name::root(), 1, 60, 60, 60, 5)),
+        ));
+        cache.snapshot().insert(&query, &negative);
+        assert!(cached().is_none());
+
+        let mut request = build_query(name.clone(), RecordType::A);
+        let mut answer = request.clone();
+        answer.metadata.message_type = MessageType::Response;
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        answer.add_answer(Record::from_rdata(name.clone(), 60, RData::A(A(ip))));
+        request.metadata.recursion_desired = false;
+        cache.snapshot().insert(&request, &answer);
+        assert!(cached().is_none());
+        request.metadata.recursion_desired = true;
+        cache.snapshot().insert(&request, &answer);
+
+        let mut stream = cached().unwrap();
+        assert!(matches!(stream.next().await, Some(ResolveEvent::Error(err))
+            if err.contains("AAAA") && err.contains(&ResponseCode::NXDomain.to_string())));
+        assert_eq!(
+            stream.next().await,
+            Some(ResolveEvent::Addresses(vec![ip.into()]))
+        );
+        assert_eq!(stream.next().await, None);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(cached().is_none());
+
+        negative.metadata.response_code = ResponseCode::NoError;
+        cache.snapshot().insert(&query, &negative);
+        let mut stream = cached().unwrap();
+        assert_eq!(
+            stream.next().await,
+            Some(ResolveEvent::Addresses(vec![ip.into()]))
+        );
+        assert_eq!(stream.next().await, None);
+        cache.clear();
+        assert!(cached().is_none());
+    }
 }

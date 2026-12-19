@@ -1,6 +1,10 @@
 //! High-level DNS client combining SOA-aware caching and UDP/TCP/DoT/DoH/DoQ upstreams.
 
-use crate::{DnsError, Result, cache::ResponseCache, transport::Transport};
+use crate::{
+    DnsError, Result,
+    cache::{CacheHandle, ResponseCache},
+    transport::Transport,
+};
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
     rr::RecordType,
@@ -110,7 +114,7 @@ impl DnsClient {
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
     pub async fn exchange_message(&self, ctx: &Context, request: Message) -> Result<Message> {
         validate_query(&request)?;
-        let cache = self.inner.cache.snapshot();
+        let cache = self.cache();
         if let Some(hit) = cache.get(&request) {
             return Ok(hit);
         }
@@ -122,6 +126,10 @@ impl DnsClient {
             .await?;
         cache.insert(&request, &response);
         Ok(response)
+    }
+
+    pub(crate) fn cache(&self) -> CacheHandle {
+        self.inner.cache.snapshot()
     }
 
     /// Build a hostname resolver sharing this client's upstream and cache.

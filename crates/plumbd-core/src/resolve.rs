@@ -42,6 +42,7 @@ impl ResolveSender {
 enum ResolveSource {
     Channel(mpsc::Receiver<ResolveEvent>),
     Once(Option<ResolveEvent>),
+    Ready(std::vec::IntoIter<ResolveEvent>),
 }
 
 /// Asynchronous stream of incremental IP resolution events.
@@ -49,6 +50,16 @@ pub struct ResolveStream {
     source: ResolveSource,
     lifetime: Option<Context>,
     _guards: Vec<Box<dyn Send>>,
+}
+
+impl FromIterator<ResolveEvent> for ResolveStream {
+    fn from_iter<T: IntoIterator<Item = ResolveEvent>>(events: T) -> Self {
+        Self {
+            source: ResolveSource::Ready(Vec::from_iter(events).into_iter()),
+            lifetime: None,
+            _guards: Vec::new(),
+        }
+    }
 }
 
 impl ResolveStream {
@@ -89,6 +100,7 @@ impl ResolveStream {
     pub fn until_cancelled(mut self, ctx: &Context) -> Self {
         self.lifetime = Some(match self.lifetime.take() {
             None => ctx.clone(),
+            Some(inner) if inner.same_as(ctx) => inner,
             Some(inner) => {
                 let (combined, cancel) = inner.child();
                 let link = ctx.link_cancel(cancel);
@@ -119,16 +131,26 @@ impl ResolveStream {
     }
 
     pub async fn next(&mut self) -> Option<ResolveEvent> {
-        let next = async {
-            match &mut self.source {
-                ResolveSource::Channel(rx) => rx.recv().await,
-                ResolveSource::Once(event) => event.take(),
-            }
-        };
-        match &self.lifetime {
-            Some(ctx) => ctx.run(next).await.ok().flatten(),
-            None => next.await,
+        match &mut self.source {
+            ResolveSource::Channel(rx) => match &self.lifetime {
+                Some(ctx) => ctx.run(rx.recv()).await.ok().flatten(),
+                None => rx.recv().await,
+            },
+            _ if self.lifetime.as_ref().is_some_and(Context::is_cancelled) => None,
+            ResolveSource::Once(event) => event.take(),
+            ResolveSource::Ready(events) => events.next(),
         }
+    }
+
+    async fn next_for(&mut self, ctx: &Context) -> Result<Option<ResolveEvent>> {
+        // Only a channel can suspend and needs to register a cancellation waiter.
+        if matches!(self.source, ResolveSource::Channel(_)) {
+            return Ok(ctx.run(self.next()).await?);
+        }
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause));
+        }
+        Ok(self.next().await)
     }
 
     /// Collect all addresses until the stream finishes, deduplicating while
@@ -136,7 +158,7 @@ impl ResolveStream {
     pub async fn collect_ips(mut self, ctx: &Context) -> Result<Vec<IpAddr>> {
         let mut ips = Vec::new();
         let mut first_error = None;
-        while let Some(event) = ctx.run(self.next()).await? {
+        while let Some(event) = self.next_for(ctx).await? {
             match event {
                 ResolveEvent::Addresses(batch) => {
                     for ip in batch {
@@ -193,6 +215,37 @@ impl<R: Resolver + ?Sized> Resolver for &R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_results_observe_owner_and_collector_cancellation() {
+        let v4 = IpAddr::from([192, 0, 2, 1]);
+        let v6 = IpAddr::from([1_u16; 8]);
+        let ready = || {
+            [
+                ResolveEvent::Addresses(vec![v6, v6]),
+                ResolveEvent::Error("family error".into()),
+                ResolveEvent::Addresses(vec![v4, v6]),
+            ]
+            .into_iter()
+            .collect::<ResolveStream>()
+        };
+        let (owner, cancel_owner) = Context::root();
+        let (caller, cancel_caller) = Context::root();
+        assert_eq!(ready().collect_ips(&caller).await.unwrap(), [v6, v4]);
+        let mut stream = ready().until_cancelled(&owner).until_cancelled(&owner);
+        assert_eq!(
+            stream.next().await,
+            Some(ResolveEvent::Addresses(vec![v6, v6]))
+        );
+        cancel_owner.cancel();
+        assert_eq!(stream.next().await, None);
+
+        cancel_caller.cancel_with(CancelCause::DeadlineExceeded);
+        assert!(matches!(
+            ready().collect_ips(&caller).await,
+            Err(CoreError::Cancelled(CancelCause::DeadlineExceeded))
+        ));
+    }
 
     #[test]
     fn with_drop_guard_preserves_scoped_channel_guard() {

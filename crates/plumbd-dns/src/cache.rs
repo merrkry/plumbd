@@ -32,7 +32,7 @@ struct CacheKey {
 
 #[derive(Clone)]
 struct CacheEntry {
-    message: Message,
+    message: Arc<Message>,
     inserted: Instant,
     ttl: Duration,
 }
@@ -76,21 +76,46 @@ pub(crate) struct CacheHandle {
 }
 
 impl CacheHandle {
-    pub(crate) fn get(&self, request: &Message) -> Option<Message> {
+    fn lookup(&self, key: &CacheKey) -> Option<(Arc<Message>, Duration)> {
         let cache = self.cache.as_ref()?;
-        let key = cache_key(request)?;
-        let entry = cache.get(&key)?;
+        let entry = cache.get(key)?;
         let elapsed = entry.inserted.elapsed();
         if elapsed >= entry.ttl {
-            cache.invalidate(&key);
+            cache.invalidate(key);
             return None;
         }
+        Some((entry.message, elapsed))
+    }
+
+    pub(crate) fn get(&self, request: &Message) -> Option<Message> {
+        self.cache.as_ref()?;
+        let (message, elapsed) = self.lookup(&cache_key(request)?)?;
         let aged_secs = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
-        let mut response = entry.message;
+        let mut response = (*message).clone();
         response.metadata.id = request.metadata.id;
         response.queries = request.queries.clone();
         age_message(&mut response, aged_secs);
         Some(response)
+    }
+
+    pub(crate) fn address_responses(&self, fqdn: &Name) -> Option<[Arc<Message>; 2]> {
+        self.cache.as_ref()?;
+        debug_assert!(fqdn.is_fqdn());
+        // The resolver sends plain recursive IN queries. It consumes only
+        // response codes and addresses, so it can share the unaged messages.
+        let mut key = CacheKey {
+            name: fqdn.clone(),
+            query_type: RecordType::AAAA,
+            query_class: DNSClass::IN,
+            recursion_desired: true,
+            checking_disabled: false,
+            authentic_data: false,
+            edns: None,
+        };
+        let (v6, _) = self.lookup(&key)?;
+        key.query_type = RecordType::A;
+        let (v4, _) = self.lookup(&key)?;
+        Some([v6, v4])
     }
 
     pub(crate) fn insert(&self, request: &Message, response: &Message) {
@@ -139,7 +164,7 @@ impl CacheHandle {
         cache.insert(
             key,
             CacheEntry {
-                message: stored,
+                message: Arc::new(stored),
                 inserted: Instant::now(),
                 ttl: Duration::from_secs(u64::from(ttl_secs)),
             },
