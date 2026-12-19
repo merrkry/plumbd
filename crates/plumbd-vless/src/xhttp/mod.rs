@@ -82,6 +82,11 @@ fn padding() -> String {
 }
 const CAPACITY: usize = 64 * 1024;
 
+// At 80 MiB/s and 50 ms RTT, 4 MiB can be in flight before a window
+// update arrives. Leave room for batching updates. A single stream can
+// use the whole connection's credit, which all concurrent uploads share.
+const H2_WINDOW: u32 = 5 * 1024 * 1024;
+
 // The response owns the HTTP workers, including pending uploads on other
 // connections. Cancel them even when the response is dropped before polling.
 struct Scoped<S> {
