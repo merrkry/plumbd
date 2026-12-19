@@ -1,11 +1,13 @@
 //! Shadowsocks 2022 server (TCP + UDP listener) gated behind the `inbound` feature.
 
+mod batch;
+
 use crate::{
     CipherMethod, HANDSHAKE_TIMEOUT, ProtoError, RawKey, Result,
     crypto::user_key_hash,
     tcp::Ss2022TcpStream,
-    udp::{UdpSession, decode_client_udp_packet, encode_server_udp_packet},
-    window::{PACKET_LIMIT, PacketWindowFilter, salt::SaltFilter},
+    udp::{UdpSession, decode_client_udp_packet},
+    window::{PacketWindowFilter, salt::SaltFilter},
 };
 use ahash::AHashMap;
 use bytes::Bytes;
@@ -125,6 +127,35 @@ struct UdpAssociation {
     replay_filter: PacketWindowFilter,
     /// Active per-destination app flows for this client session.
     flows: AHashMap<Endpoint, ActiveDestFlow>,
+}
+
+impl UdpAssociation {
+    fn new(
+        service: Arc<UdpService>,
+        peer: SocketAddr,
+        session_key: RawKey,
+        client_session: UdpSession,
+    ) -> Result<Self> {
+        let server_session =
+            UdpSession::new(service.server.method, &session_key, rand::rng().random())?;
+        Ok(Self {
+            scope: UdpScope::default(),
+            service,
+            peer,
+            session_key,
+            client_session,
+            server_session,
+            next_reply_packet_id: 1,
+            replay_filter: PacketWindowFilter::new(),
+            flows: AHashMap::new(),
+        })
+    }
+
+    fn cancel(self, cause: CancelCause) {
+        for (_, flow) in self.flows {
+            flow.cancel.cancel_with(cause.clone());
+        }
+    }
 }
 
 struct ActiveDestFlow {
@@ -258,7 +289,9 @@ pub fn serve_udp(
             let mut associations = ExpiringTable::<AssocKey, UdpAssociation>::new();
             let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
             let mut next_gen: u64 = 0;
-            let mut recv_buf = vec![0u8; 65_536];
+            let _ = udp_socket.enable_gro();
+            let mut incoming = batch::Incoming::new();
+            let mut replies = batch::Replies::new();
 
             let cause = loop {
                 // Check shutdown first without prioritizing replies over input.
@@ -277,71 +310,14 @@ pub fn serve_udp(
                     _ = admission.cancelled() => break CancelCause::Draining,
                     () = sleep_expiry => {
                         for (_, assoc) in associations.evict_expired(Instant::now()) {
-                            for (_, flow) in assoc.flows {
-                                flow.cancel.cancel_with(CancelCause::DeadlineExceeded);
-                            }
+                            assoc.cancel(CancelCause::DeadlineExceeded);
                         }
                     }
-                    Some(ev) = event_rx.recv() => {
-                        match ev {
-                            UdpEvent::Reply {
-                                assoc_key,
-                                server_session_id,
-                                alternate,
-                                source,
-                                payload,
-                            } => {
-                                let now = Instant::now();
-                                let mut exhaust = false;
-                                if let Some(assoc) = associations.get_mut(&assoc_key)
-                                    && assoc.server_session.id() == server_session_id
-                                {
-                                    if assoc.next_reply_packet_id >= PACKET_LIMIT {
-                                        exhaust = true;
-                                    } else {
-                                        let pkt_id = assoc.next_reply_packet_id;
-                                        assoc.next_reply_packet_id = pkt_id.saturating_add(1);
-                                        if let Ok(wire) = encode_server_udp_packet(
-                                            assoc.service.server.method,
-                                            &assoc.session_key,
-                                            &assoc.server_session,
-                                            pkt_id,
-                                            assoc_key.1,
-                                            &source,
-                                            &payload,
-                                        ) && udp_socket.try_send_to(&wire, assoc.peer).is_ok() {
-                                            if let Some(traffic) = alternate {
-                                                traffic.received(payload.len());
-                                            }
-                                            associations.get_and_touch_with(&assoc_key, |a| now + a.service.server.retention);
-                                        }
-                                    }
-                                }
-                                if exhaust
-                                    && let Some(assoc) = associations.remove(&assoc_key)
-                                {
-                                    for (_, flow) in assoc.flows {
-                                        flow.cancel.cancel_with(CancelCause::Cancelled);
-                                    }
-                                }
-                            }
-                            UdpEvent::FlowFinished {
-                                assoc_key,
-                                destination,
-                                generation,
-                            } => {
-                                if let Some(assoc) = associations.get_mut(&assoc_key)
-                                    && let Some(flow) = assoc.flows.get(&destination)
-                                    && flow.generation == generation
-                                {
-                                    assoc.flows.remove(&destination);
-                                }
-                            }
-                        }
-                    }
-                    recv = udp_socket.recv_from(&mut recv_buf) => {
-                        let (n, peer) = match recv {
-                            Ok(pair) => pair,
+                    () = replies.send(&mut event_rx, udp_socket.as_ref(), &mut associations) => {}
+                    recv = incoming.recv(udp_socket.as_ref()) => {
+                        let (peer, packet) = match recv {
+                            Ok(Some(datagram)) => datagram,
+                            Ok(None) => continue,
                             Err(err) if is_transient_udp_recv_error(&err) => continue,
                             Err(err) => {
                                 tracing::debug!(%err, "SS2022 UDP input stopped");
@@ -349,7 +325,6 @@ pub fn serve_udp(
                             }
                         };
                         let current = select();
-                        let packet = &recv_buf[..n];
                         // Retired keys may authenticate an existing association, including
                         // a migrated peer, but cannot open a new association.
                         let (decoded, retired) = match current.server.decode(packet, &mut associations) {
@@ -374,32 +349,16 @@ pub fn serve_udp(
                             }
                             if associations.len() >= MAX_UDP_ASSOCIATIONS {
                                 for (_, expired) in associations.evict_expired(now) {
-                                    for (_, flow) in expired.flows {
-                                        flow.cancel.cancel_with(CancelCause::DeadlineExceeded);
-                                    }
+                                    expired.cancel(CancelCause::DeadlineExceeded);
                                 }
                                 if associations.len() >= MAX_UDP_ASSOCIATIONS {
                                     continue;
                                 }
                             }
-                            let Ok(server_session) = UdpSession::new(
-                                current.server.method, &decoded.session_key, rand::rng().random(),
+                            let Ok(assoc) = UdpAssociation::new(
+                                current, peer, decoded.session_key.clone(), decoded.session,
                             ) else { continue };
-                            associations.insert(
-                                assoc_key,
-                                UdpAssociation {
-                                    scope: UdpScope::default(),
-                                    service: current,
-                                    peer,
-                                    session_key: decoded.session_key.clone(),
-                                    client_session: decoded.session,
-                                    server_session,
-                                    next_reply_packet_id: 1,
-                                    replay_filter: PacketWindowFilter::new(),
-                                    flows: AHashMap::new(),
-                                },
-                                now + retention,
-                            );
+                            associations.insert(assoc_key, assoc, now + retention);
                         }
 
                         let Some(assoc) = associations.get_and_touch_with(
@@ -506,9 +465,7 @@ pub fn serve_udp(
                 }
             };
             for (_, assoc) in associations.drain_all() {
-                for (_, flow) in assoc.flows {
-                    flow.cancel.cancel_with(cause.clone());
-                }
+                assoc.cancel(cause.clone());
             }
         })
         .map_err(|_| ProtoError::Core(CoreError::Closed))?;
@@ -518,6 +475,8 @@ pub fn serve_udp(
 #[cfg(test)]
 #[cfg(feature = "outbound")]
 mod tests {
+    mod batches;
+
     use plumbd_core::{BoxStream, ScopedStream};
     use tokio::net::{TcpListener, UdpSocket};
 
