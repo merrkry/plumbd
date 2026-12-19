@@ -33,7 +33,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const HEADER_TYPE_CLIENT_STREAM: u8 = 0;
 const HEADER_TYPE_SERVER_STREAM: u8 = 1;
 const CLIENT_FIXED_HDR_PLAIN_LEN: usize = 1 + 8 + 2; // type + ts + var_len
-const MAX_TCP_CHUNK: usize = 16 * 1024;
+// The peer needs a complete chunk to deliver the first byte. Keep the first
+// payload small, then amortize framing and I/O over larger writes.
+const SMALL_TCP_CHUNK: usize = 16 * 1024;
+const BULK_TCP_CHUNK: usize = 32 * 1024;
 
 #[cfg(feature = "inbound")]
 pub(crate) struct ServerHandshakeResult {
@@ -96,6 +99,8 @@ pub(crate) struct Ss2022TcpStream {
     read_filled: usize,
     read_plain: Range<usize>,
     write_state: WriteState,
+    write_chunk_limit: usize,
+    allow_bulk_chunks: bool,
     write_wire: Vec<u8>,
     write_wire_pos: usize,
 }
@@ -178,6 +183,8 @@ impl Ss2022TcpStream {
                 aead: Box::new(write_aead),
                 nonce: write_nonce,
             },
+            write_chunk_limit: SMALL_TCP_CHUNK,
+            allow_bulk_chunks: true,
             write_wire: Vec::new(),
             write_wire_pos: 0,
         })
@@ -296,6 +303,10 @@ impl Ss2022TcpStream {
                     request_salt,
                     salt_len: key_len,
                 },
+                write_chunk_limit: SMALL_TCP_CHUNK,
+                // Smaller ChaCha20 responses sustain higher single-stream
+                // throughput than 32 KiB chunks on the relay path.
+                allow_bulk_chunks: method != CipherMethod::ChaCha20Poly1305,
                 write_wire: Vec::new(),
                 write_wire_pos: 0,
             },
@@ -578,13 +589,16 @@ impl AsyncWrite for Ss2022TcpStream {
             }
         }
 
-        let to_encrypt = buf.len().min(MAX_TCP_CHUNK);
+        let to_encrypt = buf.len().min(self.write_chunk_limit);
         if let Err(err) = self.encrypt_chunk(&buf[..to_encrypt]) {
             return Poll::Ready(Err(io::Error::other(err)));
         }
         // Best-effort eager flush; any remainder is flushed on subsequent writes/flush/shutdown.
         if let Poll::Ready(Err(err)) = self.as_mut().flush_write_wire(cx) {
             return Poll::Ready(Err(err));
+        }
+        if self.allow_bulk_chunks {
+            self.write_chunk_limit = BULK_TCP_CHUNK;
         }
         Poll::Ready(Ok(to_encrypt))
     }
