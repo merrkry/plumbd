@@ -18,8 +18,9 @@ use plumbd_proto::socks5_addr;
 use rand::RngExt;
 use std::{
     io,
+    ops::Range,
     pin::Pin,
-    task::{Context as TaskContext, Poll},
+    task::{Context as TaskContext, Poll, ready},
 };
 #[cfg(feature = "outbound")]
 use subtle::ConstantTimeEq;
@@ -89,9 +90,11 @@ fn auth_failed_io() -> io::Error {
 pub(crate) struct Ss2022TcpStream {
     inner: BoxStream,
     read_state: ReadState,
-    read_wire: Vec<u8>,
-    read_plain: Vec<u8>,
-    read_plain_pos: usize,
+    // Keep the initialized storage across frames. Fill the next frame only
+    // after the caller has consumed all authenticated bytes from this one.
+    read_buf: Vec<u8>,
+    read_filled: usize,
+    read_plain: Range<usize>,
     write_state: WriteState,
     write_wire: Vec<u8>,
     write_wire_pos: usize,
@@ -168,9 +171,9 @@ impl Ss2022TcpStream {
                 expected_request_salt: salt,
                 salt_len: key_len,
             },
-            read_wire: Vec::with_capacity(key_len + 1 + 8 + key_len + 2 + AEAD_TAG_LEN),
-            read_plain: Vec::new(),
-            read_plain_pos: 0,
+            read_buf: Vec::new(),
+            read_filled: 0,
+            read_plain: 0..0,
             write_state: WriteState::Active {
                 aead: Box::new(write_aead),
                 nonce: write_nonce,
@@ -284,9 +287,9 @@ impl Ss2022TcpStream {
                     nonce: read_nonce,
                     expecting: Expecting::ChunkLen,
                 },
-                read_wire: Vec::with_capacity(2 + AEAD_TAG_LEN),
-                read_plain: initial_payload,
-                read_plain_pos: 0,
+                read_plain: 0..initial_payload.len(),
+                read_buf: initial_payload,
+                read_filled: 0,
                 write_state: WriteState::ServerPending {
                     method,
                     session_key,
@@ -384,63 +387,57 @@ impl Ss2022TcpStream {
     }
 
     fn poll_fill_wire(
-        mut self: Pin<&mut Self>,
+        &mut self,
         cx: &mut TaskContext<'_>,
         target_len: usize,
-        allow_clean_eof_at_zero: bool,
+        allow_eof: bool,
     ) -> Poll<io::Result<bool>> {
-        while self.read_wire.len() < target_len {
-            let need = target_len - self.read_wire.len();
-            let mut scratch = [0u8; 4096];
-            let cap = need.min(scratch.len());
-            let mut rbuf = ReadBuf::new(&mut scratch[..cap]);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => {
-                    self.read_state = ReadState::Failed;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
-                        if allow_clean_eof_at_zero && self.read_wire.is_empty() {
-                            self.read_state = ReadState::Eof;
-                            return Poll::Ready(Ok(false));
-                        }
-                        self.read_state = ReadState::Failed;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated Shadowsocks 2022 TCP frame",
-                        )));
-                    }
-                    self.read_wire.extend_from_slice(filled);
-                }
-            }
+        debug_assert!(self.read_plain.is_empty());
+        debug_assert!(self.read_filled <= target_len);
+        if self.read_buf.len() < target_len {
+            self.read_buf.resize(target_len, 0);
         }
+        while self.read_filled < target_len {
+            let mut rbuf = ReadBuf::new(&mut self.read_buf[self.read_filled..target_len]);
+            if let Err(err) = ready!(self.inner.as_mut().poll_read(cx, &mut rbuf)) {
+                self.read_state = ReadState::Failed;
+                return Poll::Ready(Err(err));
+            }
+            if rbuf.filled().is_empty() {
+                if allow_eof && self.read_filled == 0 {
+                    self.read_state = ReadState::Eof;
+                    return Poll::Ready(Ok(false));
+                }
+                self.read_state = ReadState::Failed;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated Shadowsocks 2022 TCP frame",
+                )));
+            }
+            self.read_filled += rbuf.filled().len();
+        }
+        self.read_filled = 0;
         Poll::Ready(Ok(true))
     }
 }
 
 impl AsyncRead for Ss2022TcpStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
         loop {
-            if self.read_plain_pos < self.read_plain.len() {
-                let avail = &self.read_plain[self.read_plain_pos..];
+            if !this.read_plain.is_empty() {
+                let avail = &this.read_buf[this.read_plain.clone()];
                 let to_copy = avail.len().min(buf.remaining());
                 buf.put_slice(&avail[..to_copy]);
-                self.read_plain_pos += to_copy;
-                if self.read_plain_pos == self.read_plain.len() {
-                    self.read_plain.clear();
-                    self.read_plain_pos = 0;
-                }
+                this.read_plain.start += to_copy;
                 return Poll::Ready(Ok(()));
             }
 
-            let target = match &self.read_state {
+            let (frame_len, allow_eof) = match &this.read_state {
                 ReadState::Eof => return Poll::Ready(Ok(())),
                 ReadState::Failed => return Poll::Ready(Err(auth_failed_io())),
                 #[cfg(feature = "outbound")]
@@ -457,14 +454,11 @@ impl AsyncRead for Ss2022TcpStream {
                 } => (*payload_len + AEAD_TAG_LEN, false),
             };
 
-            match self.as_mut().poll_fill_wire(cx, target.0, target.1) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(false)) => return Poll::Ready(Ok(())),
-                Poll::Ready(Ok(true)) => {}
+            if !ready!(this.poll_fill_wire(cx, frame_len, allow_eof))? {
+                return Poll::Ready(Ok(()));
             }
 
-            let this = self.as_mut().get_mut();
+            let frame = &mut this.read_buf[..frame_len];
             match &mut this.read_state {
                 #[cfg(feature = "outbound")]
                 ReadState::ClientRespHeader { .. } => {
@@ -477,8 +471,7 @@ impl AsyncRead for Ss2022TcpStream {
                     else {
                         unreachable!()
                     };
-                    let subkey =
-                        derive_session_subkey(method, &session_key, &this.read_wire[..salt_len]);
+                    let subkey = derive_session_subkey(method, &session_key, &frame[..salt_len]);
                     let aead = match StreamAead::new(method, &subkey) {
                         Ok(a) => a,
                         Err(err) => return Poll::Ready(Err(io::Error::other(err))),
@@ -488,7 +481,7 @@ impl AsyncRead for Ss2022TcpStream {
                         Ok(n) => n,
                         Err(err) => return Poll::Ready(Err(io::Error::other(err))),
                     };
-                    let hdr = match aead.open_in_place(&n0, &mut this.read_wire[salt_len..]) {
+                    let hdr = match aead.open_in_place(&n0, &mut frame[salt_len..]) {
                         Ok(hdr) => hdr,
                         Err(_) => return Poll::Ready(Err(auth_failed_io())),
                     };
@@ -506,7 +499,6 @@ impl AsyncRead for Ss2022TcpStream {
                     }
                     let first_len =
                         usize::from(u16::from_be_bytes([hdr[9 + salt_len], hdr[10 + salt_len]]));
-                    this.read_wire.clear();
                     this.read_state = ReadState::Active {
                         aead: Box::new(aead),
                         nonce,
@@ -529,7 +521,7 @@ impl AsyncRead for Ss2022TcpStream {
                             return Poll::Ready(Err(io::Error::other(err)));
                         }
                     };
-                    let Ok(plain) = aead.open_in_place(&n, &mut this.read_wire) else {
+                    let Ok(plain) = aead.open_in_place(&n, frame) else {
                         this.read_state = ReadState::Failed;
                         return Poll::Ready(Err(auth_failed_io()));
                     };
@@ -538,7 +530,6 @@ impl AsyncRead for Ss2022TcpStream {
                         return Poll::Ready(Err(auth_failed_io()));
                     }
                     let payload_len = usize::from(u16::from_be_bytes([plain[0], plain[1]]));
-                    this.read_wire.clear();
                     *expecting = if payload_len == 0 {
                         Expecting::ChunkLen
                     } else {
@@ -557,13 +548,11 @@ impl AsyncRead for Ss2022TcpStream {
                             return Poll::Ready(Err(io::Error::other(err)));
                         }
                     };
-                    if aead.open_vec_in_place(&n, &mut this.read_wire).is_err() {
+                    let Ok(plain) = aead.open_in_place(&n, frame) else {
                         this.read_state = ReadState::Failed;
                         return Poll::Ready(Err(auth_failed_io()));
-                    }
-                    std::mem::swap(&mut this.read_plain, &mut this.read_wire);
-                    this.read_wire.clear();
-                    this.read_plain_pos = 0;
+                    };
+                    this.read_plain = 0..plain.len();
                     *expecting = Expecting::ChunkLen;
                 }
                 ReadState::Eof | ReadState::Failed => unreachable!(),
