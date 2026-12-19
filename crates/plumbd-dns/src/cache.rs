@@ -21,7 +21,7 @@ struct EdnsKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    name: Name,
+    name: Box<[u8]>,
     query_type: RecordType,
     query_class: DNSClass,
     recursion_desired: bool,
@@ -104,7 +104,7 @@ impl CacheHandle {
         // The resolver sends plain recursive IN queries. It consumes only
         // response codes and addresses, so it can share the unaged messages.
         let mut key = CacheKey {
-            name: fqdn.clone(),
+            name: name_key(fqdn),
             query_type: RecordType::AAAA,
             query_class: DNSClass::IN,
             recursion_desired: true,
@@ -204,6 +204,19 @@ impl ResponseCache {
     }
 }
 
+fn name_key(name: &Name) -> Box<[u8]> {
+    // Lengths preserve label boundaries, including literal dots inside labels.
+    // They never exceed 63, so ASCII case folding leaves them unchanged.
+    let mut bytes = Vec::with_capacity(name.len());
+    for label in name.iter() {
+        debug_assert!(label.len() <= 63);
+        bytes.push(label.len() as u8);
+        bytes.extend_from_slice(label);
+    }
+    bytes.make_ascii_lowercase();
+    bytes.into_boxed_slice()
+}
+
 fn cache_key(request: &Message) -> Option<CacheKey> {
     if request.metadata.message_type != MessageType::Query
         || request.metadata.op_code != OpCode::Query
@@ -231,10 +244,8 @@ fn cache_key(request: &Message) -> Option<CacheKey> {
         None => None,
     };
     let query = &request.queries[0];
-    let mut name = query.name().to_lowercase();
-    name.set_fqdn(true);
     Some(CacheKey {
-        name,
+        name: name_key(query.name()),
         query_type: query.query_type(),
         query_class: query.query_class(),
         recursion_desired: request.metadata.recursion_desired,
@@ -305,6 +316,29 @@ mod tests {
         m
     }
 
+    #[test]
+    fn cache_keys_fold_ascii_case_but_preserve_label_boundaries_and_octets() {
+        let key = |name| {
+            let mut query = make_query(1, ".", RecordType::A);
+            query.queries[0].set_name(name);
+            cache_key(&query).unwrap()
+        };
+        let name = Name::from_ascii("A.B.example.").unwrap();
+        assert_eq!(
+            key(name.clone()),
+            key(Name::from_ascii("a.b.EXAMPLE").unwrap())
+        );
+        assert_ne!(
+            key(name),
+            key(Name::from_labels([b"a.b".as_slice(), b"example"]).unwrap())
+        );
+
+        let binary = |a| Name::from_labels([vec![a, 0, 0xff], vec![b'X'; 63]]).unwrap();
+        assert_eq!(key(binary(b'A')), key(binary(b'a')));
+        assert_ne!(key(binary(0xc0)), key(binary(0xe0)));
+        assert_ne!(key(Name::root()), key(binary(0)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cache_ages_positive_and_negative_soa_ttls_and_expires() {
         let cache = ResponseCache::new(64);
@@ -324,6 +358,7 @@ mod tests {
         let req2 = make_query(99, "example.com.", RecordType::A);
         let hit = cache.snapshot().get(&req2).unwrap();
         assert_eq!(hit.metadata.id, 99);
+        assert_eq!(hit.queries[0].name().to_ascii(), "example.com.");
         assert_eq!(hit.answers[0].ttl, 40);
 
         tokio::time::advance(Duration::from_secs(41)).await;
