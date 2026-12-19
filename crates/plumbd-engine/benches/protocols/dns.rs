@@ -137,6 +137,15 @@ async fn resolver() -> Result<f64> {
         lookup().await?;
     }
     let elapsed = start.elapsed();
+
+    // Even a ready cache hit belongs to both the caller and the client.
+    let (caller, cancel) = ctx.child();
+    let mut cancelled = net.client.resolve(&caller, HOST);
+    cancel.cancel();
+    assert_eq!(cancelled.next().await, None);
+    let mut held = net.client.resolve(&ctx, HOST);
+    net.client.abort().await;
+    assert_eq!(held.next().await, None);
     assert_eq!(net.calls(), 2);
     net.engine.abort().await;
     Ok(LOOKUPS as f64 / elapsed.as_secs_f64() / 1000.)

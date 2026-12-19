@@ -577,6 +577,14 @@ mod tests {
             ]
         );
 
+        // A warm lookup still yields one batch per address family.
+        let mut warm = client.resolver().resolve(&root, "APP.example.");
+        let batches = [warm.next().await, warm.next().await];
+        for ip in ips {
+            assert!(batches.contains(&Some(plumbd_core::ResolveEvent::Addresses(vec![ip]))));
+        }
+        assert_eq!(warm.next().await, None);
+
         // 1b. Non-NoError rcodes surface as errors on `Resolver::resolve`.
         let nx_err = client
             .resolver()
