@@ -141,13 +141,16 @@ fn selected_attributes_are_local_to_each_category_and_survive_union() {
             select("two"),
         ])
         .unwrap();
+    let unfiltered = db.select(&[select("one"), select("two")]).unwrap();
+    assert!(unfiltered.matches("c.d"));
     let extra = DomainSet::load(Format::Srs, &srs(3, b"\x01\0\x03\x01\x02zz\xff\0")).unwrap();
-    let all = DomainSet::union(&[view, extra]);
+    let all = DomainSet::union(&[view.clone(), extra]);
     drop(db);
-    for hit in ["www.a.b", "x.y", "xkeyz", "re", "zzz"] {
+    assert!(!view.matches("zzz"));
+    for hit in ["www.a.b", "X.Y.", "xkeyz", "re", "zzz"] {
         assert!(all.matches(hit), "{hit}");
     }
-    for miss in ["x.x.y", "c.d", "rare"] {
+    for miss in ["x.x.y", "c.d", "rare", "bad..a.b"] {
         assert!(!all.matches(miss), "{miss}");
     }
 }
@@ -201,4 +204,9 @@ fn both_address_families_ranges_and_inverse_categories() {
     for miss in ["192.0.2.9", "192.0.2.21", "10.0.1.0", "2001:db9::1"] {
         assert!(!set.matches(miss.parse().unwrap()), "{miss}");
     }
+    let mixed = IpSet::union(&[inv, set.clone()]);
+    assert!(mixed.matches("::1".parse().unwrap()));
+    assert!(mixed.matches("::ffff:192.0.2.10".parse().unwrap()));
+    assert!(!mixed.matches("192.0.2.21".parse().unwrap()));
+    assert!(!set.matches("::1".parse().unwrap()));
 }

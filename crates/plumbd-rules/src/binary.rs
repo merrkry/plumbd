@@ -18,7 +18,7 @@ pub(super) fn load<T: Payload>(
         return Err(Error::Limit("input"));
     }
     let root = cache.get_or_compile(Source::Binary(format), data, || decode_rule(format, data))?;
-    Ok(Index(Arc::from([root])))
+    Ok(Index::new(Arc::from([root])))
 }
 
 fn decode_rule<T: Payload>(format: Format, data: &[u8]) -> Result<Rule<T>> {
@@ -233,7 +233,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) trait Payload: Sized {
+pub(super) trait Payload: crate::Merge {
     const BEHAVIOR: u8;
     fn mrs(reader: &mut Reader<'_>) -> Result<Self>;
     fn srs(reader: &mut Reader<'_>) -> Result<Self>;

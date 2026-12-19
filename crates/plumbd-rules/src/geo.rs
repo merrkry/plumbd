@@ -92,7 +92,7 @@ struct Category {
     name: String,
 }
 
-impl<T: 'static> Database<T> {
+impl<T: crate::Merge + 'static> Database<T> {
     fn load(data: Bytes) -> Result<Arc<Self>> {
         if data.len() > MAX_INPUT {
             return Err(Error::Limit("input"));
@@ -153,7 +153,7 @@ impl<T: 'static> Database<T> {
             }
             roots.push(root);
         }
-        Ok(Index(roots.into()))
+        Ok(Index::new(roots.into()))
     }
 }
 
