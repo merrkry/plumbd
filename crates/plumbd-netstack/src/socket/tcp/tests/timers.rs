@@ -293,17 +293,44 @@ fn test_timer_retransmit() {
 
 #[test]
 fn test_rtt_estimator() {
-    let mut r = RttEstimator::default();
-
     let rtos = &[
         6000, 5000, 4252, 3692, 3272, 2956, 2720, 2540, 2408, 2308, 2232, 2176, 2132, 2100, 2076,
         2060, 2048, 2036, 2028, 2024, 2020, 2016, 2012, 2012,
     ];
 
-    for &rto in rtos {
-        r.sample(2000);
-        assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
+    for sample_us in [2_000_000, 2_000_999] {
+        let mut r = RttEstimator::default();
+        for &rto in rtos {
+            r.sample(Duration::from_micros(sample_us));
+            assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
+        }
     }
+}
+
+#[test]
+fn window_rtt_preserves_submillisecond_samples() {
+    let mut s = socket_established();
+    assert_eq!(s.smoothed_rtt(), Duration::ZERO);
+    for (i, delay, estimate) in [(0, 600, 600), (1, 1400, 700)] {
+        assert_eq!(s.send_slice(b"x").unwrap(), 1);
+        let sent = Instant::from_millis(i * 2);
+        recv(&mut s, sent, |packet| {
+            assert_eq!(packet.unwrap().payload, b"x")
+        });
+        let ack = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 2 + i as usize),
+            ..SEND_TEMPL
+        };
+        assert!(send(&mut s, sent + Duration::from_micros(delay), &ack).is_none());
+        assert_eq!(s.smoothed_rtt(), Duration::from_micros(estimate));
+    }
+
+    // Three timeouts invalidate the old path estimate.
+    for _ in 0..3 {
+        s.rtte.on_rto();
+    }
+    assert_eq!(s.smoothed_rtt(), Duration::ZERO);
 }
 
 #[test]
@@ -314,13 +341,13 @@ fn test_rtt_estimator_min_rto() {
         ..Default::default()
     };
 
-    // Imitate a sub-millisecond link which samples as 0ms.
-    r.sample(0);
+    // The timer still uses whole milliseconds on a sub-millisecond link.
+    r.sample(Duration::from_micros(500));
     assert_eq!(r.retransmission_timeout(), Duration::from_millis(10));
 
     // With the RFC floor the same link gets a 1s RTO instead. Terrible.
     r.min_rto = 1000;
-    r.sample(0);
+    r.sample(Duration::from_micros(500));
     assert_eq!(r.retransmission_timeout(), Duration::from_millis(1000));
 }
 
@@ -348,7 +375,7 @@ fn test_set_min_rto_raises_current_rto() {
     let mut s = socket_established();
     s.set_min_rto(Duration::from_millis(20));
 
-    s.rtte.sample(1);
+    s.rtte.sample(Duration::from_millis(1));
     assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(20));
 
     // Raising the floor applies to the connection in progress.
@@ -381,7 +408,7 @@ fn test_rto_config_survives_reset() {
     let mut s = socket_established();
     s.set_min_rto(Duration::from_millis(20));
     s.set_initial_rto(Duration::from_millis(50));
-    s.rtte.sample(400);
+    s.rtte.sample(Duration::from_millis(400));
 
     // listen() and connect() both go through reset().
     s.reset();
@@ -389,6 +416,7 @@ fn test_rto_config_survives_reset() {
     assert_eq!(s.min_rto(), Duration::from_millis(20));
     assert_eq!(s.initial_rto(), Duration::from_millis(50));
     assert!(!s.rtte.have_measurement);
+    assert_eq!(s.smoothed_rtt(), Duration::ZERO);
     assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(50));
 }
 

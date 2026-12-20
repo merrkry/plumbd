@@ -180,7 +180,7 @@ impl Controller for Cubic {
         // RFC 9438 §4.2: the congestion window target is W_cubic one RTT into the future.
         let w_cubic_target = {
             // Floor srtt at 1ms to ensure sub-ms RTTs don't ruin the lookahead.
-            let srtt = rtt.smoothed_rtt().max(Duration::from_millis(1));
+            let srtt = rtt.protocol_rtt().max(Duration::from_millis(1));
             let raw = self.w_cubic(t + srtt);
             raw.min(1.5 * self.cwnd as f64) // clamp to avoid increasing faster than slow-start would
         };

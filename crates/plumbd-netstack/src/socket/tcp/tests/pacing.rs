@@ -199,7 +199,7 @@ fn delayed_ack_does_not_wait_for_dispatch_on_a_long_path() {
     let mss = BASE_MSS as usize;
     let mut s = socket_established_with_buffer_sizes(64, 5 * mss);
     s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
-    s.rtte.sample(50);
+    s.rtte.sample(Duration::from_millis(50));
     // The peer can receive larger segments than we can.
     s.remote_mss = u16::MAX as usize;
 
@@ -257,11 +257,16 @@ fn coalesced_data_can_expire_an_idle_ack_timer() {
         window_len: DEFAULT_MSS as u16,
         ..RECV_TEMPL
     };
-    for (rtt, inline) in [(None, false), (Some(25), false), (Some(26), true)] {
+    for (rtt_us, inline) in [
+        (None, false),
+        (Some(25_000), false),
+        (Some(25_999), false),
+        (Some(26_000), true),
+    ] {
         let mut s = socket_established_with_buffer_sizes(64, DEFAULT_MSS * 3);
         s.set_ack_delay(Some(Duration::from_millis(25)));
-        if let Some(sample) = rtt {
-            s.rtte.sample(sample);
+        if let Some(sample) = rtt_us {
+            s.rtte.sample(Duration::from_micros(sample));
         }
         if inline {
             send!(s, data, Some(ack));

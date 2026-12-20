@@ -161,8 +161,10 @@ fn rto_millis(duration: Duration) -> u16 {
 struct RttEstimator {
     /// true if we have made at least one rtt measurement.
     have_measurement: bool,
-    // Using u32 instead of Duration to save space (Duration is i64)
-    /// Smoothed RTT
+    // Flow control needs fractions of a millisecond even when all RTT
+    // samples round down to zero on the protocol's millisecond clock.
+    window_rtt: Duration,
+    /// Smoothed RTT in milliseconds for timers, delayed ACKs and congestion control.
     srtt: u32,
     /// RTT variance.
     rttvar: u32,
@@ -181,6 +183,7 @@ impl Default for RttEstimator {
     fn default() -> Self {
         Self {
             have_measurement: false,
+            window_rtt: Duration::ZERO,
             srtt: 0,   // ignored, will be overwritten on first measurement.
             rttvar: 0, // ignored, will be overwritten on first measurement.
             rto: RTTE_INITIAL_RTO,
@@ -208,7 +211,7 @@ impl RttEstimator {
         Duration::from_millis(self.rto as _)
     }
 
-    fn smoothed_rtt(&self) -> Duration {
+    fn protocol_rtt(&self) -> Duration {
         if self.have_measurement {
             Duration::from_millis(self.srtt as u64)
         } else {
@@ -216,16 +219,19 @@ impl RttEstimator {
         }
     }
 
-    fn sample(&mut self, new_rtt: u32) {
+    fn sample(&mut self, elapsed: Duration) {
+        let new_rtt = elapsed.total_millis() as u32;
         if self.have_measurement {
             // RFC 6298 (2.3) When a subsequent RTT measurement R' is made, a host MUST set (...)
             let diff = (self.srtt as i32 - new_rtt as i32).unsigned_abs();
             self.rttvar = (self.rttvar * 3 + diff).div_ceil(4);
             self.srtt = (self.srtt * 7 + new_rtt).div_ceil(8);
+            self.window_rtt = (self.window_rtt * 7 + elapsed) / 8;
         } else {
             // RFC 6298 (2.2) When the first RTT measurement R is made, the host MUST set (...)
             self.have_measurement = true;
             self.srtt = new_rtt;
+            self.window_rtt = elapsed;
             self.rttvar = new_rtt / 2;
         }
 
@@ -262,7 +268,7 @@ impl RttEstimator {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            self.sample(timestamp - sent_timestamp);
             self.timestamp = None;
         }
     }
@@ -745,7 +751,11 @@ impl<B: Buffer> Socket<B> {
     }
 
     pub fn smoothed_rtt(&self) -> Duration {
-        self.rtte.smoothed_rtt()
+        if self.rtte.have_measurement {
+            self.rtte.window_rtt
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// Return whether Nagle's Algorithm is enabled.
@@ -2344,7 +2354,7 @@ impl<B: Buffer> Socket<B> {
                 // Dispatch can follow an entire batch of incoming segments.
                 // Preserve the sender's ACK clock on paths longer than the
                 // delayed ACK interval. Short paths can coalesce until dispatch.
-                reply_now = self.rtte.smoothed_rtt() > delay;
+                reply_now = self.rtte.protocol_rtt() > delay;
                 self.ack_delay_timer = AckDelayTimer::Immediate;
             } else if self.ack_delay_timer == AckDelayTimer::Idle {
                 self.ack_delay_timer = AckDelayTimer::Waiting(cx.now() + delay);
