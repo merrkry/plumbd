@@ -13,6 +13,7 @@ mod tailscale;
 mod wireguard;
 
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
+pub use dispatch::DispatchMetrics;
 use parking_lot::{Condvar, Mutex};
 use plumbd_core::{CancelCause, CancelHandle, Context, PlatformHost, ShutdownOutcome};
 use plumbd_engine::{Engine, EnginePhase};
@@ -531,6 +532,7 @@ fn pulley_target_name() -> &'static str {
 
 /// A running program. Dropping its owner requests abort.
 pub struct PolicySession {
+    dispatch: Arc<dispatch::Counters>,
     engine: Arc<Engine>,
     shutdown: CancelHandle,
     abort: CancelHandle,
@@ -538,6 +540,10 @@ pub struct PolicySession {
 }
 
 impl PolicySession {
+    pub fn dispatch_statistics(&self) -> DispatchMetrics {
+        self.dispatch.snapshot()
+    }
+
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
@@ -616,7 +622,9 @@ impl PolicyRuntime {
             None => None,
         };
         let engine = Arc::new(Engine::new(platform));
+        let dispatch = Arc::new(dispatch::Counters::default());
         let state = PolicyState {
+            dispatch: dispatch.clone(),
             storage,
             shutdown_requested,
             wasi,
@@ -670,6 +678,7 @@ impl PolicyRuntime {
         let (finish, exit) = watch::channel(None);
         let mut phase = engine.phase_subscribe();
         let session = PolicySession {
+            dispatch,
             engine,
             shutdown,
             abort,
@@ -730,6 +739,7 @@ async fn cleanup(store: Store<PolicyState>, driver_cancel: CancelHandle) {
 }
 
 pub(crate) struct PolicyState {
+    dispatch: Arc<dispatch::Counters>,
     storage: Option<host_storage::Storage>,
     shutdown_requested: Context,
     pub(crate) wasi: WasiCtx,

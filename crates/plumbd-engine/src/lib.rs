@@ -60,9 +60,12 @@ pub use plumbd_vless::{XhttpConfig, XhttpMode};
 pub use resources::{
     DnsClientHandle, DnsClientId, DnsClientSpec, DnsHandler, DnsHandlerId, DnsTarget, Handle,
     Handler, HandlerId, Inbound, InboundId, IpStackId, Outbound, OutboundId, OutboundSpec,
-    Protocol, ResolverHandle, ResolverId, Transports,
+    Protocol, ResolverHandle, ResolverId, ResourceCounts, Transports,
 };
-pub use sessions::{EngineEvent, SessionId, SessionSnapshot};
+pub use sessions::{
+    EngineEvent, EventSubscription, SessionDecision, SessionEnd, SessionId, SessionMetrics,
+    SessionSnapshot, SessionStage,
+};
 
 #[cfg(feature = "anytls-outbound")]
 use plumbd_anytls::AnyTlsConnector;
@@ -89,7 +92,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
@@ -190,8 +193,13 @@ impl Engine {
         self.inner.phase.subscribe()
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
+    pub fn subscribe_events(&self) -> EventSubscription {
         self.inner.sessions.subscribe()
+    }
+
+    /// Samples each shard once, including live traffic. Cost scales with active sessions.
+    pub fn metrics(&self) -> SessionMetrics {
+        self.inner.sessions.metrics()
     }
 
     pub fn sessions(&self) -> Vec<SessionSnapshot> {
@@ -204,6 +212,10 @@ impl Engine {
 
     pub fn inbound_address(&self, id: InboundId) -> Option<SocketAddr> {
         self.inner.registry.inbound_address(id)
+    }
+
+    pub fn resources(&self) -> ResourceCounts {
+        self.inner.registry.counts()
     }
 
     pub fn resource_count(&self) -> usize {

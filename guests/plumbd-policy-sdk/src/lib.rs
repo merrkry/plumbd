@@ -34,7 +34,10 @@ pub use bindings::wasi::http::{client as http_client, types as http_types};
 pub use bindings::wasi::{clocks, sockets};
 pub use bindings::{wit_future, wit_stream};
 pub use dns::{DnsQuery, dns_handler, resolver};
-pub use engine::{UdpAffinity, UdpMapping, UdpTraffic};
+pub use engine::{
+    UdpAffinity, UdpMapping, UdpTraffic, dispatch_statistics, metrics, resources, session_events,
+    sessions,
+};
 pub use fake_ip::{FakeIp, FakeIpConfig};
 pub use http::HttpRequest;
 pub use io::TcpStream;
@@ -43,8 +46,32 @@ pub use network::*;
 pub use session::*;
 pub use socket::*;
 pub use storage::{Blob, BlobSlot, PersistentMap};
-pub use types::{DnsClient, DnsHandler, EngineError, Outbound, Resolver};
+pub use types::{
+    DispatchMetrics, DnsClient, DnsHandler, EngineError, LogLevel, LogValue, Outbound, Resolver,
+    ResourceCounts, SessionDecision, SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot,
+    SessionStage,
+};
+
 pub use wit_bindgen::{self, spawn_local};
+
+/// Emit a named policy event with typed attributes.
+#[macro_export]
+macro_rules! log {
+    ($level:expr, $event:expr, $message:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+        $crate::engine::log($level, $event, $message, &[$(
+            $crate::types::LogField { name: stringify!($key).into(), value: $crate::LogValue::from($value) }
+        ),*])
+    }};
+}
+
+macro_rules! log_values {
+    ($($ty:ty => $variant:ident),*) => {$(
+        impl From<$ty> for LogValue {
+            fn from(value: $ty) -> Self { Self::$variant(value.into()) }
+        }
+    )*};
+}
+log_values!(String => Text, &str => Text, bool => Flag, u64 => Unsigned, u32 => Unsigned, i64 => Signed, i32 => Signed, f64 => Real);
 
 /// Build default socket hints (`protect: true` to prevent Android VPN routing
 /// loops; a no-op elsewhere).

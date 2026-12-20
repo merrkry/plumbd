@@ -199,6 +199,9 @@ async fn policy_forwards_tcp_and_shuts_down_cleanly_on_sigterm() {
     let mut lines = BufReader::new(stderr).lines();
 
     let listening = wait_for_event(&mut lines, "inbound_listening", STARTUP_TIMEOUT).await;
+    let ready = wait_for_event(&mut lines, "test_policy_ready", STARTUP_TIMEOUT).await;
+    assert_eq!(ready["attributes"]["has_stack"], false);
+    assert!(ready["attributes"]["handlers"].as_u64().unwrap() >= 1);
     let listen_addr = listening["address"].as_str().unwrap();
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
     client.write_all(b"hello-wasi-cli").await.unwrap();

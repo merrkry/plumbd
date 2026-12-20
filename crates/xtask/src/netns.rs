@@ -420,10 +420,10 @@ impl PlumbdDaemon {
         Self::spawn_with_cmd(cmd.env("RUST_LOG", cfg.rust_log))
     }
 
-    /// Spawn a TUN daemon, wait for `inbound_listening` and interface UP, then install TUN routes.
+    /// Spawn a TUN daemon, wait for `ip_stack_started` and interface UP, then install TUN routes.
     pub fn start_tun(artifacts: &TunArtifacts, cfg: &TunDaemonConfig<'_>) -> Result<Self> {
         let mut daemon = Self::spawn_tun(artifacts, cfg)?;
-        daemon.wait_event("inbound_listening", Duration::from_secs(15))?;
+        daemon.wait_event("ip_stack_started", Duration::from_secs(15))?;
         wait_tun_up(cfg.dev, Duration::from_secs(5))?;
         configure_tun_routes(cfg.dev)?;
         Ok(daemon)
@@ -479,10 +479,6 @@ impl PlumbdDaemon {
     }
 
     pub fn wait_event(&mut self, target: &str, timeout: Duration) -> Result<Value> {
-        self.wait_log("event", target, timeout)
-    }
-
-    pub fn wait_log(&mut self, field: &str, target: &str, timeout: Duration) -> Result<Value> {
         let deadline = Instant::now() + timeout;
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -497,7 +493,7 @@ impl PlumbdDaemon {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
                         let ev = val
                             .get("fields")
-                            .and_then(|f| f.get(field))
+                            .and_then(|f| f.get("event"))
                             .and_then(Value::as_str);
                         if ev == Some(target) {
                             return Ok(val);

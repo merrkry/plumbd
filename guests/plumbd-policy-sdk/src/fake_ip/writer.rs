@@ -1,5 +1,5 @@
 use super::pool::Reservation;
-use crate::{PersistentMap, engine, spawn_local, storage::MapError, time, types::LogLevel};
+use crate::{PersistentMap, spawn_local, storage::MapError, time, types::LogLevel};
 use futures_util::{
     future::{AbortHandle, abortable},
     lock::Mutex,
@@ -132,7 +132,12 @@ impl Writer {
                 Ok(()) => failed = false,
                 Err(error) => {
                     if !failed {
-                        engine::log(LogLevel::Warn, &format!("Fake IP storage: {error}"));
+                        crate::log!(
+                            LogLevel::Warn,
+                            "fake_ip_storage_failed",
+                            "Fake IP storage failed",
+                            error = error.to_string()
+                        );
                     }
                     failed = true;
                 }

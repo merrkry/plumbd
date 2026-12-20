@@ -78,6 +78,14 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
     assert_eq!(active[0].traffic.tx_bytes, 10);
     assert_eq!(active[0].traffic.rx_bytes, 10);
 
+    let EngineEvent::SessionDecided(decided) = events.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(decided.outbound, Some(outbound.id()));
+    assert_eq!(decided.target, Some(Endpoint::Ip(echo_addr)));
+    let live = engine.metrics();
+    assert_eq!((live.active, live.relay), (1, 1));
+    assert_eq!(live.traffic.tx_bytes, 10);
     assert!(engine.close_session(opened.id));
     let mut eof_buf = [0u8; 4];
     assert_eq!(client.read(&mut eof_buf).await.unwrap(), 0);
@@ -87,6 +95,9 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
         other => panic!("expected SessionClosed, got {other:?}"),
     };
     assert_eq!(closed.id, opened.id);
+    let total = engine.metrics();
+    assert_eq!((total.active, total.closed, total.cancelled), (0, 1, 1));
+    assert_eq!(total.traffic, closed.traffic);
     assert!(engine.sessions().is_empty());
 
     assert_eq!(
@@ -183,6 +194,12 @@ async fn udp_only_forward_supports_target_override_and_prompt_drain() {
         assert_eq!(&resp_buf[..rn], expected);
     }
 
+    let sessions = engine.sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].destination, Endpoint::Ip(default_addr));
+    assert_eq!(sessions[0].target, Some(Endpoint::Ip(override_addr)));
+    assert_eq!(sessions[0].stage, plumbd_engine::SessionStage::Relaying);
+
     // Drain closes connectionless UDP promptly without waiting 60s.
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
@@ -193,6 +210,9 @@ async fn udp_only_forward_supports_target_override_and_prompt_drain() {
     assert_eq!(outcome, ShutdownOutcome::Drained);
     assert!(engine.sessions().is_empty());
     assert_eq!(engine.resource_count(), 0);
+    let traffic = engine.metrics().traffic;
+    assert_eq!((traffic.tx_packets, traffic.rx_packets), (2, 2));
+    assert_eq!((traffic.tx_bytes, traffic.rx_bytes), (10, 30));
     default_task.abort();
 }
 
@@ -1043,6 +1063,10 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     assert!(matches!(
         events.recv().await.unwrap(),
         EngineEvent::SessionOpened(_)
+    ));
+    assert!(matches!(
+        events.recv().await.unwrap(),
+        EngineEvent::SessionDecided(_)
     ));
     bp_sys.abort().await;
     assert!(matches!(

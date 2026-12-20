@@ -22,10 +22,16 @@ use plumbd_engine::{
 use std::{
     future::poll_fn,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     task::{Context as TaskContext, Poll, Waker},
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::{
+    sync::{Notify, mpsc, oneshot},
+    time::Instant,
+};
 use wasmtime::{
     StoreContextMut,
     component::{
@@ -35,11 +41,97 @@ use wasmtime::{
 
 pub(crate) const REQUEST_BUFFER: usize = 128;
 
-pub(crate) fn channel(protocols: types::Transports) -> (Handlers, Requests<RouteRequest>) {
+/// Cumulative WASI route counts and wall-clock microseconds per program.
+/// Capacity wait covers full queues, delivery covers enqueue to host delivery,
+/// and reply covers delivery to guest response, including guest I/O.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchMetrics {
+    pub started: u64,
+    pub queued: u64,
+    pub queue_full: u64,
+    /// Completed waits, including cancellation and queue closure.
+    pub capacity_wait_us: u64,
+    pub delivered: u64,
+    pub delivery_us: u64,
+    pub replies: u64,
+    pub reply_us: u64,
+    pub cancelled: u64,
+    pub batches: u64,
+    pub largest_batch: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Counters {
+    started: AtomicU64,
+    queued: AtomicU64,
+    queue_full: AtomicU64,
+    capacity_wait_us: AtomicU64,
+    delivered: AtomicU64,
+    delivery_us: AtomicU64,
+    replies: AtomicU64,
+    reply_us: AtomicU64,
+    cancelled: AtomicU64,
+    batches: AtomicU64,
+    largest_batch: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn reply(&self, request: &Request) {
+        self.replies.fetch_add(1, Relaxed);
+        self.reply_us
+            .fetch_add(request.since.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> DispatchMetrics {
+        DispatchMetrics {
+            started: self.started.load(Relaxed),
+            queued: self.queued.load(Relaxed),
+            queue_full: self.queue_full.load(Relaxed),
+            capacity_wait_us: self.capacity_wait_us.load(Relaxed),
+            delivered: self.delivered.load(Relaxed),
+            delivery_us: self.delivery_us.load(Relaxed),
+            replies: self.replies.load(Relaxed),
+            reply_us: self.reply_us.load(Relaxed),
+            cancelled: self.cancelled.load(Relaxed),
+            batches: self.batches.load(Relaxed),
+            largest_batch: self.largest_batch.load(Relaxed),
+        }
+    }
+}
+
+struct CapacityWait<'a> {
+    since: Instant,
+    total: &'a AtomicU64,
+}
+
+impl Drop for CapacityWait<'_> {
+    fn drop(&mut self) {
+        self.total
+            .fetch_add(self.since.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+struct Pending<'a> {
+    stats: &'a Counters,
+    finished: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stats.cancelled.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn channel(
+    protocols: types::Transports,
+    stats: Arc<Counters>,
+) -> (Handlers, Requests<RouteRequest>) {
     // Only queued requests occupy capacity. A callback can start another
     // request on the same inbound while its own decision is pending.
     let (tx, rx) = mpsc::channel(REQUEST_BUFFER);
-    let policy = Arc::new(WasiPolicy { tx });
+    let policy = Arc::new(WasiPolicy { tx, stats });
     let handlers = match protocols {
         types::Transports::Tcp => Handlers::Tcp(policy),
         types::Transports::Udp => Handlers::Udp(policy),
@@ -287,6 +379,8 @@ pub(crate) struct RouteRequest {
 }
 
 pub struct Request {
+    // Reuse the enqueue timestamp for the guest reply interval after delivery.
+    since: Instant,
     affinity: Option<UdpAffinity>,
     shared: Arc<Exchange>,
     responded: bool,
@@ -316,6 +410,7 @@ enum Command {
 }
 
 struct WasiPolicy {
+    stats: Arc<Counters>,
     tx: mpsc::Sender<RouteRequest>,
 }
 
@@ -379,14 +474,26 @@ impl WasiPolicy {
             Incoming::Tcp(session) => session.state(),
             Incoming::Udp(_) => ConnState::Established,
         };
+        let stats = &self.stats;
+        stats.started.fetch_add(1, Relaxed);
+        let mut pending = Pending {
+            stats,
+            finished: false,
+        };
         let permit = match self.tx.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
+                stats.queue_full.fetch_add(1, Relaxed);
+                let _wait = CapacityWait {
+                    since: Instant::now(),
+                    total: &stats.capacity_wait_us,
+                };
                 self.tx.reserve().await.map_err(|_| EngineError::Closed)?
             }
             Err(mpsc::error::TrySendError::Closed(())) => return Err(EngineError::Closed),
         };
         let route = Route(Exchange::new(initial_state));
+        stats.queued.fetch_add(1, Relaxed);
         permit.send(RouteRequest {
             info: session_info_to_wit(info),
             source: info.source.map(Into::into),
@@ -397,6 +504,7 @@ impl WasiPolicy {
                     Incoming::Udp(session) => session.affinity(),
                 },
                 shared: route.0.clone(),
+                since: Instant::now(),
                 responded: false,
             },
         });
@@ -404,6 +512,7 @@ impl WasiPolicy {
         // Release guest borrows before a potentially recursive dial.
         let reply = route.0.decide(&mut incoming).await;
         drop(route);
+        pending.finished = true;
         match reply? {
             RouteReply::Complete(outcome) => Ok(outcome),
             RouteReply::Relay {
@@ -454,18 +563,32 @@ impl UdpHandler for WasiPolicy {
 
 pub(crate) trait Delivery: Send + 'static {
     type Item: Send + Sync + 'static;
+    fn batch(_state: &PolicyState, _len: usize) {}
     fn deliver(self, state: &mut PolicyState) -> wasmtime::Result<Option<Self::Item>>;
 }
 
 impl Delivery for RouteRequest {
     type Item = wit_engine::RouteRequest;
-    fn deliver(self, state: &mut PolicyState) -> wasmtime::Result<Option<Self::Item>> {
+    fn batch(state: &PolicyState, len: usize) {
+        state.dispatch.batches.fetch_add(1, Relaxed);
+        state.dispatch.largest_batch.fetch_max(len as u64, Relaxed);
+    }
+    fn deliver(mut self, state: &mut PolicyState) -> wasmtime::Result<Option<Self::Item>> {
         if self.request.shared.state.lock().is_closed() {
             return Ok(None);
         }
+        let stats = &state.dispatch;
+        let delivered = Instant::now();
+        let enqueued = std::mem::replace(&mut self.request.since, delivered);
+        let input = state.table.push(self.request)?;
+        stats.delivered.fetch_add(1, Relaxed);
+        stats.delivery_us.fetch_add(
+            delivered.duration_since(enqueued).as_micros() as u64,
+            Relaxed,
+        );
         Ok(Some(wit_engine::RouteRequest {
             info: self.info,
-            input: state.table.push(self.request)?,
+            input,
             source: self.source,
             destination: self.destination,
         }))
@@ -523,6 +646,7 @@ impl<T: Delivery> StreamProducer<PolicyState> for Requests<T> {
                 Err(_) => break,
             }
         }
+        T::batch(store.data(), batch.len());
         dst.set_buffer(batch.into());
         Poll::Ready(Ok(StreamResult::Completed))
     }
@@ -735,6 +859,7 @@ mod tests {
         let req = Request {
             affinity: None,
             shared: shared.clone(),
+            since: Instant::now(),
             responded: false,
         };
 
@@ -762,6 +887,7 @@ mod tests {
         let _held_request = Request {
             affinity: None,
             shared: shared.clone(),
+            since: Instant::now(),
             responded: false,
         };
         let cancel_wakes = Arc::new(CountWake(AtomicUsize::new(0)));
@@ -791,10 +917,49 @@ mod tests {
         assert_eq!(shared.state.lock().guest_waiters, 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_dispatches_count_waiters_even_before_enqueue() {
+        let engine = Engine::new(Arc::new(DefaultPlatformHost));
+        let stats = Arc::<Counters>::default();
+        let (handlers, requests) = channel(types::Transports::Tcp, stats.clone());
+        let (ctx, _cancel) = Context::root();
+        let (_peer, io) = tokio::io::duplex(1);
+        let mut input = IncomingTcp::accepted(
+            None,
+            Endpoint::Ip("192.0.2.2:1080".parse().unwrap()),
+            Box::pin(io),
+        );
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        // Leave cancelled requests queued until the next call needs a permit.
+        for _ in 0..REQUEST_BUFFER {
+            let call = engine.handle_tcp(&ctx, handlers.clone(), &mut input);
+            assert!(std::pin::pin!(call).poll(&mut cx).is_pending());
+        }
+        {
+            let waiting = engine.handle_tcp(&ctx, handlers.clone(), &mut input);
+            tokio::pin!(waiting);
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(std::time::Duration::from_micros(37)).await;
+        }
+        let m = stats.snapshot();
+        assert_eq!(m.capacity_wait_us, 37);
+        assert_eq!(m.queued, REQUEST_BUFFER as u64);
+        assert_eq!((m.started, m.cancelled), (m.queued + 1, m.queued + 1));
+        assert_eq!((m.queue_full, m.delivered, m.replies), (1, 0, 0));
+
+        let waiting = engine.handle_tcp(&ctx, handlers, &mut input);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(std::time::Duration::from_micros(11)).await;
+        drop(requests);
+        assert!(matches!(waiting.await, Err(EngineError::Closed)));
+        assert_eq!(stats.snapshot().capacity_wait_us, 48);
+    }
+
     #[tokio::test]
     async fn abandoning_a_request_releases_the_borrow_and_keeps_the_handler_live() {
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
-        let (handlers, Requests(mut requests)) = channel(types::Transports::Tcp);
+        let (handlers, Requests(mut requests)) = channel(types::Transports::Tcp, Arc::default());
         let (ctx, _cancel) = Context::root();
         let (_peer, io) = tokio::io::duplex(1);
         let source = "192.0.2.1:4321".parse().unwrap();
@@ -832,7 +997,7 @@ mod tests {
 
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
         let system = engine.system().outbound().unwrap();
-        let (handlers, Requests(mut routes)) = channel(types::Transports::Tcp);
+        let (handlers, Requests(mut routes)) = channel(types::Transports::Tcp, Arc::default());
         let server =
             plumbd_engine::Server::new(Protocol::Http { credentials: None }, handlers).unwrap();
         let inbound = engine

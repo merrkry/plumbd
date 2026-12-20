@@ -57,6 +57,8 @@ interface types {
         raw: u64,
     }
 
+    variant log-value { text(string), unsigned(u64), signed(s64), real(f64), flag(bool) }
+    record log-field { name: string, value: log-value }
     enum log-level {
         trace,
         debug,
@@ -542,6 +544,61 @@ interface types {
         protocol: transport-protocol,
     }
 
+    enum session-decision { relay, reject, drop, hijack-dns }
+    enum session-stage { deciding, establishing, relaying, rejecting, discarding, serving-dns }
+    enum session-end { completed, returned, cancelled, aborted, draining, timed-out, closed, policy-error, invalid-config, io-error, unsupported }
+
+    /// Cumulative per engine. Traffic includes active sessions. Mapping and
+    /// interface traffic overlaps these totals and must be sampled separately.
+    record session-metrics {
+        /// Missed deliveries reported across all native and policy subscriptions.
+        events-skipped: u64,
+        opened: u64,
+        active: u64,
+        closed: u64,
+        relay: u64,
+        reject: u64,
+        dropped: u64,
+        hijack-dns: u64,
+        completed: u64,
+        returned: u64,
+        cancelled: u64,
+        failed: u64,
+        decision-us: u64,
+        lifetime-us: u64,
+        tx-bytes: u64,
+        rx-bytes: u64,
+        tx-packets: u64,
+        rx-packets: u64,
+    }
+
+    /// Registered resources by shutdown tier, including those still draining.
+    record resource-counts {
+        entry-points: u64,
+        networks: u64,
+        handlers: u64,
+        services: u64,
+    }
+
+    /// Cumulative per policy instance. Times are sums in microseconds.
+    /// Delivery starts at enqueue. Reply starts at delivery to the guest.
+    record dispatch-metrics {
+        started: u64,
+        queued: u64,
+        queue-full: u64,
+        capacity-wait-us: u64,
+        delivered: u64,
+        delivery-us: u64,
+        replies: u64,
+        reply-us: u64,
+        cancelled: u64,
+        batches: u64,
+        largest-batch: u64,
+    }
+
+    /// Destination is the original request. Target is the selected peer, if known.
+    /// Stage identifies the current operation or selected action. Only closed
+    /// events have an end. Returned means the caller applies the decision.
     record session-snapshot {
         id: session-id,
         origin: option<session-origin>,
@@ -549,12 +606,21 @@ interface types {
         protocol: transport-protocol,
         source: option<socket-address>,
         destination: endpoint,
+        target: option<endpoint>,
+        stage: session-stage,
+        decision: option<session-decision>,
+        decision-us: option<u64>,
+        elapsed-us: u64,
+        end: option<session-end>,
         tx-bytes: u64,
         rx-bytes: u64,
+        tx-packets: u64,
+        rx-packets: u64,
     }
 
     variant session-event {
         opened(session-snapshot),
+        decided(session-snapshot),
         closed(session-snapshot),
         lagged(u64),
     }
@@ -582,7 +648,8 @@ interface engine {
         dns-client-config, dns-client, resolver, endpoint, engine-error, protocol-config, tun-config,
         ip-interface, ip-routing, ip-stack-builder, ip-stack, wireguard, wireguard-config, socket-hints, tailscale-config, tailscale,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
-        inbound, session-info, log-level, outbound-config, outbound, outbound-id,
+        inbound, session-info, log-level, log-field, outbound-config, outbound, outbound-id,
+        session-metrics, resource-counts, dispatch-metrics,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
@@ -857,8 +924,9 @@ interface engine {
     create-resolver: func(client: borrow<dns-client>) -> result<resolver, engine-error>;
     resolve-host: async func(resolver: borrow<resolver>, host: string) -> result<list<ip-address>, engine-error>;
 
-    /// Emit a structured log record through the host tracing sink.
-    log: func(level: log-level, message: string);
+    /// Emit a named event. Attributes are nested under fields.attributes in
+    /// JSON output. Later values replace duplicate keys. Non-finite reals become null.
+    log: func(level: log-level, event: string, message: string, fields: list<log-field>);
 
     /// Configure the default outbound used by standard `wasi:http/client@0.3.0.send`.
     /// Passing `none` clears it so standard `wasi:http` calls fail with `configuration-error`
@@ -867,6 +935,10 @@ interface engine {
 
     /// Send an HTTP request explicitly through a chosen outbound.
     send-http: async func(target: borrow<outbound>, req: http-request) -> result<http-response, http-error-code>;
+
+    metrics: func() -> session-metrics;
+    resources: func() -> resource-counts;
+    dispatch-statistics: func() -> dispatch-metrics;
 
     /// Snapshot active sessions or actively cancel one by id.
     sessions: func() -> list<session-snapshot>;

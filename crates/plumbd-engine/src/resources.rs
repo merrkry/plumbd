@@ -505,6 +505,15 @@ struct PoolRegistration {
     control: Arc<dyn ConnectionPool>,
 }
 
+/// Live registrations by shutdown tier, including resources still draining.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceCounts {
+    pub entry_points: u64,
+    pub networks: u64,
+    pub handlers: u64,
+    pub services: u64,
+}
+
 struct Entry {
     tier: Tier,
     control: Control,
@@ -553,6 +562,19 @@ impl Registry {
 
     pub(crate) fn stop_accepting(&self) {
         self.state.lock().accepting = false;
+    }
+
+    pub(crate) fn counts(&self) -> ResourceCounts {
+        let mut counts = ResourceCounts::default();
+        for entry in self.state.lock().entries.values() {
+            match entry.tier {
+                Tier::EntryPoint => counts.entry_points += 1,
+                Tier::Service => counts.services += 1,
+                Tier::Network => counts.networks += 1,
+                Tier::Handler => counts.handlers += 1,
+            }
+        }
+        counts
     }
 
     pub(crate) fn resource_count(&self) -> usize {

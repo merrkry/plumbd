@@ -204,20 +204,31 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
     assert_eq!(resp, b"wasi:hello");
     drop(client);
 
-    // Wait for opened + closed session events reported from the guest background task.
-    let mut saw_opened = false;
-    let mut saw_closed = false;
-    while !(saw_opened && saw_closed) {
+    let mut paths = Vec::new();
+    for _ in 0..3 {
         let (path, _) = tokio::time::timeout(Duration::from_secs(5), http_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        if path.starts_with("/event/opened/") {
-            saw_opened = true;
-        } else if path.starts_with("/event/closed/") {
-            saw_closed = true;
-        }
+        paths.push(path);
     }
+    let id = paths[0].strip_prefix("/event/opened/").unwrap();
+    assert_eq!(paths[1], format!("/event/decided/{id}/1/1"));
+    assert_eq!(paths[2], format!("/event/closed/{id}"));
+    let stats = instance.dispatch_statistics();
+    assert_eq!(
+        (stats.started, stats.queued, stats.delivered, stats.replies),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        (stats.batches, stats.largest_batch, stats.cancelled),
+        (1, 1, 0)
+    );
+    let metrics = instance.engine().metrics();
+    assert_eq!(
+        (metrics.traffic.tx_bytes, metrics.traffic.rx_bytes),
+        (5, 10)
+    );
 
     assert_eq!(
         instance.stop(stop_context()).await.unwrap(),
@@ -1216,6 +1227,16 @@ async fn wasi_policy_route_burst_exceeding_queue_capacity_completes_all() {
     for j in joins {
         j.await.unwrap();
     }
+
+    let stats = instance.dispatch_statistics();
+    assert_eq!(stats.started, BURST as u64);
+    assert_eq!(stats.queued, stats.started);
+    assert_eq!(stats.delivered, stats.queued);
+    assert_eq!(stats.replies, stats.delivered);
+    assert_eq!(stats.cancelled, 0);
+    assert!((1..=stats.delivered).contains(&stats.batches));
+    assert!((1..=32).contains(&stats.largest_batch));
+    assert!(stats.batches * stats.largest_batch >= stats.delivered);
 
     assert_eq!(
         instance.stop(stop_context()).await.unwrap(),

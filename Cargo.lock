@@ -2984,11 +2984,11 @@ dependencies = [
  "clap",
  "jiff 1.1.1",
  "plumbd-core",
+ "plumbd-logging",
  "plumbd-policy",
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3106,6 +3106,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plumbd-logging"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "plumbd-netstack"
 version = "0.1.0"
 dependencies = [
@@ -3132,6 +3141,7 @@ dependencies = [
  "rcgen",
  "redb",
  "rustls",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6142,6 +6152,7 @@ dependencies = [
  "libc",
  "plumbd-core",
  "plumbd-engine",
+ "plumbd-logging",
  "plumbd-proto",
  "proptest",
  "rcgen",
@@ -6150,7 +6161,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "x25519-dalek",
 ]
 

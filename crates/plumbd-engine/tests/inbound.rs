@@ -7,8 +7,8 @@ use plumbd_core::{
     BoxFuture, Context, DefaultPlatformHost, Endpoint, IncomingTcp, TcpConn, UdpConn, UdpFlow,
 };
 use plumbd_engine::{
-    Engine, EngineEvent, Handlers, Outcome, Result, Server, TcpHandler, TcpSession, Transports,
-    UdpHandler, UdpSession,
+    Engine, EngineEvent, Handlers, Outcome, Result, Server, SessionDecision, SessionEnd,
+    TcpHandler, TcpSession, Transports, UdpHandler, UdpSession,
 };
 #[cfg(feature = "socks5-inbound")]
 use plumbd_engine::{Protocol, StreamInput};
@@ -76,8 +76,23 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
         assert_eq!(open.origin, None);
         assert_eq!(open.source, Some(peer()));
         assert_eq!(open.destination, Endpoint::Ip(local()));
-        assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
+        let EngineEvent::SessionDecided(decided) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(decided.id, open.id);
+        assert_eq!(decided.decision, Some(SessionDecision::Reject));
+        let EngineEvent::SessionClosed(closed) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(closed.id, open.id);
+        assert_eq!(closed.end, Some(SessionEnd::Returned));
+        assert!(closed.elapsed_us >= closed.decision_us.unwrap());
     }
+    let stats = engine.metrics();
+    assert_eq!(
+        (stats.opened, stats.reject, stats.returned, stats.active),
+        (2, 2, 2, 0)
+    );
     handler.drain(None).await;
     assert!(matches!(
         engine
@@ -91,6 +106,17 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
             .await,
         Err(plumbd_engine::EngineError::Closed)
     ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(EngineEvent::SessionOpened(_))
+    ));
+    let EngineEvent::SessionClosed(failure) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(failure.decision, None);
+    assert_eq!(failure.stage, plumbd_engine::SessionStage::Deciding);
+    assert_eq!(failure.end, Some(SessionEnd::Closed));
+    assert_eq!(engine.metrics().failed, 1);
 }
 
 #[cfg(feature = "socks5-inbound")]
@@ -208,7 +234,17 @@ async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_sour
         Endpoint::Ip("192.0.2.3:80".parse().unwrap())
     );
     assert_eq!(open.origin, None);
-    assert_eq!(events.try_recv().unwrap(), EngineEvent::SessionClosed(open));
+    let EngineEvent::SessionDecided(decided) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(decided.id, open.id);
+    assert_eq!(decided.decision, Some(SessionDecision::Reject));
+    let EngineEvent::SessionClosed(closed) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(closed.id, open.id);
+    assert_eq!(closed.end, Some(SessionEnd::Completed));
+    assert!(closed.elapsed_us >= closed.decision_us.unwrap());
     assert!(events.is_empty());
 }
 

@@ -107,7 +107,12 @@ pub(super) async fn run(config: types::TunConfig, path: &str) -> Result<()> {
     } else {
         None
     };
-    engine::log(types::LogLevel::Info, "WireGuard path ready");
+    engine::log(
+        types::LogLevel::Info,
+        "wireguard_path_ready",
+        "WireGuard path ready",
+        &[],
+    );
     engine::shutdown_requested().await;
     if let Some(listener) = listener {
         listener.drain(None).await;
