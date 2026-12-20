@@ -13,10 +13,14 @@ pub(crate) fn view(source: &Bytes, data: &[u8]) -> Option<Bytes> {
     (end <= source.len()).then(|| source.slice(start..end))
 }
 
+pub(crate) fn min_tcp_view_len(frame_len: usize) -> usize {
+    frame_len / 4
+}
+
 /// Avoid retaining a large receive frame for a small slice of TCP payload.
 pub(crate) fn tcp_view(source: Option<&Bytes>, data: &[u8]) -> Option<Bytes> {
     source
-        .filter(|source| data.len() >= source.len() / 4)
+        .filter(|source| data.len() >= min_tcp_view_len(source.len()))
         .and_then(|source| view(source, data))
 }
 

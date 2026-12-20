@@ -1,10 +1,12 @@
 use crate::{
+    IpMeta, TransportProtocol, storage,
     transmit::Transmit,
     udp,
     worker::{self, Shared},
 };
 use bytes::Bytes;
 use plumbd_core::{CancelCause, Context as CoreContext, TcpCongestionControl, pool, queue};
+use plumbd_netstack::wire::TCP_HEADER_LEN;
 use std::{
     future::poll_fn,
     io,
@@ -56,11 +58,21 @@ impl PacketData {
 
     /// Let local sockets retain payload slices without copying the packet.
     #[inline]
-    pub(crate) fn make_shared(&mut self) {
-        if !matches!(self, Self::Bytes(_)) {
-            let owned = std::mem::replace(self, Self::Bytes(Bytes::new()));
-            *self = Self::Bytes(owned.into_bytes());
+    pub(crate) fn prepare_for_socket(&mut self, meta: &IpMeta) {
+        debug_assert!(!meta.is_fragment());
+        if matches!(self, Self::Bytes(_)) {
+            return;
         }
+        if meta.transport() == Some(TransportProtocol::Tcp) {
+            // TCP options can only reduce the payload. Avoid allocating a
+            // shared owner when even this upper bound is too small to retain.
+            let max_payload = meta.ip.payload_len().saturating_sub(TCP_HEADER_LEN);
+            if max_payload < storage::min_tcp_view_len(self.len()) {
+                return;
+            }
+        }
+        let owned = std::mem::replace(self, Self::Bytes(Bytes::new()));
+        *self = Self::Bytes(owned.into_bytes());
     }
 
     #[inline]
