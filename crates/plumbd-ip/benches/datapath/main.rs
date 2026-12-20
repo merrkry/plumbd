@@ -12,7 +12,7 @@ mod wan;
 use bench::{Result, Suite};
 use plumbd_core::TcpCongestionControl;
 use plumbd_ip::{IpCidr, IpInterface, IpStack, Route, RouteTable, Routing, TableId, memory};
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, time::Duration};
 
 const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -43,13 +43,17 @@ fn main() -> Result {
         .worker_threads(4)
         .enable_all()
         .build()?;
+    let lan = Duration::from_micros(500);
+    let wan50 = Duration::from_millis(50);
+    let wan100 = Duration::from_millis(100);
     for (name, rtt, sample) in [
-        ("tcp-wan-50ms-cubic", 50, Sample::Clean),
-        ("tcp-wan-100ms-cubic", 100, Sample::Clean),
-        ("tcp-wan-50ms-loss-cubic", 50, Sample::Loss),
+        ("tcp-lan-500us-cubic", lan, Sample::Clean),
+        ("tcp-wan-50ms-cubic", wan50, Sample::Clean),
+        ("tcp-wan-100ms-cubic", wan100, Sample::Clean),
+        ("tcp-wan-50ms-loss-cubic", wan50, Sample::Loss),
         (
             "tcp-wan-50ms-sustained-loss-cubic",
-            50,
+            wan50,
             Sample::SustainedLoss,
         ),
     ] {
@@ -59,7 +63,7 @@ fn main() -> Result {
     }
     // Isolate TCP flow control from congestion control on the in-memory link.
     suite.measure("tcp-wan-100ms-flow-control", "MiB/s", || {
-        rt.block_on(wan::tcp(100, Sample::Clean, TcpCongestionControl::None))
+        rt.block_on(wan::tcp(wan100, Sample::Clean, TcpCongestionControl::None))
     })?;
     for (label, count) in [("1-route", 1), ("10k-routes", 10_000)] {
         suite.measure(&format!("ip-forward-{label}"), "Kpps", || {
