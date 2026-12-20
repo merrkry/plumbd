@@ -166,6 +166,44 @@ fn parse_tcp_frame(raw: &[u8]) -> (FlowKey, ParsedTcp) {
     )
 }
 
+#[test]
+fn socket_frames_follow_the_tcp_view_threshold_without_tcp_options() {
+    let mut buffer = crate::ReceiveBuffer::default();
+    let mut shares = |raw: &[u8]| {
+        buffer.prepare(raw.len()).copy_from_slice(raw);
+        let mut data = crate::PacketData::Owned(buffer.publish(0..raw.len()));
+        let pointer = data.as_slice().as_ptr();
+        let meta = crate::IpMeta::parse(raw).unwrap();
+        data.prepare_for_socket(&meta);
+        assert_eq!(data.as_slice(), raw);
+        assert_eq!(data.as_slice().as_ptr(), pointer);
+        data.as_bytes().is_some()
+    };
+
+    for ipv6 in [false, true] {
+        let flow = test_flow(ipv6, 51000, 443);
+        // Without TCP options the upper bound is the exact payload length.
+        for len in 0..=64 {
+            let frame = build_tcp_segment(flow, 10, Some(1), TcpControl::None, &[7; 64][..len]);
+            let payload = &frame[frame.len() - len..];
+            let retained = crate::storage::tcp_view(Some(&frame), payload).is_some();
+            assert_eq!(shares(&frame), retained, "ipv6={ipv6}, payload={len}");
+        }
+
+        // Padding counts toward retained bytes but cannot carry TCP data.
+        let frame = build_tcp_segment(flow, 10, Some(1), TcpControl::None, &[7; 32]);
+        let mut padded = frame.to_vec();
+        padded.resize(256, 0);
+        assert!(shares(&frame));
+        assert!(!shares(&padded));
+
+        let frames = udp::Encoder::new(1500, 1)
+            .encode(flow.source, flow.destination, &[])
+            .unwrap();
+        assert!(shares(&frames[0]));
+    }
+}
+
 struct Active(Arc<AtomicUsize>);
 
 impl Active {

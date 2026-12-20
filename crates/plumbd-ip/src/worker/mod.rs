@@ -458,7 +458,7 @@ impl Worker {
                     meta.ip.dst_addr(),
                 );
                 if !rejected {
-                    frame.data.make_shared();
+                    frame.data.prepare_for_socket(meta);
                     let parsed = meta.bind(frame.as_slice());
                     if let Some(packet) = parsed.decode(decoder, now) {
                         self.packet(packet, Some(&frame), None, false, queue_owner, now)?;
@@ -534,7 +534,7 @@ impl Worker {
                     return Ok(());
                 }
             };
-            frame.data.make_shared();
+            frame.data.prepare_for_socket(meta);
             let parsed = meta.bind(frame.as_slice());
             if let Some(packet) = parsed.decode(decoder, now) {
                 let local = matches!(decision, Decision::Local);
