@@ -1,6 +1,6 @@
 use super::{LOCAL, Result, Traffic, stream};
 use bytes::Bytes;
-use plumbd_core::{Context, Endpoint};
+use plumbd_core::{Context, Endpoint, UdpFlow, queue};
 use plumbd_engine::Outbound;
 use std::{
     io,
@@ -83,6 +83,34 @@ pub(super) async fn echo(socket: UdpSocket) -> io::Result<()> {
         let (n, peer) = socket.recv_from(&mut buf).await?;
         assert_eq!(socket.send_to(&buf[..n], peer).await?, n);
     }
+}
+
+// Measure the handoff between tasks without the loopback sockets or codecs.
+pub(super) async fn udp_flow() -> Result<f64> {
+    const ROUNDS: usize = 4096;
+    let packets: Vec<_> = (0..=u8::MAX)
+        .map(|id| Bytes::from(vec![id; 1200]))
+        .collect();
+    let expected = packets.clone();
+    let (mut sender, mut receiver) = UdpFlow::pair(queue::INITIAL_BYTES);
+    let start = Instant::now();
+    let reader = tokio::spawn(async move {
+        let mut received = 0;
+        while let Some(packet) = receiver.recv().await {
+            assert_eq!(packet, expected[received % expected.len()]);
+            received += 1;
+        }
+        received
+    });
+    for _ in 0..ROUNDS {
+        for packet in &packets {
+            sender.send(packet.clone()).await?;
+        }
+    }
+    drop(sender);
+    let received = reader.await?;
+    assert_eq!(received, ROUNDS * packets.len());
+    Ok(received as f64 / start.elapsed().as_secs_f64() / 1000.)
 }
 
 pub(super) async fn udp(outbound: &Outbound, addr: SocketAddr, window: usize) -> Result<f64> {
