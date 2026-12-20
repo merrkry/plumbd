@@ -3,7 +3,7 @@
 use crate::{
     DnsError, Result,
     cache::{Admission, CacheHandle, PendingQuery, ResponseCache, can_share},
-    transport::{Transport, run_with_deadline},
+    transport::{ExchangeError, Transport, run_with_deadline},
 };
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
@@ -89,7 +89,7 @@ impl DnsClientInner {
             .map_err(|_| CoreError::Closed)?;
         // A previous exchange may have filled the cache since our first miss.
         if let Some(hit) = cache.get(&request) {
-            query.finish(Ok(hit));
+            query.finish(hit);
             return Ok(());
         }
         let client = self.clone();
@@ -115,9 +115,17 @@ impl DnsClientInner {
         if Instant::now() >= deadline {
             return Err(DnsError::Timeout);
         }
-        let response = self.transport.exchange(ctx, request, deadline).await?;
-        cache.insert(request, &response);
-        Ok(response)
+        match self.transport.exchange(ctx, request, deadline).await {
+            Ok(response) => {
+                cache.insert(request, &response);
+                Ok(response)
+            }
+            Err(ExchangeError::ResponseTimeout) => {
+                cache.insert_timeout(request);
+                Err(DnsError::Timeout)
+            }
+            Err(ExchangeError::Other(err)) => Err(err),
+        }
     }
 }
 
@@ -177,7 +185,7 @@ impl DnsClient {
         }
         let cache = self.cache();
         if let Some(hit) = cache.get(&request) {
-            return Ok(hit);
+            return hit;
         }
         let deadline = Instant::now() + self.inner.timeout;
         // Keep the transport and subscription futures off the cache-hit path.

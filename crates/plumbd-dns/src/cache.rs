@@ -4,11 +4,12 @@ mod pending;
 
 pub(crate) use pending::{Admission, PendingQuery};
 
+use crate::DnsError;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, Name, RData, RecordType},
 };
-use moka::{Expiry, sync::Cache};
+use moka::{Expiry, ops::compute::Op, sync::Cache};
 use parking_lot::RwLock;
 use std::{
     sync::Arc,
@@ -35,10 +36,32 @@ struct CacheKey {
 }
 
 #[derive(Clone)]
+pub(crate) enum CachedResponse {
+    Reply(Arc<Message>),
+    Timeout,
+}
+
+impl CachedResponse {
+    pub(crate) fn message(&self) -> crate::Result<&Message> {
+        match self {
+            Self::Reply(reply) => Ok(reply),
+            Self::Timeout => Err(DnsError::Timeout),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct CacheEntry {
-    message: Arc<Message>,
+    response: CachedResponse,
     inserted: Instant,
     ttl: Duration,
+}
+
+impl CacheEntry {
+    fn age(&self) -> Option<Duration> {
+        let age = self.inserted.elapsed();
+        (age < self.ttl).then_some(age)
+    }
 }
 
 struct EntryExpiry;
@@ -79,6 +102,21 @@ impl Generation {
             pending: pending::Queries::default(),
         }
     }
+
+    fn remember_failure(&self, key: CacheKey, response: CachedResponse) {
+        // Independent retries can overlap after a transaction-specific reply.
+        // Never replace a live answer or extend an existing failure.
+        self.entries.entry(key).and_compute_with(|current| {
+            if current.is_some_and(|entry| entry.value().age().is_some()) {
+                return Op::Nop;
+            }
+            Op::Put(CacheEntry {
+                response,
+                inserted: Instant::now(),
+                ttl: Duration::from_secs(1), // RFC 9520 §3.2 minimum
+            })
+        });
+    }
 }
 
 /// Generation-pinned handle to the active cache instance at the time a query
@@ -94,29 +132,27 @@ impl CacheHandle {
         self.cache.is_some()
     }
 
-    fn lookup(&self, key: &CacheKey) -> Option<(Arc<Message>, Duration)> {
+    fn lookup(&self, key: &CacheKey) -> Option<(CachedResponse, Duration)> {
         let cache = self.cache.as_ref()?;
         let entry = cache.entries.get(key)?;
-        let elapsed = entry.inserted.elapsed();
-        if elapsed >= entry.ttl {
-            cache.entries.invalidate(key);
-            return None;
-        }
-        Some((entry.message, elapsed))
+        let elapsed = entry.age()?;
+        Some((entry.response, elapsed))
     }
 
-    pub(crate) fn get(&self, request: &Message) -> Option<Message> {
+    pub(crate) fn get(&self, request: &Message) -> Option<crate::Result<Message>> {
         self.cache.as_ref()?;
-        let (message, elapsed) = self.lookup(&cache_key(request)?)?;
-        let aged_secs = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
-        let mut response = (*message).clone();
-        response.metadata.id = request.metadata.id;
-        response.queries = request.queries.clone();
-        age_message(&mut response, aged_secs);
-        Some(response)
+        let (cached, elapsed) = self.lookup(&cache_key(request)?)?;
+        Some(cached.message().map(|message| {
+            let aged_secs = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
+            let mut response = message.clone();
+            response.metadata.id = request.metadata.id;
+            response.queries = request.queries.clone();
+            age_message(&mut response, aged_secs);
+            response
+        }))
     }
 
-    pub(crate) fn address_responses(&self, name: NameKey) -> Option<[Arc<Message>; 2]> {
+    pub(crate) fn address_responses(&self, name: NameKey) -> Option<[CachedResponse; 2]> {
         self.cache.as_ref()?;
         // The resolver sends plain recursive IN queries. It consumes only
         // response codes and addresses, so it can share the unaged messages.
@@ -135,26 +171,36 @@ impl CacheHandle {
         Some([v6, v4])
     }
 
-    pub(crate) fn insert(&self, request: &Message, response: &Message) {
-        let Some(cache) = self.cache.as_ref() else {
-            return;
-        };
+    fn writable_entry(&self, request: &Message) -> Option<(&Generation, CacheKey)> {
+        let cache = self.cache.as_ref()?;
         // Skip work if `ResponseCache::clear()` already detached this instance
         // and no other handle references it.
         if Arc::strong_count(cache) <= 1 {
-            return;
+            return None;
         }
-        let Some(key) = cache_key(request) else {
+        Some((cache, cache_key(request)?))
+    }
+
+    pub(crate) fn insert_timeout(&self, request: &Message) {
+        if let Some((cache, key)) = self.writable_entry(request) {
+            cache.remember_failure(key, CachedResponse::Timeout);
+        }
+    }
+
+    pub(crate) fn insert(&self, request: &Message, response: &Message) {
+        let Some((cache, key)) = self.writable_entry(request) else {
             return;
         };
         if !can_share(response) {
             return;
         }
-        if !matches!(
-            response.metadata.response_code,
-            ResponseCode::NoError | ResponseCode::NXDomain
-        ) {
-            return;
+        match response.metadata.response_code {
+            ResponseCode::NoError | ResponseCode::NXDomain => {}
+            ResponseCode::ServFail if !has_records(response) => {
+                cache.remember_failure(key, CachedResponse::Reply(Arc::new(response.clone())));
+                return;
+            }
+            _ => return,
         }
 
         let Some(ttl_secs) = compute_ttl(&key, response) else {
@@ -172,14 +218,13 @@ impl CacheHandle {
                 }
             }
         }
-        cache.entries.insert(
-            key,
-            CacheEntry {
-                message: Arc::new(stored),
+        cache.entries.entry(key).and_compute_with(|_| {
+            Op::Put(CacheEntry {
+                response: CachedResponse::Reply(Arc::new(stored)),
                 inserted: Instant::now(),
                 ttl: Duration::from_secs(u64::from(ttl_secs)),
-            },
-        );
+            })
+        });
     }
 }
 
@@ -255,6 +300,12 @@ impl NameKey {
     }
 }
 
+fn has_records(message: &Message) -> bool {
+    !message.answers.is_empty()
+        || !message.authorities.is_empty()
+        || !message.additionals.is_empty()
+}
+
 fn cache_key(request: &Message) -> Option<CacheKey> {
     if request.metadata.message_type != MessageType::Query
         || request.metadata.op_code != OpCode::Query
@@ -262,9 +313,7 @@ fn cache_key(request: &Message) -> Option<CacheKey> {
         || request.metadata.truncation
         || request.metadata.response_code != ResponseCode::NoError
         || request.signature.is_some()
-        || !request.answers.is_empty()
-        || !request.authorities.is_empty()
-        || !request.additionals.is_empty()
+        || has_records(request)
     {
         return None;
     }
@@ -413,6 +462,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn failures_only_suppress_matching_plain_queries_for_one_second() {
+        let cache = ResponseCache::new(16);
+        let handle = cache.snapshot();
+        let query = make_query(1, "example.test.", RecordType::A);
+        let mut reply = query.clone();
+        reply.metadata.message_type = MessageType::Response;
+        reply.metadata.response_code = ResponseCode::Refused;
+        handle.insert(&query, &reply);
+        assert!(handle.get(&query).is_none());
+
+        reply.metadata.response_code = ResponseCode::ServFail;
+        reply.add_authority(Record::from_rdata(
+            Name::from_ascii("example.test.").unwrap(),
+            60,
+            RData::SOA(SOA::new(Name::root(), Name::root(), 1, 60, 60, 60, 5)),
+        ));
+        handle.insert(&query, &reply);
+        assert!(handle.get(&query).is_none());
+
+        reply.authorities.clear();
+        handle.insert(&query, &reply);
+        let mut different = query.clone();
+        different.metadata.checking_disabled = true;
+        assert!(handle.get(&different).is_none());
+
+        // A late timeout for the same key preserves both the reply and its expiry.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        handle.insert_timeout(&query);
+        assert_eq!(
+            handle.get(&query).unwrap().unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(handle.get(&query).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cache_ages_positive_and_negative_soa_ttls_and_expires() {
         let cache = ResponseCache::new(64);
         let handle = cache.snapshot();
@@ -429,7 +515,7 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(20)).await;
         let req2 = make_query(99, "example.com.", RecordType::A);
-        let hit = cache.snapshot().get(&req2).unwrap();
+        let hit = cache.snapshot().get(&req2).unwrap().unwrap();
         assert_eq!(hit.metadata.id, 99);
         assert_eq!(hit.queries[0].name().to_ascii(), "example.com.");
         assert_eq!(hit.answers[0].ttl, 40);
@@ -457,7 +543,7 @@ mod tests {
         cache.snapshot().insert(&nx_req, &nx_resp);
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        let nx_hit = cache.snapshot().get(&nx_req).unwrap();
+        let nx_hit = cache.snapshot().get(&nx_req).unwrap().unwrap();
         assert_eq!(nx_hit.authorities[0].ttl, 10);
         tokio::time::advance(Duration::from_secs(11)).await;
         assert!(cache.snapshot().get(&nx_req).is_none());
@@ -495,7 +581,7 @@ mod tests {
         // Nor may it overwrite a post-reset entry if a fresh answer arrived first.
         post_reset.insert(&req, &fresh_resp);
         pre_reset.insert(&req, &stale_resp);
-        let hit = cache.snapshot().get(&req).unwrap();
+        let hit = cache.snapshot().get(&req).unwrap().unwrap();
         assert_eq!(
             hit.answers[0].data,
             RData::A(A(Ipv4Addr::new(203, 0, 113, 9)))

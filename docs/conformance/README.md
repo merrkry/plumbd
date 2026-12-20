@@ -7,6 +7,7 @@ Describe only protocol behavior that a peer can observe. Leave out internal crat
 ## Notes
 
 - [AnyTLS](anytls.md)
+- [DNS](dns.md)
 - [Happy Eyeballs](happy-eyeballs.md)
 - [HTTP CONNECT](http.md)
 - [Hysteria 2](hysteria2.md)

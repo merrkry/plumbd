@@ -86,10 +86,12 @@ fn cached_stream(cache: &CacheHandle, name: NameKey) -> Option<ResolveStream> {
     Some(
         [(RecordType::AAAA, v6), (RecordType::A, v4)]
             .into_iter()
-            .filter_map(|(rtype, msg)| match addresses(&msg, rtype) {
-                Ok(ips) if ips.is_empty() => None,
-                Ok(ips) => Some(ResolveEvent::Addresses(ips)),
-                Err(err) => Some(ResolveEvent::Error(err.to_string())),
+            .filter_map(|(rtype, cached)| {
+                match cached.message().and_then(|msg| addresses(msg, rtype)) {
+                    Ok(ips) if ips.is_empty() => None,
+                    Ok(ips) => Some(ResolveEvent::Addresses(ips)),
+                    Err(err) => Some(ResolveEvent::Error(err.to_string())),
+                }
             })
             .collect(),
     )
@@ -179,6 +181,20 @@ mod tests {
         );
         assert_eq!(stream.next().await, None);
         tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(cached().is_none());
+
+        cache.snapshot().insert_timeout(&query);
+        let mut stream = cached().unwrap();
+        assert_eq!(
+            stream.next().await,
+            Some(ResolveEvent::Error(DnsError::Timeout.to_string()))
+        );
+        assert_eq!(
+            stream.next().await,
+            Some(ResolveEvent::Addresses(vec![ip.into()]))
+        );
+        assert_eq!(stream.next().await, None);
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(cached().is_none());
 
         negative.metadata.response_code = ResponseCode::NoError;
