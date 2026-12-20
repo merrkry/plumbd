@@ -508,7 +508,10 @@ impl<T: Delivery> StreamProducer<PolicyState> for Requests<T> {
                 Poll::Pending => return Poll::Pending,
             }
         };
-        let mut batch = Vec::with_capacity(limit);
+        // The first item is already out of the queue. Round up so that a
+        // growing batch can double without skipping past 32 slots.
+        let ready = self.0.len() + 1;
+        let mut batch = Vec::with_capacity(ready.next_power_of_two().min(limit));
         batch.push(first);
         while batch.len() < limit {
             match self.0.try_recv() {
