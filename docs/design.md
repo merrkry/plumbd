@@ -30,4 +30,6 @@ With host permission, policy can bypass Plumbd's outbounds and resolvers to use 
 
 Resource lifetimes follow ownership. Policy can retain the resources it acquires across handler calls or transfer ownership to the datapath.
 
+Cancelling a request stops delivery of the result to that caller. The resource that accepted the request decides whether to finish the work.
+
 Termination follows two distinct intents: **abort** stops immediately and discards pending work, while **drain** stops accepting new work and finishes already accepted work gracefully, falling back to abort if completion fails.

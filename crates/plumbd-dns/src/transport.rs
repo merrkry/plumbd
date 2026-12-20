@@ -257,7 +257,7 @@ fn validate_response(request: &Message, mut response: Message) -> Result<Message
     Ok(response)
 }
 
-async fn run_with_deadline<T>(
+pub(crate) async fn run_with_deadline<T>(
     ctx: &Context,
     deadline: Instant,
     fut: impl Future<Output = Result<T>>,
@@ -353,39 +353,11 @@ struct SingleFlightEntry<T> {
     value: T,
 }
 
-#[derive(Clone)]
-enum DialError {
-    Timeout,
-    Cancelled(CancelCause),
-    Closed,
-    Other(String),
-}
-
-impl DialError {
-    fn from_dns(err: &DnsError) -> Self {
-        match err {
-            DnsError::Timeout => Self::Timeout,
-            DnsError::Core(CoreError::Cancelled(cause)) => Self::Cancelled(cause.clone()),
-            DnsError::Core(CoreError::Closed) => Self::Closed,
-            other => Self::Other(other.to_string()),
-        }
-    }
-
-    fn to_dns(&self) -> DnsError {
-        match self {
-            Self::Timeout => DnsError::Timeout,
-            Self::Cancelled(cause) => DnsError::Core(CoreError::Cancelled(cause.clone())),
-            Self::Closed => DnsError::Core(CoreError::Closed),
-            Self::Other(msg) => DnsError::Io(io::Error::other(msg.clone())),
-        }
-    }
-}
-
 enum SingleFlightDial<T> {
     Pending,
     Ready(SingleFlightEntry<T>),
     Reset,
-    Failed(DialError),
+    Failed(DnsError),
 }
 
 enum SingleFlightSlot<T> {
@@ -492,15 +464,17 @@ impl<T: Clone> SingleFlightState<T> {
         }
     }
 
-    fn finish_err(&mut self, generation: u64, err: &DnsError) -> SingleFlightDial<T> {
+    fn finish_err(&mut self, generation: u64, err: DnsError) -> SingleFlightDial<T> {
         if self.is_connecting_gen(generation) {
             self.slot = SingleFlightSlot::Empty;
-            SingleFlightDial::Failed(DialError::from_dns(err))
-        } else if self.draining {
-            SingleFlightDial::Failed(DialError::from_dns(err))
-        } else {
-            SingleFlightDial::Reset
+        } else if !self.draining {
+            return SingleFlightDial::Reset;
         }
+        // Keep the pool's I/O error boundary for connection setup failures.
+        SingleFlightDial::Failed(match err {
+            DnsError::Timeout | DnsError::Core(CoreError::Cancelled(_) | CoreError::Closed) => err,
+            other => DnsError::Io(io::Error::other(other.to_string())),
+        })
     }
 
     fn clear_connecting(&mut self, generation: u64) {
@@ -582,15 +556,8 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
                     // first caller's context so cancelling one caller does not abort
                     // sibling waiters, while `reset_pools()` can still abort stale dials.
                     if let Err(cause) = self.owner_ctx.spawn(async move {
-                        let dial_res = match dial_ctx
-                            .run(tokio::time::timeout(SHARED_DIAL_TIMEOUT, dial_fut))
-                            .await
-                        {
-                            Ok(Ok(res)) => res,
-                            Ok(Err(_)) => Err(DnsError::Timeout),
-                            Err(cause) => Err(DnsError::Core(CoreError::Cancelled(cause))),
-                        };
-
+                        let deadline = Instant::now() + SHARED_DIAL_TIMEOUT;
+                        let dial_res = run_with_deadline(&dial_ctx, deadline, dial_fut).await;
                         match dial_res {
                             Ok(value) => {
                                 let outcome = pool
@@ -604,7 +571,7 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
                                     Err((stale, draining)) => {
                                         drop(stale);
                                         let _ = tx.send(if draining {
-                                            SingleFlightDial::Failed(DialError::Closed)
+                                            SingleFlightDial::Failed(CoreError::Closed.into())
                                         } else {
                                             SingleFlightDial::Reset
                                         });
@@ -612,7 +579,7 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
                                 }
                             }
                             Err(err) => {
-                                let state = pool.state.lock().finish_err(generation, &err);
+                                let state = pool.state.lock().finish_err(generation, err);
                                 let _ = tx.send(state);
                             }
                         }
@@ -636,7 +603,7 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
                             return Ok(WaitOutcome::Ready(entry.clone()));
                         }
                         SingleFlightDial::Reset => return Ok(WaitOutcome::Reset),
-                        SingleFlightDial::Failed(err) => return Err(err.to_dns()),
+                        SingleFlightDial::Failed(err) => return Err(err.for_waiter()),
                     }
                     if rx.changed().await.is_err() {
                         return Err(DnsError::Core(CoreError::Closed));

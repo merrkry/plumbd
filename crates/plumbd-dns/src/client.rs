@@ -2,16 +2,16 @@
 
 use crate::{
     DnsError, Result,
-    cache::{CacheHandle, ResponseCache},
-    transport::Transport,
+    cache::{Admission, CacheHandle, PendingQuery, ResponseCache, can_share},
+    transport::{Transport, run_with_deadline},
 };
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
     rr::RecordType,
 };
-use plumbd_core::{AnyDialer, Context, Endpoint};
+use plumbd_core::{AnyDialer, Context, CoreError, Endpoint};
 use std::{sync::Arc, time::Duration};
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_CACHE_CAPACITY: u64 = 4096;
@@ -59,10 +59,66 @@ impl DnsConfig {
     }
 }
 
+// Bound client-owned work even across network resets. Joining an existing
+// query needs no additional slot.
+const MAX_ACTIVE_QUERIES: usize = 1024;
+
 struct DnsClientInner {
+    owner: Context,
+    slots: Arc<Semaphore>,
     timeout: Duration,
     cache: ResponseCache,
     transport: Transport,
+}
+
+impl DnsClientInner {
+    async fn start(
+        self: &Arc<Self>,
+        query: PendingQuery,
+        request: Message,
+        cache: CacheHandle,
+        deadline: Instant,
+    ) -> Result<()> {
+        // Register before queuing so identical requests share one slot even
+        // under load. Only admitted work may outlive the caller.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Closed)?;
+        // A previous exchange may have filled the cache since our first miss.
+        if let Some(hit) = cache.get(&request) {
+            query.finish(Ok(hit));
+            return Ok(());
+        }
+        let client = self.clone();
+        self.owner
+            .spawn(async move {
+                let _slot = slot;
+                let result = client
+                    .fetch(&client.owner, &request, &cache, deadline)
+                    .await;
+                query.finish(result);
+            })
+            .map_err(CoreError::Cancelled)?;
+        Ok(())
+    }
+
+    async fn fetch(
+        &self,
+        ctx: &Context,
+        request: &Message,
+        cache: &CacheHandle,
+        deadline: Instant,
+    ) -> Result<Message> {
+        if Instant::now() >= deadline {
+            return Err(DnsError::Timeout);
+        }
+        let response = self.transport.exchange(ctx, request, deadline).await?;
+        cache.insert(request, &response);
+        Ok(response)
+    }
 }
 
 #[derive(Clone)]
@@ -101,9 +157,11 @@ impl DnsClient {
                 "DNS timeout overflows clock".into(),
             ));
         }
-        let transport = Transport::new(config.upstream, carrier, owner_ctx)?;
+        let transport = Transport::new(config.upstream, carrier, owner_ctx.clone())?;
         Ok(Self {
             inner: Arc::new(DnsClientInner {
+                owner: owner_ctx,
+                slots: Arc::new(Semaphore::new(MAX_ACTIVE_QUERIES)),
                 timeout: config.timeout,
                 cache: ResponseCache::new(config.cache_capacity),
                 transport,
@@ -114,15 +172,56 @@ impl DnsClient {
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
     pub async fn exchange_message(&self, ctx: &Context, request: Message) -> Result<Message> {
         validate_query(&request)?;
+        if let Some(cause) = ctx.cause() {
+            return Err(CoreError::Cancelled(cause).into());
+        }
         let cache = self.cache();
         if let Some(hit) = cache.get(&request) {
             return Ok(hit);
         }
         let deadline = Instant::now() + self.inner.timeout;
-        // Keep the transport future out of the state carried by cache hits.
-        let response = Box::pin(self.inner.transport.exchange(ctx, &request, deadline)).await?;
-        cache.insert(&request, &response);
-        Ok(response)
+        // Keep the transport and subscription futures off the cache-hit path.
+        Box::pin(run_with_deadline(
+            ctx,
+            deadline,
+            self.exchange_miss(ctx, request, cache, deadline),
+        ))
+        .await
+    }
+
+    async fn exchange_miss(
+        &self,
+        ctx: &Context,
+        request: Message,
+        cache: CacheHandle,
+        deadline: Instant,
+    ) -> Result<Message> {
+        loop {
+            let reply = match cache.subscribe(&request) {
+                Admission::Independent => break,
+                Admission::Start(query, reply) => {
+                    self.inner.start(query, request, cache, deadline).await?;
+                    return reply.wait().await.ok_or(CoreError::Closed)?;
+                }
+                Admission::Join(reply) => reply,
+            };
+            // The caller waiting for a slot may have left before dispatch.
+            // A completed upstream failure is a result and is never retried here.
+            let Some(result) = reply.wait().await else {
+                continue;
+            };
+            let mut response = result?;
+            if !can_share(&response) {
+                break;
+            }
+            response.metadata.id = request.metadata.id;
+            response.queries = request.queries;
+            return Ok(response);
+        }
+
+        // A non-shareable query or reply needs its own transaction. Waiting
+        // for the original reply does not extend the caller's deadline.
+        self.inner.fetch(ctx, &request, &cache, deadline).await
     }
 
     pub(crate) fn cache(&self) -> CacheHandle {
@@ -161,3 +260,6 @@ fn validate_query(request: &Message) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

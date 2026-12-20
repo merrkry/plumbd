@@ -1320,7 +1320,14 @@ async fn cancelled_routes_release_pending_imports_and_keep_transferred_connectio
     let probe = async {
         let listen = String::from_utf8(reports.recv().await.unwrap().1).unwrap();
         let mut saved = None;
-        for operation in ["CONNECT", "GET", "resolve", "exchange"] {
+        for (operation, cached) in [
+            ("CONNECT", false),
+            ("GET", false),
+            ("resolve", false),
+            ("exchange", false),
+            ("resolve", true),
+            ("exchange", true),
+        ] {
             let _client = TcpStream::connect(&listen).await.unwrap();
             if operation == "CONNECT" {
                 let (mut socket, _) = peer.accept().await.unwrap();
@@ -1329,7 +1336,13 @@ async fn cancelled_routes_release_pending_imports_and_keep_transferred_connectio
                 assert_eq!(&marker, b"saved");
                 saved = Some(socket);
             }
+            let route_lifetime = if cached {
+                Some(peer.accept().await.unwrap().0)
+            } else {
+                None
+            };
             let (mut socket, _) = peer.accept().await.unwrap();
+            let mut replies = Vec::new();
             match operation {
                 "CONNECT" | "GET" => assert_eq!(
                     read_http_request_head_and_body(&mut socket).await.0,
@@ -1342,16 +1355,28 @@ async fn cancelled_routes_release_pending_imports_and_keep_transferred_connectio
                         let mut query = vec![0; len.into()];
                         socket.read_exact(&mut query).await.unwrap();
                         assert!(query.windows(7).any(|w| w == b"pending"));
+                        if cached {
+                            // Echo the question as an empty NOERROR response.
+                            query[2] |= 0x80;
+                            replies.extend(len.to_be_bytes());
+                            replies.extend(query);
+                        }
                     }
                 }
             }
             let sessions = instance.engine().sessions();
             assert_eq!(sessions.len(), 1);
             assert!(instance.engine().close_session(sessions[0].id));
+            if let Some(mut route) = route_lifetime {
+                // The guest must release the route before DNS has answered.
+                // Its last client handle starts a drain that finishes on reply.
+                assert_eq!(route.read(&mut [0]).await.unwrap(), 0);
+                socket.write_all(&replies).await.unwrap();
+            }
             assert_eq!(
                 socket.read(&mut [0]).await.unwrap(),
                 0,
-                "{operation} still running"
+                "{operation} still running (cached={cached})"
             );
         }
         let mut saved = saved.unwrap();

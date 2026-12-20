@@ -43,3 +43,35 @@ impl From<ProtoError> for DnsError {
         }
     }
 }
+
+impl DnsError {
+    // Each waiter receives an owned error. Preserve the category used by the
+    // policy boundary, including the OS error code when one is available.
+    fn for_waiter(&self) -> Self {
+        fn copy_io(err: &io::Error) -> io::Error {
+            type SharedError = std::sync::Arc<dyn std::error::Error + Send + Sync>;
+            if let Some(inner) = err.get_ref().and_then(|e| e.downcast_ref::<SharedError>()) {
+                return io::Error::new(err.kind(), inner.clone());
+            }
+            err.raw_os_error().map_or_else(
+                || io::Error::new(err.kind(), err.to_string()),
+                io::Error::from_raw_os_error,
+            )
+        }
+
+        match self {
+            Self::InvalidConfig(msg) => Self::InvalidConfig(msg.clone()),
+            Self::Protocol(msg) => Self::Protocol(msg.clone()),
+            Self::Timeout => Self::Timeout,
+            Self::Io(err) => Self::Io(copy_io(err)),
+            Self::Core(err) => Self::Core(match err {
+                CoreError::Closed => CoreError::Closed,
+                CoreError::Cancelled(cause) => CoreError::Cancelled(cause.clone()),
+                CoreError::InvalidTarget(msg) => CoreError::InvalidTarget(msg.clone()),
+                CoreError::UnsupportedTransport(msg) => CoreError::UnsupportedTransport(msg),
+                CoreError::Unsupported(msg) => CoreError::Unsupported(msg),
+                CoreError::Io(err) => CoreError::Io(copy_io(err)),
+            }),
+        }
+    }
+}
