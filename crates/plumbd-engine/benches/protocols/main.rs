@@ -291,6 +291,7 @@ fn main() -> Result {
         .worker_threads(4)
         .enable_all()
         .build()?;
+    suite.measure("udp-flow", "Kpps", || rt.block_on(traffic::udp_flow()))?;
     for (name, proxy, traffic) in [
         ("ss2022-udp-aes128", Ss(Aes128Gcm), Echo),
         ("ss2022-udp-aes256", Ss(Aes256Gcm), Echo),

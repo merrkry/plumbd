@@ -107,15 +107,23 @@ impl From<TryRecvError> for io::Error {
     }
 }
 
+// Both ends update the byte and operation counts on every transfer. Keep
+// these writes on one cache line, away from the limit and wakeup flags.
+#[repr(align(64))]
+#[derive(Default)]
+struct Accounting {
+    bytes: AtomicUsize,
+    ops: AtomicU32,
+    completed: AtomicUsize,
+    updated: AtomicU64,
+    refreshing: AtomicBool,
+}
+
 struct Shared<T> {
     items: SegQueue<(T, usize)>,
+    accounting: Accounting,
     initial: usize,
     epoch: Instant,
-    updated: AtomicU64,
-    completed: AtomicUsize,
-    refreshing: AtomicBool,
-    ops: AtomicU32,
-    bytes: AtomicUsize,
     senders: AtomicUsize,
     closed: AtomicBool,
     target: AtomicUsize,
@@ -129,23 +137,24 @@ struct Shared<T> {
 impl<T> Shared<T> {
     #[inline]
     fn refresh_maybe(&self) {
-        if (self.ops.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+        if (self.accounting.ops.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
             self.refresh();
         }
     }
 
     fn refresh(&self) {
+        let accounting = &self.accounting;
         let now = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let updated = self.updated.load(Ordering::Acquire);
+        let updated = accounting.updated.load(Ordering::Acquire);
         let elapsed = now.saturating_sub(updated);
         if elapsed < FEEDBACK_INTERVAL.as_nanos() as u64
-            || self.refreshing.swap(true, Ordering::Acquire)
+            || accounting.refreshing.swap(true, Ordering::Acquire)
         {
             return;
         }
-        let elapsed = now.saturating_sub(self.updated.load(Ordering::Relaxed));
+        let elapsed = now.saturating_sub(accounting.updated.load(Ordering::Relaxed));
         if elapsed >= FEEDBACK_INTERVAL.as_nanos() as u64 {
-            let completed = self.completed.swap(0, Ordering::AcqRel);
+            let completed = accounting.completed.swap(0, Ordering::AcqRel);
             let target = feedback_target(
                 completed,
                 elapsed as u128,
@@ -153,14 +162,14 @@ impl<T> Shared<T> {
                 self.initial,
             );
             self.target.store(target, Ordering::Release);
-            self.updated.store(now, Ordering::Release);
+            accounting.updated.store(now, Ordering::Release);
         }
-        self.refreshing.store(false, Ordering::Release);
+        accounting.refreshing.store(false, Ordering::Release);
     }
 
     #[inline]
     fn release(&self, cost: usize) {
-        let old = self.bytes.fetch_sub(cost, Ordering::SeqCst);
+        let old = self.accounting.bytes.fetch_sub(cost, Ordering::SeqCst);
         debug_assert!(old >= cost);
     }
 
@@ -251,13 +260,9 @@ pub struct Receiver<T> {
 pub fn channel<T>(initial: usize, size: fn(&T) -> usize) -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Shared {
         items: SegQueue::new(),
+        accounting: Accounting::default(),
         initial,
         epoch: Instant::now(),
-        updated: AtomicU64::new(0),
-        completed: AtomicUsize::new(0),
-        refreshing: AtomicBool::new(false),
-        ops: AtomicU32::new(0),
-        bytes: AtomicUsize::new(0),
         senders: AtomicUsize::new(1),
         closed: AtomicBool::new(false),
         target: AtomicUsize::new(initial),
@@ -329,6 +334,7 @@ impl<T> Sender<T> {
             let target = self.0.target.load(Ordering::Acquire);
             if self
                 .0
+                .accounting
                 .bytes
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
                     if (used != 0 || !single) && cost > target.saturating_sub(used) {
@@ -517,7 +523,10 @@ impl<T> Receiver<T> {
     #[inline]
     fn complete(&mut self, cost: usize) {
         self.shared.release(cost);
-        self.shared.completed.fetch_add(cost, Ordering::Relaxed);
+        self.shared
+            .accounting
+            .completed
+            .fetch_add(cost, Ordering::Relaxed);
         self.shared.refresh_maybe();
         self.shared.notify_writable();
     }
@@ -692,7 +701,7 @@ mod tests {
         let mut out = vec![];
         assert_eq!(rx.try_recv_many(&mut out, 3), Ok(3));
         assert_eq!(out, [1, 2, 3]);
-        assert_eq!(tx.0.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(tx.0.accounting.bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -715,7 +724,7 @@ mod tests {
         assert_eq!(rx.recv_many(&mut out, 2).await, 1);
         assert_eq!(rx.recv_many(&mut out, 2).await, 0);
         assert_eq!(out, [vec![0], vec![1; 80], vec![2; 80]]);
-        assert_eq!(rx.shared.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(rx.shared.accounting.bytes.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -730,7 +739,7 @@ mod tests {
             rx.try_recv_many(&mut Vec::new(), 2),
             Err(TryRecvError::Closed)
         );
-        assert_eq!(rx.shared.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(rx.shared.accounting.bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -764,7 +773,7 @@ mod tests {
         assert_eq!(tx.0.waiters.load(Ordering::Acquire), 0);
         assert_eq!(rx.try_recv().unwrap(), vec![1; 128]);
         assert_eq!(rx.try_recv().unwrap(), vec![2; 8]);
-        assert_eq!(tx.0.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(tx.0.accounting.bytes.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
