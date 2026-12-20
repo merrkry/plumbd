@@ -192,24 +192,19 @@ impl Receiver {
             let buffer = &mut slot.buffer;
             // Compact-copy datagrams using at most half of a 64 KiB receive lease
             // so queued replies never pin disproportionately large scratch slabs.
-            let payload = if length > 32768 {
+            let mut payload = if length > 32768 {
                 std::mem::replace(buffer, self.pool.acquire(65536)).freeze(length)
             } else {
                 self.pool.copy(&buffer.as_ref()[..length])
             };
             let size = if meta.segment_size == 0 {
-                length.max(1)
+                length
             } else {
                 usize::from(meta.segment_size)
             };
-            let mut offset = 0;
             loop {
-                let end = (offset + size).min(length);
-                let packet = if offset == 0 && end == length {
-                    payload.clone()
-                } else {
-                    payload.slice(offset..end)
-                };
+                // A full split transfers the remaining buffer, even for an empty datagram.
+                let packet = payload.split_to(size.min(payload.len()));
                 datagrams += 1;
                 bytes += packet.len() + SHARED_DATAGRAM_OVERHEAD;
                 match delivery {
@@ -224,10 +219,9 @@ impl Receiver {
                     }
                     Delivery::Private(out) => out.push(packet),
                 }
-                if end == length {
+                if payload.is_empty() {
                     break;
                 }
-                offset = end;
             }
         }
         (datagrams, bytes)
@@ -767,6 +761,36 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn private_receiver_keeps_empty_datagrams_and_short_gro_tails() {
+        let mut receiver = Receiver::new();
+        let peer = "198.51.100.10:5000".parse().unwrap();
+        let mut slots =
+            [(b"".as_slice(), 0), (b"abcdefg", 3), (b"xy", 0)].map(|(data, segment_size)| {
+                let mut buffer = receiver.pool.acquire(65536);
+                buffer.as_mut()[..data.len()].copy_from_slice(data);
+                RecvSlot {
+                    buffer,
+                    meta: Some(plumbd_core::server::RecvMeta {
+                        len: data.len(),
+                        segment_size,
+                        peer,
+                    }),
+                }
+            });
+        let mut out = Vec::new();
+        let stats = receiver.process_received(
+            &mut slots,
+            &mut Delivery::Private(&mut out),
+            &mut SharedTurnBudget::default(),
+        );
+        for slot in &mut slots {
+            slot.buffer.as_mut().fill(0);
+        }
+        assert_eq!(stats, (5, 9 + 5 * SHARED_DATAGRAM_OVERHEAD));
+        assert_eq!(out, [b"".as_slice(), b"abc", b"def", b"g", b"xy"]);
     }
 
     #[tokio::test]
