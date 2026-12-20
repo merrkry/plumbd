@@ -615,9 +615,16 @@ impl PolicyHandler for TestPolicy {
             }
         };
 
+        plumbd_policy_sdk::log!(
+            types::LogLevel::Info,
+            "test_policy_ready",
+            "Test policy ready",
+            has_stack = stack.is_some(),
+            handlers = plumbd_policy_sdk::resources().handlers
+        );
         if let Some(report_authority) = env_var("PLUMBD_REPORT_AUTHORITY") {
             let events = (env_var("PLUMBD_WATCH_EVENTS").as_deref() == Some("1"))
-                .then(engine::session_events);
+                .then(plumbd_policy_sdk::session_events);
             http_send(
                 http_types::Method::Post,
                 None,
@@ -633,6 +640,14 @@ impl PolicyHandler for TestPolicy {
                         let path = match ev {
                             types::SessionEvent::Opened(snap) => {
                                 format!("/event/opened/{}", snap.id.raw)
+                            }
+                            types::SessionEvent::Decided(snap) => {
+                                format!(
+                                    "/event/decided/{}/{}/{}",
+                                    snap.id.raw,
+                                    plumbd_policy_sdk::metrics().relay,
+                                    plumbd_policy_sdk::dispatch_statistics().replies
+                                )
                             }
                             types::SessionEvent::Closed(snap) => {
                                 format!("/event/closed/{}", snap.id.raw)

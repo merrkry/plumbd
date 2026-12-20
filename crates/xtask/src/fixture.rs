@@ -77,7 +77,7 @@ fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option<Inbou
     let mut builder = engine.ip_stack();
     builder.attach(tun)?;
     let stack = builder.start(plumbd_engine::Routing::intercept_all(Relay::new(outbound)))?;
-    tracing::info!(event = "inbound_listening", ?address, "inbound listening");
+    tracing::info!(event = "ip_stack_started", stack_id = stack.id().get(), %address, "IP stack started");
     Ok((stack, None))
 }
 
@@ -103,17 +103,9 @@ fn install_shutdown_signal() -> Result<impl Future<Output = ()>> {
 }
 
 /// Run the standalone native Rust TUN fixture, emitting the same JSON lifecycle
-/// events (`inbound_listening`, `engine_stopping`, `engine_stopped`) as `plumbd`.
+/// events (`ip_stack_started`, `engine_stopping`, `engine_stopped`) as `plumbd`.
 pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::builder()
-        .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
-        .from_env()
-        .context("invalid RUST_LOG filter")?;
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .json()
-        .try_init();
+    plumbd_logging::init_logging(true).map_err(anyhow::Error::msg)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -372,7 +372,7 @@ impl PolicyState {
 
     fn listening(&self, input: &Inbound) {
         if let Some(address) = self.engine.inbound_address(input.id()) {
-            tracing::info!(target: "plumbd::policy", event = "inbound_listening", ?address, "inbound listening");
+            tracing::info!(target: "plumbd::host", event = "inbound_listening", inbound_id = input.id().get(), %address, "inbound listening");
         }
     }
 
@@ -417,6 +417,7 @@ impl wit_engine::Host for PolicyState {
         use wit_engine::RouteDecision;
         for reply in replies {
             let request = self.table.delete(reply.request)?;
+            self.dispatch.reply(&request);
             let result = reply.decision.and_then(|decision| match decision {
                 RouteDecision::Complete(outcome) => {
                     self.take_decision(outcome).map(RouteReply::Complete)
@@ -608,7 +609,7 @@ impl wit_engine::Host for PolicyState {
         let stack = builder
             .start(self.take(config)?)
             .map_err(map_engine_error)?;
-        tracing::info!(target: "plumbd::policy", event = "inbound_listening", stack = stack.id().get(), "IP stack started");
+        tracing::info!(target: "plumbd::host", event = "ip_stack_started", stack_id = stack.id().get(), "IP stack started");
         self.push(stack)
     }
 
@@ -727,13 +728,44 @@ impl wit_engine::Host for PolicyState {
         self.push(resolver)
     }
 
-    fn log(&mut self, level: types::LogLevel, message: String) {
+    fn log(
+        &mut self,
+        level: types::LogLevel,
+        event: String,
+        message: String,
+        fields: Vec<types::LogField>,
+    ) {
+        // tracing callsites have static field names. Keep guest keys nested so
+        // they cannot overwrite the host envelope or its event name.
+        let attributes = || {
+            serde_json::Value::Object(
+                fields
+                    .into_iter()
+                    .map(|field| {
+                        use types::LogValue;
+                        let value = match field.value {
+                            LogValue::Text(v) => v.into(),
+                            LogValue::Unsigned(v) => v.into(),
+                            LogValue::Signed(v) => v.into(),
+                            LogValue::Real(v) => v.into(),
+                            LogValue::Flag(v) => v.into(),
+                        };
+                        (field.name, value)
+                    })
+                    .collect(),
+            )
+        };
+        macro_rules! emit {
+            ($level:ident) => {
+                tracing::event!(target: "plumbd::policy", tracing::Level::$level, event, message, attributes = %attributes())
+            };
+        }
         match level {
-            types::LogLevel::Trace => tracing::trace!(target: "plumbd::policy", "{message}"),
-            types::LogLevel::Debug => tracing::debug!(target: "plumbd::policy", "{message}"),
-            types::LogLevel::Info => tracing::info!(target: "plumbd::policy", "{message}"),
-            types::LogLevel::Warn => tracing::warn!(target: "plumbd::policy", "{message}"),
-            types::LogLevel::Error => tracing::error!(target: "plumbd::policy", "{message}"),
+            types::LogLevel::Trace => emit!(TRACE),
+            types::LogLevel::Debug => emit!(DEBUG),
+            types::LogLevel::Info => emit!(INFO),
+            types::LogLevel::Warn => emit!(WARN),
+            types::LogLevel::Error => emit!(ERROR),
         }
     }
 
@@ -753,6 +785,57 @@ impl wit_engine::Host for PolicyState {
         }
         self.http_hooks.default_outbound = resolved;
         Ok(())
+    }
+
+    fn dispatch_statistics(&mut self) -> types::DispatchMetrics {
+        let m = self.dispatch.snapshot();
+        types::DispatchMetrics {
+            started: m.started,
+            queued: m.queued,
+            queue_full: m.queue_full,
+            capacity_wait_us: m.capacity_wait_us,
+            delivered: m.delivered,
+            delivery_us: m.delivery_us,
+            replies: m.replies,
+            reply_us: m.reply_us,
+            cancelled: m.cancelled,
+            batches: m.batches,
+            largest_batch: m.largest_batch,
+        }
+    }
+
+    fn resources(&mut self) -> types::ResourceCounts {
+        let m = self.engine.resources();
+        types::ResourceCounts {
+            entry_points: m.entry_points,
+            networks: m.networks,
+            handlers: m.handlers,
+            services: m.services,
+        }
+    }
+
+    fn metrics(&mut self) -> types::SessionMetrics {
+        let m = self.engine.metrics();
+        types::SessionMetrics {
+            events_skipped: m.events_skipped,
+            opened: m.opened,
+            active: m.active,
+            closed: m.closed,
+            relay: m.relay,
+            reject: m.reject,
+            dropped: m.dropped,
+            hijack_dns: m.hijack_dns,
+            completed: m.completed,
+            returned: m.returned,
+            cancelled: m.cancelled,
+            failed: m.failed,
+            decision_us: m.decision_us,
+            lifetime_us: m.lifetime_us,
+            tx_bytes: m.traffic.tx_bytes,
+            rx_bytes: m.traffic.rx_bytes,
+            tx_packets: m.traffic.tx_packets,
+            rx_packets: m.traffic.rx_packets,
+        }
     }
 
     fn sessions(&mut self) -> Vec<types::SessionSnapshot> {
@@ -839,7 +922,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         mut store: Access<'_, PolicyState, Self>,
         protocols: types::Transports,
     ) -> Result<wit_engine::HandlerRegistration, types::EngineError> {
-        let (handlers, requests) = dispatch::channel(protocols);
+        let (handlers, requests) = dispatch::channel(protocols, store.get().dispatch.clone());
         let (handle, requests) = register_stream(&mut store, requests, |engine| {
             engine.create_handler(handlers)
         })?;
@@ -1230,7 +1313,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
 fn spawn_session_event_bridge(
     driver_ctx: &plumbd_core::Context,
-    mut sub: tokio::sync::broadcast::Receiver<plumbd_engine::EngineEvent>,
+    mut sub: plumbd_engine::EventSubscription,
     buffer: usize,
 ) -> mpsc::Receiver<types::SessionEvent> {
     let (tx, rx) = mpsc::channel(buffer);
@@ -1262,54 +1345,49 @@ fn spawn_session_event_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::{Context, Endpoint, TrafficSnapshot, TransportProtocol};
-    use plumbd_engine::{EngineEvent, InboundId, SessionId, SessionSnapshot};
-    use std::num::NonZeroU64;
-
-    fn sample_event(id: u64) -> EngineEvent {
-        EngineEvent::SessionOpened(SessionSnapshot {
-            id: SessionId::from_raw(NonZeroU64::new(id).unwrap()),
-            origin: Some(plumbd_engine::SessionOrigin::Inbound(InboundId::from_raw(
-                NonZeroU64::new(1).unwrap(),
-            ))),
-            outbound: None,
-            protocol: TransportProtocol::Tcp,
-            source: Some("127.0.0.1:40000".parse().unwrap()),
-            destination: Endpoint::Ip("127.0.0.1:80".parse().unwrap()),
-            traffic: TrafficSnapshot {
-                tx_bytes: 0,
-                rx_bytes: 0,
-                tx_packets: 0,
-                rx_packets: 0,
-            },
-        })
-    }
+    use plumbd_core::{Context, DefaultPlatformHost, Endpoint, IncomingTcp};
+    use plumbd_engine::{Engine, EngineError};
 
     #[tokio::test]
     async fn session_event_bridge_emits_lagged_marker_on_broadcast_overflow() {
         let (ctx, cancel) = Context::root();
-        let (btx, brx) = tokio::sync::broadcast::channel(2);
-
-        // Overflow the broadcast buffer before the bridge drains it so recv() observes Lagged(3).
-        for id in 1..=5 {
-            let _ = btx.send(sample_event(id));
+        let engine = Engine::new(Arc::new(DefaultPlatformHost));
+        let events = engine.subscribe_events();
+        let handler = engine
+            .create_handler(Handlers::Tcp(Arc::new(Relay::new(
+                engine.system().outbound().unwrap(),
+            ))))
+            .unwrap();
+        handler.abort().await;
+        let (_peer, stream) = tokio::io::duplex(1);
+        let mut input = IncomingTcp::accepted(
+            None,
+            Endpoint::Ip("127.0.0.1:80".parse().unwrap()),
+            Box::pin(stream),
+        );
+        // A closed handler emits an open and close without a decision.
+        for _ in 0..130 {
+            assert!(matches!(
+                engine.handle_tcp(&ctx, handler.clone(), &mut input).await,
+                Err(EngineError::Closed)
+            ));
         }
-
-        let mut rx = spawn_session_event_bridge(&ctx, brx, 8);
-        match rx.recv().await {
-            Some(types::SessionEvent::Lagged(skipped)) => assert_eq!(skipped, 3),
-            other => panic!("expected Lagged(3), got {other:?}"),
+        let mut rx = spawn_session_event_bridge(&ctx, events, 8);
+        assert!(matches!(
+            rx.recv().await,
+            Some(types::SessionEvent::Lagged(4))
+        ));
+        let m = engine.metrics();
+        assert_eq!((m.events_skipped, m.failed), (4, 130));
+        drop(engine);
+        for id in 3..=130 {
+            assert!(
+                matches!(rx.recv().await, Some(types::SessionEvent::Opened(s)) if s.id.raw == id)
+            );
+            assert!(
+                matches!(rx.recv().await, Some(types::SessionEvent::Closed(s)) if s.id.raw == id && matches!(s.end, Some(types::SessionEnd::Closed)))
+            );
         }
-        match rx.recv().await {
-            Some(types::SessionEvent::Opened(snap)) => assert_eq!(snap.id.raw, 4),
-            other => panic!("expected Opened(4), got {other:?}"),
-        }
-        match rx.recv().await {
-            Some(types::SessionEvent::Opened(snap)) => assert_eq!(snap.id.raw, 5),
-            other => panic!("expected Opened(5), got {other:?}"),
-        }
-
-        drop(btx);
         assert!(rx.recv().await.is_none());
         cancel.cancel();
         ctx.wait().await;

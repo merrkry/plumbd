@@ -12,10 +12,10 @@ path = "src/main.rs"
 clap.workspace = true
 jiff.workspace = true
 plumbd-core.workspace = true
+plumbd-logging.workspace = true
 plumbd-policy.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

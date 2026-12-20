@@ -899,6 +899,21 @@ async fn registered_dns_handler_replies_and_drops_on_standalone_and_intercepted_
         assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
         assert_eq!(reply.queries, query.queries);
     };
+    // A reply confirms the intercepted stream is inside the DNS listener.
+    let mut aborted = TcpStream::connect(intercepted).await.unwrap();
+    send_dns(&mut aborted, &answer).await;
+    check(receive_dns(&mut aborted).await);
+    let id = engine.sessions()[0].id;
+    let mut events = engine.subscribe_events();
+    assert!(engine.close_session(id));
+    let plumbd_engine::EngineEvent::SessionClosed(closed) = events.recv().await.unwrap() else {
+        panic!("expected the intercepted DNS session to close");
+    };
+    assert_eq!(closed.id, id);
+    assert_eq!(closed.end, Some(plumbd_engine::SessionEnd::Aborted));
+    let metrics = engine.metrics();
+    assert_eq!((metrics.cancelled, metrics.completed), (1, 0));
+
     for addr in [standalone, intercepted] {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(addr).await.unwrap();

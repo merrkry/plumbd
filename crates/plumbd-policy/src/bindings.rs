@@ -850,6 +850,48 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
     }
 }
 
+impl From<plumbd_engine::SessionDecision> for types::SessionDecision {
+    fn from(value: plumbd_engine::SessionDecision) -> Self {
+        match value {
+            plumbd_engine::SessionDecision::Relay => Self::Relay,
+            plumbd_engine::SessionDecision::Reject => Self::Reject,
+            plumbd_engine::SessionDecision::Drop => Self::Drop,
+            plumbd_engine::SessionDecision::HijackDns => Self::HijackDns,
+        }
+    }
+}
+
+impl From<plumbd_engine::SessionStage> for types::SessionStage {
+    fn from(value: plumbd_engine::SessionStage) -> Self {
+        match value {
+            plumbd_engine::SessionStage::Deciding => Self::Deciding,
+            plumbd_engine::SessionStage::Establishing => Self::Establishing,
+            plumbd_engine::SessionStage::Relaying => Self::Relaying,
+            plumbd_engine::SessionStage::Rejecting => Self::Rejecting,
+            plumbd_engine::SessionStage::Discarding => Self::Discarding,
+            plumbd_engine::SessionStage::ServingDns => Self::ServingDns,
+        }
+    }
+}
+
+impl From<plumbd_engine::SessionEnd> for types::SessionEnd {
+    fn from(value: plumbd_engine::SessionEnd) -> Self {
+        match value {
+            plumbd_engine::SessionEnd::Completed => Self::Completed,
+            plumbd_engine::SessionEnd::Returned => Self::Returned,
+            plumbd_engine::SessionEnd::Cancelled => Self::Cancelled,
+            plumbd_engine::SessionEnd::Aborted => Self::Aborted,
+            plumbd_engine::SessionEnd::Draining => Self::Draining,
+            plumbd_engine::SessionEnd::TimedOut => Self::TimedOut,
+            plumbd_engine::SessionEnd::Closed => Self::Closed,
+            plumbd_engine::SessionEnd::PolicyError => Self::PolicyError,
+            plumbd_engine::SessionEnd::InvalidConfig => Self::InvalidConfig,
+            plumbd_engine::SessionEnd::IoError => Self::IoError,
+            plumbd_engine::SessionEnd::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
 pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::SessionSnapshot {
     types::SessionSnapshot {
         id: snapshot.id.into(),
@@ -858,6 +900,14 @@ pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::Sess
         protocol: protocol_to_wit(snapshot.protocol),
         source: snapshot.source.map(Into::into),
         destination: endpoint_to_wit(&snapshot.destination),
+        target: snapshot.target.as_ref().map(endpoint_to_wit),
+        stage: snapshot.stage.into(),
+        decision: snapshot.decision.map(Into::into),
+        decision_us: snapshot.decision_us,
+        elapsed_us: snapshot.elapsed_us,
+        end: snapshot.end.map(Into::into),
+        tx_packets: snapshot.traffic.tx_packets,
+        rx_packets: snapshot.traffic.rx_packets,
         tx_bytes: snapshot.traffic.tx_bytes,
         rx_bytes: snapshot.traffic.rx_bytes,
     }
@@ -867,6 +917,9 @@ pub(crate) fn session_event_to_wit(event: &EngineEvent) -> types::SessionEvent {
     match event {
         EngineEvent::SessionOpened(snap) => {
             types::SessionEvent::Opened(session_snapshot_to_wit(snap))
+        }
+        EngineEvent::SessionDecided(snap) => {
+            types::SessionEvent::Decided(session_snapshot_to_wit(snap))
         }
         EngineEvent::SessionClosed(snap) => {
             types::SessionEvent::Closed(session_snapshot_to_wit(snap))

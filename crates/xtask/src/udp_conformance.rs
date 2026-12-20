@@ -333,9 +333,18 @@ mod tests {
         let EngineEvent::SessionOpened(open) = events.try_recv()? else {
             anyhow::bail!("expected a new session after idle expiry");
         };
+        assert!(
+            matches!(events.try_recv()?, EngineEvent::SessionDecided(s) if s.id == open.id && s.decision == Some(plumbd_engine::SessionDecision::Relay))
+        );
         let other = path.open().await?;
         let active = other.send(&peer, b"other").await?;
-        assert!(matches!(events.try_recv()?, EngineEvent::SessionOpened(_)));
+        let EngineEvent::SessionOpened(second) = events.try_recv()? else {
+            anyhow::bail!("expected an independent session for the second client");
+        };
+        assert_ne!(open.id, second.id);
+        assert!(
+            matches!(events.try_recv()?, EngineEvent::SessionDecided(s) if s.id == second.id && s.decision == Some(plumbd_engine::SessionDecision::Relay))
+        );
         let _still_bound = client.close_control();
         let closed = tokio::time::timeout(IO_TIMEOUT, events.recv()).await??;
         assert!(matches!(closed, EngineEvent::SessionClosed(s) if s.id == open.id));

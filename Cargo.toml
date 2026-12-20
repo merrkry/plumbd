@@ -17,6 +17,7 @@ members = [
   "crates/plumbd-engine",
   "crates/plumbd-policy",
   "crates/plumbd-cli",
+  "crates/plumbd-logging",
   "crates/plumbd-tun-traffic",
   "crates/xtask",
 ]
@@ -72,6 +73,7 @@ plumbd-address = { path = "crates/plumbd-address" }
 plumbd-anytls = { path = "crates/plumbd-anytls" }
 plumbd-core = { path = "crates/plumbd-core" }
 plumbd-dns = { path = "crates/plumbd-dns" }
+plumbd-logging = { path = "crates/plumbd-logging" }
 plumbd-engine = { path = "crates/plumbd-engine" }
 plumbd-hysteria2 = { path = "crates/plumbd-hysteria2" }
 plumbd-ip = { path = "crates/plumbd-ip" }

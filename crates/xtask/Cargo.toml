@@ -9,6 +9,7 @@ anyhow.workspace = true
 clap.workspace = true
 plumbd-core.workspace = true
 plumbd-engine.workspace = true
+plumbd-logging.workspace = true
 tokio = { workspace = true, features = [
   "io-util",
   "macros",
@@ -20,7 +21,6 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 base64.workspace = true

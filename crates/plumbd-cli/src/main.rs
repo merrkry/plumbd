@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use plumbd_core::{Context, DefaultPlatformHost, ShutdownOutcome};
 use plumbd_policy::{PolicyInstanceConfig, PolicyRuntime, PolicySource, PreopenedDir};
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -74,24 +74,6 @@ fn parse_preopen(raw: &str) -> Result<PreopenedDir, &'static str> {
         (Some(host), Some(guest), Some("rw"), None) => Ok(PreopenedDir::read_write(host, guest)),
         _ => Err("expected HOST:GUEST[:ro|rw]"),
     }
-}
-
-fn init_logging(format: LogFormat) -> Result<(), String> {
-    let filter = tracing_subscriber::EnvFilter::builder()
-        .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
-        .from_env()
-        .map_err(|error| format!("invalid RUST_LOG filter: {error}"))?;
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
-
-    match format {
-        LogFormat::Text => subscriber
-            .with_ansi(std::io::stderr().is_terminal())
-            .try_init(),
-        LogFormat::Json => subscriber.json().try_init(),
-    }
-    .map_err(|error| format!("initialize logging: {error}"))
 }
 
 /// Reusable OS shutdown signal listener supporting first-signal graceful
@@ -215,7 +197,7 @@ fn main() -> ExitCode {
             }
         };
     };
-    if let Err(error) = init_logging(cli.log_format) {
+    if let Err(error) = plumbd_logging::init_logging(matches!(cli.log_format, LogFormat::Json)) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
