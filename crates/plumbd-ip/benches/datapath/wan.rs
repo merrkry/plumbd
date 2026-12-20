@@ -51,7 +51,17 @@ async fn propagate(
     let deliver = async {
         while let Some((at, mut packets)) = rx.recv().await {
             if at > Deadline::now() {
-                sleep_until(at).await;
+                if delay < Duration::from_millis(1) {
+                    // Tokio timers have millisecond granularity. Keep enqueue
+                    // running while a blocking worker waits for this batch.
+                    tokio::task::spawn_blocking(move || {
+                        std::thread::sleep(at.saturating_duration_since(Deadline::now()));
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                } else {
+                    sleep_until(at).await;
+                }
             }
             output.send_packets(&mut packets).await?;
         }
@@ -61,7 +71,7 @@ async fn propagate(
 }
 
 pub(super) async fn tcp(
-    rtt_ms: u64,
+    rtt: Duration,
     sample: Sample,
     congestion: TcpCongestionControl,
 ) -> Result<f64> {
@@ -95,7 +105,7 @@ pub(super) async fn tcp(
         )
         .await
     };
-    let delay = Duration::from_millis(rtt_ms / 2);
+    let delay = rtt / 2;
     let rate = tokio::select! {
         result = propagate(&mut from_a, &mut to_b, delay, data_packets.as_mut()) => {
             result?;
@@ -111,6 +121,7 @@ pub(super) async fn tcp(
     left.await??;
     right.await??;
     if let Some(data_packets) = data_packets {
+        let rtt_ms = rtt.as_millis();
         let dropped = data_packets / LOSS_INTERVAL;
         assert!(dropped > 0, "sample ended before any loss");
         println!(
