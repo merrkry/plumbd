@@ -84,14 +84,22 @@ pub async fn pending<C: Connection>(
             let _ = conn.establish().await?;
         }
         2 => get(outbound, peer, "/pending").await?,
-        3 | 4 => {
+        3..=6 => {
+            // This connection closes when the guest drops the route future.
+            // A cacheable DNS exchange can still be active at that point.
+            let cached = index >= 5;
+            let _route_lifetime = if cached {
+                Some(outbound.connect_tcp(endpoint.clone()).await?)
+            } else {
+                None
+            };
             let client = engine::create_dns_client(&types::DnsClientConfig {
                 upstream: types::DnsUpstream::Tcp(endpoint),
                 carrier: outbound,
                 timeout_ms: Some(60000),
-                cache_capacity: None,
+                cache_capacity: (!cached).then_some(0),
             })?;
-            if index == 3 {
+            if matches!(index, 3 | 5) {
                 let resolver = client.resolver()?;
                 resolver.resolve("pending.test").await?;
             } else {

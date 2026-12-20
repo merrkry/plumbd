@@ -289,9 +289,16 @@ async fn internal_udp(dns: &types::DnsHandler, query: &DnsQuery) -> Result<()> {
         upstream: types::DnsUpstream::Udp(ip_endpoint([192, 0, 2, 2], 53)),
         carrier: &carrier,
         timeout_ms: None,
-        cache_capacity: Some(0),
+        cache_capacity: None,
     })?;
     client.exchange(query).await?;
+    // The carrier only supplies one flow. Its typed error must survive
+    // delivery through a client-owned exchange.
+    let another = DnsQuery::new("other.test", record_type::A)?;
+    assert!(matches!(
+        client.exchange(&another).await,
+        Err(types::EngineError::Closed(message)) if message == "flow already consumed"
+    ));
     assert!(binding.drain(None).await);
     Ok(())
 }

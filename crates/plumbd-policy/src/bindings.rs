@@ -291,11 +291,26 @@ impl types::EngineError {
     }
 }
 
+// A single carrier failure can reach several DNS callers. Keep the guest
+// error shareable without exposing its concrete type to the data plane.
+type SharedError = std::sync::Arc<dyn std::error::Error + Send + Sync>;
+
+impl From<types::EngineError> for std::io::Error {
+    fn from(error: types::EngineError) -> Self {
+        let inner: SharedError = std::sync::Arc::new(error);
+        Self::other(inner)
+    }
+}
+
 impl From<std::io::Error> for types::EngineError {
     fn from(error: std::io::Error) -> Self {
         use std::io::ErrorKind as K;
         use types::IoErrorKind as W;
-        if let Some(inner) = error.get_ref().and_then(|e| e.downcast_ref::<Self>()) {
+        if let Some(inner) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<SharedError>())
+            && let Some(inner) = inner.downcast_ref::<Self>()
+        {
             return inner.clone();
         }
         let kind = match error.kind() {

@@ -1,5 +1,9 @@
 //! SOA-aware DNS response cache with per-entry TTL expiry and record aging.
 
+mod pending;
+
+pub(crate) use pending::{Admission, PendingQuery};
+
 use hickory_proto::{
     op::{Message, MessageType, OpCode, ResponseCode},
     rr::{DNSClass, Name, RData, RecordType},
@@ -60,11 +64,21 @@ impl Expiry<CacheKey, CacheEntry> for EntryExpiry {
     }
 }
 
-fn build_cache(capacity: u64) -> Cache<CacheKey, CacheEntry> {
-    Cache::builder()
-        .max_capacity(capacity)
-        .expire_after(EntryExpiry)
-        .build()
+struct Generation {
+    entries: Cache<CacheKey, CacheEntry>,
+    pending: pending::Queries,
+}
+
+impl Generation {
+    fn new(capacity: u64) -> Self {
+        Self {
+            entries: Cache::builder()
+                .max_capacity(capacity)
+                .expire_after(EntryExpiry)
+                .build(),
+            pending: pending::Queries::default(),
+        }
+    }
 }
 
 /// Generation-pinned handle to the active cache instance at the time a query
@@ -72,7 +86,7 @@ fn build_cache(capacity: u64) -> Cache<CacheKey, CacheEntry> {
 /// pre-reset query holding an older handle can never populate the post-reset cache.
 #[derive(Clone)]
 pub(crate) struct CacheHandle {
-    cache: Option<Arc<Cache<CacheKey, CacheEntry>>>,
+    cache: Option<Arc<Generation>>,
 }
 
 impl CacheHandle {
@@ -82,10 +96,10 @@ impl CacheHandle {
 
     fn lookup(&self, key: &CacheKey) -> Option<(Arc<Message>, Duration)> {
         let cache = self.cache.as_ref()?;
-        let entry = cache.get(key)?;
+        let entry = cache.entries.get(key)?;
         let elapsed = entry.inserted.elapsed();
         if elapsed >= entry.ttl {
-            cache.invalidate(key);
+            cache.entries.invalidate(key);
             return None;
         }
         Some((entry.message, elapsed))
@@ -133,13 +147,7 @@ impl CacheHandle {
         let Some(key) = cache_key(request) else {
             return;
         };
-        if response.metadata.truncation
-            || response.signature.is_some()
-            || response
-                .edns
-                .as_ref()
-                .is_some_and(|edns| !edns.options().as_ref().is_empty())
-        {
+        if !can_share(response) {
             return;
         }
         if !matches!(
@@ -164,7 +172,7 @@ impl CacheHandle {
                 }
             }
         }
-        cache.insert(
+        cache.entries.insert(
             key,
             CacheEntry {
                 message: Arc::new(stored),
@@ -177,12 +185,12 @@ impl CacheHandle {
 
 pub(crate) struct ResponseCache {
     capacity: u64,
-    inner: RwLock<Option<Arc<Cache<CacheKey, CacheEntry>>>>,
+    inner: RwLock<Option<Arc<Generation>>>,
 }
 
 impl ResponseCache {
     pub(crate) fn new(capacity: u64) -> Self {
-        let inner = (capacity > 0).then(|| Arc::new(build_cache(capacity)));
+        let inner = (capacity > 0).then(|| Arc::new(Generation::new(capacity)));
         Self {
             capacity,
             inner: RwLock::new(inner),
@@ -199,10 +207,10 @@ impl ResponseCache {
         if self.capacity == 0 {
             return;
         }
-        let fresh = Arc::new(build_cache(self.capacity));
+        let fresh = Arc::new(Generation::new(self.capacity));
         let prev = self.inner.write().replace(fresh);
         if let Some(old) = prev {
-            old.invalidate_all();
+            old.entries.invalidate_all();
         }
     }
 }
@@ -283,6 +291,16 @@ fn cache_key(request: &Message) -> Option<CacheKey> {
         authentic_data: request.metadata.authentic_data,
         edns,
     })
+}
+
+// A plain question can still receive a reply with transaction-specific data.
+pub(crate) fn can_share(response: &Message) -> bool {
+    !response.metadata.truncation
+        && response.signature.is_none()
+        && response
+            .edns
+            .as_ref()
+            .is_none_or(|edns| edns.options().as_ref().is_empty())
 }
 
 fn is_positive_answer(key: &CacheKey, response: &Message) -> bool {

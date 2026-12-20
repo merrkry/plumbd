@@ -442,7 +442,7 @@ impl wit_engine::Host for PolicyState {
         let request = self.table.delete(request)?;
         let result = answer
             .and_then(|v| self.take_peer(v))
-            .map_err(|err| CoreError::Io(std::io::Error::other(err)));
+            .map_err(|err| CoreError::Io(err.into()));
         let _ = request.reply.send(result);
         Ok(())
     }

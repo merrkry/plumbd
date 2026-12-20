@@ -877,7 +877,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
             carrier: sys_live.clone(),
         })
         .unwrap();
-    let resolver = engine.create_resolver(Arc::new(client)).unwrap();
+    let resolver = engine.create_resolver(Arc::new(client.clone())).unwrap();
     let resolved = engine
         .create_outbound(OutboundSpec::Resolve {
             resolver: resolver.clone(),
@@ -905,7 +905,8 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
             .is_err()
     );
 
-    // 5. Dropping a ResolveStream cancels unanswered upstream queries and releases caller work.
+    // 5. Dropping a ResolveStream releases the caller and resolver. The DNS
+    // client still owns the unanswered query until its drain is aborted.
     let (resolve_caller, _rc) = Context::root();
     let stream = resolver.resolve(&resolve_caller, "pending.test");
     let mut dns_buf = [0u8; 512];
@@ -924,6 +925,11 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     );
     drop(stream);
     resolve_caller.wait().await;
+    assert_eq!(resolver.drain(None).await, ShutdownOutcome::Drained);
+    assert_eq!(
+        client.drain(Some(Duration::ZERO)).await,
+        ShutdownOutcome::Aborted
+    );
 
     // 6. Pending custom dial future drops strictly before `abort` completes.
     struct PendingDialer {
