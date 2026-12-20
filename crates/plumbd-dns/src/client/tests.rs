@@ -5,13 +5,55 @@ use hickory_proto::{
     serialize::binary::{BinDecodable, BinEncodable},
 };
 use plumbd_core::{
-    BoxFuture, CancelCause, ConnMeta, ConnectionPool, CoreError, UdpConn, UdpDialer, UdpFlow, queue,
+    BoxFuture, CancelCause, ConnMeta, ConnectionPool, CoreError, TcpConn, TcpDialer, UdpConn,
+    UdpDialer, UdpFlow, queue,
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
     task::Waker,
 };
 use tokio::sync::mpsc;
+
+struct StreamCarrier {
+    capacity: usize,
+    connections: mpsc::UnboundedSender<tokio::io::DuplexStream>,
+}
+
+impl TcpDialer<SocketAddr> for StreamCarrier {
+    fn dial_tcp<'a>(
+        &'a self,
+        _: &'a Context,
+        _: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+        Box::pin(async {
+            let (client, server) = tokio::io::duplex(self.capacity);
+            self.connections.send(server).unwrap();
+            Ok(TcpConn::established(Box::pin(client), ConnMeta::default()))
+        })
+    }
+}
+
+impl AnyDialer for StreamCarrier {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+}
+
+fn stream_client(
+    owner: &Context,
+    upstream: DnsUpstream,
+    capacity: usize,
+) -> (DnsClient, mpsc::UnboundedReceiver<tokio::io::DuplexStream>) {
+    let (connections, rx) = mpsc::unbounded_channel();
+    let carrier = Arc::new(StreamCarrier {
+        capacity,
+        connections,
+    });
+    (
+        DnsClient::new(DnsConfig::new(upstream), carrier, owner.clone()).unwrap(),
+        rx,
+    )
+}
 
 struct Carrier(mpsc::UnboundedSender<UdpFlow>);
 
@@ -94,6 +136,13 @@ async fn answer(flow: &mut UdpFlow, last_octet: u8) {
         RData::A(A(Ipv4Addr::new(192, 0, 2, last_octet))),
     ));
     flow.send(msg.to_bytes().unwrap().into()).await.unwrap();
+}
+
+async fn servfail(flow: &mut UdpFlow) {
+    let mut reply = response_for(flow).await;
+    reply.metadata.response_code = ResponseCode::ServFail;
+    reply.additionals.clear();
+    flow.send(reply.to_bytes().unwrap().into()).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -207,20 +256,26 @@ async fn uncached_queries_stay_with_their_callers() {
             ));
         }
         let first = start(&client, &caller, q.clone());
-        let second = start(&client, &caller, q);
+        let second = start(&client, &caller, q.clone());
         let flow = upstream.recv().await.unwrap();
         let mut other = upstream.recv().await.unwrap();
         drop(first);
         assert!(flow.is_closed());
-        answer(&mut other, 1).await;
-        second.await.unwrap();
+        servfail(&mut other).await;
+        assert_eq!(
+            second.await.unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+        let retry = start(&client, &caller, q);
+        answer(&mut upstream.recv().await.unwrap(), 1).await;
+        retry.await.unwrap();
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn winning_dial_releases_the_caller_while_the_client_finishes_aaaa() {
     use hickory_proto::rr::rdata::AAAA;
-    use plumbd_core::{DomainEndpoint, Resolver, TcpConn, TcpDialer};
+    use plumbd_core::{DomainEndpoint, Resolver};
     use plumbd_proto::happy_eyeballs::ResolveDialer;
     use std::net::{IpAddr, Ipv6Addr};
 
@@ -325,6 +380,7 @@ async fn transaction_specific_response_is_not_replayed_to_other_callers() {
     let caller = Context::root().0;
     let first = start(&client, &caller, query(1, "options.test."));
     let mut second = start(&client, &caller, query(2, "options.test."));
+    let mut third = start(&client, &caller, query(3, "options.test."));
     let mut flow = upstream.recv().await.unwrap();
     let mut response = response_for(&mut flow).await;
     let mut edns = Edns::new();
@@ -336,10 +392,24 @@ async fn transaction_specific_response_is_not_replayed_to_other_callers() {
         .unwrap();
     assert!(first.await.unwrap().edns.is_some());
     let mut separate = next_flow(&mut upstream, &mut second).await;
+    let mut late = next_flow(&mut upstream, &mut third).await;
     answer(&mut separate, 1).await;
     let reply = second.await.unwrap();
     assert_eq!(reply.metadata.id, 2);
     assert!(reply.edns.is_none());
+
+    // A slower, independent retry cannot displace the successful answer.
+    servfail(&mut late).await;
+    assert_eq!(
+        third.await.unwrap().metadata.response_code,
+        ResponseCode::ServFail
+    );
+    let hit = client
+        .exchange_message(&caller, query(4, "options.test."))
+        .await
+        .unwrap();
+    assert_eq!(hit.answers, reply.answers);
+    assert!(upstream.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -353,15 +423,249 @@ async fn identical_queries_share_capacity_wait_and_servfail() {
     let second = start(&client, &caller, query(2, "busy.test."));
     drop(full);
     let mut flow = next_flow(&mut upstream, &mut first).await;
-    let mut reply = response_for(&mut flow).await;
-    reply.metadata.response_code = ResponseCode::ServFail;
-    flow.send(reply.to_bytes().unwrap().into()).await.unwrap();
+    servfail(&mut flow).await;
     for (exchange, id) in [(first, 1), (second, 2)] {
         let reply = exchange.await.unwrap();
         assert_eq!(reply.metadata.id, id);
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
     }
     assert!(upstream.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn servfail_retries_keep_the_original_expiry_and_caller_question() {
+    let owner = Context::root().0;
+    let (client, mut upstream) = setup(&owner, 16);
+    let caller = Context::root().0;
+    let first = start(&client, &caller, query(1, "example.test."));
+    servfail(&mut upstream.recv().await.unwrap()).await;
+    assert_eq!(
+        first.await.unwrap().metadata.response_code,
+        ResponseCode::ServFail
+    );
+
+    tokio::time::advance(Duration::from_millis(999)).await;
+    let retry = query(2, "Example.TEST.");
+    let hit = client
+        .exchange_message(&caller, retry.clone())
+        .await
+        .unwrap();
+    assert_eq!(hit.metadata.id, 2);
+    assert_eq!(hit.queries[0].name().to_ascii(), "Example.TEST.");
+    assert_eq!(hit.metadata.response_code, ResponseCode::ServFail);
+    assert!(upstream.is_empty());
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let recovered = start(&client, &caller, retry.clone());
+    answer(&mut upstream.recv().await.unwrap(), 1).await;
+    let reply = recovered.await.unwrap();
+    assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(
+        client
+            .exchange_message(&caller, retry)
+            .await
+            .unwrap()
+            .answers,
+        reply.answers
+    );
+    assert!(upstream.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_upstream_timeout_suppresses_retries() {
+    let owner = Context::root().0;
+    let (client, mut upstream) = setup(&owner, 16);
+    let caller = Context::root().0;
+    let q = query(1, "timeout.test.");
+    let full = client
+        .inner
+        .slots
+        .acquire_many(MAX_ACTIVE_QUERIES as u32)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.exchange_message(&caller, q.clone()).await,
+        Err(DnsError::Timeout)
+    ));
+    assert!(upstream.is_empty());
+    drop(full);
+
+    let sent = start(&client, &caller, q.clone());
+    let flow = upstream.recv().await.unwrap();
+    assert!(matches!(sent.await, Err(DnsError::Timeout)));
+    owner.wait().await;
+    assert!(flow.is_closed());
+    let now = Instant::now();
+    assert!(matches!(
+        client.exchange_message(&caller, q.clone()).await,
+        Err(DnsError::Timeout)
+    ));
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert!(upstream.is_empty());
+
+    client.reset_pools();
+    let after_reset = start(&client, &caller, q);
+    answer(&mut upstream.recv().await.unwrap(), 1).await;
+    assert_eq!(
+        after_reset.await.unwrap().metadata.response_code,
+        ResponseCode::NoError
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_writer_skips_expired_queued_queries_and_accepts_retries() {
+    use tokio::io::AsyncReadExt;
+
+    let (owner, abort) = Context::root();
+    // The stream only has room for a length prefix. Hold back the first
+    // query's payload so the next one cannot leave the writer queue.
+    let (client, mut connections) = stream_client(
+        &owner,
+        DnsUpstream::Tcp {
+            server: Endpoint::Ip("192.0.2.1:53".parse().unwrap()),
+        },
+        2,
+    );
+    let caller = Context::root().0;
+    let first = start(&client, &caller, query(1, "first.test."));
+    let mut stream = connections.recv().await.unwrap();
+    let len = stream.read_u16().await.unwrap();
+    let queued = query(2, "queued.test.");
+    assert!(matches!(
+        client
+            .inner
+            .fetch(
+                &caller,
+                &queued,
+                &client.cache(),
+                Instant::now() + DEFAULT_DNS_TIMEOUT / 2
+            )
+            .await,
+        Err(DnsError::Timeout)
+    ));
+
+    let mut retry = start(&client, &caller, queued);
+    stream
+        .read_exact(&mut vec![0; usize::from(len)])
+        .await
+        .unwrap();
+    let mut body = tokio::select! {
+        result = &mut retry => panic!("retry finished before reaching upstream: {result:?}"),
+        body = async {
+            let len = stream.read_u16().await.unwrap();
+            let mut body = vec![0; usize::from(len)];
+            stream.read_exact(&mut body).await.unwrap();
+            Message::from_bytes(&body).unwrap()
+        } => body,
+    };
+    body.metadata.message_type = MessageType::Response;
+    crate::transport::write_dns_frame(&mut stream, &body.to_bytes().unwrap())
+        .await
+        .unwrap();
+    // If the writer sent the expired query, its reply cannot reach the retry.
+    assert_eq!(retry.await.unwrap().metadata.id, 2);
+    drop(first);
+    abort.cancel();
+    owner.wait().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn doh_http1_queue_timeout_allows_an_immediate_retry() {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::sync::oneshot;
+
+    let (owner, abort) = Context::root();
+    let cert = rcgen::generate_simple_self_signed(vec!["dns.test".to_owned()]).unwrap();
+    let pem = cert.cert.pem().into_bytes();
+    let tls = plumbd_proto::tls::server_config(
+        &pem,
+        cert.signing_key.serialize_pem().as_bytes(),
+        vec![b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let (client, mut connections) = stream_client(
+        &owner,
+        DnsUpstream::Doh {
+            server: Endpoint::Ip("192.0.2.1:443".parse().unwrap()),
+            server_name: Some("dns.test".into()),
+            path: "/dns-query".into(),
+            ca_pem: Some(pem),
+        },
+        8192,
+    );
+    let (slow_requests, mut waiting) = mpsc::unbounded_channel();
+    let server = async move {
+        let tcp = connections.recv().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+            .accept(tcp)
+            .await
+            .unwrap();
+        let service =
+            hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                let slow_requests = slow_requests.clone();
+                async move {
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    let mut msg = Message::from_bytes(&body).unwrap();
+                    if msg.metadata.id == 1 {
+                        let (release, ready) = oneshot::channel();
+                        slow_requests.send(release).unwrap();
+                        let _ = ready.await;
+                    }
+                    msg.metadata.message_type = MessageType::Response;
+                    http::Response::builder()
+                        .header(http::header::CONTENT_TYPE, "application/dns-message")
+                        .body(Full::new(bytes::Bytes::from(msg.to_bytes().unwrap())))
+                }
+            });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(tls), service)
+            .await
+            .unwrap();
+    };
+    owner.spawn(server).unwrap();
+
+    // Hold the only HTTP/1.1 sender past the queued exchange's deadline.
+    let cache = client.cache();
+    let slow = query(1, "slow.test.");
+    let mut first = std::pin::pin!(client.inner.fetch(
+        &owner,
+        &slow,
+        &cache,
+        Instant::now() + DEFAULT_DNS_TIMEOUT * 2,
+    ));
+    let release = tokio::select! {
+        request = waiting.recv() => request.unwrap(),
+        result = &mut first => panic!("unexpected early result {result:?}"),
+    };
+    let queued = query(2, "queued.test.");
+    assert!(matches!(
+        client
+            .inner
+            .fetch(
+                &owner,
+                &queued,
+                &cache,
+                Instant::now() + DEFAULT_DNS_TIMEOUT
+            )
+            .await,
+        Err(DnsError::Timeout)
+    ));
+    release.send(()).unwrap();
+    first.await.unwrap();
+    let reply = client.exchange_message(&owner, queued).await.unwrap();
+    assert_eq!(reply.metadata.id, 2);
+
+    // The same server now receives a request but never answers it.
+    let result = client
+        .inner
+        .fetch(&owner, &slow, &cache, Instant::now() + DEFAULT_DNS_TIMEOUT)
+        .await;
+    let _unanswered = waiting.try_recv().unwrap();
+    assert!(matches!(result, Err(DnsError::Timeout)));
+    assert!(matches!(cache.get(&slow), Some(Err(DnsError::Timeout))));
+    abort.cancel();
+    owner.wait().await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -7,7 +7,7 @@ use hickory_proto::{
     op::{Message, MessageType},
     serialize::binary::{BinDecodable, BinEncodable},
 };
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use plumbd_core::{
@@ -25,7 +25,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -38,6 +38,29 @@ use tokio_rustls::TlsConnector;
 
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 const SHARED_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+// All stages use the same deadline. Only a timeout after dispatch of the
+// final attempt is evidence that the upstream failed to answer.
+#[derive(Debug)]
+pub(crate) enum ExchangeError {
+    ResponseTimeout,
+    Other(DnsError),
+}
+
+impl From<DnsError> for ExchangeError {
+    fn from(error: DnsError) -> Self {
+        Self::Other(error)
+    }
+}
+
+type ExchangeResult = std::result::Result<Message, ExchangeError>;
+
+fn finish_attempt(result: Result<Message>, sent: bool) -> ExchangeResult {
+    match result {
+        Err(DnsError::Timeout) if sent => Err(ExchangeError::ResponseTimeout),
+        other => other.map_err(Into::into),
+    }
+}
 
 pub(crate) enum Transport {
     Udp {
@@ -188,12 +211,12 @@ impl Transport {
         ctx: &Context,
         request: &Message,
         deadline: Instant,
-    ) -> Result<Message> {
+    ) -> ExchangeResult {
         let wire = request
             .to_bytes()
             .map_err(|err| DnsError::Protocol(format!("encode DNS query: {err}")))?;
         if wire.len() > MAX_DNS_MESSAGE {
-            return Err(DnsError::Protocol("DNS query exceeds 65535 bytes".into()));
+            return Err(DnsError::Protocol("DNS query exceeds 65535 bytes".into()).into());
         }
 
         let response = match self {
@@ -216,7 +239,7 @@ impl Transport {
             Self::Doh(doh) => doh.exchange(ctx, &wire, deadline).await?,
             Self::Doq(doq) => doq.exchange(ctx, &wire, deadline).await?,
         };
-        validate_response(request, response)
+        validate_response(request, response).map_err(Into::into)
     }
 }
 
@@ -276,16 +299,18 @@ async fn exchange_udp(
     request: &Message,
     wire: &[u8],
     deadline: Instant,
-) -> Result<Message> {
+) -> ExchangeResult {
     let (query_ctx, query_cancel) = ctx.child();
     let _cancel_on_drop = query_cancel.cancel_on_drop(CancelCause::Cancelled);
-    run_with_deadline(&query_ctx, deadline, async {
+    let mut sent = false;
+    let result = run_with_deadline(&query_ctx, deadline, async {
         let mut flow = carrier
             .dial_udp(&query_ctx, server)
             .await?
             .into_datapath(&query_ctx)
             .await?;
         flow.send(Bytes::copy_from_slice(wire)).await?;
+        sent = true;
         loop {
             let Some(packet) = flow.recv().await else {
                 return Err(DnsError::Core(CoreError::Closed));
@@ -300,7 +325,8 @@ async fn exchange_udp(
             }
         }
     })
-    .await
+    .await;
+    finish_attempt(result, sent)
 }
 
 pub(crate) async fn write_dns_frame<W: AsyncWrite + Unpin>(
@@ -625,7 +651,7 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
         }
     }
 
-    async fn run_with_retry<Dial, DialFut, Op, OpFut, Out>(
+    async fn run_with_retry<Dial, DialFut, Op, OpFut>(
         self: &Arc<Self>,
         ctx: &Context,
         deadline: Instant,
@@ -633,29 +659,27 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
         mut dial: Dial,
         mut op: Op,
         should_evict: impl Fn(&T, &DnsError) -> bool,
-    ) -> Result<Out>
+    ) -> ExchangeResult
     where
         Dial: FnMut(Context) -> DialFut,
         DialFut: Future<Output = Result<T>> + Send + 'static,
         Op: FnMut(T) -> OpFut,
-        OpFut: Future<Output = Result<Out>>,
+        OpFut: Future<Output = ExchangeResult>,
     {
         let mut reconnected = false;
         loop {
             let (entry, reused) = self.acquire(ctx, deadline, is_usable, &mut dial).await?;
-            match op(entry.value.clone()).await {
-                Ok(out) => return Ok(out),
-                Err(err) => {
-                    if should_evict(&entry.value, &err) {
-                        self.evict(entry.generation);
-                        if reused && !reconnected {
-                            reconnected = true;
-                            continue;
-                        }
-                    }
-                    return Err(err);
+            let result = op(entry.value.clone()).await;
+            if let Err(ExchangeError::Other(err)) = &result
+                && should_evict(&entry.value, err)
+            {
+                self.evict(entry.generation);
+                if reused && !reconnected {
+                    reconnected = true;
+                    continue;
                 }
             }
+            return result;
         }
     }
 }
@@ -667,6 +691,8 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
 struct MuxRequest {
     wire: Vec<u8>,
     reply: oneshot::Sender<Result<Message>>,
+    deadline: Instant,
+    sent: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -718,7 +744,7 @@ impl StreamPool {
         ctx: &Context,
         wire: &[u8],
         deadline: Instant,
-    ) -> Result<Message> {
+    ) -> ExchangeResult {
         self.pool
             .run_with_retry(
                 ctx,
@@ -745,11 +771,14 @@ impl StreamPool {
                 },
                 |conn| async move {
                     let (reply_tx, reply_rx) = oneshot::channel();
-                    run_with_deadline(ctx, deadline, async {
+                    let sent = Arc::new(AtomicBool::new(false));
+                    let result = run_with_deadline(ctx, deadline, async {
                         conn.tx
                             .send(MuxRequest {
                                 wire: wire.to_vec(),
                                 reply: reply_tx,
+                                deadline,
+                                sent: sent.clone(),
                             })
                             .await
                             .map_err(|_| DnsError::Core(CoreError::Closed))?;
@@ -757,7 +786,8 @@ impl StreamPool {
                             .await
                             .map_err(|_| DnsError::Core(CoreError::Closed))?
                     })
-                    .await
+                    .await;
+                    finish_attempt(result, sent.load(Ordering::Relaxed))
                 },
                 |_, err| matches!(err, DnsError::Core(CoreError::Closed) | DnsError::Io(_)),
             )
@@ -784,6 +814,13 @@ where
         .spawn(async move {
             let writer_task = async move {
                 while let Some(mut req) = rx.recv().await {
+                    if req.reply.is_closed() {
+                        continue;
+                    }
+                    if Instant::now() >= req.deadline {
+                        let _ = req.reply.send(Err(DnsError::Timeout));
+                        continue;
+                    }
                     if req.wire.len() < 2 || req.wire.len() > MAX_DNS_MESSAGE {
                         let _ = req
                             .reply
@@ -815,6 +852,7 @@ where
                     if write_dns_frame(&mut writer, &req.wire).await.is_err() {
                         return;
                     }
+                    req.sent.store(true, Ordering::Relaxed);
                 }
                 // `rx.recv()` returns `None` only after both the pool slot and every
                 // active caller's `MuxConnection` clone have been dropped, so no caller
@@ -884,10 +922,12 @@ fn format_doh_authority(server_name: Option<&str>, server: &Endpoint) -> String 
     }
 }
 
+type DohBody = BoxBody<Bytes, std::convert::Infallible>;
+
 #[derive(Clone)]
 enum DohConn {
-    H2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
-    Http1(Arc<tokio::sync::Mutex<hyper::client::conn::http1::SendRequest<Full<Bytes>>>>),
+    H2(hyper::client::conn::http2::SendRequest<DohBody>),
+    Http1(Arc<tokio::sync::Mutex<hyper::client::conn::http1::SendRequest<DohBody>>>),
 }
 
 impl DohConn {
@@ -921,7 +961,12 @@ impl DohTransport {
         self.pool.reset_pools();
     }
 
-    fn build_request(&self, is_h2: bool, wire: &[u8]) -> Result<http::Request<Full<Bytes>>> {
+    fn build_request(
+        &self,
+        is_h2: bool,
+        wire: &[u8],
+        sent: Arc<AtomicBool>,
+    ) -> Result<http::Request<DohBody>> {
         let mut builder = http::Request::builder().method(http::Method::POST);
         if is_h2 {
             // RFC 9113 section 8.3.1 & RFC 8484: send absolute `https://` URI so h2
@@ -935,10 +980,15 @@ impl DohTransport {
                 .uri(&self.path)
                 .header(http::header::HOST, &self.authority);
         }
+        // Hyper may queue the request after send_request. Wait for the HTTP
+        // driver to consume the single DNS body frame before counting it.
+        let body = Full::new(Bytes::copy_from_slice(wire))
+            .inspect_frame(move |_| sent.store(true, Ordering::Relaxed))
+            .boxed();
         builder
             .header(http::header::CONTENT_TYPE, "application/dns-message")
             .header(http::header::ACCEPT, "application/dns-message")
-            .body(Full::new(Bytes::copy_from_slice(wire)))
+            .body(body)
             .map_err(|err| DnsError::Protocol(format!("build DoH request: {err}")))
     }
 
@@ -947,7 +997,7 @@ impl DohTransport {
         ctx: &Context,
         wire: &[u8],
         deadline: Instant,
-    ) -> Result<Message> {
+    ) -> ExchangeResult {
         self.pool
             .run_with_retry(
                 ctx,
@@ -996,14 +1046,15 @@ impl DohTransport {
                     }
                 },
                 |conn| async move {
-                    run_with_deadline(ctx, deadline, async {
+                    let sent = Arc::new(AtomicBool::new(false));
+                    let result = run_with_deadline(ctx, deadline, async {
                         let resp = match conn {
                             DohConn::H2(mut sender) => {
                                 sender
                                     .ready()
                                     .await
                                     .map_err(|err| DnsError::Io(io::Error::other(err)))?;
-                                let req = self.build_request(true, wire)?;
+                                let req = self.build_request(true, wire, sent.clone())?;
                                 sender
                                     .send_request(req)
                                     .await
@@ -1015,7 +1066,7 @@ impl DohTransport {
                                     .ready()
                                     .await
                                     .map_err(|err| DnsError::Io(io::Error::other(err)))?;
-                                let req = self.build_request(false, wire)?;
+                                let req = self.build_request(false, wire, sent.clone())?;
                                 sender
                                     .send_request(req)
                                     .await
@@ -1031,7 +1082,8 @@ impl DohTransport {
                         }
                         Ok(msg)
                     })
-                    .await
+                    .await;
+                    finish_attempt(result, sent.load(Ordering::Relaxed))
                 },
                 |_, err| matches!(err, DnsError::Io(_) | DnsError::Core(CoreError::Closed)),
             )
@@ -1164,7 +1216,7 @@ impl DoqTransport {
         ctx: &Context,
         wire: &[u8],
         deadline: Instant,
-    ) -> Result<Message> {
+    ) -> ExchangeResult {
         self.pool
             .run_with_retry(
                 ctx,
@@ -1185,7 +1237,8 @@ impl DoqTransport {
                     }
                 },
                 |pooled| async move {
-                    run_with_deadline(ctx, deadline, async {
+                    let mut sent = false;
+                    let result = run_with_deadline(ctx, deadline, async {
                         let (mut send, mut recv) = pooled
                             .connection
                             .open_bi()
@@ -1207,6 +1260,7 @@ impl DoqTransport {
                             .map_err(|err| DnsError::Io(io::Error::other(err)))?;
                         send.finish()
                             .map_err(|err| DnsError::Io(io::Error::other(err)))?;
+                        sent = true;
 
                         let body = read_dns_frame(&mut recv, 12).await.map_err(|err| {
                             if err.kind() == io::ErrorKind::InvalidData {
@@ -1219,7 +1273,8 @@ impl DoqTransport {
                             DnsError::Protocol(format!("decode DoQ DNS reply: {err}"))
                         })
                     })
-                    .await
+                    .await;
+                    finish_attempt(result, sent)
                 },
                 |pooled, err| {
                     !matches!(

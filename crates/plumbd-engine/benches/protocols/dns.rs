@@ -39,6 +39,7 @@ const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
 
 struct Upstream {
     calls: AtomicUsize,
+    code: ResponseCode,
 }
 
 impl DnsHandler for Upstream {
@@ -52,13 +53,16 @@ impl DnsHandler for Upstream {
             let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
             reply.metadata.recursion_desired = query.metadata.recursion_desired;
             reply.metadata.recursion_available = true;
-            let q = &query.queries[0];
-            let data = match q.query_type() {
-                RecordType::A => RData::A(A(V4)),
-                RecordType::AAAA => RData::AAAA(AAAA(V6)),
-                other => panic!("unexpected query {other}"),
-            };
-            reply.add_answer(Record::from_rdata(q.name().clone(), 300, data));
+            reply.metadata.response_code = self.code;
+            if self.code == ResponseCode::NoError {
+                let q = &query.queries[0];
+                let data = match q.query_type() {
+                    RecordType::A => RData::A(A(V4)),
+                    RecordType::AAAA => RData::AAAA(AAAA(V6)),
+                    other => panic!("unexpected query {other}"),
+                };
+                reply.add_answer(Record::from_rdata(q.name().clone(), 300, data));
+            }
             reply.queries = query.queries;
             Ok(DnsHandlerResult::Reply(reply))
         })
@@ -73,10 +77,11 @@ struct Network {
 }
 
 impl Network {
-    fn bind() -> Result<Self> {
+    fn bind(code: ResponseCode) -> Result<Self> {
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
         let upstream = Arc::new(Upstream {
             calls: AtomicUsize::new(0),
+            code,
         });
         let listener = engine.system().bind_udp(LOCAL.parse()?)?.into_inbound()?;
         let client = engine.create_dns_client(DnsClientSpec {
@@ -140,7 +145,7 @@ async fn exchange_batch(
 }
 
 async fn exchange(workers: usize) -> Result<f64> {
-    let net = Network::bind()?;
+    let net = Network::bind(ResponseCode::NoError)?;
     net.serve()?;
     let ctx = Context::root().0;
     let request = query(0)?;
@@ -178,7 +183,7 @@ async fn exchange(workers: usize) -> Result<f64> {
 }
 
 async fn resolver(host: &str) -> Result<f64> {
-    let net = Network::bind()?;
+    let net = Network::bind(ResponseCode::NoError)?;
     net.serve()?;
     let ctx = Context::root().0;
     let lookup = async || -> Result {
@@ -209,7 +214,7 @@ async fn resolver(host: &str) -> Result<f64> {
 }
 
 async fn udp() -> Result<f64> {
-    let net = Network::bind()?;
+    let net = Network::bind(ResponseCode::NoError)?;
     net.serve()?;
     let server = Server::dns(Transports::Udp, DnsTarget::Forward(net.client.clone()))?;
     let front = net.engine.system().listen(LOCAL.parse()?, server)?;
@@ -258,7 +263,7 @@ async fn udp() -> Result<f64> {
 
 async fn burst() -> Result<f64> {
     const QUERIES: u16 = 64;
-    let net = Network::bind()?;
+    let net = Network::bind(ResponseCode::NoError)?;
     let mut pending = Vec::new();
     let mut workers = JoinSet::new();
     for id in 0..QUERIES {
@@ -296,6 +301,26 @@ async fn burst() -> Result<f64> {
     Ok(calls as f64)
 }
 
+async fn repeated_servfail() -> Result<f64> {
+    let net = Network::bind(ResponseCode::ServFail)?;
+    net.serve()?;
+    let ctx = Context::root().0;
+    // Wait for each reply before retrying so in-flight sharing cannot help.
+    for id in 0..64 {
+        let request = query(id)?;
+        let reply = net.client.exchange_dns(&ctx, request.clone()).await?;
+        assert_eq!(reply.metadata.message_type, MessageType::Response);
+        assert_eq!(reply.metadata.id, id);
+        assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+        assert_eq!(reply.queries, request.queries);
+        assert!(reply.answers.is_empty());
+    }
+    let calls = net.calls();
+    println!("dns-servfail-64 upstream_queries={calls}");
+    net.engine.abort().await;
+    Ok(calls as f64)
+}
+
 pub(super) fn benchmarks(suite: &mut Suite, rt: &Runtime) -> Result {
     suite.measure("dns-exchange-cache-hit", "Kqps", || {
         rt.block_on(exchange(1))
@@ -314,5 +339,8 @@ pub(super) fn benchmarks(suite: &mut Suite, rt: &Runtime) -> Result {
     suite.measure("dns-server-udp-cache-hit", "Kqps", || {
         rt.block_on(async { timeout(Duration::from_secs(10), udp()).await? })
     })?;
-    suite.measure("dns-burst-64", "queries", || rt.block_on(burst()))
+    suite.measure("dns-burst-64", "queries", || rt.block_on(burst()))?;
+    suite.measure("dns-servfail-64", "queries", || {
+        rt.block_on(repeated_servfail())
+    })
 }
