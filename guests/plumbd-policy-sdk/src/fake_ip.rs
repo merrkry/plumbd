@@ -2,11 +2,14 @@
 //!
 //! Reserve the configured prefixes for this policy and intercept them on the
 //! relevant stacks. Use a separate resolver for the outbound. Select queries
-//! in the DNS handler before calling [`FakeIp::answer`].
+//! in the DNS handler before calling [`FakeIp::answer`]. Keep a clone for
+//! [`FakeIp::flush`] after the DNS service drains.
 //!
 //! ```no_run
 //! # use plumbd_policy_sdk::{DnsClient, DnsHandler, EngineError, Outbound, types::SessionHandler};
-//! # async fn setup(real: DnsClient, outbound: Outbound) -> Result<(DnsHandler, SessionHandler), EngineError> {
+//! # async fn run(real: DnsClient, outbound: Outbound,
+//! #     serve: impl AsyncFnOnce(DnsHandler, SessionHandler) -> Result<(), EngineError>,
+//! # ) -> Result<(), EngineError> {
 //! use plumbd_policy_sdk::{FakeIp, FakeIpConfig, dns_handler, handler, relay, rules::is_subdomain};
 //!
 //! let config = FakeIpConfig {
@@ -19,13 +22,14 @@
 //! let answers = fake.clone();
 //! let dns = dns_handler(async move |query| {
 //!     if !is_subdomain(&query.question().name, "lan")
-//!         && let Some(reply) = answers.answer(&query).await?
+//!         && let Some(reply) = answers.answer(&query)?
 //!     {
 //!         return Ok(Some(reply));
 //!     }
 //!     real.exchange(&query).await.map(Some)
 //! })?;
 //! let tcp = fake.clone();
+//! let udp = fake.clone();
 //! let stream = outbound.clone();
 //! let sessions = handler(
 //!     async move |_, mut request| {
@@ -33,11 +37,13 @@
 //!         Ok(relay(&stream, request))
 //!     },
 //!     async move |_, mut request| {
-//!         request.destination = fake.restore(request.destination)?;
+//!         request.destination = udp.restore(request.destination)?;
 //!         Ok(relay(&outbound, request))
 //!     },
 //! )?;
-//! # Ok((dns, sessions))
+//! // Let serve drain the handlers on shutdown before returning.
+//! serve(dns, sessions).await?;
+//! fake.flush().await
 //! # }
 //! ```
 
@@ -48,7 +54,6 @@ use crate::{
     storage::MapError,
     types::IpPrefix,
 };
-use futures_util::lock::Mutex;
 use ipnet::IpNet;
 pub use ipnet::{Ipv4Net, Ipv6Net};
 use plumbd_address::{domain, is_valid_hostname};
@@ -59,8 +64,10 @@ use std::{
     rc::Rc,
     time::Instant,
 };
+use writer::Writer;
 
 mod pool;
+mod writer;
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -104,7 +111,7 @@ impl Default for FakeIpConfig {
     }
 }
 
-/// Clones share both pools. Dropping the last clone releases the storage bucket.
+/// Clones share both pools and one background writer.
 #[derive(Clone)]
 pub struct FakeIp(Rc<Inner>);
 
@@ -112,14 +119,7 @@ struct Inner {
     ipv4: Option<RefCell<Pool>>,
     ipv6: Option<RefCell<Pool>>,
     ttl: u32,
-    writer: Option<Mutex<Writer>>,
-}
-
-struct Writer {
-    records: PersistentMap<IpAddr, (String, u32)>,
-    // Cancellation can leave a commit in flight. Finish the same assignment
-    // before allocating another address, even for a different question.
-    pending: Option<IpAddr>,
+    writer: Option<Rc<Writer>>,
 }
 
 fn storage_error(err: MapError) -> EngineError {
@@ -133,11 +133,15 @@ fn hostname(name: &str) -> Option<std::borrow::Cow<'_, str>> {
 
 impl FakeIp {
     /// Keep mappings in memory with `None`. With `Some(bucket)`, restore
-    /// a dedicated bucket from host-granted storage. New persistent mappings
-    /// are durable before the DNS reply. Incompatible entries fail startup
-    /// without clearing the bucket. Use a new bucket for independent pools.
-    /// On restart the current reuse delay starts over. The longest TTL
-    /// previously advertised for each mapping still applies as a lower bound.
+    /// a dedicated bucket from host-granted storage. A background writer
+    /// saves mappings in batches. It logs the first failure and retries
+    /// until the write succeeds or the pool is dropped. An abrupt exit can
+    /// lose recent assignments or restore an older mapping for a reused
+    /// address. Call [`Self::flush`] during graceful shutdown.
+    ///
+    /// Incompatible entries fail startup without clearing the bucket. Use
+    /// separate buckets for independent pools. On restart the reuse delay
+    /// starts over, with the largest saved TTL per mapping as a lower bound.
     /// This lets hits refresh the delay without writing to storage.
     pub async fn new(config: FakeIpConfig, bucket: Option<&str>) -> Result<Self> {
         let mut inner = Inner::new(config)?;
@@ -169,11 +173,23 @@ impl FakeIp {
             }
         }
         records.flush().await.map_err(storage_error)?;
-        inner.writer = Some(Mutex::new(Writer {
-            records,
-            pending: None,
-        }));
+        inner.writer = Some(Writer::new(records));
         Ok(Self(Rc::new(inner)))
+    }
+
+    /// Wait for storage to confirm the current mappings. Drain the DNS
+    /// service first during shutdown. Assignments made while flushing may
+    /// need another flush. In-memory pools return immediately.
+    ///
+    /// On error or cancellation, an unconfirmed batch may already be durable.
+    /// The writer can safely retry it, and callers can flush again. Dropping
+    /// the last clone does not wait for a write in progress to release the
+    /// bucket.
+    pub async fn flush(&self) -> Result<()> {
+        if let Some(writer) = &self.0.writer {
+            writer.flush().await.map_err(storage_error)?;
+        }
+        Ok(())
     }
 
     /// Destinations to intercept with IP routing rules.
@@ -188,8 +204,9 @@ impl FakeIp {
     /// names, classes or types so the caller can try another DNS service.
     /// HTTPS and SVCB queries get NODATA to avoid real address hints, as do
     /// A/AAAA queries for a disabled family. A full pool returns SERVFAIL
-    /// when no address is eligible for reuse.
-    pub async fn answer(&self, query: &DnsQuery) -> Result<Option<engine::DnsResponse>> {
+    /// when no address is eligible for reuse. New mappings are immediately
+    /// available to [`Self::restore`] without waiting for storage.
+    pub fn answer(&self, query: &DnsQuery) -> Result<Option<engine::DnsResponse>> {
         let question = query.question();
         if question.dns_class != class::IN {
             return Ok(None);
@@ -206,7 +223,8 @@ impl FakeIp {
         let Some(pool) = pool else {
             return query.reply(rcode::NOERROR).map(Some);
         };
-        match self.0.assign(pool, &name).await? {
+        let address = self.0.assign(&mut pool.borrow_mut(), &name);
+        match address {
             Some(ip) => query.reply_ips([ip], self.0.ttl).map(Some),
             None => query.reply(rcode::SERVFAIL).map(Some),
         }
@@ -283,50 +301,18 @@ impl Inner {
         }
     }
 
-    async fn assign(&self, pool: &RefCell<Pool>, name: &str) -> Result<Option<IpAddr>> {
-        if let Some(ip) = pool.borrow_mut().lookup(name, Instant::now()) {
-            return Ok(Some(ip));
+    fn assign(&self, pool: &mut Pool, name: &str) -> Option<IpAddr> {
+        let now = Instant::now();
+        if let Some(ip) = pool.lookup(name, now) {
+            return Some(ip);
         }
-        let Some(writer) = &self.writer else {
-            let mut pool = pool.borrow_mut();
-            let now = Instant::now();
-            let ip = pool.reserve(now).map(|r| r.ip);
-            if let Some(ip) = ip {
-                pool.insert(ip, name, now, self.ttl);
-            }
-            return Ok(ip);
-        };
-        let mut writer = writer.lock().await;
-        self.publish(&mut writer).await?;
-        // Another query may have installed this name while we waited.
-        if let Some(ip) = pool.borrow_mut().lookup(name, Instant::now()) {
-            return Ok(Some(ip));
-        }
-        let Some(reservation) = pool.borrow_mut().reserve(Instant::now()) else {
-            return Ok(None);
-        };
+        let reservation = pool.reserve(now)?;
         let ip = reservation.ip;
-        if let Some(old) = reservation.evicted {
-            writer.records.remove(&old);
+        pool.insert(ip, name, now, self.ttl);
+        if let Some(writer) = &self.writer {
+            writer.record(reservation, name, self.ttl);
         }
-        writer.records.insert(ip, (name.to_owned(), self.ttl));
-        writer.pending = Some(ip);
-        self.publish(&mut writer).await?;
-        Ok(Some(ip))
-    }
-
-    async fn publish(&self, writer: &mut Writer) -> Result<()> {
-        let Some(ip) = writer.pending else {
-            return Ok(());
-        };
-        writer.records.flush().await.map_err(storage_error)?;
-        let pool = self
-            .pool(ip)
-            .unwrap_or_else(|| unreachable!("reserved family"));
-        let mut pool = pool.borrow_mut();
-        pool.insert(ip, &writer.records[&ip].0, Instant::now(), self.ttl);
-        writer.pending = None;
-        Ok(())
+        Some(ip)
     }
 }
 

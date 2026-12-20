@@ -215,10 +215,12 @@ async fn serve(handler: &types::SessionHandler) -> Result<(), types::EngineError
     let cfg = match kind.as_str() {
         "fakeip-dns" => {
             let fake = FakeIp::new(FakeIpConfig::default(), Some("bench")).await?;
-            let dns = dns_handler(async move |query| fake.answer(&query).await)?;
+            let answers = fake.clone();
+            let dns = dns_handler(async move |query| answers.answer(&query))?;
             let server =
                 engine::create_dns_server(types::Transports::Udp, engine::DnsTarget::Handler(dns))?;
-            return listen(&server).await;
+            listen(&server).await?;
+            return fake.flush().await;
         }
         "tun" => {
             let link = engine::create_tun(&tun_config()?)?;

@@ -41,7 +41,7 @@ async fn single_mapping() -> Result<()> {
     let only = ip_endpoint([198, 19, 1, 7], 443);
     let memory = FakeIp::new(config, None).await?;
     let v6 = DnsQuery::new("local.test", record_type::AAAA)?;
-    let Some(empty) = memory.answer(&v6).await? else {
+    let Some(empty) = memory.answer(&v6)? else {
         panic!("missing NODATA")
     };
     assert_eq!(empty.rcode(), rcode::NOERROR);
@@ -54,24 +54,29 @@ async fn single_mapping() -> Result<()> {
         ..config
     };
     let saved = FakeIp::new(config, Some("single")).await?;
-    // The host may have accepted the commit when the query was cancelled.
-    if let Some(result) = saved.answer(&first).now_or_never() {
-        result?;
-    }
-    let issue = async |query: &DnsQuery| -> Result<_> {
-        let Some(reply) = saved.answer(query).await? else {
+    let issue = |query: &DnsQuery| -> Result<_> {
+        let Some(reply) = saved.answer(query)? else {
             panic!("missing synthetic address")
         };
         Ok(ip_endpoint(address(reply, record_type::A, 0)?, 443))
     };
-    let old = issue(&first).await?;
+    let old = issue(&first)?;
     assert_eq!(saved.restore(old.clone())?.domain(), Some("first.test"));
-    let current = issue(&second).await?;
+    // Recycle a slot during a flush, then abandon the waiter. The host may
+    // have committed the first mapping already.
+    let current = {
+        let mut flush = std::pin::pin!(saved.flush());
+        if let Some(result) = flush.as_mut().now_or_never() {
+            result?;
+        }
+        issue(&second)?
+    };
     assert_ne!(old.ip(), current.ip());
     assert!(matches!(
         saved.restore(old.clone()),
         Err(EngineError::NotFound(_))
     ));
+    saved.flush().await?;
     drop(saved);
     // The new policy protects the restored address even with a zero DNS TTL.
     let reopened = FakeIp::new(
@@ -82,7 +87,7 @@ async fn single_mapping() -> Result<()> {
         Some("single"),
     )
     .await?;
-    let Some(full) = reopened.answer(&first).await? else {
+    let Some(full) = reopened.answer(&first)? else {
         panic!("missing response for a full pool")
     };
     assert_eq!(full.rcode(), rcode::SERVFAIL);
@@ -91,7 +96,8 @@ async fn single_mapping() -> Result<()> {
         Err(EngineError::NotFound(_))
     ));
     assert_eq!(reopened.restore(current)?.domain(), Some("second.test"));
-    assert!(memory.answer(&first).await?.is_some());
+    assert!(memory.answer(&first)?.is_some());
+    memory.flush().await?;
     assert_eq!(memory.restore(only)?.domain(), Some("first.test"));
     Ok(())
 }
@@ -121,7 +127,7 @@ pub async fn run(phase: &str) -> Result<()> {
     let answers = fake.clone();
     let dns = dns_handler(async move |query| {
         if is_subdomain(&query.question().name, "example.test")
-            && let Some(reply) = answers.answer(&query).await?
+            && let Some(reply) = answers.answer(&query)?
         {
             return Ok(Some(reply));
         }
@@ -245,5 +251,5 @@ pub async fn run(phase: &str) -> Result<()> {
     drop(io);
     client.abort().await;
     proxy.abort().await;
-    Ok(())
+    fake.flush().await
 }

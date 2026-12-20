@@ -8,7 +8,7 @@ use hickory_proto::{
     rr::{Name, RData, RecordType},
     serialize::binary::{BinDecodable, BinEncodable},
 };
-use plumbd_core::{Context, DefaultPlatformHost};
+use plumbd_core::{Context, DefaultPlatformHost, ShutdownOutcome};
 use plumbd_policy::{
     PolicyInstanceConfig, PolicyRuntime, PolicyRuntimeConfig, PolicySession, PolicySource,
     PrecompiledComponent,
@@ -94,7 +94,7 @@ impl Guest {
     }
 }
 
-async fn fake_ip(guest: &Guest) -> Result<f64> {
+async fn fake_ip(guest: &Guest, include_shutdown: bool) -> Result<f64> {
     let dir = tempfile::tempdir()?;
     let mut queries = Vec::new();
     for id in 0..=64 {
@@ -147,22 +147,28 @@ async fn fake_ip(guest: &Guest) -> Result<f64> {
     };
 
     let (session, socket) = open().await?;
-    // Complete one cold write before timing the burst.
+    // Warm up the DNS path before timing the burst.
     let warmup = issue(&socket, &[0]).await?;
     let mut ids: Vec<_> = (1..=64).collect();
     let start = Instant::now();
     let answers = issue(&socket, &ids).await?;
-    let elapsed = start.elapsed();
+    let replies = start.elapsed();
+    assert_eq!(
+        session.stop(Context::root().0).await?,
+        ShutdownOutcome::Drained
+    );
+    let drained = start.elapsed();
     let distinct: HashSet<_> = warmup.values().chain(answers.values()).collect();
     assert_eq!(distinct.len(), queries.len());
-    session.abort().await?;
 
     // Reopen the same store and query in a different order. A policy which
     // only kept the assignments in memory must not earn a faster sample.
     let (reopened, socket) = open().await?;
     ids.reverse();
     assert_eq!(issue(&socket, &ids).await?, answers);
+    assert_eq!(issue(&socket, &[0]).await?, warmup);
     reopened.abort().await?;
+    let elapsed = if include_shutdown { drained } else { replies };
     Ok(elapsed.as_secs_f64() * 1000.)
 }
 
@@ -234,7 +240,10 @@ fn main() -> Result {
         .enable_all()
         .build()?;
     suite.measure("fakeip-persistent-64", "ms", || {
-        rt.block_on(async { timeout(IO_LIMIT, fake_ip(&guest)).await? })
+        rt.block_on(async { timeout(IO_LIMIT, fake_ip(&guest, false)).await? })
+    })?;
+    suite.measure("fakeip-persistent-64-drain", "ms", || {
+        rt.block_on(async { timeout(IO_LIMIT, fake_ip(&guest, true)).await? })
     })?;
     suite.measure("wasi-raw-tcp-route", "conn/s", || {
         rt.block_on(async { timeout(IO_LIMIT, route(&guest)).await? })
