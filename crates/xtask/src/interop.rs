@@ -387,17 +387,10 @@ struct InteropCtx {
 }
 
 impl InteropCtx {
-    fn spawn_plumbd(
-        &self,
-        envs: &[(&str, String)],
-        wait_timeout: Duration,
-    ) -> Result<PlumbdDaemon> {
+    fn start_plumbd(&self, envs: &[(&str, String)]) -> Result<PlumbdDaemon> {
         let log_filter =
             std::env::var("PLUMBD_INTEROP_LOG").unwrap_or_else(|_| "warn,plumbd=info".to_owned());
-        let mut plumbd =
-            PlumbdDaemon::spawn_policy(&self.plumbd_bin, &self.policy_wasm, envs, 10, &log_filter)?;
-        plumbd.wait_event("inbound_listening", wait_timeout)?;
-        Ok(plumbd)
+        PlumbdDaemon::start_inbound(&self.plumbd_bin, &self.policy_wasm, envs, 10, &log_filter)
     }
 
     /// Test `plumbd (client) -> sing-box (server)`.
@@ -442,7 +435,7 @@ impl InteropCtx {
         ];
         envs.extend(plumbd_envs);
 
-        let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
+        let mut plumbd = self.start_plumbd(&envs)?;
 
         let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
         verify_tcp_streams(entry, 4, 64 * 1024).await?;
@@ -468,7 +461,7 @@ impl InteropCtx {
         let mut envs = vec![("OUTBOUND_KIND", "system".to_owned())];
         envs.extend(plumbd_envs);
 
-        let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
+        let mut plumbd = self.start_plumbd(&envs)?;
 
         let entry_port = reserve_free_port()?;
         let tmp = create_temp_dir("plumbd-interop-sb-cli-")?;
@@ -854,7 +847,7 @@ impl InteropCtx {
                 if let Some(pwd) = obfs {
                     envs.push(("OUTBOUND_OBFS_PASSWORD", pwd.to_owned()));
                 }
-                let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
+                let mut plumbd = self.start_plumbd(&envs)?;
 
                 let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
                 verify_tcp_streams(entry, 4, 64 * 1024).await?;
@@ -882,7 +875,7 @@ impl InteropCtx {
                 if let Some(pwd) = obfs {
                     envs.push(("INBOUND_OBFS_PASSWORD", pwd.to_owned()));
                 }
-                let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(15))?;
+                let mut plumbd = self.start_plumbd(&envs)?;
 
                 let tmp = create_temp_dir("plumbd-interop-hy2-cli-")?;
                 let cfg_path = tmp.path().join("client.json");

@@ -208,7 +208,7 @@ impl InteropCtx {
         )?;
         let mut cmd = Command::new(xray);
         cmd.args(["run", "-c"]).arg(config);
-        let mut plumbd = self.spawn_plumbd(&envs, Duration::from_secs(60))?;
+        let mut plumbd = self.start_plumbd(&envs)?;
         let mut child = ManagedChild::spawn("xray", cmd)?;
         let result = async {
             wait_tcp_ready(
