@@ -147,14 +147,13 @@ impl Peer<'_> {
     fn start(self, rt: &Runtime, role: Role, certs: &CertBundle) -> Result<Daemon> {
         match self {
             Self::Plumbd(artifacts) => {
-                let mut daemon = PlumbdDaemon::spawn_policy(
+                let daemon = PlumbdDaemon::start_inbound(
                     &artifacts.plumbd_bin,
                     &artifacts.e2e_policy_wasm,
                     &role.plumbd(certs),
                     10,
                     "warn,plumbd=info",
                 )?;
-                daemon.wait_event("inbound_listening", TIMEOUT)?;
                 Ok(Daemon::Plumbd(daemon))
             }
             Self::SingBox(bin) => {

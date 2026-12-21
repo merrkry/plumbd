@@ -27,6 +27,9 @@ pub const REMOTE_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 
 
 const PARENT_NETNS_ENV: &str = "PLUMBD_TUN_PARENT_NETNS";
 
+// Debug Wasmtime compilation can take tens of seconds on shared CI runners.
+const WASI_STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Selects how TUN tests and benchmarks launch the Plumbd datapath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum RunnerMode {
@@ -38,6 +41,13 @@ pub enum RunnerMode {
 }
 
 impl RunnerMode {
+    pub fn startup_timeout(self, native_secs: u64) -> Duration {
+        match self {
+            Self::Wasi => WASI_STARTUP_TIMEOUT,
+            Self::Native => Duration::from_secs(native_secs),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Wasi => "plumbd-wasi",
@@ -423,14 +433,14 @@ impl PlumbdDaemon {
     /// Spawn a TUN daemon, wait for `ip_stack_started` and interface UP, then install TUN routes.
     pub fn start_tun(artifacts: &TunArtifacts, cfg: &TunDaemonConfig<'_>) -> Result<Self> {
         let mut daemon = Self::spawn_tun(artifacts, cfg)?;
-        daemon.wait_event("ip_stack_started", Duration::from_secs(15))?;
+        daemon.wait_event("ip_stack_started", cfg.runner.startup_timeout(15))?;
         wait_tun_up(cfg.dev, Duration::from_secs(5))?;
         configure_tun_routes(cfg.dev)?;
         Ok(daemon)
     }
 
-    /// Spawn `plumbd --log-format json <wasm>` with explicit `--env` pairs.
-    pub fn spawn_policy(
+    /// Start a WASI policy and wait for its inbound to listen.
+    pub fn start_inbound(
         plumbd_bin: &Path,
         policy_wasm: &Path,
         envs: &[(&str, String)],
@@ -448,7 +458,9 @@ impl PlumbdDaemon {
             cmd.args(["--env", &format!("{k}={v}")]);
         }
         cmd.arg(policy_wasm).env("RUST_LOG", rust_log);
-        Self::spawn_with_cmd(&mut cmd)
+        let mut daemon = Self::spawn_with_cmd(&mut cmd)?;
+        daemon.wait_event("inbound_listening", WASI_STARTUP_TIMEOUT)?;
+        Ok(daemon)
     }
 
     fn spawn_with_cmd(cmd: &mut Command) -> Result<Self> {

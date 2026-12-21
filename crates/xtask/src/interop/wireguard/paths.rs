@@ -164,7 +164,7 @@ impl<'a> Network<'a> {
                 ..TunDaemonConfig::new(runner, mtu)
             },
         )?;
-        daemon.wait_event("wireguard_path_ready", Duration::from_secs(30))?;
+        daemon.wait_event("wireguard_path_ready", runner.startup_timeout(30))?;
         if mode == Mode::Between {
             configure_tun_routes(CLIENT)?;
         } else {

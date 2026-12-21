@@ -576,7 +576,7 @@ fn run_lifecycle_tests(
             ..TunDaemonConfig::new(runner, 1500)
         },
     )?;
-    let dup_status = dup.wait_exit(Duration::from_secs(10))?;
+    let dup_status = dup.wait_exit(runner.startup_timeout(10))?;
     ensure!(
         dup_status.code() == Some(1),
         "duplicate TUN daemon must exit cleanly with status 1, got {dup_status}"
