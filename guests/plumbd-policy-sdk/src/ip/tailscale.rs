@@ -1,7 +1,7 @@
 use super::{Attachable, Attached, IpStackBuilder, TailscaleDns};
 use crate::{
     EngineError, Outbound, PersistentMap, Resolver, UdpSocket, address::ipv6_from_parts, engine,
-    storage::MapError, system, types,
+    storage::BucketError, system, types,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -178,7 +178,7 @@ impl<'a> TailscaleBuilder<'a> {
 }
 
 async fn persistent_identity(name: &str) -> Result<PersistentMap<(), Vec<u8>>, EngineError> {
-    fn storage_error(error: MapError) -> EngineError {
+    fn storage_error(error: BucketError) -> EngineError {
         EngineError::Other(format!("Tailscale identity storage: {error}"))
     }
     if name.is_empty() {

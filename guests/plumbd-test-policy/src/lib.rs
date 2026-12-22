@@ -390,6 +390,11 @@ impl PolicyHandler for TestPolicy {
                 .await
                 .map_err(|error| types::EngineError::Other(error.to_string()));
         }
+        if let Some(phase) = env_var("PLUMBD_TYPED_BUCKET") {
+            return storage::exercise_typed_bucket(&phase)
+                .await
+                .map_err(|error| types::EngineError::Other(error.to_string()));
+        }
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }

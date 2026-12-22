@@ -45,7 +45,7 @@ pub use ip::*;
 pub use network::*;
 pub use session::*;
 pub use socket::*;
-pub use storage::{Blob, BlobSlot, PersistentMap};
+pub use storage::{Blob, BlobSlot, BucketChange, BucketError, PersistentMap, TypedBucket};
 pub use types::{
     DispatchMetrics, DnsClient, DnsHandler, EngineError, LogLevel, LogValue, Outbound, Resolver,
     ResourceCounts, SessionDecision, SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot,
