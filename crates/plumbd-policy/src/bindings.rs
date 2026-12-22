@@ -145,10 +145,13 @@ mod generated {
             "plumbd:policy/rules.load-geoip": store,
             "plumbd:policy/rules.load-domains": store,
             "plumbd:policy/rules.load-ips": store,
+            "plumbd:policy/rules.load-rules": store,
             "plumbd:policy/rules.[method]geosite.select": store,
             "plumbd:policy/rules.[method]geoip.select": store,
             "plumbd:policy/rules.[method]domain-set.matches": trappable,
             "plumbd:policy/rules.[method]ip-set.matches": trappable,
+            "plumbd:policy/rules.[method]rule-set.matches-domain": trappable,
+            "plumbd:policy/rules.[method]rule-set.matches-ip": trappable,
             "plumbd:policy/rules.[static]domain-set.union": store,
             "plumbd:policy/rules.[static]ip-set.union": store,
         },
@@ -198,6 +201,7 @@ mod generated {
             "plumbd:policy/rules.geoip": plumbd_rules::GeoIp,
             "plumbd:policy/rules.domain-set": plumbd_rules::DomainSet,
             "plumbd:policy/rules.ip-set": plumbd_rules::IpSet,
+            "plumbd:policy/rules.rule-set": plumbd_rules::RuleSet,
         },
     });
 }

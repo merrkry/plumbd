@@ -38,9 +38,18 @@ interface rules {
         union: static async func(sets: list<borrow<ip-set>>) -> result<ip-set, load-error>;
     }
 
+    /// Each query evaluates the whole rule tree with one input. Conditions
+    /// on the other input are false before applying grouping and inversion.
+    /// No name resolution is performed.
+    resource rule-set {
+        matches-domain: func(domain: string) -> bool;
+        matches-ip: func(ip: ip-address) -> bool;
+    }
+
     input-limit: func() -> u64;
     load-geosite: async func(data: borrow<blob>) -> result<geosite, load-error>;
     load-geoip: async func(data: borrow<blob>) -> result<geoip, load-error>;
     load-domains: async func(encoding: format, data: borrow<blob>) -> result<domain-set, load-error>;
     load-ips: async func(encoding: format, data: borrow<blob>) -> result<ip-set, load-error>;
+    load-rules: async func(encoding: format, data: borrow<blob>) -> result<rule-set, load-error>;
 }

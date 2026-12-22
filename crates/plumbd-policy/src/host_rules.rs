@@ -3,7 +3,7 @@ use crate::{
     bindings::rules::{self, LoadError},
 };
 use bytes::Bytes;
-use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, MAX_INPUT, Selector};
+use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, MAX_INPUT, RuleSet, Selector};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
 type Store = Accessor<PolicyState, HasSelf<PolicyState>>;
@@ -80,6 +80,30 @@ impl rules::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     ) -> Result<Resource<IpSet>> {
         let data = input(store, blob)?;
         build(store, move || IpSet::load(format.into(), &data)).await
+    }
+
+    async fn load_rules(
+        store: &Store,
+        format: rules::Format,
+        blob: Resource<Bytes>,
+    ) -> Result<Resource<RuleSet>> {
+        let data = input(store, blob)?;
+        build(store, move || RuleSet::load(format.into(), &data)).await
+    }
+}
+
+impl rules::HostRuleSet for PolicyState {
+    fn drop(&mut self, r: Resource<RuleSet>) -> wasmtime::Result<()> {
+        self.table.delete(r)?;
+        Ok(())
+    }
+
+    fn matches_domain(&mut self, r: Resource<RuleSet>, domain: String) -> wasmtime::Result<bool> {
+        Ok(self.table.get(&r)?.matches_domain(&domain))
+    }
+
+    fn matches_ip(&mut self, r: Resource<RuleSet>, ip: rules::IpAddress) -> wasmtime::Result<bool> {
+        Ok(self.table.get(&r)?.matches_ip(ip.into()))
     }
 }
 

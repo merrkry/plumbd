@@ -1030,6 +1030,11 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
         include_bytes!("../../plumbd-rules/tests/data/adguard.srs"),
     )
     .unwrap();
+    std::fs::write(
+        rules_dir.path().join("mixed.srs"),
+        include_bytes!("../../plumbd-rules/tests/data/mixed.srs"),
+    )
+    .unwrap();
     // TEST contains 203.0.113.0/24.
     std::fs::write(
         rules_dir.path().join("geoip.dat"),
