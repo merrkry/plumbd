@@ -172,6 +172,7 @@ struct Domain {
 }
 
 enum Pattern {
+    AdGuard(Trie),
     Keywords(AhoCorasick),
     Regex(RegexSet),
 }
@@ -250,6 +251,7 @@ impl Domain {
             }
         }
         self.patterns.iter().any(|pattern| match &**pattern {
+            Pattern::AdGuard(trie) => trie.matches_adguard(name),
             Pattern::Keywords(kw) => kw.is_match(name),
             Pattern::Regex(re) => re.is_match(name.as_bytes()),
         })

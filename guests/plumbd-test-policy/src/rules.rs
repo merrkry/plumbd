@@ -1,9 +1,10 @@
 use plumbd_policy_sdk::{
     Blob,
-    filesystem::{DescriptorFlags, OpenFlags, PathFlags},
+    filesystem::{Descriptor, DescriptorFlags, OpenFlags, PathFlags},
     preopens,
     rules::{
-        DomainSet, FetchError, Geoip, Geosite, IpSet, LoadError, Remote, Subscription, input_limit,
+        DomainSet, FetchError, Format, Geoip, Geosite, IpSet, LoadError, Remote, Subscription,
+        input_limit,
     },
     storage::StorageError,
     types::Outbound,
@@ -14,22 +15,35 @@ pub struct Allow {
     pub ips: IpSet,
 }
 
-pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, FetchError> {
-    let (dir, _) = preopens::get_directories()
-        .into_iter()
-        .find(|(_, path)| path == "/rules")
-        .ok_or_else(|| LoadError::Io("missing /rules".into()))?;
+async fn read_rule(dir: &Descriptor, name: &str) -> Result<Blob, FetchError> {
     let file = dir
         .open_at(
             PathFlags::empty(),
-            "geoip.dat".into(),
+            name.into(),
             OpenFlags::empty(),
             DescriptorFlags::READ,
         )
         .await
         .map_err(|e| LoadError::Io(format!("{e:?}")))?;
-    let data = Blob::from_file(&file, input_limit()).await?;
+    Ok(Blob::from_file(&file, input_limit()).await?)
+}
+
+pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, FetchError> {
+    let (dir, _) = preopens::get_directories()
+        .into_iter()
+        .find(|(_, path)| path == "/rules")
+        .ok_or_else(|| LoadError::Io("missing /rules".into()))?;
+    let data = read_rule(&dir, "geoip.dat").await?;
     let ips = Geoip::load(&data).await?.select(["test"]).await?;
+
+    let data = read_rule(&dir, "adguard.srs").await?;
+    let adguard = DomainSet::load(Format::Srs, &data).await?;
+    for _ in 0..2 {
+        assert!(adguard.matches("www.example.org"));
+        assert!(!adguard.matches("allow.example.org"));
+        assert!(adguard.matches("ex123le.io"));
+        assert!(!adguard.matches("notexample.org"));
+    }
 
     let db = Remote::new(&format!("http://{authority}/geosite.dat"))?
         .via(outbound)
