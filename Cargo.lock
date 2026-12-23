@@ -2981,11 +2981,17 @@ dependencies = [
 name = "plumbd-cli"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff 1.1.1",
  "plumbd-core",
  "plumbd-logging",
  "plumbd-policy",
+ "prost",
  "serde_json",
  "tokio",
  "tracing",
@@ -3109,9 +3115,24 @@ dependencies = [
 name = "plumbd-logging"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.13.0",
+ "prost",
+ "rand 0.10.5",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]
