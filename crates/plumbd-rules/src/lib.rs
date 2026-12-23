@@ -238,14 +238,14 @@ impl Merge for Domain {
 }
 
 impl Domain {
-    fn insert_exact(&mut self, value: String) {
-        self.exact.insert(value.into());
+    fn insert_exact(&mut self, value: Arc<str>) {
+        self.exact.insert(value);
     }
 
-    fn insert_suffix(&mut self, value: String) {
+    fn insert_suffix(&mut self, value: Arc<str>) {
         let dots = value.bytes().filter(|&b| b == b'.').count().min(63);
         self.suffix_dots |= 1u64 << dots;
-        self.suffix.insert(value.into());
+        self.suffix.insert(value);
     }
 
     fn compile(mut self, keywords: Vec<String>, patterns: Vec<String>) -> Result<Self> {
@@ -482,7 +482,7 @@ mod tests {
         domain.insert_suffix("org".into());
         domain.insert_suffix("a.b.example".into());
         let deep = vec!["x"; 66].join(".");
-        domain.insert_suffix(deep.clone());
+        domain.insert_suffix(deep.as_str().into());
         let domain = domain.compile(Vec::new(), Vec::new()).unwrap();
 
         assert!(domain.matches("org"));
