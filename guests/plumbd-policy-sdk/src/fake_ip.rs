@@ -48,10 +48,9 @@
 //! ```
 
 use crate::{
-    DnsQuery, Endpoint, EngineError, PersistentMap,
+    BucketChange, BucketError, DnsQuery, Endpoint, EngineError, TypedBucket,
     dns::{class, rcode, record_type},
     domain_endpoint, engine,
-    storage::MapError,
     types::IpPrefix,
 };
 use ipnet::IpNet;
@@ -122,7 +121,7 @@ struct Inner {
     writer: Option<Rc<Writer>>,
 }
 
-fn storage_error(err: MapError) -> EngineError {
+fn storage_error(err: BucketError) -> EngineError {
     EngineError::Other(format!("Fake IP storage: {err}"))
 }
 
@@ -148,32 +147,37 @@ impl FakeIp {
         let Some(bucket) = bucket else {
             return Ok(Self(Rc::new(inner)));
         };
-        let mut records = PersistentMap::<IpAddr, (String, u32)>::open(bucket)
-            .await
-            .map_err(storage_error)?;
+        let mut bucket =
+            TypedBucket::<IpAddr, (String, u32)>::open(bucket).map_err(storage_error)?;
         let mut extend = Vec::new();
         let now = Instant::now();
-        for (&ip, (name, ttl)) in &records {
-            let invalid =
-                || EngineError::InvalidConfig(format!("incompatible Fake IP mapping for {ip}"));
-            let pool = inner.pool(ip).ok_or_else(invalid)?;
-            let mut pool = pool.borrow_mut();
-            if hostname(name).as_deref() != Some(name) || !pool.can_load(ip, name) {
-                return Err(invalid());
-            }
-            // A client may still hold an answer from immediately before restart.
-            pool.insert(ip, name, now, *ttl);
-            if *ttl < config.ttl {
-                extend.push(ip);
-            }
-        }
-        for ip in extend {
-            if let Some((_, ttl)) = records.get_mut(&ip) {
-                *ttl = config.ttl;
-            }
-        }
-        records.flush().await.map_err(storage_error)?;
-        inner.writer = Some(Writer::new(records));
+        bucket
+            .try_for_each(|ip, (name, ttl)| {
+                let invalid =
+                    || EngineError::InvalidConfig(format!("incompatible Fake IP mapping for {ip}"));
+                let pool = inner.pool(ip).ok_or_else(invalid)?;
+                let mut pool = pool.borrow_mut();
+                if hostname(&name).as_deref() != Some(name.as_str()) || !pool.can_load(ip, &name) {
+                    return Err(invalid());
+                }
+                // A client may still hold an answer from immediately before restart.
+                pool.insert(ip, &name, now, ttl);
+                if ttl < config.ttl {
+                    extend.push((ip, (name, config.ttl)));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(storage_error)??;
+        bucket
+            .commit(
+                extend
+                    .iter()
+                    .map(|(ip, mapping)| BucketChange::Put(ip, mapping)),
+            )
+            .await
+            .map_err(storage_error)?;
+        inner.writer = Some(Writer::new(bucket));
         Ok(Self(Rc::new(inner)))
     }
 

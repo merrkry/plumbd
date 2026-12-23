@@ -1,9 +1,9 @@
 use futures_util::FutureExt;
 use plumbd_policy_sdk::{
-    Blob, BlobSlot, PersistentMap, spawn_local,
-    storage::{MapError, StorageError},
-    wit_stream,
+    Blob, BlobSlot, BucketChange, BucketError, PersistentMap, TypedBucket, spawn_local,
+    storage::StorageError, wit_stream,
 };
+use std::collections::HashMap;
 
 type Map = PersistentMap<String, u64>;
 
@@ -22,7 +22,23 @@ impl serde::Serialize for Counter {
     }
 }
 
-pub async fn exercise(phase: &str) -> Result<(), MapError> {
+struct LowerKey(String);
+
+impl serde::Serialize for LowerKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LowerKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(
+            String::deserialize(deserializer)?.to_ascii_lowercase(),
+        ))
+    }
+}
+
+pub async fn exercise(phase: &str) -> Result<(), BucketError> {
     if phase == "denied" {
         assert!(matches!(
             BlobSlot::open("nodes"),
@@ -30,18 +46,18 @@ pub async fn exercise(phase: &str) -> Result<(), MapError> {
         ));
         assert!(matches!(
             Map::open("nodes").await,
-            Err(MapError::Storage(StorageError::NotGranted))
+            Err(BucketError::Storage(StorageError::NotGranted))
         ));
         return Ok(());
     }
     assert!(matches!(
         Map::open("").await,
-        Err(MapError::Storage(StorageError::InvalidName))
+        Err(BucketError::Storage(StorageError::InvalidName))
     ));
     let mut map = Map::open("nodes").await?;
     assert!(matches!(
         Map::open("nodes").await,
-        Err(MapError::Storage(StorageError::Busy))
+        Err(BucketError::Storage(StorageError::Busy))
     ));
     // A blob and a map can share a name without sharing data or ownership.
     exercise_blobs(phase).await?;
@@ -85,7 +101,7 @@ pub async fn exercise(phase: &str) -> Result<(), MapError> {
             let mut counters = PersistentMap::<String, Counter>::open("nodes").await?;
             counters.remove("4");
             counters.insert("5".into(), Counter(0));
-            assert!(matches!(counters.flush().await, Err(MapError::Codec(_))));
+            assert!(matches!(counters.flush().await, Err(BucketError::Codec(_))));
             counters.insert("5".into(), Counter(55));
             counters.flush().await?;
         }
@@ -105,13 +121,203 @@ pub async fn exercise(phase: &str) -> Result<(), MapError> {
             drop(map);
             assert!(matches!(
                 PersistentMap::<String, ()>::open("nodes").await,
-                Err(MapError::InvalidEntry)
+                Err(BucketError::InvalidEntry)
             ));
             let restored = Map::open("nodes").await?;
             assert_eq!(restored.len(), 1);
             assert_eq!(restored["only"], 42);
         }
         _ => panic!("unknown persistent map test phase"),
+    }
+    Ok(())
+}
+
+pub async fn exercise_typed_bucket(phase: &str) -> Result<(), BucketError> {
+    if phase == "denied" {
+        assert!(matches!(
+            TypedBucket::<String, u64>::open("items"),
+            Err(BucketError::Storage(StorageError::NotGranted))
+        ));
+        return Ok(());
+    }
+    assert!(matches!(
+        TypedBucket::<String, u64>::open(""),
+        Err(BucketError::Storage(StorageError::InvalidName))
+    ));
+    let mut bucket = TypedBucket::<String, u64>::open("items")?;
+    assert!(matches!(
+        TypedBucket::<String, u64>::open("items"),
+        Err(BucketError::Storage(StorageError::Busy))
+    ));
+    assert!(matches!(
+        Map::open("items").await,
+        Err(BucketError::Storage(StorageError::Busy))
+    ));
+    match phase {
+        "write" => {
+            assert!(bucket.scan(None).await?.is_empty());
+            bucket
+                .for_each(|_, _| panic!("new bucket should be empty"))
+                .await?;
+            bucket.commit([]).await?;
+
+            let entries: Vec<(String, u64)> = (0..2500).map(|n| (n.to_string(), n)).collect();
+            bucket
+                .commit(entries.iter().map(|(k, v)| BucketChange::Put(k, v)))
+                .await?;
+
+            // Manually paginate with `scan(after)` across multiple host pages.
+            let mut after = None;
+            let mut pages = 0usize;
+            let mut seen = 0usize;
+            loop {
+                let page = bucket.scan(after.as_ref()).await?;
+                if page.is_empty() {
+                    break;
+                }
+                pages += 1;
+                seen += page.len();
+                after = page.last().map(|(k, _)| k.clone());
+                for (k, v) in page {
+                    assert_eq!(k, v.to_string());
+                }
+            }
+            assert!(pages >= 3);
+            assert_eq!(seen, 2500);
+
+            // `try_for_each` stops immediately on caller error.
+            let mut visited = 0usize;
+            let stopped = bucket
+                .try_for_each(|_, _| {
+                    visited += 1;
+                    if visited == 5 { Err(5usize) } else { Ok(()) }
+                })
+                .await?;
+            assert_eq!(stopped, Err(5));
+            assert_eq!(visited, 5);
+        }
+        "update" => {
+            let mut count = 0usize;
+            bucket
+                .for_each(|k, v| {
+                    assert_eq!(k, v.to_string());
+                    count += 1;
+                })
+                .await?;
+            assert_eq!(count, 2500);
+
+            let (k1, k2, k3, k4, knew) = (
+                String::from("1"),
+                String::from("2"),
+                String::from("3"),
+                String::from("4"),
+                String::from("new"),
+            );
+            bucket
+                .commit([
+                    BucketChange::Remove(&k1),
+                    BucketChange::Put(&k2, &22),
+                    BucketChange::Put(&k3, &13),
+                    BucketChange::Put(&knew, &7),
+                ])
+                .await?;
+
+            // Abandon a commit mid-flight, then overwrite/remove idempotently.
+            if let Some(result) = bucket
+                .commit([BucketChange::Put(&k2, &32), BucketChange::Remove(&k4)])
+                .now_or_never()
+            {
+                result?;
+            }
+            bucket
+                .commit([BucketChange::Put(&k2, &42), BucketChange::Remove(&k4)])
+                .await?;
+            drop(bucket);
+
+            // A codec error must abort the whole batch before host commit.
+            let mut counters = TypedBucket::<String, Counter>::open("items")?;
+            let (k5, k6) = (String::from("5"), String::from("6"));
+            assert!(matches!(
+                counters
+                    .commit([
+                        BucketChange::Remove(&k5),
+                        BucketChange::Put(&k6, &Counter(0)),
+                    ])
+                    .await,
+                Err(BucketError::Codec(_))
+            ));
+            let mut saw_k5 = false;
+            counters
+                .for_each(|k, v| {
+                    if k == "5" {
+                        assert_eq!(v.0, 5);
+                        saw_k5 = true;
+                    }
+                })
+                .await?;
+            assert!(saw_k5);
+            counters
+                .commit([
+                    BucketChange::Remove(&k5),
+                    BucketChange::Put(&k6, &Counter(66)),
+                ])
+                .await?;
+        }
+        "check" => {
+            let mut restored = HashMap::new();
+            bucket
+                .for_each(|k, v| {
+                    assert!(restored.insert(k, v).is_none());
+                })
+                .await?;
+            assert_eq!(restored.len(), 2498);
+            assert_eq!(restored["0"], 0);
+            assert!(!restored.contains_key("1"));
+            assert_eq!(restored["2"], 42);
+            assert_eq!(restored["3"], 13);
+            assert!(!restored.contains_key("4"));
+            assert!(!restored.contains_key("5"));
+            assert_eq!(restored["6"], 66);
+            assert_eq!(restored["new"], 7);
+            assert_eq!(restored["2499"], 2499);
+            drop(bucket);
+
+            // Trailing value bytes are rejected on both paged and full scans.
+            let wrong_value = TypedBucket::<String, ()>::open("items")?;
+            assert!(matches!(
+                wrong_value.scan(None).await,
+                Err(BucketError::InvalidEntry)
+            ));
+            assert!(matches!(
+                wrong_value.for_each(|_, _| {}).await,
+                Err(BucketError::InvalidEntry)
+            ));
+            drop(wrong_value);
+
+            // Non-canonical keys are rejected on both paged and full scans.
+            let mut canon = TypedBucket::<String, u64>::open("canon")?;
+            let upper = String::from("UPPER");
+            canon.commit([BucketChange::Put(&upper, &1)]).await?;
+            drop(canon);
+            let lower = TypedBucket::<LowerKey, u64>::open("canon")?;
+            assert!(matches!(
+                lower.scan(None).await,
+                Err(BucketError::InvalidEntry)
+            ));
+            assert!(matches!(
+                lower.for_each(|_, _| {}).await,
+                Err(BucketError::InvalidEntry)
+            ));
+            drop(lower);
+
+            // PersistentMap shares the exact wire format with TypedBucket.
+            let map = Map::open("items").await?;
+            assert_eq!(map.len(), 2498);
+            assert_eq!(map["2"], 42);
+            assert_eq!(map["6"], 66);
+            assert_eq!(map["new"], 7);
+        }
+        _ => panic!("unknown typed bucket test phase"),
     }
     Ok(())
 }

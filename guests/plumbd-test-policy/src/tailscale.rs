@@ -1,6 +1,6 @@
 use plumbd_policy_sdk::{
     Dialer, EngineError, Outbound, PersistentMap, Tailscale, TailscaleState, engine,
-    storage::MapError, system,
+    storage::BucketError, system,
 };
 
 pub async fn run(scenario: &str) -> Result<(), EngineError> {
@@ -76,7 +76,7 @@ async fn persistent(
     relay: &Outbound,
 ) -> Result<(), EngineError> {
     let open = || PersistentMap::<(), Vec<u8>>::open("tailscale.identity.office");
-    let storage_error = |err: MapError| EngineError::Other(err.to_string());
+    let storage_error = |err: BucketError| EngineError::Other(err.to_string());
     let node = || Tailscale::builder(scenario, control, relay).persistent_identity("office");
     if scenario == "create" {
         let _device = node().bind_system().await?;

@@ -1780,6 +1780,15 @@ async fn persistent_map_restores_only_committed_changes_across_policy_instances(
     .await;
 }
 
+#[tokio::test]
+async fn typed_bucket_storage_scans_commits_validates_and_retries_across_restarts() {
+    storage_guest(
+        "PLUMBD_TYPED_BUCKET",
+        &["denied", "write", "update", "check"],
+    )
+    .await;
+}
+
 #[cfg(feature = "tailscale")]
 #[tokio::test]
 async fn wasi_tailscale_identity_survives_restart_and_rejects_corruption() {

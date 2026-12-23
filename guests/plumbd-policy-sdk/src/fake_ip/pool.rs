@@ -60,6 +60,7 @@ impl Pool {
             IpAddr::V6(v6) => v6.to_bits(),
         };
         self.by_ip.len() < self.capacity
+            && !self.by_ip.contains_key(&ip)
             && !self.by_name.contains_key(name)
             && (self.first..self.first + self.size).contains(&bits)
     }

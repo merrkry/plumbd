@@ -1,6 +1,7 @@
 use futures_util::FutureExt;
 use plumbd_policy_sdk::{
-    Dialer, DnsClient, DnsQuery, EngineError, FakeIp, FakeIpConfig, Outcome, PersistentMap,
+    BucketError, Dialer, DnsClient, DnsQuery, EngineError, FakeIp, FakeIpConfig, Outcome,
+    PersistentMap, TypedBucket,
     dns::{rcode, record_type},
     dns_handler,
     engine::{self, DnsData, DnsSection},
@@ -95,7 +96,43 @@ async fn single_mapping() -> Result<()> {
         reopened.restore(old),
         Err(EngineError::NotFound(_))
     ));
-    assert_eq!(reopened.restore(current)?.domain(), Some("second.test"));
+    assert_eq!(
+        reopened.restore(current.clone())?.domain(),
+        Some("second.test")
+    );
+    drop(reopened);
+
+    // Starting with a higher TTL raises stored TTLs durably during startup.
+    let raised = FakeIp::new(
+        FakeIpConfig {
+            ttl: 60,
+            reuse_delay_secs: 0,
+            ..config
+        },
+        Some("single"),
+    )
+    .await?;
+    drop(raised);
+    let raw = TypedBucket::<IpAddr, (String, u32)>::open("single")
+        .map_err(|err| EngineError::Other(err.to_string()))?;
+    let mut stored = Vec::new();
+    raw.for_each(|ip, entry| stored.push((ip, entry)))
+        .await
+        .map_err(|err| EngineError::Other(err.to_string()))?;
+    let Some(current_ip) = current.ip() else {
+        panic!("expected IP endpoint");
+    };
+    assert_eq!(stored, vec![(current_ip, ("second.test".into(), 60))]);
+    drop(raw);
+    // Even with zero ttl and reuse_delay_secs, the raised stored TTL still
+    // protects the restored mapping from immediate reuse.
+    let protected = FakeIp::new(config, Some("single")).await?;
+    let Some(still_full) = protected.answer(&first)? else {
+        panic!("missing response for a protected full pool")
+    };
+    assert_eq!(still_full.rcode(), rcode::SERVFAIL);
+    assert_eq!(protected.restore(current)?.domain(), Some("second.test"));
+
     assert!(memory.answer(&first)?.is_some());
     memory.flush().await?;
     assert_eq!(memory.restore(only)?.domain(), Some("first.test"));
@@ -188,8 +225,7 @@ pub async fn run(phase: &str) -> Result<()> {
     routing.replace_rules(&rules)?;
     proxy.apply(routing)?;
     let carrier = link.outbound()?;
-    let storage_error =
-        |err: plumbd_policy_sdk::storage::MapError| EngineError::Other(err.to_string());
+    let storage_error = |err: BucketError| EngineError::Other(err.to_string());
     let mut cached = PersistentMap::<u8, (IpAddr, IpAddr)>::open("client-cache")
         .await
         .map_err(storage_error)?;
