@@ -1,5 +1,5 @@
 use crate::{
-    Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Result, Rule,
+    Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Pattern, Result, Rule,
     cache::{Cache, Source},
     geo::address,
     trie::Trie,
@@ -251,6 +251,7 @@ impl Payload for Domain {
 
     fn srs(reader: &mut Reader<'_>) -> Result<Self> {
         let mut index = Self::default();
+        let mut adguard = None;
         let mut keywords = Vec::new();
         let mut patterns = Vec::new();
         loop {
@@ -258,11 +259,15 @@ impl Payload for Domain {
                 2 if index.trie.is_none() => index.trie = Some(reader.trie()?),
                 3 if keywords.is_empty() => keywords = reader.strings()?,
                 4 if patterns.is_empty() => patterns = reader.strings()?,
+                16 if adguard.is_none() => adguard = Some(reader.trie()?),
+                16 => return Err(Error::Invalid("duplicate SRS AdGuard domain item")),
                 255 => break,
                 _ => return Err(Error::Unsupported("expected only SRS domain conditions")),
             }
         }
-        if index.trie.is_none() && keywords.is_empty() && patterns.is_empty() {
+        if let Some(trie) = adguard {
+            index.patterns.push(Arc::new(Pattern::AdGuard(trie)));
+        } else if index.trie.is_none() && keywords.is_empty() && patterns.is_empty() {
             return Err(Error::Invalid("empty domain rule"));
         }
         index.compile(keywords, patterns)

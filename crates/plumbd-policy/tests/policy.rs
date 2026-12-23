@@ -1025,6 +1025,11 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
 
     let rules_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        rules_dir.path().join("adguard.srs"),
+        include_bytes!("../../plumbd-rules/tests/data/adguard.srs"),
+    )
+    .unwrap();
     // TEST contains 203.0.113.0/24.
     std::fs::write(
         rules_dir.path().join("geoip.dat"),

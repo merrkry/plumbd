@@ -242,3 +242,110 @@ fn both_address_families_ranges_and_inverse_categories() {
     assert!(!mixed.matches("192.0.2.21".parse().unwrap()));
     assert!(!set.matches("::1".parse().unwrap()));
 }
+
+#[test]
+fn adguard_srs_matches_anchors_wildcards_exceptions_and_important_rules() {
+    // Generated with sing-box rule-set convert --type adguard adguard.txt.
+    let data = include_bytes!("data/adguard.srs");
+    let set = DomainSet::load(Format::Srs, data).unwrap();
+    assert!(matches!(
+        IpSet::load(Format::Srs, data),
+        Err(Error::Unsupported(_))
+    ));
+    let hits = [
+        "sagernet.org",
+        "WWW.SAGERNET.ORG.",
+        "sub.sing-box.sagernet.org",
+        "example.org",
+        "www.example.org",
+        "sub.allow.example.org",
+        "example.com",
+        "example.net",
+        "isexample.net",
+        "example.edu",
+        "example.edu.cn",
+        "example.edutest",
+        "www.example.edu",
+        "example.gov",
+        "example.gov.cn",
+        "example.govtest",
+        "example.arpa",
+        "www.example.arpa.cn",
+        "exile.io",
+        "exle.io",
+        "ex123le.io",
+        "www.exile.io",
+        "wild.dev",
+        "mywild.dev",
+        "sub.wild.dev",
+        "a.subonly.dev",
+        "a.b.subonly.dev",
+        "app.com",
+        "app.co.uk",
+        "www.app.net",
+        "ad42.regex.test",
+    ];
+    let misses = [
+        "sing-box.sagernet.org",
+        "allow.example.org",
+        "notexample.org",
+        "example.org.cn",
+        "www.example.com",
+        "example.net.cn",
+        "notexample.edu",
+        "www.example.gov",
+        "exile.io.cn",
+        "wild.dev.cn",
+        "subonly.dev",
+        "notsubonly.dev",
+        "notapp.com",
+        "adx.regex.test",
+        "",
+        "bad..example.org",
+    ];
+    for hit in hits {
+        assert!(set.matches(hit), "expected hit: {hit}");
+    }
+    for miss in misses {
+        assert!(!set.matches(miss), "expected miss: {miss}");
+    }
+
+    let extra = DomainSet::load(Format::Srs, &srs(2, b"\x01\0\x03\x01\x06extra!\xff\0")).unwrap();
+    let combined = DomainSet::union(&[set, extra]);
+    assert!(combined.matches("www.example.org"));
+    assert!(!combined.matches("allow.example.org"));
+    assert!(combined.matches("my.extra!.test"));
+}
+
+#[test]
+fn adguard_items_share_a_rule_with_domain_conditions_and_reject_invalid_data() {
+    // One edge labelled 'a' ending in a leaf.
+    let trie = b"\0\x01\0\0\0\0\0\0\0\x02\x01\0\0\0\0\0\0\0\x06\x01a";
+    let load = |items: &[&[u8]]| DomainSet::load(Format::Srs, &srs(2, &items.concat()));
+    let start = &b"\x01\0\x10"[..];
+    let end = &b"\xff\0"[..];
+    let set = load(&[start, trie, b"\x03\x01\x03foo", end]).unwrap();
+    assert!(set.matches("a"));
+    assert!(set.matches("sub.foo"));
+    assert!(!set.matches("sub.a"));
+    assert!(matches!(
+        load(&[start, trie, b"\x10", trie, end]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        load(&[start, &trie[..trie.len() - 1]]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        load(&[start, b"\x01", &trie[1..], end]),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        load(&[start, b"\0\0\0\0", end]),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        load(&[start, trie, b"\x06", end]),
+        Err(Error::Unsupported(_))
+    ));
+}

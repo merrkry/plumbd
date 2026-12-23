@@ -1,3 +1,5 @@
+mod adguard;
+
 use crate::{Error, Format, Result};
 
 /// Breadth-first edges in both formats are numbered one below their child.

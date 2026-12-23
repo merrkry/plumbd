@@ -1,0 +1,14 @@
+||sagernet.org^$important
+@@|sing-box.sagernet.org^$important
+||example.org^
+|example.com^
+example.net^
+||example.edu
+|example.gov
+example.arpa
+||ex*le.io^
+||*wild.dev^
+||*.subonly.dev^
+||app.*^
+@@|allow.example.org^
+/^ad[0-9]+\.regex\.test$/
