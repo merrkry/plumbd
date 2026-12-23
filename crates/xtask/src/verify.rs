@@ -365,7 +365,8 @@ fn minimal_tests(root: &Path) -> Result<()> {
             ],
         )?;
     }
-    // The same guest must still load and release sockets with tunnel features disabled.
+    // The same guest must still load, discover host capabilities, and release
+    // sockets with optional features disabled.
     exec(
         root,
         "cargo",
@@ -381,6 +382,7 @@ fn minimal_tests(root: &Path) -> Result<()> {
             "policy",
             "--",
             "--exact",
+            "wasi_policy_discovers_supported_protocols_and_relays_traffic",
             "wasi_wireguard_disabled_releases_the_socket",
             "wasi_tailscale_node_shutdown_is_local_to_the_interface",
         ],

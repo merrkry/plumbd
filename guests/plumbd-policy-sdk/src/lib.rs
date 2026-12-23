@@ -47,9 +47,9 @@ pub use session::*;
 pub use socket::*;
 pub use storage::{Blob, BlobSlot, BucketChange, BucketError, PersistentMap, TypedBucket};
 pub use types::{
-    DispatchMetrics, DnsClient, DnsHandler, EngineError, LogLevel, LogValue, Outbound, Resolver,
-    ResourceCounts, SessionDecision, SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot,
-    SessionStage,
+    DispatchMetrics, DnsClient, DnsHandler, EngineError, InboundProtocols, IpTunnels, LogLevel,
+    LogValue, Outbound, OutboundProtocols, Resolver, ResourceCounts, SessionDecision, SessionEnd,
+    SessionEvent, SessionMetrics, SessionSnapshot, SessionStage, SupportedProtocols,
 };
 
 pub use wit_bindgen::{self, spawn_local};
@@ -106,6 +106,15 @@ pub fn credentials(username: impl Into<String>, password: impl Into<String>) -> 
         username: username.into(),
         password: password.into(),
     }
+}
+
+/// Report the protocols and IP tunnels compiled into the running host build.
+///
+/// Reflects compile-time build support only. This is distinct from whether a
+/// configuration can bind OS sockets or open devices at runtime, and distinct
+/// from host policy permissions. Querying performs no I/O.
+pub fn supported_protocols() -> SupportedProtocols {
+    engine::supported_protocols()
 }
 
 /// Evict cached upstream connection pools and DNS caches without disabling

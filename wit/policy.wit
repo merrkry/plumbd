@@ -488,6 +488,43 @@ interface types {
         hysteria2(hysteria2-outbound-config),
     }
 
+    /// Inbound protocol servers compiled into the host build.
+    flags inbound-protocols {
+        raw,
+        http,
+        socks5,
+        ss2022,
+        vless,
+        anytls,
+        hysteria2,
+    }
+
+    /// Outbound proxy protocols compiled into the host build.
+    /// Host network (`system`) and IP stack outbounds are always available.
+    flags outbound-protocols {
+        http,
+        socks5,
+        ss2022,
+        vless,
+        anytls,
+        hysteria2,
+    }
+
+    /// Packet-carrying IP tunnels compiled into the host build.
+    flags ip-tunnels {
+        wireguard,
+        tailscale,
+    }
+
+    /// Protocols and IP tunnels compiled into the running host build.
+    /// Reports compile-time build support only, distinct from runtime socket
+    /// or device acquisition and from host policy permissions.
+    record supported-protocols {
+        inbounds: inbound-protocols,
+        outbounds: outbound-protocols,
+        tunnels: ip-tunnels,
+    }
+
     record dns-tls-upstream {
         server: endpoint,
         server-name: option<string>,
@@ -650,6 +687,7 @@ interface engine {
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, log-field, outbound-config, outbound, outbound-id,
         session-metrics, resource-counts, dispatch-metrics,
+        supported-protocols as protocol-support,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
     use wasi:http/types@0.3.0.{
@@ -935,6 +973,11 @@ interface engine {
 
     /// Send an HTTP request explicitly through a chosen outbound.
     send-http: async func(target: borrow<outbound>, req: http-request) -> result<http-response, http-error-code>;
+
+    /// Report the protocols and IP tunnels compiled into the running host build.
+    /// Reflects compile-time build support only (distinct from runtime socket or
+    /// device acquisition and host permissions) and performs no I/O.
+    supported-protocols: func() -> protocol-support;
 
     metrics: func() -> session-metrics;
     resources: func() -> resource-counts;

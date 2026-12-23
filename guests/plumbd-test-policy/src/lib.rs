@@ -1,5 +1,6 @@
 //! WASI 0.3 test policy component exercising Plumbd's policy runtime.
 
+mod capabilities;
 mod fake_ip;
 mod ip_stack;
 mod lifecycle;
@@ -397,6 +398,9 @@ impl PolicyHandler for TestPolicy {
         }
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
+        }
+        if let Some(target) = env_var("PLUMBD_SUPPORTED_PROTOCOLS") {
+            return capabilities::run(&target).await;
         }
         if env_var("PLUMBD_SOCKET_IO").is_some() {
             return network::socket_io().await;
