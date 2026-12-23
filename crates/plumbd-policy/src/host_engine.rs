@@ -804,6 +804,63 @@ impl wit_engine::Host for PolicyState {
         }
     }
 
+    fn supported_protocols(&mut self) -> types::SupportedProtocols {
+        use types::{InboundProtocols as In, IpTunnels as Tunnel, OutboundProtocols as Out};
+
+        // Each policy feature enables its engine counterpart. Other crates may
+        // enable more engine features without enabling the corresponding WIT calls.
+        let mut inbounds = In::RAW;
+        let mut outbounds = Out::empty();
+        let mut tunnels = Tunnel::empty();
+        if cfg!(feature = "http-inbound") {
+            inbounds |= In::HTTP;
+        }
+        if cfg!(feature = "socks5-inbound") {
+            inbounds |= In::SOCKS5;
+        }
+        if cfg!(feature = "ss2022-inbound") {
+            inbounds |= In::SS2022;
+        }
+        if cfg!(feature = "vless-inbound") {
+            inbounds |= In::VLESS;
+        }
+        if cfg!(feature = "anytls-inbound") {
+            inbounds |= In::ANYTLS;
+        }
+        if cfg!(feature = "hysteria2-inbound") {
+            inbounds |= In::HYSTERIA2;
+        }
+        if cfg!(feature = "http-outbound") {
+            outbounds |= Out::HTTP;
+        }
+        if cfg!(feature = "socks5-outbound") {
+            outbounds |= Out::SOCKS5;
+        }
+        if cfg!(feature = "ss2022-outbound") {
+            outbounds |= Out::SS2022;
+        }
+        if cfg!(feature = "vless-outbound") {
+            outbounds |= Out::VLESS;
+        }
+        if cfg!(feature = "anytls-outbound") {
+            outbounds |= Out::ANYTLS;
+        }
+        if cfg!(feature = "hysteria2-outbound") {
+            outbounds |= Out::HYSTERIA2;
+        }
+        if cfg!(feature = "wireguard") {
+            tunnels |= Tunnel::WIREGUARD;
+        }
+        if cfg!(feature = "tailscale") {
+            tunnels |= Tunnel::TAILSCALE;
+        }
+        types::SupportedProtocols {
+            inbounds,
+            outbounds,
+            tunnels,
+        }
+    }
+
     fn resources(&mut self) -> types::ResourceCounts {
         let m = self.engine.resources();
         types::ResourceCounts {

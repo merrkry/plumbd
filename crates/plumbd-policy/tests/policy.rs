@@ -1931,3 +1931,52 @@ async fn wasi_tailscale_node_shutdown_is_local_to_the_interface() {
     };
     stack_guest(Arc::new(DefaultPlatformHost), "PLUMBD_TAILSCALE", scenario).await;
 }
+
+#[tokio::test]
+async fn wasi_policy_discovers_supported_protocols_and_relays_traffic() {
+    let expected = [
+        (cfg!(feature = "http-inbound"), "http-inbound"),
+        (cfg!(feature = "socks5-inbound"), "socks5-inbound"),
+        (cfg!(feature = "ss2022-inbound"), "ss2022-inbound"),
+        (cfg!(feature = "vless-inbound"), "vless-inbound"),
+        (cfg!(feature = "anytls-inbound"), "anytls-inbound"),
+        (cfg!(feature = "hysteria2-inbound"), "hysteria2-inbound"),
+        (cfg!(feature = "http-outbound"), "http-outbound"),
+        (cfg!(feature = "socks5-outbound"), "socks5-outbound"),
+        (cfg!(feature = "ss2022-outbound"), "ss2022-outbound"),
+        (cfg!(feature = "vless-outbound"), "vless-outbound"),
+        (cfg!(feature = "anytls-outbound"), "anytls-outbound"),
+        (cfg!(feature = "hysteria2-outbound"), "hysteria2-outbound"),
+        (cfg!(feature = "wireguard"), "wireguard"),
+        (cfg!(feature = "tailscale"), "tailscale"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, name)| enabled.then_some(name))
+    .collect::<Vec<_>>()
+    .join(",");
+    let (target_addr, echo_task) = spawn_tagged_echo(b"cap:").await;
+    let component = precompiled_component().await;
+    let instance = no_direct_network_runtime()
+        .start(
+            Context::root().0,
+            Arc::new(DefaultPlatformHost),
+            PolicySource::Precompiled(component),
+            PolicyInstanceConfig {
+                env: vec![
+                    ("PLUMBD_SUPPORTED_PROTOCOLS".into(), target_addr.to_string()),
+                    ("PLUMBD_EXPECT_PROTOCOLS".into(), expected),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(15), instance.wait())
+        .await
+        .expect("supported_protocols guest timed out")
+        .unwrap();
+    assert_eq!(outcome, ShutdownOutcome::Drained);
+    assert_eq!(instance.engine().resource_count(), 0);
+    echo_task.abort();
+}
