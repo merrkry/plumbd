@@ -439,6 +439,14 @@ impl ProxyStream for LeasedStream {
     fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
         Pin::new(&mut self.stream).consume_chunk(bytes);
     }
+
+    fn prefers_read_chunk(&self) -> bool {
+        self.stream.prefers_read_chunk()
+    }
+
+    fn prefers_write_chunk(&self) -> bool {
+        self.stream.prefers_write_chunk()
+    }
 }
 
 /// Opaque, lazy-by-default TCP connection handle carrying resource leases and
