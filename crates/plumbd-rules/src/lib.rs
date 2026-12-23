@@ -83,7 +83,19 @@ impl RuleSet {
         })
     }
 
+    #[inline]
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        if let (IpAddr::V4(v4), Rule::Leaf(leaf)) = (ip, &self.0.rule) {
+            return leaf
+                .ip
+                .as_deref()
+                .is_some_and(|index| index.matches_v4(v4.to_bits()));
+        }
+        self.matches_ip_slow(ip)
+    }
+
+    #[inline(never)]
+    fn matches_ip_slow(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         self.0
             .rule
@@ -116,7 +128,18 @@ impl IpSet {
         Self(Index::union(sets, |set| &set.0))
     }
 
+    #[inline]
     pub fn matches(&self, ip: IpAddr) -> bool {
+        if let (IpAddr::V4(v4), Lookup::Single(root)) = (ip, &self.0.lookup)
+            && let Rule::Leaf(index) = &root.rule
+        {
+            return index.matches_v4(v4.to_bits());
+        }
+        self.matches_slow(ip)
+    }
+
+    #[inline(never)]
+    fn matches_slow(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         self.0.matches(|index| index.matches(ip))
     }
@@ -124,11 +147,36 @@ impl IpSet {
 
 type Roots<T> = Arc<[Arc<Compiled<T>>]>;
 
+enum Lookup<T: 'static> {
+    Single(Arc<Compiled<T>>),
+    Many(Roots<T>),
+}
+
+impl<T> Clone for Lookup<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Single(root) => Self::Single(root.clone()),
+            Self::Many(roots) => Self::Many(roots.clone()),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Lookup<T> {
+    type Target = [Arc<Compiled<T>>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(root) => std::slice::from_ref(root),
+            Self::Many(roots) => roots,
+        }
+    }
+}
+
 // A union retains the original roots for cache sharing and deduplication
 // when building further unions. Queries can use a shorter list.
 struct Index<T: 'static> {
     roots: Roots<T>,
-    lookup: Roots<T>,
+    lookup: Lookup<T>,
 }
 
 impl<T> Clone for Index<T> {
@@ -149,6 +197,10 @@ trait Merge: Sized {
 impl<T: Merge> Index<T> {
     fn new(roots: Roots<T>) -> Self {
         let lookup = Compiled::combine(&roots).unwrap_or_else(|| roots.clone());
+        let lookup = match &*lookup {
+            [only] => Lookup::Single(only.clone()),
+            _ => Lookup::Many(lookup),
+        };
         Self { roots, lookup }
     }
 
@@ -166,8 +218,12 @@ impl<T: Merge> Index<T> {
         )
     }
 
+    #[inline]
     fn matches(&self, test: impl Fn(&T) -> bool) -> bool {
-        self.lookup.iter().any(|root| root.rule.matches(&test))
+        match &self.lookup {
+            Lookup::Single(root) => root.rule.matches(&test),
+            Lookup::Many(roots) => roots.iter().any(|root| root.rule.matches(&test)),
+        }
     }
 }
 
@@ -179,12 +235,20 @@ enum Rule<T> {
 }
 
 impl<T> Rule<T> {
+    #[inline]
     fn matches(&self, test: &impl Fn(&T) -> bool) -> bool {
         match self {
             Self::Leaf(index) => test(index),
-            Self::All(items) => items.iter().all(|item| item.matches(test)),
-            Self::Any(items) => items.iter().any(|item| item.matches(test)),
-            Self::Not(item) => !item.matches(test),
+            _ => self.matches_tree(test),
+        }
+    }
+
+    fn matches_tree(&self, test: &impl Fn(&T) -> bool) -> bool {
+        match self {
+            Self::Leaf(index) => test(index),
+            Self::All(items) => items.iter().all(|item| item.matches_tree(test)),
+            Self::Any(items) => items.iter().any(|item| item.matches_tree(test)),
+            Self::Not(item) => !item.matches_tree(test),
         }
     }
 
@@ -302,6 +366,8 @@ struct Ips {
 // Each interior offset points to the last range starting at or before
 // a bucket boundary. Include it on both sides to cover spanning ranges.
 struct Ipv4Buckets {
+    min: u32,
+    max: u32,
     base: u32,
     shift: u32,
     offsets: Box<[u32]>,
@@ -343,12 +409,15 @@ impl Ipv4Buckets {
             return None;
         }
         Some(Self {
+            min: ranges[0].0,
+            max: ranges[ranges.len() - 1].1,
             base,
             shift,
             offsets: offsets.into_boxed_slice(),
         })
     }
 
+    #[inline]
     fn candidates(&self, value: u32) -> std::ops::RangeInclusive<usize> {
         let i = (value.saturating_sub(self.base) >> self.shift) as usize;
         let i = i.min(self.offsets.len() - 2);
@@ -417,22 +486,18 @@ impl Ips {
         }
     }
 
+    #[inline]
     fn matches_v4(&self, value: u32) -> bool {
         let Some(buckets) = &self.buckets else {
             return contains_range(&self.v4, value);
         };
-        if value < self.v4[0].0 || value > self.v4[self.v4.len() - 1].1 {
+        if value < buckets.min || value > buckets.max {
             return false;
         }
-        let ranges = &self.v4[buckets.candidates(value)];
-        if ranges.len() <= 8 {
-            return ranges
-                .iter()
-                .any(|&(first, last)| first <= value && value <= last);
-        }
-        contains_range(ranges, value)
+        contains_range(&self.v4[buckets.candidates(value)], value)
     }
 
+    #[inline]
     fn matches(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(ip) => self.matches_v4(ip.to_bits()),
