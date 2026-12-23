@@ -246,4 +246,12 @@ impl ProxyStream for Stream {
     ) -> Poll<io::Result<usize>> {
         self.poll_send(cx, bytes.len(), |n| bytes.split_to(n))
     }
+
+    fn prefers_read_chunk(&self) -> bool {
+        true
+    }
+
+    fn prefers_write_chunk(&self) -> bool {
+        true
+    }
 }

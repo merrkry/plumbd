@@ -50,15 +50,25 @@ fn restore_receive_scratch(lease: Lease) {
 }
 
 fn finish_receive_scratch(pool: &Pool, lease: Lease, n: usize) -> Bytes {
+    finish_receive_scratch_range(pool, lease, 0..n)
+}
+
+fn finish_receive_scratch_range(
+    pool: &Pool,
+    mut lease: Lease,
+    range: std::ops::Range<usize>,
+) -> Bytes {
+    let n = range.len();
     if n == 0 {
         restore_receive_scratch(lease);
         Bytes::new()
     } else if n < RECEIVE_COPY_THRESHOLD {
-        let bytes = pool.copy(&lease.as_ref()[..n]);
+        let bytes = pool.copy(&lease.as_ref()[range]);
         restore_receive_scratch(lease);
         bytes
     } else {
-        lease.freeze(n)
+        lease.retain_range(range);
+        Bytes::from_owner(lease)
     }
 }
 
@@ -224,6 +234,18 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
     }
 
     fn consume_chunk(self: Pin<&mut Self>, _bytes: usize) {}
+
+    /// True when `poll_read_chunk` returns already-owned chunks without copying
+    /// through the thread-local receive scratch buffer.
+    fn prefers_read_chunk(&self) -> bool {
+        false
+    }
+
+    /// True when `poll_write_chunk` consumes an owned `Bytes` directly instead
+    /// of forwarding its slice to `poll_write`.
+    fn prefers_write_chunk(&self) -> bool {
+        false
+    }
 }
 
 impl ProxyStream for tokio::net::TcpStream {
@@ -300,6 +322,14 @@ impl ProxyStream for BoxStream {
 
     fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
         self.as_mut().get_mut().as_mut().consume_chunk(bytes);
+    }
+
+    fn prefers_read_chunk(&self) -> bool {
+        self.as_ref().get_ref().prefers_read_chunk()
+    }
+
+    fn prefers_write_chunk(&self) -> bool {
+        self.as_ref().get_ref().prefers_write_chunk()
     }
 }
 
@@ -401,6 +431,14 @@ impl ProxyStream for PrefixStream {
         if !self.prefix_read {
             self.inner.as_mut().consume_chunk(bytes);
         }
+    }
+
+    fn prefers_read_chunk(&self) -> bool {
+        !self.bytes.is_empty() || self.inner.prefers_read_chunk()
+    }
+
+    fn prefers_write_chunk(&self) -> bool {
+        self.inner.prefers_write_chunk()
     }
 }
 
@@ -1126,6 +1164,64 @@ impl RelayDirection {
             return Poll::Ready(Ok(()));
         }
         for _ in 0..32 {
+            if self.bytes.is_empty()
+                && !self.eof
+                && !reader.prefers_read_chunk()
+                && !writer.prefers_write_chunk()
+            {
+                let mut lease = take_receive_scratch(&self.buffer.pool);
+                let mut out = ReadBuf::new(lease.as_mut());
+                let read = reader.as_mut().poll_read(cx, &mut out);
+                let n = out.filled().len();
+                match read {
+                    Poll::Pending => {
+                        restore_receive_scratch(lease);
+                        ready!(writer.as_mut().poll_flush(cx))?;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        restore_receive_scratch(lease);
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Ready(Ok(())) if n == 0 => {
+                        restore_receive_scratch(lease);
+                        self.eof = true;
+                        ready!(writer.as_mut().poll_flush(cx))?;
+                        ready!(writer.as_mut().poll_shutdown(cx))?;
+                        self.done = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(Ok(())) => {
+                        match writer.as_mut().poll_write(cx, &lease.as_ref()[..n]) {
+                            Poll::Ready(Ok(0)) => {
+                                restore_receive_scratch(lease);
+                                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                            }
+                            Poll::Ready(Ok(written)) => {
+                                record(written as u64);
+                                if written == n {
+                                    restore_receive_scratch(lease);
+                                } else {
+                                    self.bytes = finish_receive_scratch_range(
+                                        &self.buffer.pool,
+                                        lease,
+                                        written..n,
+                                    );
+                                }
+                                continue;
+                            }
+                            Poll::Pending => {
+                                self.bytes = finish_receive_scratch(&self.buffer.pool, lease, n);
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(error)) => {
+                                restore_receive_scratch(lease);
+                                return Poll::Ready(Err(error));
+                            }
+                        }
+                    }
+                }
+            }
             if self.bytes.is_empty() && !self.eof {
                 match reader.as_mut().poll_read_chunk(cx, &mut self.buffer) {
                     Poll::Ready(result) => {
@@ -1400,6 +1496,78 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionReset));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_scratch_path_preserves_partial_writes_backpressure_and_prefix() {
+        struct ThrottledWriter {
+            received: Arc<Mutex<Vec<u8>>>,
+            step: usize,
+            pending_next: bool,
+        }
+        impl AsyncRead for ThrottledWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for ThrottledWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.pending_next {
+                    self.pending_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.pending_next = true;
+                let n = buf.len().min(self.step);
+                self.received.lock().extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl ProxyStream for ThrottledWriter {}
+
+        let (ctx, _cancel) = Context::root();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let writer = ThrottledWriter {
+            received: received.clone(),
+            step: 7000,
+            pending_next: false,
+        };
+        let counters = TrafficCounters::new();
+        let prefix = Bytes::from_static(b"hdr:");
+        let body: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+        let expected: Vec<u8> = prefix.iter().copied().chain(body.iter().copied()).collect();
+
+        let inbound = prefix_stream(prefix, Box::pin(server));
+        let relay = tokio::spawn({
+            let ctx = ctx.clone();
+            let counters = counters.clone();
+            async move { relay_tcp_boxed(&ctx, inbound, Box::pin(writer), &counters).await }
+        });
+
+        client.write_all(&body).await.unwrap();
+        client.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+
+        assert_eq!(*received.lock(), expected);
+        assert_eq!(counters.snapshot().tx_bytes, expected.len() as u64);
     }
 
     #[tokio::test]
