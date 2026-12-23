@@ -1,9 +1,10 @@
-use crate::{Domain, Format, Ips, MAX_ENTRIES, Merge, Result, Roots, Rule};
+use crate::{AddressRule, Domain, Format, Ips, MAX_ENTRIES, Merge, Result, Roots, Rule};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock, Weak};
 
 pub(super) const MAX_INDEXES: usize = 4096;
+pub(super) static RULES: LazyLock<Cache<AddressRule>> = LazyLock::new(Default::default);
 pub(super) static DOMAINS: LazyLock<Cache<Domain>> = LazyLock::new(Default::default);
 pub(super) static IPS: LazyLock<Cache<Ips>> = LazyLock::new(Default::default);
 
@@ -135,7 +136,7 @@ impl<T> Cache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GeoSite, IpSet, Selector};
+    use crate::{GeoSite, IpSet, RuleSet, Selector};
     use std::net::Ipv4Addr;
 
     fn field(tag: u8, bytes: &[u8]) -> Vec<u8> {
@@ -207,11 +208,27 @@ mod tests {
     }
 
     #[test]
+    fn rule_set_shares_the_whole_tree_until_the_last_handle_drops() {
+        let data = include_bytes!("../tests/data/mixed.srs");
+        let first = RuleSet::load(Format::Srs, data).unwrap();
+        let second = RuleSet::load(Format::Srs, data).unwrap();
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        let weak = Arc::downgrade(&first.0);
+        drop(first);
+        assert!(second.matches_domain("example.org"));
+        drop(second);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn union_keeps_binary_index_shared_until_last_drop() {
         let mrs_bytes = mrs_ip(&[(
             Ipv4Addr::new(198, 51, 100, 1),
             Ipv4Addr::new(198, 51, 100, 9),
         )]);
+        let rules = RuleSet::load(Format::Mrs, &mrs_bytes).unwrap();
+        assert!(rules.matches_ip(Ipv4Addr::new(198, 51, 100, 1).into()));
+        assert!(!rules.matches_domain("example.org"));
         let ip1 = IpSet::load(Format::Mrs, &mrs_bytes).unwrap();
         assert!(IpSet::load(Format::Srs, &mrs_bytes).is_err());
         let ip2 = IpSet::load(Format::Mrs, &mrs_bytes).unwrap();

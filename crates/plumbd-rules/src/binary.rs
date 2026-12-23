@@ -1,6 +1,6 @@
 use crate::{
-    Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Pattern, Result, Rule,
-    cache::{Cache, Source},
+    AddressRule, Domain, Error, Format, Index, Ips, MAX_ENTRIES, MAX_INPUT, Pattern, Result, Rule,
+    cache::{Cache, Compiled, Source},
     geo::address,
     trie::Trie,
 };
@@ -9,16 +9,24 @@ use std::{io::Read, net::IpAddr, sync::Arc};
 
 const MAX_DECODED: usize = 128 << 20;
 
-pub(super) fn load<T: Payload>(
+pub(super) fn load<T: Payload + crate::Merge>(
     cache: &'static Cache<T>,
     format: Format,
     data: &[u8],
 ) -> Result<Index<T>> {
+    let root = load_root(cache, format, data)?;
+    Ok(Index::new(Arc::from([root])))
+}
+
+pub(super) fn load_root<T: Payload>(
+    cache: &'static Cache<T>,
+    format: Format,
+    data: &[u8],
+) -> Result<Arc<Compiled<T>>> {
     if data.len() > MAX_INPUT {
         return Err(Error::Limit("input"));
     }
-    let root = cache.get_or_compile(Source::Binary(format), data, || decode_rule(format, data))?;
-    Ok(Index::new(Arc::from([root])))
+    cache.get_or_compile(Source::Binary(format), data, || decode_rule(format, data))
 }
 
 fn decode_rule<T: Payload>(format: Format, data: &[u8]) -> Result<Rule<T>> {
@@ -37,16 +45,14 @@ fn decode_rule<T: Payload>(format: Format, data: &[u8]) -> Result<Rule<T>> {
             if reader.take(4)? != b"MRS\x01" {
                 return Err(Error::Invalid("MRS header"));
             }
-            if reader.byte()? != T::BEHAVIOR {
-                return Err(Error::Unsupported("MRS behavior"));
-            }
+            let behavior = reader.byte()?;
             let count = reader.fixed()?;
             if count == 0 || count > MAX_ENTRIES {
                 return Err(Error::Invalid("MRS rule count"));
             }
             let extra = reader.fixed()?;
             reader.take(extra)?;
-            let index = T::mrs(&mut reader)?;
+            let index = T::mrs(&mut reader, behavior)?;
             reader.end()?;
             Ok(Rule::Leaf(index))
         }
@@ -179,6 +185,9 @@ impl<'a> Reader<'a> {
 
     fn strings(&mut self) -> Result<Vec<String>> {
         let count = self.varint()?;
+        if count == 0 {
+            return Err(Error::Invalid("empty string list"));
+        }
         if count > MAX_ENTRIES {
             return Err(Error::Limit("string count"));
         }
@@ -233,16 +242,77 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) trait Payload: crate::Merge {
-    const BEHAVIOR: u8;
-    fn mrs(reader: &mut Reader<'_>) -> Result<Self>;
+pub(super) trait Payload: Sized {
+    fn mrs(reader: &mut Reader<'_>, behavior: u8) -> Result<Self>;
     fn srs(reader: &mut Reader<'_>) -> Result<Self>;
 }
 
-impl Payload for Domain {
-    const BEHAVIOR: u8 = 0;
+impl Reader<'_> {
+    fn ip_set(&mut self) -> Result<Ips> {
+        if self.byte()? != 1 {
+            return Err(Error::Unsupported("IP set version"));
+        }
+        let count = self.fixed()?;
+        if count == 0 && matches!(self.format, Format::Srs) {
+            return Err(Error::Invalid("empty SRS IP set"));
+        }
+        if count > MAX_ENTRIES {
+            return Err(Error::Limit("IP range count"));
+        }
+        let mut ranges = Vec::new();
+        for _ in 0..count {
+            let start = self.ip()?;
+            let end = self.ip()?;
+            if start > end || start.is_ipv4() != end.is_ipv4() {
+                return Err(Error::Invalid("IP range"));
+            }
+            ranges.push((start, end));
+        }
+        Ok(Ips::new(ranges))
+    }
 
-    fn mrs(reader: &mut Reader<'_>) -> Result<Self> {
+    fn address_rule(&mut self, allow_ip: bool) -> Result<(Option<Domain>, Option<Ips>)> {
+        let mut trie = None;
+        let mut adguard = None;
+        let mut keywords = Vec::new();
+        let mut patterns = Vec::new();
+        let mut ip = None;
+        loop {
+            match self.byte()? {
+                2 if trie.is_none() => trie = Some(self.trie()?),
+                3 if keywords.is_empty() => keywords = self.strings()?,
+                4 if patterns.is_empty() => patterns = self.strings()?,
+                6 if allow_ip && ip.is_none() => ip = Some(self.ip_set()?),
+                6 if !allow_ip => {
+                    return Err(Error::Unsupported("expected only SRS domain conditions"));
+                }
+                16 if adguard.is_none() => adguard = Some(self.trie()?),
+                2 | 3 | 4 | 6 | 16 => return Err(Error::Invalid("duplicate SRS item")),
+                255 => break,
+                _ => return Err(Error::Unsupported("unsupported SRS condition")),
+            }
+        }
+        let mut domain = Domain {
+            trie,
+            ..Domain::default()
+        };
+        if let Some(trie) = adguard {
+            domain.patterns.push(Arc::new(Pattern::AdGuard(trie)));
+        } else if domain.trie.is_none() && keywords.is_empty() && patterns.is_empty() {
+            if ip.is_none() {
+                return Err(Error::Invalid("empty SRS rule"));
+            }
+            return Ok((None, ip));
+        }
+        Ok((Some(domain.compile(keywords, patterns)?), ip))
+    }
+}
+
+impl Payload for Domain {
+    fn mrs(reader: &mut Reader<'_>, behavior: u8) -> Result<Self> {
+        if behavior != 0 {
+            return Err(Error::Unsupported("MRS behavior"));
+        }
         Ok(Self {
             trie: Some(reader.trie()?),
             ..Self::default()
@@ -250,61 +320,52 @@ impl Payload for Domain {
     }
 
     fn srs(reader: &mut Reader<'_>) -> Result<Self> {
-        let mut index = Self::default();
-        let mut adguard = None;
-        let mut keywords = Vec::new();
-        let mut patterns = Vec::new();
-        loop {
-            match reader.byte()? {
-                2 if index.trie.is_none() => index.trie = Some(reader.trie()?),
-                3 if keywords.is_empty() => keywords = reader.strings()?,
-                4 if patterns.is_empty() => patterns = reader.strings()?,
-                16 if adguard.is_none() => adguard = Some(reader.trie()?),
-                16 => return Err(Error::Invalid("duplicate SRS AdGuard domain item")),
-                255 => break,
-                _ => return Err(Error::Unsupported("expected only SRS domain conditions")),
-            }
-        }
-        if let Some(trie) = adguard {
-            index.patterns.push(Arc::new(Pattern::AdGuard(trie)));
-        } else if index.trie.is_none() && keywords.is_empty() && patterns.is_empty() {
-            return Err(Error::Invalid("empty domain rule"));
-        }
-        index.compile(keywords, patterns)
+        let (domain, ip) = reader.address_rule(false)?;
+        debug_assert!(ip.is_none());
+        domain.ok_or(Error::Invalid("empty domain rule"))
     }
 }
 
 impl Payload for Ips {
-    const BEHAVIOR: u8 = 1;
-
-    fn mrs(reader: &mut Reader<'_>) -> Result<Self> {
-        if reader.byte()? != 1 {
-            return Err(Error::Unsupported("IP set version"));
+    fn mrs(reader: &mut Reader<'_>, behavior: u8) -> Result<Self> {
+        if behavior != 1 {
+            return Err(Error::Unsupported("MRS behavior"));
         }
-        let count = reader.fixed()?;
-        if count > MAX_ENTRIES {
-            return Err(Error::Limit("IP range count"));
-        }
-        let mut ranges = Vec::new();
-        for _ in 0..count {
-            let start = reader.ip()?;
-            let end = reader.ip()?;
-            if start > end || start.is_ipv4() != end.is_ipv4() {
-                return Err(Error::Invalid("IP range"));
-            }
-            ranges.push((start, end));
-        }
-        Ok(Self::new(ranges))
+        reader.ip_set()
     }
 
     fn srs(reader: &mut Reader<'_>) -> Result<Self> {
         if reader.byte()? != 6 {
             return Err(Error::Unsupported("expected SRS destination IP"));
         }
-        let index = Self::mrs(reader)?;
+        let index = reader.ip_set()?;
         if reader.byte()? != 255 {
             return Err(Error::Unsupported("additional SRS conditions"));
         }
         Ok(index)
+    }
+}
+
+impl Payload for AddressRule {
+    fn mrs(reader: &mut Reader<'_>, behavior: u8) -> Result<Self> {
+        match behavior {
+            0 => Ok(Self {
+                domain: Some(Box::new(Domain::mrs(reader, behavior)?)),
+                ip: None,
+            }),
+            1 => Ok(Self {
+                domain: None,
+                ip: Some(Box::new(reader.ip_set()?)),
+            }),
+            _ => Err(Error::Unsupported("MRS behavior")),
+        }
+    }
+
+    fn srs(reader: &mut Reader<'_>) -> Result<Self> {
+        let (domain, ip) = reader.address_rule(true)?;
+        Ok(Self {
+            domain: domain.map(Box::new),
+            ip: ip.map(Box::new),
+        })
     }
 }

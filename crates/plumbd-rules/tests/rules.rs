@@ -3,7 +3,7 @@
     reason = "test encoders write to in-memory buffers"
 )]
 use flate2::{Compression, write::ZlibEncoder};
-use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, Selector};
+use plumbd_rules::{DomainSet, Error, Format, GeoIp, GeoSite, IpSet, RuleSet, Selector};
 use std::{io::Write, net::Ipv4Addr};
 
 fn mrs(behavior: u8, count: u64, body: &[u8]) -> Vec<u8> {
@@ -33,6 +33,9 @@ fn mihomo_wildcards_distinguish_root_single_and_multiple_labels() {
     trie.extend(b"bdqy....aczx...*++");
     let bytes = mrs(0, 4, &trie);
     let set = DomainSet::load(Format::Mrs, &bytes).unwrap();
+    let rules = RuleSet::load(Format::Mrs, &bytes).unwrap();
+    assert!(rules.matches_domain("a.b"));
+    assert!(!rules.matches_ip(Ipv4Addr::LOCALHOST.into()));
     for hit in ["A.B.", "x.y", "a.b.x.y", "test.c.d", "a.b.z.q"] {
         assert!(set.matches(hit), "{hit}");
     }
@@ -86,6 +89,106 @@ fn logical_srs_preserves_negation_and_rejects_mixed_conditions() {
     let mixed = srs(3, b"\x01\0\x03\x01\x02ad\x09\x01\x01\xbb\xff\0");
     assert!(matches!(
         DomainSet::load(Format::Srs, &mixed),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn mixed_srs_preserves_domain_and_ip_exceptions_and_multiple_roots() {
+    // Generated with sing-box rule-set compile mixed.json.
+    let data = include_bytes!("data/mixed.srs");
+    let rules = RuleSet::load(Format::Srs, data).unwrap();
+    for hit in ["example.org", "WWW.EXAMPLE.ORG.", "abcd"] {
+        assert!(rules.matches_domain(hit), "{hit}");
+    }
+    for miss in ["skip.example.org", "other.org", "bad..example.org"] {
+        assert!(!rules.matches_domain(miss), "{miss}");
+    }
+    for hit in [
+        "198.51.100.42",
+        "::ffff:198.51.100.127",
+        "2001:db8:1::1",
+        "203.0.113.1",
+    ] {
+        assert!(rules.matches_ip(hit.parse().unwrap()), "{hit}");
+    }
+    for miss in ["198.51.100.128", "2001:db8:2::1", "97.98.99.100"] {
+        assert!(!rules.matches_ip(miss.parse().unwrap()), "{miss}");
+    }
+    assert!(matches!(
+        DomainSet::load(Format::Srs, data),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        IpSet::load(Format::Srs, data),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn missing_input_is_false_before_grouping_and_negation() {
+    let keyword = &b"\x03\x01\x02ad"[..];
+    let cidr = &b"\x06\x01\0\0\0\0\0\0\0\x01\x04\x0a\0\0\0\x04\x0a\0\0\xff"[..];
+    let load = |parts: &[&[u8]]| RuleSet::load(Format::Srs, &srs(2, &parts.concat())).unwrap();
+    let ip = Ipv4Addr::new(10, 0, 0, 42).into();
+    let other = Ipv4Addr::LOCALHOST.into();
+
+    let default_rule = |invert: u8| load(&[&[1, 0], cidr, keyword, &[255, invert]]);
+    // One logical group with a domain child and a destination IP child.
+    let group = |mode: u8, invert: u8| {
+        load(&[
+            &[1, 1, mode, 2, 0],
+            keyword,
+            &[255, 0, 0],
+            cidr,
+            &[255, 0, invert],
+        ])
+    };
+    let not_ip = load(&[b"\x01\0", cidr, b"\xff\x01"]);
+    let not_domain = load(&[b"\x01\0", keyword, b"\xff\x01"]);
+    // Invalid input is rejected before evaluation, even under NOT.
+    assert!(!not_ip.matches_domain("bad..test"));
+
+    for (name, rules, expected) in [
+        ("NOT ip", not_ip, [true, true, false, true]),
+        ("NOT domain", not_domain, [false, true, true, true]),
+        ("AND", group(0, 0), [false; 4]),
+        ("NOT AND", group(0, 1), [true; 4]),
+        ("OR", group(1, 0), [true, false, true, false]),
+        ("NOT OR", group(1, 1), [false, true, false, true]),
+        ("default", default_rule(0), [true, false, true, false]),
+        (
+            "inverted default",
+            default_rule(1),
+            [false, true, false, true],
+        ),
+    ] {
+        let actual = [
+            rules.matches_domain("ad.test"),
+            rules.matches_domain("other.test"),
+            rules.matches_ip(ip),
+            rules.matches_ip(other),
+        ];
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+fn mixed_loader_rejects_empty_duplicate_and_unsupported_conditions() {
+    for payload in [
+        &b"\x01\0\xff\0"[..],
+        b"\x01\0\x03\0\xff\0",
+        b"\x01\0\x06\x01\0\0\0\0\0\0\0\0\xff\0",
+        b"\x01\0\x03\x01\x01a\x03\x01\x01b\xff\0",
+    ] {
+        assert!(matches!(
+            RuleSet::load(Format::Srs, &srs(2, payload)),
+            Err(Error::Invalid(_))
+        ));
+    }
+    let port = srs(3, b"\x01\0\x03\x01\x02ad\x09\x01\x01\xbb\xff\0");
+    assert!(matches!(
+        RuleSet::load(Format::Srs, &port),
         Err(Error::Unsupported(_))
     ));
 }
@@ -248,6 +351,7 @@ fn adguard_srs_matches_anchors_wildcards_exceptions_and_important_rules() {
     // Generated with sing-box rule-set convert --type adguard adguard.txt.
     let data = include_bytes!("data/adguard.srs");
     let set = DomainSet::load(Format::Srs, data).unwrap();
+    let rules = RuleSet::load(Format::Srs, data).unwrap();
     assert!(matches!(
         IpSet::load(Format::Srs, data),
         Err(Error::Unsupported(_))
@@ -305,9 +409,11 @@ fn adguard_srs_matches_anchors_wildcards_exceptions_and_important_rules() {
     ];
     for hit in hits {
         assert!(set.matches(hit), "expected hit: {hit}");
+        assert!(rules.matches_domain(hit), "expected hit: {hit}");
     }
     for miss in misses {
         assert!(!set.matches(miss), "expected miss: {miss}");
+        assert!(!rules.matches_domain(miss), "expected miss: {miss}");
     }
 
     let extra = DomainSet::load(Format::Srs, &srs(2, b"\x01\0\x03\x01\x06extra!\xff\0")).unwrap();

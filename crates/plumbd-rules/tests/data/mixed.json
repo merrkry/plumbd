@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "type": "logical",
+      "mode": "and",
+      "rules": [
+        {
+          "domain_suffix": ["example.org"],
+          "ip_cidr": ["198.51.100.0/24", "2001:db8:1::/48"]
+        },
+        { "domain": ["skip.example.org"], "invert": true },
+        { "ip_cidr": ["198.51.100.128/25"], "invert": true }
+      ]
+    },
+    { "domain": ["abcd"] },
+    { "ip_cidr": ["203.0.113.1/32"] }
+  ]
+}

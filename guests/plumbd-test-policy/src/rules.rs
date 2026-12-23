@@ -3,8 +3,8 @@ use plumbd_policy_sdk::{
     filesystem::{Descriptor, DescriptorFlags, OpenFlags, PathFlags},
     preopens,
     rules::{
-        DomainSet, FetchError, Format, Geoip, Geosite, IpSet, LoadError, Remote, Subscription,
-        input_limit,
+        DomainSet, FetchError, Format, Geoip, Geosite, IpSet, LoadError, Remote, RuleSet,
+        Subscription, input_limit,
     },
     storage::StorageError,
     types::Outbound,
@@ -43,6 +43,20 @@ pub async fn load(outbound: &Outbound, authority: &str) -> Result<Allow, FetchEr
         assert!(!adguard.matches("allow.example.org"));
         assert!(adguard.matches("ex123le.io"));
         assert!(!adguard.matches("notexample.org"));
+    }
+
+    let data = read_rule(&dir, "mixed.srs").await?;
+    let mixed = RuleSet::load(Format::Srs, &data).await?;
+    drop(data);
+    for _ in 0..2 {
+        assert!(mixed.matches_domain("WWW.EXAMPLE.ORG."));
+        assert!(!mixed.matches_domain("skip.example.org"));
+        assert!(mixed.matches_ip([198, 51, 100, 42].into()));
+        assert!(!mixed.matches_ip([198, 51, 100, 128].into()));
+        assert!(mixed.matches_ip([0x2001, 0xdb8, 1, 0, 0, 0, 0, 1].into()));
+        // Identical key bytes in the two caches must give independent answers.
+        assert!(mixed.matches_domain("abcd"));
+        assert!(!mixed.matches_ip((*b"abcd").into()));
     }
 
     let db = Remote::new(&format!("http://{authority}/geosite.dat"))?

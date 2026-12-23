@@ -56,6 +56,41 @@ pub struct DomainSet(Index<Domain>);
 #[derive(Clone)]
 pub struct IpSet(Index<Ips>);
 
+/// An immutable rule tree evaluated with one domain or destination IP at a time.
+/// Conditions on the other input are false before grouping and inversion.
+/// For example, a negated IP condition matches any valid domain. A conjunction
+/// requiring both inputs never matches. Queries perform no DNS lookups.
+#[derive(Clone)]
+pub struct RuleSet(Arc<Compiled<AddressRule>>);
+
+struct AddressRule {
+    domain: Option<Box<Domain>>,
+    ip: Option<Box<Ips>>,
+}
+
+impl RuleSet {
+    pub fn load(format: Format, data: &[u8]) -> Result<Self> {
+        binary::load_root(&cache::RULES, format, data).map(Self)
+    }
+
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        plumbd_address::domain::normalize(domain).is_some_and(|name| {
+            self.0.rule.matches(&|leaf| {
+                leaf.domain
+                    .as_ref()
+                    .is_some_and(|index| index.matches(&name))
+            })
+        })
+    }
+
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0
+            .rule
+            .matches(&|leaf| leaf.ip.as_ref().is_some_and(|index| index.matches(ip)))
+    }
+}
+
 impl DomainSet {
     pub fn load(format: Format, data: &[u8]) -> Result<Self> {
         binary::load(&cache::DOMAINS, format, data).map(Self)

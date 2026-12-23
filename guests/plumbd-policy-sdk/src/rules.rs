@@ -127,6 +127,17 @@ pub struct IpSet {
     cache: Cache<16>,
 }
 
+/// An immutable rule tree evaluated with one domain or destination IP at a time.
+/// Conditions on the other input are false before grouping and inversion.
+/// For example, a negated IP condition matches any valid domain. A conjunction
+/// requiring both inputs never matches. Queries perform no DNS lookups.
+#[derive(Debug)]
+pub struct RuleSet {
+    raw: raw::RuleSet,
+    domains: Cache<62>,
+    ips: Cache<16>,
+}
+
 impl Geosite {
     pub async fn load(data: &Blob) -> Result<Self, LoadError> {
         raw::load_geosite(data).await.map(Self)
@@ -196,10 +207,34 @@ impl IpSet {
     }
 
     pub fn matches(&self, ip: IpAddr) -> bool {
-        let query = || self.raw.matches(ip.into());
+        self.cache.lookup_ip(ip, || self.raw.matches(ip.into()))
+    }
+}
+
+impl RuleSet {
+    pub async fn load(format: Format, data: &Blob) -> Result<Self, LoadError> {
+        Ok(Self {
+            raw: raw::load_rules(format, data).await?,
+            domains: Cache::default(),
+            ips: Cache::default(),
+        })
+    }
+
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        self.domains
+            .lookup(domain.as_bytes(), || self.raw.matches_domain(domain))
+    }
+
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        self.ips.lookup_ip(ip, || self.raw.matches_ip(ip.into()))
+    }
+}
+
+impl Cache<16> {
+    fn lookup_ip(&self, ip: IpAddr, query: impl FnOnce() -> bool) -> bool {
         match ip {
-            IpAddr::V4(addr) => self.cache.lookup(&addr.octets(), query),
-            IpAddr::V6(addr) => self.cache.lookup(&addr.octets(), query),
+            IpAddr::V4(addr) => self.lookup(&addr.octets(), query),
+            IpAddr::V6(addr) => self.lookup(&addr.octets(), query),
         }
     }
 }
