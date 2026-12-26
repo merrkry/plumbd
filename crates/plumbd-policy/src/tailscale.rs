@@ -167,7 +167,7 @@ impl types::HostTailscaleControlWithStore<PolicyState> for HasSelf<PolicyState> 
             magic_dns: false,
             resolvers: vec![],
             fallback: vec![],
-            routes: vec![],
+            routes: Default::default(),
             search_domains: vec![],
             records: vec![],
             cert_domains: vec![],

@@ -136,7 +136,7 @@ mod generated {
             "plumbd:policy/engine.[method]incoming.cancelled": store | trappable,
             "plumbd:policy/engine.respond-batch": trappable,
             "plumbd:policy/engine.shutdown-requested": store,
-            "plumbd:policy/engine.send-http": store,
+            "plumbd:policy/engine.send-http": store | trappable,
             "plumbd:policy/engine.lifecycle-events": store | trappable,
             "plumbd:policy/engine.session-events": store | trappable,
             "plumbd:policy/engine.[method]tcp-io.read": store,

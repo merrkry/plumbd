@@ -1306,7 +1306,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor: &Accessor<PolicyState, Self>,
         target: wit_engine::HttpTarget,
         req: Resource<WasiRequest>,
-    ) -> Result<Resource<WasiResponse>, ErrorCode> {
+    ) -> wasmtime::Result<Result<Resource<WasiResponse>, ErrorCode>> {
         http_transport::send_http(accessor, target, req).await
     }
 

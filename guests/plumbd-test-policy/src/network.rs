@@ -781,38 +781,42 @@ pub async fn https(outbound: types::Outbound, authority: &str, ca: &str, h2: boo
         b"ok"
     );
 
-    // The response headers arrive before the first upload byte.
-    let (mut writer, reader) = plumbd_policy_sdk::wit_stream::new();
-    let (trailers_tx, trailers_rx) = plumbd_policy_sdk::wit_future::new(|| Ok(None));
-    spawn_local(async move {
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (upload, done) = plumbd_policy_sdk::http_types::Request::new(
-        plumbd_policy_sdk::http_types::Fields::new(),
-        Some(reader),
-        trailers_rx,
-        None,
-    );
-    upload.set_method(&Method::Post).map_err(http_error)?;
-    upload
-        .set_scheme(Some(&Scheme::Https))
-        .map_err(http_error)?;
-    upload.set_authority(Some(authority)).map_err(http_error)?;
-    upload
-        .set_path_with_query(Some("/upload"))
-        .map_err(http_error)?;
-    let response = engine::send_http(target, upload)
-        .await
-        .map_err(http_error)?;
-    let mut done = pin!(done.into_future());
-    assert!(done.as_mut().now_or_never().is_none());
-    let _ = writer.write_all(b"after headers".to_vec()).await;
-    drop(writer);
-    done.await.map_err(http_error)?;
-    assert_eq!(
-        response.read_body(8).await.map_err(http_error)?,
-        b"received"
-    );
+    let upload = |path: &str, contents| -> Result<_> {
+        let (trailers_tx, trailers_rx) = plumbd_policy_sdk::wit_future::new(|| Ok(None));
+        spawn_local(async move {
+            let _ = trailers_tx.write(Ok(None)).await;
+        });
+        let (req, done) = plumbd_policy_sdk::http_types::Request::new(
+            plumbd_policy_sdk::http_types::Fields::new(),
+            contents,
+            trailers_rx,
+            None,
+        );
+        req.set_method(&Method::Post).map_err(http_error)?;
+        req.set_scheme(Some(&Scheme::Https)).map_err(http_error)?;
+        req.set_authority(Some(authority)).map_err(http_error)?;
+        req.set_path_with_query(Some(path)).map_err(http_error)?;
+        Ok((req, done))
+    };
+    // Headers arrive before the first upload byte. Dropping an early response
+    // must not cancel the rest of the upload.
+    for path in ["/early", "/upload"] {
+        let (mut writer, reader) = plumbd_policy_sdk::wit_stream::new();
+        let (req, done) = upload(path, Some(reader))?;
+        let response = engine::send_http(target, req).await.map_err(http_error)?;
+        let response = (path == "/upload").then_some(response);
+        let mut done = pin!(done.into_future());
+        assert!(done.as_mut().now_or_never().is_none());
+        let _ = writer.write_all(b"after headers".to_vec()).await;
+        drop(writer);
+        done.await.map_err(http_error)?;
+        if let Some(response) = response {
+            assert_eq!(
+                response.read_body(8).await.map_err(http_error)?,
+                b"received"
+            );
+        }
+    }
 
     // Neither entry point may borrow the other one's trust implicitly.
     assert!(matches!(
@@ -850,6 +854,14 @@ pub async fn https(outbound: types::Outbound, authority: &str, ca: &str, h2: boo
     .map_err(http_error)?;
     assert_eq!(response.read_body(2).await.map_err(http_error)?, b"ok");
     assert!(other.drain(None).await);
+
+    // A closed explicit target must fail both futures, even with a live default.
+    let (closed, done) = upload("/closed", None)?;
+    assert!(matches!(
+        engine::send_http((&other).into(), closed).await,
+        Err(ErrorCode::ConnectionTerminated)
+    ));
+    assert!(matches!(done.await, Err(ErrorCode::ConnectionTerminated)));
 
     engine::reset_pools();
     let fresh = engine::send_http(target, request("/fresh")?)

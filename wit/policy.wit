@@ -240,7 +240,7 @@ interface types {
         resolvers: list<tailscale-dns-resolver>,
         fallback: list<tailscale-dns-resolver>,
         /// An empty resolver list selects local resolution.
-        routes: list<tuple<string, list<tailscale-dns-resolver>>>,
+        routes: map<string, list<tailscale-dns-resolver>>,
         search-domains: list<string>,
         /// Each record contains name, type and value.
         records: list<tuple<string, string, string>>,
@@ -1130,7 +1130,7 @@ interface process {
     record spawn-options {
         program: string,
         args: list<string>,
-        env: list<tuple<string, string>>,
+        env: map<string, string>,
         clear-env: bool,
         cwd: option<string>,
     }

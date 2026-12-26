@@ -6,7 +6,7 @@ use crate::{
 };
 use bytes::Bytes;
 use core::pin::Pin;
-use core::task::{Context as TaskContext, Poll, Waker, ready};
+use core::task::{Context as TaskContext, Poll, ready};
 use http::{Request, Response};
 use http_body::Body;
 use http_body_util::BodyExt as _;
@@ -18,8 +18,11 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{oneshot, watch};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime_wasi_http::{
-    Error, RequestOptions, WasiBody, WasiHttpHooks, WasiHttpView as _,
-    p3::{Request as WasiRequest, Response as WasiResponse, bindings::http::types::ErrorCode},
+    Error, RequestOptions, WasiBody, WasiHttp, WasiHttpHooks, WasiHttpView,
+    p3::{
+        Request as WasiRequest, Response as WasiResponse,
+        bindings::http::{client::HostWithStore as _, types::ErrorCode},
+    },
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -83,10 +86,13 @@ impl PolicyState {
     }
 }
 
-/// Hooks plugged into `wasmtime_wasi_http` so standard `wasi:http/client@0.3.0`
-/// calls route exclusively through the policy-configured default outbound.
-/// When no default outbound is configured, requests fail with
-/// `Error::ConfigurationError` instead of bypassing Plumbd onto OS sockets.
+// Even a rejected target goes through WASI send so it consumes the request
+// and resolves request.new without falling back to the default outbound.
+#[derive(Clone)]
+struct ExplicitTarget(Result<HttpTarget, types::EngineError>);
+
+/// Standard WASI requests require the policy's default outbound. Without one
+/// they fail with ConfigurationError instead of using OS sockets directly.
 pub(crate) struct PlumbdHttpHooks {
     pub(crate) driver_ctx: Context,
     pub(crate) builtin: HttpTrust,
@@ -96,25 +102,25 @@ pub(crate) struct PlumbdHttpHooks {
 impl WasiHttpHooks for PlumbdHttpHooks {
     fn send_request(
         &mut self,
-        request: Request<WasiBody>,
+        mut request: Request<WasiBody>,
         options: Option<RequestOptions>,
         _fut: Completion,
     ) -> Box<dyn Future<Output = Result<(Response<WasiBody>, Completion), Error>> + Send> {
         let driver_ctx = self.driver_ctx.clone();
-        let target = self.default_target.clone();
+        let target = match request.extensions_mut().remove::<ExplicitTarget>() {
+            Some(ExplicitTarget(target)) => target.map_err(|_| Error::ConnectionTerminated),
+            None => self.default_target.clone().ok_or(Error::ConfigurationError),
+        };
 
         Box::new(async move {
-            let Some(target) = target else {
-                return Err(Error::ConfigurationError);
-            };
-            let (res, io) = send_http_via_outbound(&driver_ctx, target, request, options).await?;
+            let (res, io) = send_http_via_outbound(&driver_ctx, target?, request, options).await?;
             Ok((res.map(|body| body.boxed_unsync()), io))
         })
     }
 }
 
 /// Incoming HTTP response body enforcing `between_bytes_timeout`.
-pub(crate) struct OutboundResponseBody {
+struct OutboundResponseBody {
     incoming: hyper::body::Incoming,
     _activity: Option<watch::Receiver<()>>,
     timeout: tokio::time::Interval,
@@ -203,6 +209,19 @@ impl Drop for Upload {
     }
 }
 
+fn tracked_completion(
+    ctx: &Context,
+    io: impl Future<Output = Result<(), Error>> + Send + 'static,
+) -> Completion {
+    let ctx = ctx.clone();
+    Box::new(async move {
+        let _guard = ctx.track().map_err(|_| Error::ConnectionTerminated)?;
+        ctx.run(io)
+            .await
+            .unwrap_or(Err(Error::ConnectionTerminated))
+    })
+}
+
 async fn send_http_via_outbound(
     driver_ctx: &Context,
     target: HttpTarget,
@@ -258,7 +277,7 @@ async fn send_http_via_outbound(
                 Ok(res) => {
                     return Ok((
                         res.map(|body| response(body, Some(activity))),
-                        Box::new(async move {
+                        tracked_completion(driver_ctx, async move {
                             completion.await.map_err(|_| Error::ConnectionTerminated)
                         }),
                     ));
@@ -310,7 +329,7 @@ async fn send_http_via_outbound(
     let pool = target.trust.pool;
     Ok((
         res,
-        Box::new(async move {
+        tracked_completion(driver_ctx, async move {
             if finished {
                 return Ok(());
             }
@@ -337,250 +356,22 @@ async fn send_http_via_outbound(
     ))
 }
 
-struct AbortOnDropTask(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDropTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-struct BodyWithKeepalive<B, K> {
-    inner: B,
-    _keepalive: K,
-}
-
-impl<B, K> Body for BodyWithKeepalive<B, K>
-where
-    B: Body<Data = Bytes> + Unpin,
-    K: Unpin,
-{
-    type Data = Bytes;
-    type Error = B::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-fn push_response<B>(
-    accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
-    http_res: http::Response<B>,
-) -> Result<Resource<WasiResponse>, ErrorCode>
-where
-    B: Body<Data = Bytes, Error = Error> + Send + 'static,
-{
-    accessor.with(|mut store| {
-        let state = store.get();
-        let (wasi_res, _res_io) = WasiResponse::from_http(&mut state.http_hooks, http_res);
-        state
-            .table
-            .push(wasi_res)
-            .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))
-    })
-}
-
 pub(crate) async fn send_http(
     accessor: &Accessor<PolicyState, HasSelf<PolicyState>>,
     target: wit_engine::HttpTarget,
     req: Resource<WasiRequest>,
-) -> Result<Resource<WasiResponse>, ErrorCode> {
-    let (io_result_tx, io_result_rx) = oneshot::channel::<Result<(), Error>>();
-    // Always consume `req` from the resource table and wire its completion
-    // future first so early target/engine errors never leak the resource or
-    // leave the guest's `request.new` future hanging.
-    let (target, driver_ctx, http_req, options) = match accessor.with(|mut store| {
-        let wasi_req = store
-            .get()
-            .table
-            .delete(req)
-            .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
-        let getter = store.getter();
-        let (http_req, options) = wasi_req
-            .into_http_with_getter(
-                &mut store,
-                async move {
-                    match io_result_rx.await {
-                        Ok(res) => res,
-                        Err(_) => Err(Error::InternalError(Some(
-                            "HTTP connection I/O task terminated".into(),
-                        ))),
-                    }
-                },
-                move |data| getter(data).http(),
-            )
-            .map_err(|err| match err.downcast() {
-                Ok(code) => code,
-                Err(other) => ErrorCode::InternalError(Some(other.to_string())),
-            })?;
+) -> wasmtime::Result<Result<Resource<WasiResponse>, ErrorCode>> {
+    accessor.with(|mut store| -> wasmtime::Result<()> {
         let state = store.get();
-        let target = state
-            .http_target(target)
-            .map_err(|_| ErrorCode::ConnectionTerminated)?;
-        Ok::<_, ErrorCode>((target, state.driver_ctx.clone(), http_req, options))
-    }) {
-        Ok(tuple) => tuple,
-        Err(code) => {
-            let _ = io_result_tx.send(Err(Error::from(code.clone())));
-            return Err(code);
-        }
-    };
-
-    let (res, io) =
-        match send_http_via_outbound(&driver_ctx, target, http_req, options.as_deref().copied())
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let code = http_error_to_code(&err);
-                let _ = io_result_tx.send(Err(err));
-                return Err(code);
-            }
-        };
-
-    let mut io = Box::into_pin(io);
-    let (parts, body) = res.into_parts();
-    match io
-        .as_mut()
-        .poll(&mut TaskContext::from_waker(Waker::noop()))
-    {
-        Poll::Ready(Ok(())) => {
-            let _ = io_result_tx.send(Ok(()));
-            push_response(accessor, http::Response::from_parts(parts, body))
-        }
-        Poll::Ready(Err(err)) => {
-            let code = http_error_to_code(&err);
-            let _ = io_result_tx.send(Err(err));
-            Err(code)
-        }
-        Poll::Pending => {
-            let io_ctx = driver_ctx.clone();
-            let (done_tx, done_rx) = oneshot::channel::<()>();
-            let Ok(work_guard) = driver_ctx.track() else {
-                let _ = io_result_tx.send(Err(Error::ConnectionTerminated));
-                return Err(ErrorCode::ConnectionTerminated);
-            };
-            let handle = tokio::spawn(async move {
-                let _work_guard = work_guard;
-                let _done_tx = done_tx;
-                let res = io_ctx
-                    .run(io)
-                    .await
-                    .unwrap_or(Err(Error::ConnectionTerminated));
-                let _ = io_result_tx.send(res);
-            });
-            let keepalive = Arc::new(AbortOnDropTask(handle));
-            // Keep the connection I/O driver alive in the store until it completes
-            // (matching `wasmtime_wasi_http::p3::host::handler::send`) so dropping
-            // the response early does not silently abort an in-flight request upload.
-            let store_keepalive = keepalive.clone();
-            accessor
-                .spawn(async move |_| {
-                    let _keepalive = store_keepalive;
-                    let _ = done_rx.await;
-                    Ok(())
-                })
-                .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
-            let wrapped = BodyWithKeepalive {
-                inner: body,
-                _keepalive: keepalive,
-            };
-            push_response(accessor, http::Response::from_parts(parts, wrapped))
-        }
-    }
-}
-
-fn http_error_to_code(err: &Error) -> wasmtime_wasi_http::p3::bindings::http::types::ErrorCode {
-    use wasmtime_wasi_http::p3::bindings::http::types::{
-        DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
-    };
-
-    match err {
-        Error::DnsTimeout => ErrorCode::DnsTimeout,
-        Error::DnsError { rcode, info_code } => ErrorCode::DnsError(DnsErrorPayload {
-            rcode: rcode.clone(),
-            info_code: *info_code,
-        }),
-        Error::DestinationNotFound => ErrorCode::DestinationNotFound,
-        Error::DestinationUnavailable => ErrorCode::DestinationUnavailable,
-        Error::DestinationIpProhibited => ErrorCode::DestinationIpProhibited,
-        Error::DestinationIpUnroutable => ErrorCode::DestinationIpUnroutable,
-        Error::ConnectionRefused => ErrorCode::ConnectionRefused,
-        Error::ConnectionTerminated => ErrorCode::ConnectionTerminated,
-        Error::ConnectionTimeout => ErrorCode::ConnectionTimeout,
-        Error::ConnectionReadTimeout => ErrorCode::ConnectionReadTimeout,
-        Error::ConnectionWriteTimeout => ErrorCode::ConnectionWriteTimeout,
-        Error::ConnectionLimitReached => ErrorCode::ConnectionLimitReached,
-        Error::TlsProtocolError | Error::Tls(_) => ErrorCode::TlsProtocolError,
-        Error::TlsCertificateError => ErrorCode::TlsCertificateError,
-        Error::TlsAlertReceived {
-            alert_id,
-            alert_message,
-        } => ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload {
-            alert_id: *alert_id,
-            alert_message: alert_message.clone(),
-        }),
-        Error::HttpRequestDenied => ErrorCode::HttpRequestDenied,
-        Error::HttpRequestLengthRequired => ErrorCode::HttpRequestLengthRequired,
-        Error::HttpRequestBodySize(v) => ErrorCode::HttpRequestBodySize(*v),
-        Error::HttpRequestMethodInvalid => ErrorCode::HttpRequestMethodInvalid,
-        Error::HttpRequestUriInvalid => ErrorCode::HttpRequestUriInvalid,
-        Error::HttpRequestUriTooLong => ErrorCode::HttpRequestUriTooLong,
-        Error::HttpRequestHeaderSectionSize(v) => ErrorCode::HttpRequestHeaderSectionSize(*v),
-        Error::HttpRequestHeaderSize {
-            field_name,
-            field_size,
-        } => ErrorCode::HttpRequestHeaderSize(Some(FieldSizePayload {
-            field_name: field_name.clone(),
-            field_size: *field_size,
-        })),
-        Error::HttpRequestTrailerSectionSize(v) => ErrorCode::HttpRequestTrailerSectionSize(*v),
-        Error::HttpRequestTrailerSize {
-            field_name,
-            field_size,
-        } => ErrorCode::HttpRequestTrailerSize(FieldSizePayload {
-            field_name: field_name.clone(),
-            field_size: *field_size,
-        }),
-        Error::HttpResponseIncomplete => ErrorCode::HttpResponseIncomplete,
-        Error::HttpResponseHeaderSectionSize(v) => ErrorCode::HttpResponseHeaderSectionSize(*v),
-        Error::HttpResponseHeaderSize {
-            field_name,
-            field_size,
-        } => ErrorCode::HttpResponseHeaderSize(FieldSizePayload {
-            field_name: field_name.clone(),
-            field_size: *field_size,
-        }),
-        Error::HttpResponseBodySize(v) => ErrorCode::HttpResponseBodySize(*v),
-        Error::HttpResponseTrailerSectionSize(v) => ErrorCode::HttpResponseTrailerSectionSize(*v),
-        Error::HttpResponseTrailerSize {
-            field_name,
-            field_size,
-        } => ErrorCode::HttpResponseTrailerSize(FieldSizePayload {
-            field_name: field_name.clone(),
-            field_size: *field_size,
-        }),
-        Error::HttpResponseTransferCoding(v) => ErrorCode::HttpResponseTransferCoding(v.clone()),
-        Error::HttpResponseContentCoding(v) => ErrorCode::HttpResponseContentCoding(v.clone()),
-        Error::HttpResponseTimeout => ErrorCode::HttpResponseTimeout,
-        Error::HttpUpgradeFailed => ErrorCode::HttpUpgradeFailed,
-        Error::HttpProtocolError => ErrorCode::HttpProtocolError,
-        Error::LoopDetected => ErrorCode::LoopDetected,
-        Error::ConfigurationError => ErrorCode::ConfigurationError,
-        Error::InternalError(msg) => ErrorCode::InternalError(msg.clone()),
-        other => ErrorCode::InternalError(Some(other.to_string())),
-    }
+        let target = ExplicitTarget(state.http_target(target));
+        state.table.get_mut(&req)?.extensions.insert(target);
+        Ok(())
+    })?;
+    let http = accessor.with_getter::<WasiHttp>(WasiHttpView::http);
+    Ok(match WasiHttp::send(&http, req).await {
+        Ok(response) => Ok(response),
+        Err(err) => Err(err.downcast()?),
+    })
 }
 
 #[cfg(test)]

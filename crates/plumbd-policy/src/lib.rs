@@ -96,7 +96,7 @@ impl Default for PolicyRuntimeConfig {
 }
 
 /// Precompiled Wasmtime component bytes produced by [`PolicyRuntime::precompile`]
-/// for a matching target and Wasmtime configuration.
+/// for the same target, configuration, and exact Wasmtime version.
 #[derive(Clone)]
 pub struct PrecompiledComponent {
     bytes: Vec<u8>,
@@ -108,8 +108,9 @@ impl PrecompiledComponent {
     /// # Safety
     ///
     /// The bytes must be a valid, trusted Wasmtime precompiled component
-    /// matching the target runtime configuration. Wasmtime's deserialization
-    /// executes embedded code without re-validating WebAssembly safety.
+    /// matching the runtime configuration and Wasmtime version, including the
+    /// patch number. Wasmtime executes the embedded code without revalidating
+    /// WebAssembly safety during deserialization.
     pub unsafe fn from_bytes(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
