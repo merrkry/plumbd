@@ -1,7 +1,7 @@
 use crate::{XhttpConfig, encryption, user_id, wire, xhttp};
 use plumbd_core::{
-    AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint, TcpConn, TcpDialer,
-    box_stream,
+    AnyDialer, BoxStream, ConnMeta, ConnectionPool, Context, CoreError, DomainEndpoint, Endpoint,
+    TcpConn, TcpDialer, box_stream,
 };
 use plumbd_proto::{HANDSHAKE_TIMEOUT, ProtoError, Result, tls, with_handshake_timeout};
 use std::{fmt, net::SocketAddr, sync::Arc};
@@ -42,6 +42,19 @@ struct Client<D> {
     encryption: Option<encryption::Client>,
 }
 
+impl<D: TcpDialer<Endpoint>> Client<D> {
+    async fn connect(&self, dial: &Context, owner: &Context) -> Result<BoxStream> {
+        let mut tcp = self.carrier.dial_tcp(owner, &self.server).await?;
+        tcp.establish_with(dial, owner).await?;
+        let io = tcp.into_datapath(owner).await?;
+        let tls = self.tls.connect(self.sni.clone(), io).await?;
+        if self.xhttp.is_some() && tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+            return Err(ProtoError::Protocol("XHTTP requires HTTP/2 ALPN".into()));
+        }
+        Ok(box_stream(tls))
+    }
+}
+
 /// Authenticated streams over a TCP carrier. Compose with `.with_uot(Xudp)`
 /// to expose VLESS UDP via Single XUDP.
 pub struct VlessConnector<D>(Arc<Client<D>>);
@@ -53,7 +66,7 @@ impl<D> Clone for VlessConnector<D> {
 }
 
 impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
-    pub fn new(mut config: VlessClientConfig, carrier: D) -> Result<Self> {
+    pub fn new(mut config: VlessClientConfig, carrier: D, owner: Context) -> Result<Self> {
         let sni = tls::server_name(config.server_name.as_deref(), &config.server)?;
         let mut alpn = Vec::new();
         if let Some(http) = &mut config.xhttp {
@@ -70,7 +83,9 @@ impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
             id: user_id(&config.id)?,
             tls,
             sni,
-            xhttp: config.xhttp.map(xhttp::client::Client::new),
+            xhttp: config
+                .xhttp
+                .map(|http| xhttp::client::Client::new(http, owner)),
             encryption: encryption::Client::new(&config.encryption)?,
         })))
     }
@@ -89,17 +104,12 @@ impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
         Ok(TcpConn::lazy(meta, move |dial, conn| {
             Box::pin(async move {
                 let stream = with_handshake_timeout(&dial, HANDSHAKE_TIMEOUT, async {
-                    let mut tcp = client.carrier.dial_tcp(&conn, &client.server).await?;
-                    tcp.establish_with(&dial, &conn).await?;
-                    let io = tcp.into_datapath(&conn).await?;
-                    let tls = client.tls.connect(client.sni.clone(), io).await?;
-                    let io = if let Some(http) = &client.xhttp {
-                        if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
-                            return Err(ProtoError::Protocol("XHTTP requires HTTP/2 ALPN".into()));
+                    let io = match &client.xhttp {
+                        Some(http) => {
+                            http.open(&conn, async |owner| client.connect(&dial, owner).await)
+                                .await?
                         }
-                        xhttp::client::open(&conn, box_stream(tls), http).await?
-                    } else {
-                        box_stream(tls)
+                        None => client.connect(&dial, &conn).await?,
                     };
                     let io = match &client.encryption {
                         Some(encryption) => encryption.connect(io).await?,
@@ -118,6 +128,13 @@ plumbd_core::impl_endpoint_dialers!(
     tcp for [D] VlessConnector<D> where [D:TcpDialer<Endpoint>+'static] via dial_tcp_endpoint
 );
 impl<D: TcpDialer<Endpoint> + 'static> AnyDialer for VlessConnector<D> {
+    fn connection_pool(&self) -> Option<Arc<dyn ConnectionPool>> {
+        self.0
+            .xhttp
+            .clone()
+            .map(|http| http as Arc<dyn ConnectionPool>)
+    }
+
     fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
         Some(self)
     }

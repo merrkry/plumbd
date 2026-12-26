@@ -260,7 +260,7 @@ async fn handle(mut conn: Connection, req: Request<Incoming>) -> Response<Body> 
     // blocked read from a separate upload connection.
     let frames = Scoped {
         stream: data_frames(output),
-        _cancel: guard,
+        _guard: guard,
     };
     ok(StreamBody::new(frames).boxed_unsync())
 }

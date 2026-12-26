@@ -5,28 +5,228 @@ use http::{Request, Response};
 use http_body_util::Full;
 use hyper::client::conn::http2;
 use hyper_util::rt::TokioIo;
-use plumbd_core::{BoxStream, CancelCause, CoreError, box_stream};
-use std::{mem, sync::Arc};
-use tokio::{io::AsyncReadExt, sync::Semaphore};
+use parking_lot::Mutex;
+use plumbd_core::{
+    BoxStream, CancelCause, CancelOnDrop, ConnectionPool, CoreError, ScopedStream, box_stream,
+};
+use std::{mem, sync::Arc, time::Duration};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{Notify, Semaphore, mpsc, oneshot},
+    time::Instant,
+};
 
 type Sender = http2::SendRequest<Body>;
 
 // Three POSTs cover about 50 MiB/s at 50 ms RTT.
 const PIPELINE: usize = 3;
 
+const MAX_TUNNELS: u32 = 16;
+const MAX_AGE: Duration = Duration::from_secs(60);
+
+// Hyper drives the socket on a separate task. Until SETTINGS arrives, wake
+// the handshake after each driver poll, including polls with no response data.
+#[derive(Clone)]
+struct HandshakeExecutor(Executor, std::sync::Weak<Notify>);
+
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for HandshakeExecutor {
+    fn execute(&self, task: F) {
+        let signal = self.1.clone();
+        self.0.execute(async move {
+            let mut task = std::pin::pin!(task);
+            std::future::poll_fn(|cx| {
+                let result = task.as_mut().poll(cx);
+                if let Some(signal) = signal.upgrade() {
+                    signal.notify_one();
+                }
+                result
+            })
+            .await;
+        });
+    }
+}
+
+struct Connection {
+    sender: Sender,
+    _cancel: CancelOnDrop,
+}
+
+type Checkout = oneshot::Sender<Arc<Connection>>;
+type Slot = mpsc::Sender<Checkout>;
+
+#[derive(Default)]
+struct Pool {
+    current: Option<Slot>,
+    draining: bool,
+}
+
 pub(crate) struct Client {
     base: String,
     mode: XhttpMode,
     uploaders: Semaphore,
+    owner: Context,
+    pool: Mutex<Pool>,
+}
+
+impl ConnectionPool for Client {
+    fn begin_drain(&self) {
+        let _retired = {
+            let mut pool = self.pool.lock();
+            pool.draining = true;
+            pool.current.take()
+        };
+    }
+
+    fn reset_pools(&self) {
+        let _retired = self.pool.lock().current.take();
+    }
 }
 
 impl Client {
-    pub fn new(config: XhttpConfig) -> Arc<Self> {
+    pub fn new(config: XhttpConfig, owner: Context) -> Arc<Self> {
         Arc::new(Self {
             base: format!("https://{}{}", config.host, config.path),
             mode: config.mode,
             uploaders: Semaphore::new(UPLOADS_PER_IP),
+            owner,
+            pool: Mutex::default(),
         })
+    }
+
+    async fn acquire(
+        &self,
+        dial: impl AsyncFnOnce(&Context) -> Result<BoxStream>,
+    ) -> Result<Arc<Connection>> {
+        let mut requests = loop {
+            let slot = {
+                let mut pool = self.pool.lock();
+                if let Some(slot) = &pool.current
+                    && !slot.is_closed()
+                {
+                    slot.clone()
+                } else {
+                    let (tx, rx) = mpsc::channel(1);
+                    // A previously admitted lazy dial may finish during drain.
+                    if !pool.draining {
+                        pool.current = Some(tx);
+                    }
+                    break rx;
+                }
+            };
+            let (reply, result) = oneshot::channel();
+            if slot.send(reply).await.is_ok()
+                && let Ok(conn) = result.await
+            {
+                return Ok(conn);
+            }
+        };
+        let (ctx, cancel) = self.owner.child();
+        let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+        let io = dial(&ctx).await?;
+        let progress = Arc::new(Notify::new());
+        let executor = HandshakeExecutor(Executor(ctx.clone()), Arc::downgrade(&progress));
+        let (sender, mut connection) = http2::Builder::new(executor)
+            .initial_max_send_streams(0)
+            .initial_connection_window_size(MAX_TUNNELS * H2_WINDOW)
+            .initial_stream_window_size(H2_WINDOW)
+            .handshake(TokioIo::new(io))
+            .await
+            .map_err(io::Error::other)?;
+        while connection.current_max_send_streams() == 0 {
+            tokio::select! {
+                result = &mut connection => {
+                    result.map_err(io::Error::other)?;
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                () = progress.notified() => {}
+            }
+        }
+        drop(progress);
+        let streams = match self.mode {
+            XhttpMode::StreamOne => 1,
+            XhttpMode::StreamUp => 2,
+            XhttpMode::Auto | XhttpMode::PacketUp => 1 + PIPELINE,
+        };
+        // A single packet uploader can serialize its POSTs. All split
+        // modes need room for at least one POST alongside the open GET.
+        if streams > 1 && connection.current_max_send_streams() < 2 {
+            return Err(ProtoError::Protocol(
+                "XHTTP needs concurrent upload and download".into(),
+            ));
+        }
+        let first = Arc::new(Connection {
+            sender,
+            _cancel: guard,
+        });
+        let shared = first.clone();
+        let expires = Instant::now() + MAX_AGE;
+        ctx.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut connection => return,
+                    _ = tokio::time::sleep_until(expires) => break,
+                    request = requests.recv() => {
+                        let Some(request) = request else { break };
+                        // One reference belongs to this driver, the rest to tunnels.
+                        let needed = Arc::strong_count(&shared);
+                        if needed > MAX_TUNNELS as usize
+                            || needed * streams > connection.current_max_send_streams() {
+                            break;
+                        }
+                        let _ = request.send(shared.clone());
+                    }
+                }
+            }
+            drop(requests);
+            drop(shared);
+            let _ = connection.await;
+        })
+        .map_err(CoreError::Cancelled)?;
+        Ok(first)
+    }
+
+    pub async fn open(
+        self: &Arc<Self>,
+        ctx: &Context,
+        dial: impl AsyncFnOnce(&Context) -> Result<BoxStream>,
+    ) -> Result<BoxStream> {
+        let conn = self.acquire(dial).await?;
+        let mut sender = conn.sender.clone();
+        let (ctx, cancel) = ctx.child();
+        let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+        let (writer, up) = tokio::io::duplex(CAPACITY);
+        let req = if self.mode == XhttpMode::StreamOne {
+            request(&self.base, "", body(up), true, "POST")?
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let req = request(&self.base, &id, empty_body(), false, "GET")?;
+            let tx = sender.clone();
+            let client = self.clone();
+            ctx.spawn(async move {
+                if upload(tx, client, id, up).await.is_err() {
+                    cancel.cancel();
+                }
+            })
+            .map_err(CoreError::Cancelled)?;
+            req
+        };
+        // Do not wait for a CDN to flush response headers before sending data.
+        let pending = sender.send_request(req);
+        let down = futures_util::stream::once(async move {
+            let res = response(pending).await?;
+            Ok::<_, io::Error>(res.into_data_stream().map_err(io::Error::other))
+        })
+        .try_flatten();
+        let down = Scoped {
+            stream: Box::pin(down),
+            _guard: (guard, conn),
+        };
+        let io = tokio::io::join(StreamReader::new(down), writer);
+        // A failed POST must also wake a pending GET on this tunnel.
+        Ok(box_stream(
+            ScopedStream::new(&ctx, io).map_err(CoreError::Cancelled)?,
+        ))
     }
 }
 
@@ -164,49 +364,6 @@ async fn upload(
     .await
 }
 
-pub async fn open(ctx: &Context, io: BoxStream, client: &Arc<Client>) -> Result<BoxStream> {
-    let (ctx, cancel) = ctx.child();
-    let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-    let (mut sender, connection) = http2::Builder::new(Executor(ctx.clone()))
-        .initial_connection_window_size(H2_WINDOW)
-        .initial_stream_window_size(H2_WINDOW)
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(io::Error::other)?;
-    ctx.spawn(async move {
-        let _ = connection.await;
-    })
-    .map_err(CoreError::Cancelled)?;
-    let (writer, up) = tokio::io::duplex(CAPACITY);
-    let req = if client.mode == XhttpMode::StreamOne {
-        request(&client.base, "", body(up), true, "POST")?
-    } else {
-        let id = uuid::Uuid::new_v4().to_string();
-        let req = request(&client.base, &id, empty_body(), false, "GET")?;
-        let tx = sender.clone();
-        let client = client.clone();
-        ctx.spawn(async move {
-            if upload(tx, client, id, up).await.is_err() {
-                cancel.cancel();
-            }
-        })
-        .map_err(CoreError::Cancelled)?;
-        req
-    };
-    // Do not wait for a CDN to flush response headers before sending data.
-    let pending = sender.send_request(req);
-    let down = futures_util::stream::once(async move {
-        let res = response(pending).await?;
-        Ok::<_, io::Error>(res.into_data_stream().map_err(io::Error::other))
-    })
-    .try_flatten();
-    let down = Scoped {
-        stream: Box::pin(down),
-        _cancel: guard,
-    };
-    Ok(box_stream(tokio::io::join(StreamReader::new(down), writer)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +373,205 @@ mod tests {
         io::AsyncWriteExt,
         sync::{mpsc, oneshot},
     };
+
+    fn client(owner: &Context, mode: XhttpMode) -> Arc<Client> {
+        Client::new(
+            XhttpConfig {
+                host: "proxy.test".into(),
+                path: "/".into(),
+                mode,
+            },
+            owner.clone(),
+        )
+    }
+
+    async fn peer_with_settings() -> (DuplexStream, DuplexStream) {
+        let (io, mut peer) = tokio::io::duplex(CAPACITY);
+        // Initial HTTP/2 SETTINGS without a stream limit.
+        peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        (io, peer)
+    }
+
+    #[tokio::test]
+    async fn concurrent_opens_share_a_dial_and_recover_if_its_caller_leaves() {
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::StreamOne);
+        let mut first = Box::pin(http.open(&ctx, async |_| std::future::pending().await));
+        assert!(first.as_mut().now_or_never().is_none());
+
+        let (io, _peer) = peer_with_settings().await;
+        let mut waiting = pin!(http.open(&ctx, async |_| Ok(box_stream(io))));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(first);
+        let _stream = waiting.await.unwrap();
+        http.open(&ctx, async |_| panic!("duplicate dial"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_and_expired_connections_finish_active_tunnels_then_close() {
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::StreamOne);
+        let (tx, mut dials) = mpsc::unbounded_channel();
+        let dial = async |owner: &Context| {
+            let (io, peer) = peer_with_settings().await;
+            tx.send((owner.clone(), peer)).unwrap();
+            Ok(box_stream(io))
+        };
+        let mut active = Vec::new();
+        for _ in 0..MAX_TUNNELS {
+            active.push(http.open(&ctx, dial).await.unwrap());
+        }
+        let (full, _peer) = dials.try_recv().unwrap();
+        assert!(dials.is_empty());
+        active.pop();
+        active.push(http.open(&ctx, dial).await.unwrap());
+        assert!(dials.is_empty());
+        let next = http.open(&ctx, dial).await.unwrap();
+        let (expiring, _peer) = dials.try_recv().unwrap();
+        assert!(!full.is_cancelled());
+        drop(active);
+        assert!(full.is_cancelled());
+
+        tokio::time::advance(MAX_AGE).await;
+        drop(http.open(&ctx, dial).await.unwrap());
+        let (idle, _peer) = dials.try_recv().unwrap();
+        assert!(!expiring.is_cancelled());
+        drop(next);
+        assert!(expiring.is_cancelled());
+        assert!(!idle.is_cancelled());
+        tokio::time::advance(MAX_AGE).await;
+        ctx.wait().await;
+        assert!(idle.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn reset_during_handshake_keeps_the_old_dial_out_of_the_new_pool() {
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::StreamOne);
+        let (old, _peer) = peer_with_settings().await;
+        let mut old_owner = None;
+        let (ready, wait) = oneshot::channel();
+        let mut pending = Box::pin(http.open(&ctx, async |owner| {
+            old_owner = Some(owner.clone());
+            wait.await.unwrap();
+            Ok(box_stream(old))
+        }));
+        assert!(pending.as_mut().now_or_never().is_none());
+        http.reset_pools();
+        let (new, _peer) = peer_with_settings().await;
+        let fresh = http
+            .open(&ctx, async |_| Ok(box_stream(new)))
+            .await
+            .unwrap();
+        ready.send(()).unwrap();
+        drop(pending.await.unwrap());
+        old_owner.unwrap().cancelled().await;
+        drop(fresh);
+        http.open(&ctx, async |_| panic!("lost fresh carrier"))
+            .await
+            .unwrap();
+        http.begin_drain();
+        ctx.wait().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_close_releases_an_idle_carrier_before_expiry() {
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::StreamOne);
+        let (io, peer) = peer_with_settings().await;
+        let started = Instant::now();
+        drop(http.open(&ctx, async |_| Ok(box_stream(io))).await.unwrap());
+        drop(peer);
+        ctx.wait().await;
+        assert!(started.elapsed() < MAX_AGE);
+        let result = http.open(&ctx, async |_| Err(ProtoError::AuthFailed)).await;
+        assert!(matches!(result, Err(ProtoError::AuthFailed)));
+    }
+
+    #[tokio::test]
+    async fn split_upload_rejects_a_peer_with_room_for_only_the_download() {
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::StreamUp);
+        let (io, mut peer) = tokio::io::duplex(CAPACITY);
+        // Initial SETTINGS_MAX_CONCURRENT_STREAMS = 1.
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1])
+            .await
+            .unwrap();
+        let result = http.open(&ctx, async |_| Ok(box_stream(io))).await;
+        assert!(matches!(result, Err(ProtoError::Protocol(_))));
+    }
+
+    #[cfg(feature = "inbound")]
+    #[tokio::test]
+    async fn concurrent_tunnels_respect_the_peer_stream_limit() {
+        use hyper::{server::conn::http2::Builder, service::service_fn};
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::StreamOne);
+        let (tx, dials) = mpsc::unbounded_channel();
+        let dial = async |owner: &Context| {
+            let (io, peer) = tokio::io::duplex(CAPACITY);
+            tx.send(()).unwrap();
+            let service = service_fn(|req: Request<Incoming>| async move {
+                Ok::<_, io::Error>(Response::new(req.into_body()))
+            });
+            tokio::spawn(
+                Builder::new(Executor(owner.clone()))
+                    .max_concurrent_streams(2)
+                    .serve_connection(TokioIo::new(peer), service),
+            );
+            Ok(box_stream(io))
+        };
+        let (a, b, c) = tokio::join!(
+            http.open(&ctx, dial),
+            http.open(&ctx, dial),
+            http.open(&ctx, dial)
+        );
+        let mut streams = [a.unwrap(), b.unwrap(), c.unwrap()];
+        assert_eq!(dials.len(), 2);
+        for stream in &mut streams {
+            stream.write_u8(42).await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 42);
+        }
+    }
+
+    #[cfg(feature = "inbound")]
+    #[tokio::test]
+    async fn rejected_post_wakes_its_pending_get_without_closing_other_tunnels() {
+        use hyper::{server::conn::http2::Builder, service::service_fn};
+        let (ctx, _) = Context::root();
+        let http = client(&ctx, XhttpMode::PacketUp);
+        let (io, peer) = tokio::io::duplex(CAPACITY);
+        let (tx, mut downloads) = mpsc::unbounded_channel();
+        let service = service_fn(move |req: Request<Incoming>| {
+            let response = if req.method() == http::Method::POST {
+                Response::builder().status(403).body(empty_body())
+            } else {
+                let (reader, writer) = tokio::io::duplex(1);
+                tx.send(writer).unwrap();
+                Ok(Response::new(body(reader)))
+            };
+            std::future::ready(response)
+        });
+        tokio::spawn(
+            Builder::new(Executor(ctx.clone())).serve_connection(TokioIo::new(peer), service),
+        );
+        let mut failed = http.open(&ctx, async |_| Ok(box_stream(io))).await.unwrap();
+        let _blocked = downloads.recv().await.unwrap();
+        let mut sibling = http
+            .open(&ctx, async |_| panic!("duplicate dial"))
+            .await
+            .unwrap();
+        let mut other = downloads.recv().await.unwrap();
+        failed.write_u8(1).await.unwrap();
+        assert_eq!(
+            failed.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        other.write_u8(2).await.unwrap();
+        assert_eq!(sibling.read_u8().await.unwrap(), 2);
+    }
 
     type Post = (u64, Bytes, oneshot::Sender<()>);
 

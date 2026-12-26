@@ -594,3 +594,121 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
     );
     tcp_task.abort();
 }
+
+#[cfg(all(feature = "vless-inbound", feature = "vless-outbound"))]
+#[tokio::test]
+async fn xhttp_shares_carriers_within_one_outbound_and_retires_them_on_reset_and_drain() {
+    use common::CountingDialer;
+    use plumbd_engine::{
+        VlessClientConfig, VlessServerConfig, VlessServerTls, XhttpConfig, XhttpMode,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tcp, tcp_task) = spawn_tcp_echo(b"").await;
+    let (udp, udp_task) = spawn_udp_echo(b"").await;
+    let (cert, key) = self_signed_cert("proxy.test");
+    let http = XhttpConfig {
+        host: "proxy.test".into(),
+        path: "/test".into(),
+        mode: XhttpMode::Auto,
+    };
+    let server = Engine::new(Arc::new(DefaultPlatformHost));
+    let proxy = Server::new(
+        Protocol::Vless {
+            config: VlessServerConfig {
+                id: "test".into(),
+                decryption: "none".into(),
+                tls: Some(VlessServerTls {
+                    cert_pem: cert.clone(),
+                    key_pem: key,
+                }),
+                xhttp: Some(http.clone()),
+            },
+        },
+        Relay::new(server.system().outbound().unwrap()),
+    )
+    .unwrap();
+    let inbound = server
+        .system()
+        .listen("127.0.0.1:0".parse().unwrap(), proxy)
+        .unwrap();
+
+    let client = Engine::new(Arc::new(DefaultPlatformHost));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let carrier = client
+        .create_outbound(OutboundSpec::Custom {
+            dialer: Arc::new(CountingDialer::tcp_only(
+                client.system().outbound().unwrap().dialer().unwrap(),
+                dials.clone(),
+            )),
+        })
+        .unwrap();
+    let outbound = || {
+        client
+            .create_outbound(OutboundSpec::Vless {
+                config: VlessClientConfig {
+                    server: Endpoint::Ip(inbound.local_addr().unwrap()),
+                    id: "test".into(),
+                    encryption: "none".into(),
+                    server_name: Some("proxy.test".into()),
+                    ca_pem: Some(cert.clone()),
+                    xhttp: Some(http.clone()),
+                },
+                carrier: carrier.clone(),
+            })
+            .unwrap()
+    };
+    let (ctx, _) = Context::root();
+    let proxy = outbound();
+    let other = outbound();
+    let dial =
+        async |out: &plumbd_engine::Outbound| out.dial_tcp(&ctx, &Endpoint::Ip(tcp)).await.unwrap();
+    let echo = async |stream: &mut plumbd_core::TcpIo, byte| {
+        stream.write_u8(byte).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), byte);
+    };
+
+    let (first, second) = (dial(&proxy).await, dial(&proxy).await);
+    let (first, second) = tokio::join!(first.into_io(&ctx), second.into_io(&ctx));
+    let (mut first, mut second) = (first.unwrap(), second.unwrap());
+    echo(&mut first, 1).await;
+    echo(&mut second, 2).await;
+    drop(first);
+    let mut flow = proxy
+        .dial_udp(&ctx, &Endpoint::Ip(udp))
+        .await
+        .unwrap()
+        .into_datapath(&ctx)
+        .await
+        .unwrap();
+    flow.send(Bytes::from_static(b"xudp")).await.unwrap();
+    assert_eq!(flow.recv().await.unwrap(), b"xudp"[..]);
+    drop(flow);
+    assert_eq!(dials.load(Ordering::Acquire), 1);
+
+    let mut separate = dial(&other).await.into_io(&ctx).await.unwrap();
+    echo(&mut separate, 3).await;
+    assert_eq!(dials.load(Ordering::Acquire), 2);
+    drop(separate);
+    client.reset_pools();
+    let mut fresh = dial(&proxy).await.into_io(&ctx).await.unwrap();
+    echo(&mut fresh, 4).await;
+    assert_eq!(dials.load(Ordering::Acquire), 3);
+    echo(&mut second, 5).await;
+    drop(second);
+
+    let admitted = dial(&proxy).await;
+    let invalidated = proxy.pool_invalidated();
+    let drain = tokio::spawn(async move { proxy.drain(None).await });
+    invalidated.await;
+    let mut late = admitted.into_io(&ctx).await.unwrap();
+    echo(&mut late, 6).await;
+    echo(&mut fresh, 7).await;
+    assert_eq!(dials.load(Ordering::Acquire), 4);
+    drop((late, fresh));
+    assert_eq!(drain.await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(client.drain(None).await, ShutdownOutcome::Drained);
+    assert_eq!(server.drain(None).await, ShutdownOutcome::Drained);
+    tcp_task.abort();
+    udp_task.abort();
+}
