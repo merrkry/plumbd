@@ -452,9 +452,15 @@ fn verify_pulley_features(root: &Path) -> Result<()> {
                     line.trim()
                 );
             }
-            if line.contains("wasmtime-cranelift ") {
+            if line.contains("wasmtime ") && !line_has_feature(line, "pulley") {
                 bail!(
-                    "mobile Pulley build unexpectedly depends on `wasmtime-cranelift`: {}",
+                    "mobile build missing Wasmtime's `pulley` feature: {}",
+                    line.trim()
+                );
+            }
+            if line.contains("wasmtime-internal-cranelift ") {
+                bail!(
+                    "mobile Pulley build unexpectedly depends on `wasmtime-internal-cranelift`: {}",
                     line.trim()
                 );
             }
