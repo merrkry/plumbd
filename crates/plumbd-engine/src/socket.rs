@@ -1,7 +1,7 @@
 //! Bound transport resources. Only the owner can choose how to use a port.
 use crate::{
     DatagramSocket, EngineError, EngineInner, EnginePhase, Handle, Inbound, IpStack, Result,
-    Server, StreamInput, System, Transports, inbound::BoundInput,
+    Server, SocketId, StreamInput, System, Transports, inbound::BoundInput,
 };
 use parking_lot::Mutex;
 use plumbd_core::{
@@ -108,7 +108,7 @@ struct Socket<T> {
     engine: Weak<EngineInner>,
     stack: Option<Graceful>,
     address: SocketAddr,
-    resource: Handle<(), Mutex<Option<T>>>,
+    resource: Handle<SocketId, Mutex<Option<T>>>,
 }
 
 impl<T: Send + 'static> Socket<T> {
@@ -168,6 +168,10 @@ impl<T: Send + 'static> Socket<T> {
 pub struct TcpSocket(Socket<BoundTcp>);
 
 impl TcpSocket {
+    pub fn id(&self) -> SocketId {
+        self.0.resource.id()
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.0.address
     }
@@ -235,6 +239,10 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
+    pub fn id(&self) -> SocketId {
+        self.socket.resource.id()
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.socket.address
     }
@@ -268,6 +276,10 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
+    pub fn id(&self) -> SocketId {
+        self.socket.resource.id()
+    }
+
     fn new(socket: Socket<DatagramInput>) -> Self {
         Self {
             socket,
@@ -325,6 +337,11 @@ pub struct TcpUdpSockets {
 }
 
 impl TcpUdpSockets {
+    /// TCP and UDP registrations, in transport order.
+    pub fn ids(&self) -> (SocketId, SocketId) {
+        (self.tcp.resource.id(), self.udp.resource.id())
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.tcp.address
     }

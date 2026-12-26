@@ -1,6 +1,7 @@
 //! Native datapath, session tracking and resource lifecycle management.
 
 mod dispatch;
+mod events;
 mod handler;
 mod inbound;
 mod ip;
@@ -10,6 +11,7 @@ mod sessions;
 mod socket;
 mod system;
 
+pub use events::EventSubscription;
 pub use handler::{
     HandlerBinding, Handlers, Outcome, Relay, TcpHandler, TcpSession, UdpHandler, UdpSession,
 };
@@ -61,12 +63,14 @@ pub use plumbd_vless::server::{ServerTls as VlessServerTls, VlessServerConfig};
 pub use plumbd_vless::{XhttpConfig, XhttpMode};
 pub use resources::{
     DnsClientHandle, DnsClientId, DnsClientSpec, DnsHandler, DnsHandlerId, DnsTarget, Handle,
-    Handler, HandlerId, Inbound, InboundId, IpStackId, Outbound, OutboundId, OutboundSpec,
-    Protocol, ResolverHandle, ResolverId, ResourceCounts, Transports,
+    Handler, HandlerId, Inbound, InboundId, IpStackId, LifecycleChange, LifecycleEvent,
+    LifecycleSnapshot, Outbound, OutboundId, OutboundSpec, Protocol, ResolverHandle, ResolverId,
+    ResourceCounts, ResourceInfo, ResourceKind, ResourceSnapshot, ResourceTier, SocketId,
+    Transports,
 };
 pub use sessions::{
-    EngineEvent, EventSubscription, SessionDecision, SessionEnd, SessionId, SessionMetrics,
-    SessionSnapshot, SessionStage,
+    EngineEvent, SessionDecision, SessionEnd, SessionId, SessionMetrics, SessionSnapshot,
+    SessionStage,
 };
 
 #[cfg(feature = "anytls-outbound")]
@@ -87,7 +91,7 @@ use plumbd_proto::http::HttpConnector;
 use plumbd_proto::socks5::Socks5Connector;
 #[cfg(feature = "ss2022-outbound")]
 use plumbd_ss2022::Ss2022Connector;
-use resources::{Registry, Tier};
+use resources::Registry;
 use sessions::SessionRegistry;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -197,7 +201,20 @@ impl Engine {
         self.inner.phase.subscribe()
     }
 
-    pub fn subscribe_events(&self) -> EventSubscription {
+    /// Resource and phase transitions have their own bounded buffer. Subscribe
+    /// before taking a lifecycle snapshot. On lag, take another snapshot and
+    /// discard queued events through its revision.
+    pub fn subscribe_lifecycle(&self) -> EventSubscription<LifecycleEvent> {
+        self.inner.registry.subscribe()
+    }
+
+    /// The revision covers registration and phase changes. Work counts are
+    /// sampled independently and may change without an event.
+    pub fn lifecycle(&self) -> LifecycleSnapshot {
+        self.inner.registry.snapshot(*self.inner.phase.borrow())
+    }
+
+    pub fn subscribe_events(&self) -> EventSubscription<EngineEvent> {
         self.inner.sessions.subscribe()
     }
 
@@ -264,37 +281,27 @@ impl Engine {
             )
             .map_err(map_dns_error)?,
         );
-        self.inner.registry.service(
-            DnsClientId::from_raw,
-            graceful,
-            client.clone(),
-            Some(client),
-        )
+        self.inner
+            .registry
+            .service(graceful, client.clone(), Some(client))
     }
 
     pub fn create_resolver(&self, resolver: Arc<dyn Resolver>) -> Result<ResolverHandle> {
         let pool = resolver.connection_pool();
-        self.inner.registry.service(
-            ResolverId::from_raw,
-            Graceful::new(&self.inner.root),
-            resolver,
-            pool,
-        )
+        self.inner
+            .registry
+            .service(Graceful::new(&self.inner.root), resolver, pool)
     }
 
     pub fn create_handler(&self, handlers: Handlers) -> Result<Handler> {
-        self.inner
-            .registry
-            .register(HandlerId::from_raw, Arc::new(handlers), Tier::Handler)
+        self.inner.registry.register(Arc::new(handlers))
     }
 
     pub fn create_dns_handler(
         &self,
         handler: Arc<dyn plumbd_dns::DnsHandler>,
     ) -> Result<DnsHandler> {
-        self.inner
-            .registry
-            .register(DnsHandlerId::from_raw, handler, Tier::Handler)
+        self.inner.registry.register(handler)
     }
 
     /// Evict cached connections and DNS answers across all services.
@@ -775,15 +782,14 @@ impl EngineInner {
             }
         };
         let pool = dialer.connection_pool();
-        self.registry
-            .service(OutboundId::from_raw, graceful, dialer, pool)
+        self.registry.service(graceful, dialer, pool)
     }
 
     async fn drain_inputs(&self) {
         self.internal.begin_drain();
         tokio::join!(
             self.internal.work().wait(),
-            self.registry.drain_tier(Tier::EntryPoint)
+            self.registry.drain_tier(ResourceTier::EntryPoint)
         );
     }
 
@@ -791,6 +797,7 @@ impl EngineInner {
         self.phase.send_if_modified(|current| {
             if target.rank() > current.rank() {
                 *current = target;
+                self.registry.phase_changed(target);
                 true
             } else {
                 false
@@ -823,6 +830,10 @@ impl EngineInner {
                     drain_engine.registry.drain_services().await;
                 },
                 move |cause| async move {
+                    if cause == CancelCause::DeadlineExceeded {
+                        let snapshot = abort_engine.registry.snapshot(*abort_engine.phase.borrow());
+                        snapshot.warn_pending_work();
+                    }
                     abort_engine.advance_phase(EnginePhase::Aborting);
                     abort_engine.root_cancel.cancel_with(cause);
                     abort_engine.root.wait().await;

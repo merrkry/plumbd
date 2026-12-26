@@ -565,7 +565,12 @@ impl PolicySession {
         self.shutdown.cancel_with(CancelCause::Draining);
         match ctx.run(self.wait()).await {
             Ok(result) => result,
-            Err(_) => self.abort().await,
+            Err(cause) => {
+                if cause == CancelCause::DeadlineExceeded {
+                    self.engine.lifecycle().warn_pending_work();
+                }
+                self.abort().await
+            }
         }
     }
 
@@ -669,7 +674,7 @@ impl PolicyRuntime {
         let bindings = match bindings {
             Ok(bindings) => bindings,
             Err(error) => {
-                cleanup(store, driver_cancel).await;
+                cleanup(store, driver_cancel, None).await;
                 return Err(error);
             }
         };
@@ -697,7 +702,8 @@ impl PolicyRuntime {
                 tokio::select! {
                     biased;
                     _ = abort_ctx.cancelled() => Ok(ShutdownOutcome::Aborted),
-                    _ = phase.wait_for(|p| *p != EnginePhase::Running) => Ok(ShutdownOutcome::Aborted),
+                    // Accepted calls can still need guest callbacks during drain.
+                    _ = phase.wait_for(|p| matches!(p, EnginePhase::Aborting | EnginePhase::Stopped)) => Ok(ShutdownOutcome::Aborted),
                     result = execution => match result {
                         Ok(Ok(Ok(()))) => Ok(ShutdownOutcome::Drained),
                         Ok(Ok(Err(e))) => Err(format!("{e:?}")),
@@ -706,8 +712,9 @@ impl PolicyRuntime {
                     }
                 }
             };
-            cleanup(store, driver_cancel).await;
-            finish.send_replace(Some(outcome));
+            let graceful = (outcome == Ok(ShutdownOutcome::Drained)).then_some(&abort_ctx);
+            let cleanup = cleanup(store, driver_cancel, graceful).await;
+            finish.send_replace(Some(outcome.map(|_| cleanup)));
         });
 
         match startup_ctx.run(entered).await {
@@ -722,7 +729,11 @@ impl PolicyRuntime {
     }
 }
 
-async fn cleanup(store: Store<PolicyState>, driver_cancel: CancelHandle) {
+async fn cleanup(
+    store: Store<PolicyState>,
+    driver_cancel: CancelHandle,
+    graceful: Option<&Context>,
+) -> ShutdownOutcome {
     // Drop the guest and its resource table before waiting for outstanding host work.
     let PolicyState {
         engine,
@@ -731,11 +742,31 @@ async fn cleanup(store: Store<PolicyState>, driver_cancel: CancelHandle) {
         ..
     } = store.into_data();
     driver_cancel.cancel_with(CancelCause::Aborted);
-    tokio::join!(engine.abort(), driver_ctx.wait(), async {
+    let stop = async {
+        // A guest returning in response to a native drain must not revoke
+        // outstanding native leases. An explicit abort can still interrupt it.
+        let Some(abort) = graceful else {
+            engine.abort().await;
+            return ShutdownOutcome::Aborted;
+        };
+        if engine.phase() == EnginePhase::Running {
+            engine.abort().await;
+            return ShutdownOutcome::Drained;
+        }
+        match abort.run(engine.drain(None)).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                engine.abort().await;
+                ShutdownOutcome::Aborted
+            }
+        }
+    };
+    let (outcome, (), ()) = tokio::join!(stop, driver_ctx.wait(), async {
         if let Some(storage) = storage {
             storage.close().await;
         }
     });
+    outcome
 }
 
 pub(crate) struct PolicyState {

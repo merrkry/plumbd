@@ -29,25 +29,33 @@ interface types {
         abort: async func();
     }
 
+    record dns-client-id { raw: u64 }
     resource dns-client {
+        id: func() -> dns-client-id;
         duplicate: func() -> dns-client;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
     }
 
+    record resolver-id { raw: u64 }
     resource resolver {
+        id: func() -> resolver-id;
         duplicate: func() -> resolver;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
     }
 
+    record session-handler-id { raw: u64 }
     resource session-handler {
+        id: func() -> session-handler-id;
         duplicate: func() -> session-handler;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
     }
 
+    record dns-handler-id { raw: u64 }
     resource dns-handler {
+        id: func() -> dns-handler-id;
         duplicate: func() -> dns-handler;
         drain: async func(timeout-ms: option<u64>) -> bool;
         abort: async func();
@@ -655,6 +663,35 @@ interface types {
         services: u64,
     }
 
+    enum engine-phase { running, draining, aborting, stopped }
+    enum resource-kind { socket, inbound, ip-stack, outbound, dns-client, resolver, handler, dns-handler }
+    enum resource-tier { entry-point, network, handler, service }
+
+    /// The ID is unique within one engine. Registration does not imply readiness.
+    record resource-info { id: u64, kind: resource-kind, tier: resource-tier }
+    record resource-snapshot {
+        info: resource-info,
+        /// Admission from policy has closed, including on abort.
+        draining: bool,
+        /// Outstanding work guards, including descendants. Counts can overlap.
+        active-work: u64,
+    }
+    record lifecycle-snapshot {
+        revision: u64,
+        phase: engine-phase,
+        resources: list<resource-snapshot>,
+        /// Missed lifecycle deliveries reported across all readers.
+        events-skipped: u64,
+    }
+    variant lifecycle-change {
+        admitted(resource-info),
+        draining(resource-info),
+        released(resource-info),
+        phase-changed(engine-phase),
+    }
+    record lifecycle-update { revision: u64, change: lifecycle-change }
+    variant lifecycle-event { update(lifecycle-update), lagged(u64) }
+
     /// Cumulative per policy instance. Times are sums in microseconds.
     /// Delivery starts at enqueue. Reply starts at delivery to the guest.
     record dispatch-metrics {
@@ -725,6 +762,7 @@ interface engine {
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, log-field, outbound-config, outbound, outbound-id,
         session-metrics, resource-counts, dispatch-metrics, dial-metrics, dns-metrics,
+        lifecycle-snapshot, lifecycle-event,
         supported-protocols as protocol-support,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
@@ -913,10 +951,23 @@ interface engine {
     /// Dial IP addresses using host sockets.
     system-outbound: func(hints: socket-hints) -> result<outbound, engine-error>;
     variant bind-source { system, stack(borrow<ip-stack>) }
-    resource tcp-socket { local-address: func() -> socket-address; }
-    resource tcp-listener { local-address: func() -> socket-address; }
-    resource udp-socket { local-address: func() -> socket-address; }
-    resource tcp-udp-sockets { local-address: func() -> socket-address; }
+    record socket-id { raw: u64 }
+    resource tcp-socket {
+        id: func() -> socket-id;
+        local-address: func() -> socket-address;
+    }
+    resource tcp-listener {
+        id: func() -> socket-id;
+        local-address: func() -> socket-address;
+    }
+    resource udp-socket {
+        id: func() -> socket-id;
+        local-address: func() -> socket-address;
+    }
+    resource tcp-udp-sockets {
+        ids: func() -> tuple<socket-id, socket-id>;
+        local-address: func() -> socket-address;
+    }
 
     /// Reserve a local port without starting a TCP handshake or accepting connections.
     bind-tcp: async func(source: bind-source, address: socket-address) -> result<tcp-socket, engine-error>;
@@ -992,7 +1043,8 @@ interface engine {
     /// retains the request on cancellation and applies any returned decision.
     decide: async func(handler: borrow<session-handler>, request: request) -> result<outcome, engine-error>;
 
-    /// Resolves on graceful shutdown. The program can still use host services.
+    /// Resolves on a policy stop request or native engine shutdown. On policy
+    /// stop the engine still runs. A native drain can already have closed admission.
     shutdown-requested: async func();
 
     create-outbound: func(config: outbound-config) -> result<outbound, engine-error>;
@@ -1021,6 +1073,12 @@ interface engine {
     dial-statistics: func(protocol: transport-protocol) -> dial-metrics;
     dns-statistics: func() -> dns-metrics;
     resources: func() -> resource-counts;
+    /// Current phase and live registrations. Work counts are sampled independently.
+    lifecycle: func() -> lifecycle-snapshot;
+    /// Subscribe before reading lifecycle(). After lagged(n), refresh the snapshot.
+    /// Ignore updates through the snapshot revision. Session traffic uses a separate
+    /// queue. Guest execution may end before terminal phases are delivered.
+    lifecycle-events: func() -> stream<lifecycle-event>;
     dispatch-statistics: func() -> dispatch-metrics;
 
     /// Snapshot active sessions or actively cancel one by id.

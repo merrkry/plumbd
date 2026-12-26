@@ -55,7 +55,17 @@ impl Source {
 
 macro_rules! socket {
     ($host:ident, $socket:ty) => {
+        socket!(
+            $host,
+            $socket,
+            fn id(&mut self, socket: Resource<$socket>) -> wasmtime::Result<wit_engine::SocketId> {
+                Ok(self.table.get(&socket)?.id().into())
+            }
+        );
+    };
+    ($host:ident, $socket:ty, $id:item) => {
         impl wit_engine::$host for PolicyState {
+            $id
             fn local_address(
                 &mut self,
                 socket: Resource<$socket>,
@@ -74,4 +84,14 @@ macro_rules! socket {
 socket!(HostTcpSocket, TcpSocket);
 socket!(HostTcpListener, HostTcpListener);
 socket!(HostUdpSocket, HostUdpSocket);
-socket!(HostTcpUdpSockets, TcpUdpSockets);
+socket!(
+    HostTcpUdpSockets,
+    TcpUdpSockets,
+    fn ids(
+        &mut self,
+        socket: Resource<TcpUdpSockets>,
+    ) -> wasmtime::Result<(wit_engine::SocketId, wit_engine::SocketId)> {
+        let (tcp, udp) = self.table.get(&socket)?.ids();
+        Ok((tcp.into(), udp.into()))
+    }
+);

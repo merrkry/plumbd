@@ -1,3 +1,4 @@
+use crate::EventSubscription;
 use crate::{EngineError, OutboundId, SessionInfo, SessionOrigin, resources::define_id};
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -187,35 +188,6 @@ fn shard_index(id: SessionId) -> usize {
     (id.get() as usize) & (SHARDS - 1)
 }
 
-/// A bounded event subscription. A lag error reports how many events this
-/// receiver missed. Use the live session list to reconcile after a gap.
-pub struct EventSubscription {
-    rx: broadcast::Receiver<EngineEvent>,
-    skipped: Arc<AtomicU64>,
-}
-
-impl EventSubscription {
-    pub async fn recv(&mut self) -> Result<EngineEvent, broadcast::error::RecvError> {
-        let result = self.rx.recv().await;
-        if let Err(broadcast::error::RecvError::Lagged(n)) = result {
-            self.skipped.fetch_add(n, Ordering::Relaxed);
-        }
-        result
-    }
-
-    pub fn try_recv(&mut self) -> Result<EngineEvent, broadcast::error::TryRecvError> {
-        let result = self.rx.try_recv();
-        if let Err(broadcast::error::TryRecvError::Lagged(n)) = result {
-            self.skipped.fetch_add(n, Ordering::Relaxed);
-        }
-        result
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rx.is_empty()
-    }
-}
-
 pub(crate) struct SessionRegistry {
     next: AtomicU64,
     skipped: Arc<AtomicU64>,
@@ -243,7 +215,7 @@ impl SessionRegistry {
         }
     }
 
-    pub(crate) fn subscribe(&self) -> EventSubscription {
+    pub(crate) fn subscribe(&self) -> EventSubscription<EngineEvent> {
         EventSubscription {
             rx: self.events.subscribe(),
             skipped: self.skipped.clone(),

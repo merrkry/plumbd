@@ -3,8 +3,8 @@ use crate::{
     bindings::{
         borrow_handle, dns_client_config_from_wit, endpoint_from_wit, interface_id_from_wit,
         map_engine_error, outbound_config_from_wit, prefix_from_wit, protocol_from_wit,
-        session_event_to_wit, session_id_from_wit, session_snapshot_to_wit, socket_hints_from_wit,
-        tun_from_wit, types, wit_engine,
+        session_id_from_wit, session_snapshot_to_wit, socket_hints_from_wit, tun_from_wit, types,
+        wit_engine,
     },
     dispatch,
     dns::{DnsRequest, Query, Response},
@@ -34,7 +34,7 @@ const SESSION_EVENT_BUFFER: usize = 256;
 impl types::Host for PolicyState {}
 
 macro_rules! host_handle {
-    ($host:ident, $store:ident, $native:ty $(, $id:ty)? $(; $method:item)* $(=> $store_method:item)*) => {
+    ($host:ident, $store:ident, $native:ty, $id:ty $(; $method:item)* $(=> $store_method:item)*) => {
         impl types::$host for PolicyState {
             $($method)*
             fn drop(&mut self, resource: Resource<$native>) -> wasmtime::Result<()> {
@@ -42,11 +42,9 @@ macro_rules! host_handle {
                 Ok(())
             }
 
-            $(
-                fn id(&mut self, resource: Resource<$native>) -> wasmtime::Result<$id> {
-                    Ok(self.table.get(&resource)?.id().into())
-                }
-            )?
+            fn id(&mut self, resource: Resource<$native>) -> wasmtime::Result<$id> {
+                Ok(self.table.get(&resource)?.id().into())
+            }
 
             fn duplicate(
                 &mut self,
@@ -308,14 +306,30 @@ host_handle!(
         self.push(outbound)
     }
 );
-host_handle!(HostDnsClient, HostDnsClientWithStore, DnsClientHandle);
-host_handle!(HostResolver, HostResolverWithStore, ResolverHandle);
+host_handle!(
+    HostDnsClient,
+    HostDnsClientWithStore,
+    DnsClientHandle,
+    types::DnsClientId
+);
+host_handle!(
+    HostResolver,
+    HostResolverWithStore,
+    ResolverHandle,
+    types::ResolverId
+);
 
-host_handle!(HostSessionHandler, HostSessionHandlerWithStore, Handler);
+host_handle!(
+    HostSessionHandler,
+    HostSessionHandlerWithStore,
+    Handler,
+    types::SessionHandlerId
+);
 host_handle!(
     HostDnsHandler,
     HostDnsHandlerWithStore,
-    plumbd_engine::DnsHandler
+    plumbd_engine::DnsHandler,
+    types::DnsHandlerId
 );
 
 fn stream_error(e: wasmtime::Error) -> types::EngineError {
@@ -386,7 +400,7 @@ impl PolicyState {
 
     fn listening(&self, input: &Inbound) {
         if let Some(address) = self.engine.inbound_address(input.id()) {
-            tracing::info!(target: "plumbd::host", event = "inbound_listening", inbound_id = input.id().get(), %address, "inbound listening");
+            tracing::info!(target: "plumbd::service", event = "inbound_listening", inbound_id = input.id().get(), %address, "inbound listening");
         }
     }
 
@@ -623,8 +637,10 @@ impl wit_engine::Host for PolicyState {
         let stack = builder
             .start(self.take(config)?)
             .map_err(map_engine_error)?;
-        tracing::info!(target: "plumbd::host", event = "ip_stack_started", stack_id = stack.id().get(), "IP stack started");
-        self.push(stack)
+        let stack_id = stack.id().get();
+        let stack = self.push(stack)?;
+        tracing::info!(target: "plumbd::service", event = "ip_stack_started", stack_id, "IP stack started");
+        Ok(stack)
     }
 
     fn serve(
@@ -901,6 +917,24 @@ impl wit_engine::Host for PolicyState {
         }
     }
 
+    fn lifecycle(&mut self) -> types::LifecycleSnapshot {
+        let snapshot = self.engine.lifecycle();
+        types::LifecycleSnapshot {
+            revision: snapshot.revision,
+            phase: snapshot.phase.into(),
+            events_skipped: snapshot.events_skipped,
+            resources: snapshot
+                .resources
+                .into_iter()
+                .map(|r| types::ResourceSnapshot {
+                    info: r.info.into(),
+                    draining: r.draining,
+                    active_work: r.active_work,
+                })
+                .collect(),
+        }
+    }
+
     fn resources(&mut self) -> types::ResourceCounts {
         let m = self.engine.resources();
         types::ResourceCounts {
@@ -1016,8 +1050,17 @@ fn lazy_conn<C: Send + 'static>(
 
 impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     async fn shutdown_requested(accessor: &Accessor<PolicyState, Self>) {
-        let shutdown = accessor.with(|mut store| store.get().shutdown_requested.clone());
-        shutdown.cancelled().await;
+        let (shutdown, mut phase) = accessor.with(|mut store| {
+            let state = store.get();
+            (
+                state.shutdown_requested.clone(),
+                state.engine.phase_subscribe(),
+            )
+        });
+        tokio::select! {
+            _ = shutdown.cancelled() => {},
+            _ = phase.wait_for(|p| *p != plumbd_engine::EnginePhase::Running) => {},
+        }
     }
 
     fn register_handler(
@@ -1400,24 +1443,39 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         accessor.with(|mut store| store.get().push(HostTcpIo::new(io)))
     }
 
+    fn lifecycle_events(
+        mut store: Access<'_, PolicyState, Self>,
+    ) -> wasmtime::Result<StreamReader<types::LifecycleEvent>> {
+        let state = store.get();
+        let rx = spawn_event_bridge(
+            &state.driver_ctx,
+            state.engine.subscribe_lifecycle(),
+            1,
+            types::LifecycleEvent::Lagged,
+        );
+        StreamReader::new(&mut store, dispatch::Requests(rx))
+    }
+
     fn session_events(
         mut store: Access<'_, PolicyState, Self>,
     ) -> wasmtime::Result<StreamReader<types::SessionEvent>> {
         let state = store.get();
-        let rx = spawn_session_event_bridge(
+        let rx = spawn_event_bridge(
             &state.driver_ctx,
             state.engine.subscribe_events(),
             SESSION_EVENT_BUFFER,
+            types::SessionEvent::Lagged,
         );
         StreamReader::new(&mut store, dispatch::Requests(rx))
     }
 }
 
-fn spawn_session_event_bridge(
+fn spawn_event_bridge<T: Clone + Send + 'static, U: From<T> + Send + 'static>(
     driver_ctx: &plumbd_core::Context,
-    mut sub: plumbd_engine::EventSubscription,
+    mut sub: plumbd_engine::EventSubscription<T>,
     buffer: usize,
-) -> mpsc::Receiver<types::SessionEvent> {
+    lagged: fn(u64) -> U,
+) -> mpsc::Receiver<U> {
     let (tx, rx) = mpsc::channel(buffer);
     let _ = driver_ctx.spawn(async move {
         loop {
@@ -1426,18 +1484,13 @@ fn spawn_session_event_bridge(
                 () = tx.closed() => break,
                 received = sub.recv() => received,
             };
-            match event {
-                Ok(ev) => {
-                    if tx.send(session_event_to_wit(&ev)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    if tx.send(types::SessionEvent::Lagged(skipped)).await.is_err() {
-                        break;
-                    }
-                }
+            let item = match event {
+                Ok(ev) => ev.into(),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => lagged(skipped),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if tx.send(item).await.is_err() {
+                break;
             }
         }
     });
@@ -1474,7 +1527,7 @@ mod tests {
                 Err(EngineError::Closed)
             ));
         }
-        let mut rx = spawn_session_event_bridge(&ctx, events, 8);
+        let mut rx = spawn_event_bridge(&ctx, events, 8, types::SessionEvent::Lagged);
         assert!(matches!(
             rx.recv().await,
             Some(types::SessionEvent::Lagged(4))

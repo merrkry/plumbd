@@ -155,7 +155,7 @@ async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
             if let Ok(session) = start.await {
                 session.abort().await.map_err(|e| e.to_string())?;
             }
-            tracing::info!(event = "engine_stopped", "stopped during startup");
+            tracing::info!(target: "plumbd::service", event = "engine_stopped", "stopped during startup");
             return Ok(());
         }
         result = &mut start => result.map_err(|e| e.to_string())?,
@@ -187,7 +187,7 @@ async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
     let outcome = tokio::select! {
         result = wait => result,
         () = signals.next() => {
-            tracing::info!(event = "engine_stopping", "engine stopping");
+            tracing::info!(target: "plumbd::service", event = "engine_stopping", "engine stopping");
             let (deadline, _cancel) = Context::root().0.with_timeout(cli.shutdown_timeout);
             tokio::select! {
                 biased;
@@ -203,7 +203,7 @@ async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
     if outcome == ShutdownOutcome::Aborted {
         return Err("shutdown aborted, remaining work was cancelled".into());
     }
-    tracing::info!(event = "engine_stopped", "engine stopped");
+    tracing::info!(target: "plumbd::service", event = "engine_stopped", "engine stopped");
     Ok(())
 }
 

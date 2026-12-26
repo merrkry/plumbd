@@ -100,6 +100,6 @@ pub(super) fn start(
     } else {
         None
     };
-    tracing::info!(event = "wireguard_path_ready", "WireGuard path ready");
+    tracing::info!(target: "plumbd::service", event = "wireguard_path_ready", "WireGuard path ready");
     Ok((stack, listener))
 }

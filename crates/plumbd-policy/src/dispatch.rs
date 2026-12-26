@@ -602,6 +602,13 @@ impl Delivery for types::SessionEvent {
     }
 }
 
+impl Delivery for types::LifecycleEvent {
+    type Item = Self;
+    fn deliver(self, _: &mut PolicyState) -> wasmtime::Result<Option<Self::Item>> {
+        Ok(Some(self))
+    }
+}
+
 pub(crate) struct Requests<T>(pub mpsc::Receiver<T>);
 
 impl<T: Delivery> StreamProducer<PolicyState> for Requests<T> {

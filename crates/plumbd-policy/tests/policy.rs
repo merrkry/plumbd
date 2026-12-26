@@ -1999,3 +1999,35 @@ async fn wasi_policy_discovers_supported_protocols_and_relays_traffic() {
     assert_eq!(instance.engine().resource_count(), 0);
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn wasi_lifecycle_recovers_after_lag_and_observes_native_drain() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = start_policy(vec![(
+        "PLUMBD_LIFECYCLE".into(),
+        listener.local_addr().unwrap().to_string(),
+    )])
+    .await;
+    let probe = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+        // Keep native work outstanding until the guest closes its connection.
+        let lease = session
+            .engine()
+            .system()
+            .bind_tcp("127.0.0.1:0".parse().unwrap())
+            .unwrap()
+            .prepare_connect(listener.local_addr().unwrap())
+            .unwrap();
+        let (outcome, ()) = tokio::join!(session.engine().drain(None), async {
+            assert_eq!(stream.read_u8().await.unwrap(), 2);
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            drop(lease);
+        });
+        assert_eq!(outcome, ShutdownOutcome::Drained);
+    };
+    tokio::time::timeout(Duration::from_secs(10), probe)
+        .await
+        .unwrap();
+    assert_eq!(session.wait().await.unwrap(), ShutdownOutcome::Drained);
+}

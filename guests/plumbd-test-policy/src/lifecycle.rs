@@ -111,3 +111,75 @@ pub async fn pending<C: Connection>(
     }
     panic!("pending operation completed before cancellation")
 }
+
+pub async fn observe(peer: &str) -> Result<()> {
+    use plumbd_policy_sdk::{
+        EnginePhase, LifecycleChange, LifecycleEvent, ResourceKind, lifecycle, lifecycle_events,
+        system,
+    };
+    let mut events = lifecycle_events();
+    for _ in 0..300 {
+        drop(system().outbound()?);
+    }
+    let outbound = system().outbound()?;
+    loop {
+        let Some(event) = events.next().await else {
+            panic!()
+        };
+        if let LifecycleEvent::Lagged(skipped) = event {
+            assert!(skipped > 0);
+            break;
+        }
+    }
+    let snapshot = lifecycle();
+    assert_eq!(snapshot.phase, EnginePhase::Running);
+    assert!(snapshot.events_skipped > 0);
+    assert_eq!(snapshot.resources.len(), 1);
+    let resource = &snapshot.resources[0];
+    assert_eq!(resource.info.id, outbound.id().raw);
+    assert_eq!(resource.info.kind, ResourceKind::Outbound);
+    assert!(!resource.draining);
+    // Read through the newest registration in the snapshot on the same stream.
+    loop {
+        let Some(event) = events.next().await else {
+            panic!()
+        };
+        if let LifecycleEvent::Update(update) = event
+            && update.revision == snapshot.revision
+        {
+            break;
+        }
+    }
+    let temp = system().outbound()?;
+    let id = temp.id().raw;
+    temp.abort().await;
+    for expected in 0..3 {
+        let Some(LifecycleEvent::Update(update)) = events.next().await else {
+            panic!()
+        };
+        assert_eq!(update.revision, snapshot.revision + expected + 1);
+        let info = match (expected, update.change) {
+            (0, LifecycleChange::Admitted(info))
+            | (1, LifecycleChange::Draining(info))
+            | (2, LifecycleChange::Released(info)) => info,
+            _ => panic!(),
+        };
+        assert_eq!(info.id, id);
+    }
+    // Keep an accepted connection open until the host starts a native drain.
+    let io = outbound.connect_tcp(peer.parse()?).await?.into_io().await?;
+    io.write(vec![1]).await?;
+    engine::shutdown_requested().await;
+    loop {
+        let Some(LifecycleEvent::Update(update)) = events.next().await else {
+            panic!()
+        };
+        if let LifecycleChange::PhaseChanged(phase) = update.change {
+            assert_eq!(phase, EnginePhase::Draining);
+            break;
+        }
+    }
+    assert_eq!(lifecycle().phase, EnginePhase::Draining);
+    io.write(vec![2]).await?;
+    Ok(())
+}
