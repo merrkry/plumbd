@@ -1,4 +1,4 @@
-use crate::{DialCounters, DialScope, EngineError, Result};
+use crate::{DialCounters, DialScope, EngineError, EnginePhase, Result};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
@@ -22,7 +22,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{
+    sync::{broadcast, watch},
+    task::JoinSet,
+};
 
 macro_rules! define_id {
     ($name:ident) => {
@@ -49,13 +52,38 @@ macro_rules! define_id {
 
 pub(crate) use define_id;
 
-define_id!(InboundId);
-define_id!(IpStackId);
-define_id!(OutboundId);
-define_id!(DnsClientId);
-define_id!(ResolverId);
-define_id!(HandlerId);
-define_id!(DnsHandlerId);
+pub(crate) trait ResourceId {
+    const KIND: ResourceKind;
+    fn new(raw: NonZeroU64) -> Self;
+}
+
+macro_rules! resource_ids {
+    ($($id:ident => $kind:ident),*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ResourceKind {
+            $($kind),*
+        }
+
+        $(
+            define_id!($id);
+            impl ResourceId for $id {
+                const KIND: ResourceKind = ResourceKind::$kind;
+                fn new(raw: NonZeroU64) -> Self { Self(raw) }
+            }
+        )*
+    };
+}
+
+resource_ids!(
+    SocketId => Socket,
+    InboundId => Inbound,
+    IpStackId => IpStack,
+    OutboundId => Outbound,
+    DnsClientId => DnsClient,
+    ResolverId => Resolver,
+    HandlerId => Handler,
+    DnsHandlerId => DnsHandler
+);
 
 pub type Inbound = Handle<InboundId, crate::inbound::Listener>;
 pub type Outbound = Handle<OutboundId, dyn AnyDialer>;
@@ -71,11 +99,62 @@ pub enum DnsTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tier {
+pub enum ResourceTier {
     EntryPoint,
     Network,
     Handler,
     Service,
+}
+
+impl ResourceKind {
+    fn tier(self) -> ResourceTier {
+        match self {
+            Self::Socket | Self::Inbound => ResourceTier::EntryPoint,
+            Self::IpStack => ResourceTier::Network,
+            Self::Handler | Self::DnsHandler => ResourceTier::Handler,
+            Self::Outbound | Self::DnsClient | Self::Resolver => ResourceTier::Service,
+        }
+    }
+}
+
+/// A registration, independent of any owning handle. IDs are engine-local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceInfo {
+    pub id: u64,
+    pub kind: ResourceKind,
+    pub tier: ResourceTier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceSnapshot {
+    pub info: ResourceInfo,
+    /// Admission from policy has closed, including on abort.
+    pub draining: bool,
+    /// Outstanding work guards, including descendants. Counts can overlap.
+    pub active_work: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleChange {
+    Admitted(ResourceInfo),
+    Draining(ResourceInfo),
+    Released(ResourceInfo),
+    PhaseChanged(EnginePhase),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleEvent {
+    pub revision: u64,
+    pub change: LifecycleChange,
+}
+
+#[derive(Debug)]
+pub struct LifecycleSnapshot {
+    /// Missed deliveries reported by lifecycle receivers, counted per reader.
+    pub events_skipped: u64,
+    pub revision: u64,
+    pub phase: EnginePhase,
+    pub resources: Vec<ResourceSnapshot>,
 }
 
 /// Session transports an inbound delivers to its handlers.
@@ -300,7 +379,7 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
     }
 }
 
-impl<T> Handle<(), T> {
+impl<T> Handle<SocketId, T> {
     /// A bound socket stops accepting new work at prepare_connect. Keep its
     /// reservation and the network it needs alive until the dial lease ends.
     pub(crate) fn into_connection(self) -> Result<(ConnLease, Weak<T>)> {
@@ -314,12 +393,16 @@ impl<T> Handle<(), T> {
         if !state.accepting {
             return Err(EngineError::Stopped);
         }
-        let entry = state
-            .entries
-            .get_mut(&control.id)
-            .ok_or(EngineError::Closed)?;
-        debug_assert_eq!(entry.tier, Tier::EntryPoint);
-        entry.tier = Tier::Service;
+        let State {
+            entries, lifecycle, ..
+        } = &mut *state;
+        let entry = entries.get_mut(&control.id).ok_or(EngineError::Closed)?;
+        if !control.graceful.is_admitting() {
+            return Err(EngineError::Closed);
+        }
+        debug_assert_eq!(entry.info.tier, ResourceTier::EntryPoint);
+        entry.info.tier = ResourceTier::Service;
+        lifecycle.draining(entry);
         Ok((lease, self.owner.value.clone()))
     }
 }
@@ -521,16 +604,78 @@ pub struct ResourceCounts {
     pub services: u64,
 }
 
+impl LifecycleSnapshot {
+    /// Report outstanding work before forced cancellation destroys the evidence.
+    pub fn warn_pending_work(&self) {
+        for resource in &self.resources {
+            if resource.active_work > 0 {
+                tracing::warn!(
+                    event = "shutdown_pending_work",
+                    resource_id = resource.info.id,
+                    kind = ?resource.info.kind,
+                    tier = ?resource.info.tier,
+                    draining = resource.draining,
+                    active_work = resource.active_work,
+                    "resource still has work at shutdown deadline"
+                );
+            }
+        }
+    }
+}
+
 struct Entry {
-    tier: Tier,
+    info: ResourceInfo,
+    draining: bool,
+    _admission: CancelGuard,
     control: Control,
     payload: Box<dyn std::any::Any + Send + Sync>,
     pool: Option<PoolRegistration>,
 }
 
+#[derive(Default)]
+struct Lifecycle {
+    skipped: Arc<AtomicU64>,
+    revision: u64,
+    events: Option<broadcast::Sender<LifecycleEvent>>,
+}
+
+impl Lifecycle {
+    fn publish(&mut self, change: LifecycleChange) {
+        self.revision += 1;
+        if let Some(events) = &self.events {
+            let _ = events.send(LifecycleEvent {
+                revision: self.revision,
+                change,
+            });
+        }
+    }
+
+    fn draining(&mut self, entry: &mut Entry) {
+        if !entry.draining {
+            entry.draining = true;
+            self.publish(LifecycleChange::Draining(entry.info));
+        }
+    }
+
+    fn release(&mut self, entry: &mut Entry) {
+        // Cancellation can wake the last worker before admission callbacks run.
+        self.draining(entry);
+        self.publish(LifecycleChange::Released(entry.info));
+    }
+}
+
 struct State {
+    lifecycle: Lifecycle,
     accepting: bool,
     entries: AHashMap<NonZeroU64, Entry>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for entry in self.entries.values_mut() {
+            self.lifecycle.release(entry);
+        }
+    }
 }
 
 /// Supervises shutdown without retaining an owning handle to any resource.
@@ -556,6 +701,7 @@ impl Registry {
             next_id: AtomicU64::new(0),
             state: Mutex::new(State {
                 accepting: true,
+                lifecycle: Lifecycle::default(),
                 entries: AHashMap::new(),
             }),
         })
@@ -573,14 +719,52 @@ impl Registry {
         self.state.lock().accepting = false;
     }
 
+    pub(crate) fn subscribe(&self) -> crate::EventSubscription<LifecycleEvent> {
+        let lifecycle = &mut self.state.lock().lifecycle;
+        let events = lifecycle
+            .events
+            .get_or_insert_with(|| broadcast::Sender::new(256));
+        crate::EventSubscription {
+            rx: events.subscribe(),
+            skipped: lifecycle.skipped.clone(),
+        }
+    }
+
+    pub(crate) fn phase_changed(&self, phase: EnginePhase) {
+        self.state
+            .lock()
+            .lifecycle
+            .publish(LifecycleChange::PhaseChanged(phase));
+    }
+
+    pub(crate) fn snapshot(&self, phase: EnginePhase) -> LifecycleSnapshot {
+        let state = self.state.lock();
+        LifecycleSnapshot {
+            revision: state.lifecycle.revision,
+            events_skipped: state.lifecycle.skipped.load(Ordering::Relaxed),
+            phase,
+            resources: state
+                .entries
+                .values()
+                .map(|entry| ResourceSnapshot {
+                    info: entry.info,
+                    draining: entry.draining
+                        || !entry.control.graceful.is_admitting()
+                        || self.services.is_cancelled(),
+                    active_work: entry.control.graceful.work().active_work() as u64,
+                })
+                .collect(),
+        }
+    }
+
     pub(crate) fn counts(&self) -> ResourceCounts {
         let mut counts = ResourceCounts::default();
         for entry in self.state.lock().entries.values() {
-            match entry.tier {
-                Tier::EntryPoint => counts.entry_points += 1,
-                Tier::Service => counts.services += 1,
-                Tier::Network => counts.networks += 1,
-                Tier::Handler => counts.handlers += 1,
+            match entry.info.tier {
+                ResourceTier::EntryPoint => counts.entry_points += 1,
+                ResourceTier::Service => counts.services += 1,
+                ResourceTier::Network => counts.networks += 1,
+                ResourceTier::Handler => counts.handlers += 1,
             }
         }
         counts
@@ -615,13 +799,11 @@ impl Registry {
         self: &Arc<Self>,
         stack: Option<&Graceful>,
         socket: T,
-    ) -> Result<Handle<(), Mutex<Option<T>>>> {
+    ) -> Result<Handle<SocketId, Mutex<Option<T>>>> {
         let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
         self.insert(
             self.control(self.alloc_id()?, graceful),
-            |_| (),
             Arc::new(Mutex::new(Some(socket))),
-            Tier::EntryPoint,
             None,
             stack,
         )
@@ -635,14 +817,7 @@ impl Registry {
         let raw = self.alloc_id()?;
         let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
         let listener = build(InboundId::from_raw(raw), graceful.clone());
-        self.insert(
-            self.control(raw, graceful),
-            InboundId,
-            Arc::new(listener),
-            Tier::EntryPoint,
-            None,
-            stack,
-        )
+        self.insert(self.control(raw, graceful), Arc::new(listener), None, stack)
     }
 
     pub(crate) fn stack_outbound(
@@ -652,33 +827,26 @@ impl Registry {
     ) -> Result<Outbound> {
         self.insert(
             self.control(self.alloc_id()?, Graceful::new(stack.work())),
-            OutboundId,
             Arc::new(dialer) as Arc<dyn AnyDialer>,
-            Tier::Service,
             None,
             Some(stack),
         )
     }
 
-    pub(crate) fn register<I, T: ?Sized + Send + Sync + 'static>(
+    pub(crate) fn register<I: ResourceId, T: ?Sized + Send + Sync + 'static>(
         self: &Arc<Self>,
-        id: fn(NonZeroU64) -> I,
         value: Arc<T>,
-        tier: Tier,
     ) -> Result<Handle<I, T>> {
         self.insert(
             self.control(self.alloc_id()?, Graceful::new(&self.root)),
-            id,
             value,
-            tier,
             None,
             None,
         )
     }
 
-    pub(crate) fn service<I, T: ?Sized + Send + Sync + 'static>(
+    pub(crate) fn service<I: ResourceId, T: ?Sized + Send + Sync + 'static>(
         self: &Arc<Self>,
-        id: fn(NonZeroU64) -> I,
         graceful: Graceful,
         value: Arc<T>,
         pool: Option<Arc<dyn ConnectionPool>>,
@@ -696,9 +864,7 @@ impl Registry {
         });
         self.insert(
             self.control(self.alloc_id()?, graceful),
-            id,
             value,
-            Tier::Service,
             registration,
             None,
         )
@@ -717,31 +883,52 @@ impl Registry {
         }
     }
 
-    fn insert<I, T: ?Sized + Send + Sync + 'static>(
+    fn insert<I: ResourceId, T: ?Sized + Send + Sync + 'static>(
         self: &Arc<Self>,
         control: Control,
-        id: fn(NonZeroU64) -> I,
         value: Arc<T>,
-        tier: Tier,
         pool: Option<PoolRegistration>,
         stack: Option<&Graceful>,
     ) -> Result<Handle<I, T>> {
         let raw = control.id;
         let weak = Arc::downgrade(&value);
+        let registry = Arc::downgrade(self);
+        let admission = control.graceful.admission().after_cancel(move |_| {
+            if let Some(registry) = registry.upgrade() {
+                let mut state = registry.state.lock();
+                let State {
+                    entries, lifecycle, ..
+                } = &mut *state;
+                if let Some(entry) = entries.get_mut(&raw) {
+                    lifecycle.draining(entry);
+                }
+            }
+        });
+        let info = ResourceInfo {
+            id: raw.get(),
+            kind: I::KIND,
+            tier: I::KIND.tier(),
+        };
         let mut state = self.state.lock();
         if !state.accepting {
             return Err(EngineError::Stopped);
         }
+        if !control.graceful.is_admitting() {
+            return Err(EngineError::Closed);
+        }
         let previous = state.entries.insert(
             raw,
             Entry {
-                tier,
+                info,
+                draining: false,
+                _admission: admission,
                 control: control.clone(),
                 payload: Box::new(value),
                 pool,
             },
         );
         debug_assert!(previous.is_none());
+        state.lifecycle.publish(LifecycleChange::Admitted(info));
         drop(state);
         // A stack can already be closing. The callback may retire this entry
         // synchronously, so install it only after publishing and unlocking.
@@ -757,7 +944,7 @@ impl Registry {
         }
         Ok(Handle {
             owner: Arc::new(Owner {
-                id: id(raw),
+                id: I::new(raw),
                 value: weak,
                 control,
                 services: self.services.clone(),
@@ -768,7 +955,12 @@ impl Registry {
 
     fn retire(&self, id: NonZeroU64) {
         // Destructors can release other handles or inspect the registry.
-        let entry = self.state.lock().entries.remove(&id);
+        let mut state = self.state.lock();
+        let Some(mut entry) = state.entries.remove(&id) else {
+            return;
+        };
+        state.lifecycle.release(&mut entry);
+        drop(state);
         drop(entry);
     }
 
@@ -786,24 +978,24 @@ impl Registry {
         }
     }
 
-    fn controls(&self, tier: Tier) -> Vec<Control> {
+    fn controls(&self, tier: ResourceTier) -> Vec<Control> {
         self.state
             .lock()
             .entries
             .values()
-            .filter(|e| e.tier == tier)
+            .filter(|e| e.info.tier == tier)
             .map(|e| e.control.clone())
             .collect()
     }
 
-    pub(crate) async fn drain_tier(&self, tier: Tier) {
+    pub(crate) async fn drain_tier(&self, tier: ResourceTier) {
         let mut tasks = JoinSet::new();
         for control in self.controls(tier) {
-            if tier != Tier::Network {
+            if tier != ResourceTier::Network {
                 control.graceful.begin_drain();
             }
             tasks.spawn(async move {
-                if tier == Tier::Network {
+                if tier == ResourceTier::Network {
                     // A tunnel starts after the network that supplies its UDP
                     // socket. Wait for those consumers independently so stacks
                     // with no dependents can finish in parallel.
@@ -818,20 +1010,34 @@ impl Registry {
     pub(crate) async fn drain_services(&self) {
         // Registered handlers can hold idle connections. Release them before
         // waiting for leases, then stop pooling while accepted work finishes.
-        self.drain_tier(Tier::Handler).await;
+        self.drain_tier(ResourceTier::Handler).await;
         self.stop_services.cancel_with(CancelCause::Draining);
+        {
+            let mut state = self.state.lock();
+            let State {
+                entries, lifecycle, ..
+            } = &mut *state;
+            for entry in entries.values_mut() {
+                lifecycle.draining(entry);
+            }
+        }
         // An admitted operation can still open a connection through a carrier.
         // Keep the packet workers alive until those operations release their leases.
-        for service in self.controls(Tier::Service) {
+        for service in self.controls(ResourceTier::Service) {
             service.graceful.work().wait().await;
         }
-        self.drain_tier(Tier::Network).await;
+        self.drain_tier(ResourceTier::Network).await;
         self.root.wait().await;
-        self.drain_tier(Tier::Service).await;
+        self.drain_tier(ResourceTier::Service).await;
     }
 
     pub(crate) fn release_all_on_abort(&self) {
-        let entries = std::mem::take(&mut self.state.lock().entries);
+        let mut state = self.state.lock();
+        let mut entries = std::mem::take(&mut state.entries);
+        for entry in entries.values_mut() {
+            state.lifecycle.release(entry);
+        }
+        drop(state);
         drop(entries);
     }
 }

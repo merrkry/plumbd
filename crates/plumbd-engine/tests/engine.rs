@@ -13,8 +13,8 @@ use plumbd_core::{
     UdpConn, UdpDialer,
 };
 use plumbd_engine::{
-    Engine, EngineError, EngineEvent, EnginePhase, Handlers, Outbound, OutboundSpec, Protocol,
-    Relay, Server, Transports,
+    Engine, EngineError, EngineEvent, EnginePhase, Handlers, LifecycleChange, Outbound,
+    OutboundSpec, Protocol, Relay, ResourceInfo, ResourceKind, ResourceTier, Server, Transports,
 };
 use std::{
     net::SocketAddr,
@@ -362,6 +362,12 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].outbound, None);
 
+    let mut lifecycle = engine.subscribe_lifecycle();
+    let info = ResourceInfo {
+        id: inbound.id().get(),
+        kind: ResourceKind::Inbound,
+        tier: ResourceTier::EntryPoint,
+    };
     // Concurrent drain + abort must both settle as Aborted and release all resources.
     let mut phases = engine.phase_subscribe();
     let drain_task = tokio::spawn({
@@ -372,7 +378,29 @@ async fn stalled_route_is_visible_cancellable_and_escalates_on_concurrent_abort(
         .wait_for(|p| *p == EnginePhase::Draining)
         .await
         .unwrap();
+    assert_eq!(
+        lifecycle.recv().await.unwrap().change,
+        LifecycleChange::PhaseChanged(EnginePhase::Draining)
+    );
+    assert_eq!(
+        lifecycle.recv().await.unwrap().change,
+        LifecycleChange::Draining(info)
+    );
+    let snapshot = engine.lifecycle();
+    let [pending] = snapshot.resources.as_slice() else {
+        panic!("{snapshot:?}")
+    };
+    assert_eq!(pending.info, info);
+    assert!(pending.draining && pending.active_work > 0);
     engine.abort().await;
+    for change in [
+        LifecycleChange::PhaseChanged(EnginePhase::Aborting),
+        LifecycleChange::Released(info),
+        LifecycleChange::PhaseChanged(EnginePhase::Stopped),
+    ] {
+        assert_eq!(lifecycle.try_recv().unwrap().change, change);
+    }
+    assert!(lifecycle.is_empty());
 
     assert_eq!(drain_task.await.unwrap(), ShutdownOutcome::Aborted);
     assert_eq!(engine.phase(), EnginePhase::Stopped);
@@ -1210,13 +1238,31 @@ async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
     let outbound = engine
         .create_outbound(OutboundSpec::Resolve { resolver, carrier })
         .unwrap();
+    let mut changes = engine.subscribe_lifecycle();
+    let info = ResourceInfo {
+        id: outbound.id().get(),
+        kind: ResourceKind::Outbound,
+        tier: ResourceTier::Service,
+    };
     let selected = outbound.clone();
     drop(outbound);
+    assert!(changes.is_empty());
     let mut conn = selected
         .dial_tcp(&ctx, &Endpoint::domain("echo.test", echo.port()))
         .await
         .unwrap();
     std::thread::spawn(move || drop(selected)).join().unwrap();
+    assert_eq!(
+        changes.try_recv().unwrap().change,
+        LifecycleChange::Draining(info)
+    );
+    let snapshot = engine.lifecycle();
+    assert!(
+        snapshot
+            .resources
+            .iter()
+            .any(|r| r.info == info && r.draining && r.active_work > 0)
+    );
     assert_eq!(conn.state(), ConnState::Lazy);
     conn.establish(&ctx).await.unwrap();
     let mut io = conn.into_io(&ctx).await.unwrap();
@@ -1225,6 +1271,10 @@ async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
     io.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"ok");
     drop(io);
+    assert_eq!(
+        changes.try_recv().unwrap().change,
+        LifecycleChange::Released(info)
+    );
     assert_eq!(engine.resource_count(), 0);
     task.abort();
 }
@@ -1244,6 +1294,7 @@ async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
         .unwrap();
     let target = Endpoint::domain("echo.test", echo.port());
     let mut conn = outbound.dial_tcp(&ctx, &target).await.unwrap();
+    let mut lifecycle = engine.subscribe_lifecycle();
     let carrier_closed = carrier.pool_invalidated();
     let outbound_closed = outbound.pool_invalidated();
     let drain = tokio::spawn({
@@ -1251,6 +1302,24 @@ async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
         async move { engine.drain(None).await }
     });
     tokio::join!(carrier_closed, outbound_closed);
+    let mut draining = Vec::new();
+    for _ in 0..4 {
+        match lifecycle.recv().await.unwrap().change {
+            LifecycleChange::Draining(info) => draining.push(info.id),
+            LifecycleChange::PhaseChanged(EnginePhase::Draining) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(draining.contains(&outbound.id().get()));
+    assert!(draining.contains(&carrier.id().get()));
+    let snapshot = engine.lifecycle();
+    assert!(snapshot.resources.iter().all(|r| r.draining));
+    assert!(
+        snapshot
+            .resources
+            .iter()
+            .any(|r| r.info.id == outbound.id().get() && r.active_work > 0)
+    );
     assert!(matches!(
         outbound.dial_tcp(&ctx, &target).await,
         Err(EngineError::Closed)
@@ -1423,11 +1492,30 @@ async fn bound_sockets_request_protection_only_on_first_outbound_use() {
     let system = engine.system();
     let local = "127.0.0.1:0".parse().unwrap();
     let listener = system.bind_tcp(local).unwrap().listen().unwrap();
-    let mut conn = system
-        .bind_tcp(local)
-        .unwrap()
-        .prepare_connect(listener.local_addr())
-        .unwrap();
+    let mut events = engine.subscribe_lifecycle();
+    let socket = system.bind_tcp(local).unwrap();
+    let mut info = ResourceInfo {
+        id: socket.id().get(),
+        kind: ResourceKind::Socket,
+        tier: ResourceTier::EntryPoint,
+    };
+    assert_eq!(
+        events.try_recv().unwrap().change,
+        LifecycleChange::Admitted(info)
+    );
+    let mut conn = socket.prepare_connect(listener.local_addr()).unwrap();
+    info.tier = ResourceTier::Service;
+    assert_eq!(
+        events.try_recv().unwrap().change,
+        LifecycleChange::Draining(info)
+    );
+    assert!(
+        engine
+            .lifecycle()
+            .resources
+            .iter()
+            .any(|r| r.info == info && r.draining && r.active_work > 0)
+    );
     let udp = system.bind_udp(local).unwrap();
     let receiver = system.bind_udp(local).unwrap();
     assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 0);
@@ -1447,4 +1535,75 @@ async fn bound_sockets_request_protection_only_on_first_outbound_use() {
         assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 2);
     }
     engine.abort().await;
+}
+
+#[tokio::test]
+async fn lifecycle_lag_reconciles_without_replaying_stale_registrations() {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let sessions = engine.subscribe_events();
+    let mut slow = engine.subscribe_lifecycle();
+    let mut fast = engine.subscribe_lifecycle();
+    for _ in 0..300 {
+        let handle = engine.system().outbound().unwrap();
+        let info = ResourceInfo {
+            id: handle.id().get(),
+            kind: ResourceKind::Outbound,
+            tier: ResourceTier::Service,
+        };
+        drop(handle);
+        for change in [
+            LifecycleChange::Admitted(info),
+            LifecycleChange::Draining(info),
+            LifecycleChange::Released(info),
+        ] {
+            assert_eq!(fast.try_recv().unwrap().change, change);
+        }
+    }
+    let live = engine.system().outbound().unwrap();
+    let Err(TryRecvError::Lagged(skipped)) = slow.try_recv() else {
+        panic!("expected overflow")
+    };
+    let snapshot = engine.lifecycle();
+    assert_eq!(snapshot.events_skipped, skipped);
+    assert_eq!(snapshot.resources.len(), 1);
+    let info = snapshot.resources[0].info;
+    assert_eq!(info.id, live.id().get());
+    assert!(!snapshot.resources[0].draining);
+    assert!(sessions.is_empty());
+    assert_eq!(engine.metrics().events_skipped, 0);
+    while !slow.is_empty() {
+        assert!(slow.try_recv().unwrap().revision <= snapshot.revision);
+    }
+    live.abort().await;
+    assert_eq!(slow.try_recv().unwrap().revision, snapshot.revision + 1);
+    assert_eq!(
+        slow.try_recv().unwrap().change,
+        LifecycleChange::Released(info)
+    );
+    assert!(engine.lifecycle().resources.is_empty());
+}
+
+#[tokio::test]
+async fn dropping_engine_closes_lifecycle_with_retained_handles() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let mut events = engine.subscribe_lifecycle();
+    let handle = engine.system().outbound().unwrap();
+    drop(engine);
+    let LifecycleChange::Admitted(info) = events.try_recv().unwrap().change else {
+        panic!()
+    };
+    assert_eq!(info.id, handle.id().get());
+    assert_eq!(
+        events.try_recv().unwrap().change,
+        LifecycleChange::Draining(info)
+    );
+    assert_eq!(
+        events.try_recv().unwrap().change,
+        LifecycleChange::Released(info)
+    );
+    assert_eq!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+    );
 }

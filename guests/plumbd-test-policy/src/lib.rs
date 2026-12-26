@@ -396,6 +396,9 @@ impl PolicyHandler for TestPolicy {
                 .await
                 .map_err(|error| types::EngineError::Other(error.to_string()));
         }
+        if let Some(peer) = env_var("PLUMBD_LIFECYCLE") {
+            return lifecycle::observe(&peer).await;
+        }
         if env_var("PLUMBD_EXIT").is_some() {
             return Ok(());
         }

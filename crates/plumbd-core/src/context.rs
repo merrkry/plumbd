@@ -530,6 +530,12 @@ impl Context {
         self.after_cancel(move |cause| target.cancel_with(cause))
     }
 
+    /// A sample of outstanding work guards, including work tracked by descendants.
+    /// This does not acquire a guard or synchronize with completion.
+    pub fn active_work(&self) -> usize {
+        self.node.active_work.load(Ordering::Relaxed)
+    }
+
     pub fn track(&self) -> Result<WorkGuard, CancelCause> {
         for node in self.node.tracked() {
             node.active_work.fetch_add(1, Ordering::SeqCst);

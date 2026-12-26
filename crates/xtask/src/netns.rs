@@ -356,6 +356,34 @@ impl<'a> TunDaemonConfig<'a> {
     }
 }
 
+fn service_event(record: &Value, event: &str) -> bool {
+    // Only the E2E policy knows when the full WireGuard path is configured.
+    record["fields"]["event"] == event
+        && (record["target"] == "plumbd::service"
+            || (event == "wireguard_path_ready" && record["target"] == "plumbd::policy"))
+}
+
+#[test]
+fn policy_logs_cannot_announce_host_services() {
+    let record = |target, event| serde_json::json!({"target": target, "fields": {"event": event}});
+    assert!(!service_event(
+        &record("plumbd::policy", "inbound_listening"),
+        "inbound_listening"
+    ));
+    assert!(service_event(
+        &record("plumbd::service", "inbound_listening"),
+        "inbound_listening"
+    ));
+    assert!(!service_event(
+        &record("plumbd::service", "ip_stack_started"),
+        "inbound_listening"
+    ));
+    assert!(service_event(
+        &record("plumbd::policy", "wireguard_path_ready"),
+        "wireguard_path_ready"
+    ));
+}
+
 /// Managed Plumbd daemon process (`plumbd <wasm>` or `xtask tun-fixture`)
 /// with structured JSON stderr event reader and `SIGKILL` cleanup on drop.
 pub struct PlumbdDaemon {
@@ -434,7 +462,7 @@ impl PlumbdDaemon {
                 c
             }
         };
-        Self::spawn_with_cmd(cmd.env("RUST_LOG", cfg.rust_log), cfg.observer)
+        Self::spawn_with_cmd(&mut cmd, cfg.rust_log, cfg.observer)
     }
 
     /// Spawn a TUN daemon, wait for `ip_stack_started` and interface UP, then install TUN routes.
@@ -464,13 +492,18 @@ impl PlumbdDaemon {
         for (k, v) in envs {
             cmd.args(["--env", &format!("{k}={v}")]);
         }
-        cmd.arg(policy_wasm).env("RUST_LOG", rust_log);
-        let mut daemon = Self::spawn_with_cmd(&mut cmd, None)?;
+        cmd.arg(policy_wasm);
+        let mut daemon = Self::spawn_with_cmd(&mut cmd, rust_log, None)?;
         daemon.wait_event("inbound_listening", WASI_STARTUP_TIMEOUT)?;
         Ok(daemon)
     }
 
-    fn spawn_with_cmd(cmd: &mut Command, observer: Option<Observer>) -> Result<Self> {
+    fn spawn_with_cmd(
+        cmd: &mut Command,
+        rust_log: &str,
+        observer: Option<Observer>,
+    ) -> Result<Self> {
+        cmd.env("RUST_LOG", format!("{rust_log},plumbd::service=info"));
         let metrics = if let Some(mode) = observer {
             let (parent, child) = UnixStream::pair()?;
             parent.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -524,14 +557,10 @@ impl PlumbdDaemon {
             match self.events.recv_timeout(remaining) {
                 Ok(line) => {
                     self.captured.push(line.clone());
-                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                        let ev = val
-                            .get("fields")
-                            .and_then(|f| f.get("event"))
-                            .and_then(Value::as_str);
-                        if ev == Some(target) {
-                            return Ok(val);
-                        }
+                    if let Ok(val) = serde_json::from_str::<Value>(&line)
+                        && service_event(&val, target)
+                    {
+                        return Ok(val);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {

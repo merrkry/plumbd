@@ -270,3 +270,68 @@ async fn policy_forwards_tcp_and_shuts_down_cleanly_on_sigterm() {
     assert!(status.success(), "CLI exited with {status}");
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn separate_listeners_report_readiness_and_stalled_drain() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_plumbd"))
+        .env("RUST_LOG", "warn,plumbd::service=info")
+        .args([
+            "--log-format",
+            "json",
+            "--shutdown-timeout",
+            "1s",
+            "--env",
+            "PLUMBD_SS2022_LOOPBACK_PSK=MzMzMzMzMzMzMzMzMzMzMw==",
+            "--env",
+            &format!("PLUMBD_TARGET={}", target.local_addr().unwrap()),
+        ])
+        .arg(policy())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let proxy = wait_for_event(&mut lines, "inbound_listening", STARTUP_TIMEOUT).await;
+    let entry = wait_for_event(&mut lines, "inbound_listening", STARTUP_TIMEOUT).await;
+    assert_ne!(proxy["inbound_id"], entry["inbound_id"]);
+    assert_ne!(proxy["address"], entry["address"]);
+    // The second listener forwards through the first. Hold the relay open.
+    let (_client, _server) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut client = TcpStream::connect(entry["address"].as_str().unwrap())
+            .await
+            .unwrap();
+        client.write_all(b"x").await.unwrap();
+        let (mut server, _) = target.accept().await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'x');
+        (client, server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().unwrap().to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let timeout = Duration::from_secs(10);
+    loop {
+        let pending = wait_for_event(&mut lines, "shutdown_pending_work", timeout).await;
+        if pending["resource_id"] == entry["inbound_id"] {
+            assert_eq!(pending["kind"], "Inbound");
+            assert_eq!(pending["draining"], true);
+            assert!(pending["active_work"].as_u64().unwrap() > 0);
+            break;
+        }
+    }
+    assert_eq!(
+        tokio::time::timeout(timeout, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+}

@@ -80,7 +80,7 @@ fn start(engine: &Engine, args: TunFixtureArgs) -> Result<(IpStack, Option<Inbou
     let mut builder = engine.ip_stack();
     builder.attach(tun)?;
     let stack = builder.start(plumbd_engine::Routing::intercept_all(Relay::new(outbound)))?;
-    tracing::info!(event = "ip_stack_started", stack_id = stack.id().get(), %address, "IP stack started");
+    tracing::info!(target: "plumbd::service", event = "ip_stack_started", stack_id = stack.id().get(), %address, "IP stack started");
     Ok((stack, None))
 }
 
@@ -131,12 +131,12 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
         }
         #[cfg(not(target_os = "linux"))]
         shutdown_signal.await;
-        tracing::info!(event = "engine_stopping", "fixture stopping");
+        tracing::info!(target: "plumbd::service", event = "engine_stopping", "fixture stopping");
         let outcome = engine.drain(Some(timeout)).await;
         if outcome == ShutdownOutcome::Aborted {
             bail!("shutdown deadline exceeded; remaining work was aborted");
         }
-        tracing::info!(event = "engine_stopped", "fixture stopped");
+        tracing::info!(target: "plumbd::service", event = "engine_stopped", "fixture stopped");
         Ok(())
     })
 }

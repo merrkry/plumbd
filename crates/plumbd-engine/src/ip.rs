@@ -1,6 +1,6 @@
 use crate::{
     Engine, EngineError, EngineInner, InterfaceId, IpAction, IpInterface, IpStackId, Outbound,
-    Result, Routing, SessionOrigin, Tier, Transports,
+    Result, Routing, SessionOrigin, Transports,
     dispatch::EngineInboundHandler,
     resources::{Handle, WeakHandle},
     sessions::SessionRegistry,
@@ -191,10 +191,7 @@ impl IpStackBuilder {
             routing: Mutex::default(),
             sessions: engine.sessions.clone(),
         };
-        let handle =
-            engine
-                .registry
-                .register(IpStackId::from_raw, Arc::new(control), Tier::Network)?;
+        let handle = engine.registry.register(Arc::new(control))?;
         let handle = IpStack { handle, statistics };
         handle.apply(routing)?;
         let graceful = handle.graceful();

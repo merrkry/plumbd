@@ -60,9 +60,13 @@ mod generated {
             "plumbd:policy/engine.accept-tcp": store,
             "plumbd:policy/engine.recv-from": store,
             "plumbd:policy/engine.send-to": store,
+            "plumbd:policy/engine.[method]tcp-socket.id": trappable,
             "plumbd:policy/engine.[method]tcp-socket.local-address": trappable,
+            "plumbd:policy/engine.[method]tcp-listener.id": trappable,
             "plumbd:policy/engine.[method]tcp-listener.local-address": trappable,
+            "plumbd:policy/engine.[method]udp-socket.id": trappable,
             "plumbd:policy/engine.[method]udp-socket.local-address": trappable,
+            "plumbd:policy/engine.[method]tcp-udp-sockets.ids": trappable,
             "plumbd:policy/engine.[method]tcp-udp-sockets.local-address": trappable,
             "plumbd:policy/types.[method]attached-interface.id": trappable,
             "plumbd:policy/types.[method]attached-interface.duplicate": trappable,
@@ -112,15 +116,19 @@ mod generated {
             "plumbd:policy/types.[method]ip-stack.drain": store | trappable,
             "plumbd:policy/types.[method]ip-stack.abort": store | trappable,
             "plumbd:policy/types.[method]ip-interface.name": trappable,
+            "plumbd:policy/types.[method]dns-client.id": trappable,
             "plumbd:policy/types.[method]dns-client.duplicate": trappable,
             "plumbd:policy/types.[method]dns-client.drain": store | trappable,
             "plumbd:policy/types.[method]dns-client.abort": store | trappable,
+            "plumbd:policy/types.[method]session-handler.id": trappable,
             "plumbd:policy/types.[method]session-handler.duplicate": trappable,
             "plumbd:policy/types.[method]session-handler.drain": store | trappable,
             "plumbd:policy/types.[method]session-handler.abort": store | trappable,
+            "plumbd:policy/types.[method]dns-handler.id": trappable,
             "plumbd:policy/types.[method]dns-handler.duplicate": trappable,
             "plumbd:policy/types.[method]dns-handler.drain": store | trappable,
             "plumbd:policy/types.[method]dns-handler.abort": store | trappable,
+            "plumbd:policy/types.[method]resolver.id": trappable,
             "plumbd:policy/types.[method]resolver.duplicate": trappable,
             "plumbd:policy/types.[method]resolver.drain": store | trappable,
             "plumbd:policy/types.[method]resolver.abort": store | trappable,
@@ -129,6 +137,7 @@ mod generated {
             "plumbd:policy/engine.respond-batch": trappable,
             "plumbd:policy/engine.shutdown-requested": store,
             "plumbd:policy/engine.send-http": store,
+            "plumbd:policy/engine.lifecycle-events": store | trappable,
             "plumbd:policy/engine.session-events": store | trappable,
             "plumbd:policy/engine.[method]tcp-io.read": store,
             "plumbd:policy/engine.[method]tcp-io.write": store,
@@ -230,6 +239,11 @@ macro_rules! wit_id {
 }
 
 wit_id!(
+    plumbd_engine::SocketId => wit_engine::SocketId,
+    plumbd_engine::DnsHandlerId => types::DnsHandlerId,
+    plumbd_engine::HandlerId => types::SessionHandlerId,
+    plumbd_engine::ResolverId => types::ResolverId,
+    plumbd_engine::DnsClientId => types::DnsClientId,
     InboundId => types::InboundId,
     IpStackId => types::IpStackId,
     InterfaceId => types::InterfaceId,
@@ -855,6 +869,60 @@ pub(crate) fn session_info_to_wit(info: &SessionInfo) -> types::SessionInfo {
     }
 }
 
+impl From<plumbd_engine::EnginePhase> for types::EnginePhase {
+    fn from(value: plumbd_engine::EnginePhase) -> Self {
+        use plumbd_engine::EnginePhase;
+        match value {
+            EnginePhase::Running => Self::Running,
+            EnginePhase::Draining => Self::Draining,
+            EnginePhase::Aborting => Self::Aborting,
+            EnginePhase::Stopped => Self::Stopped,
+        }
+    }
+}
+
+impl From<plumbd_engine::ResourceInfo> for types::ResourceInfo {
+    fn from(value: plumbd_engine::ResourceInfo) -> Self {
+        use plumbd_engine::{ResourceKind, ResourceTier};
+        Self {
+            id: value.id,
+            kind: match value.kind {
+                ResourceKind::Socket => types::ResourceKind::Socket,
+                ResourceKind::Inbound => types::ResourceKind::Inbound,
+                ResourceKind::IpStack => types::ResourceKind::IpStack,
+                ResourceKind::Outbound => types::ResourceKind::Outbound,
+                ResourceKind::DnsClient => types::ResourceKind::DnsClient,
+                ResourceKind::Resolver => types::ResourceKind::Resolver,
+                ResourceKind::Handler => types::ResourceKind::Handler,
+                ResourceKind::DnsHandler => types::ResourceKind::DnsHandler,
+            },
+            tier: match value.tier {
+                ResourceTier::EntryPoint => types::ResourceTier::EntryPoint,
+                ResourceTier::Network => types::ResourceTier::Network,
+                ResourceTier::Handler => types::ResourceTier::Handler,
+                ResourceTier::Service => types::ResourceTier::Service,
+            },
+        }
+    }
+}
+
+impl From<plumbd_engine::LifecycleEvent> for types::LifecycleEvent {
+    fn from(event: plumbd_engine::LifecycleEvent) -> Self {
+        use plumbd_engine::LifecycleChange;
+        Self::Update(types::LifecycleUpdate {
+            revision: event.revision,
+            change: match event.change {
+                LifecycleChange::Admitted(info) => types::LifecycleChange::Admitted(info.into()),
+                LifecycleChange::Draining(info) => types::LifecycleChange::Draining(info.into()),
+                LifecycleChange::Released(info) => types::LifecycleChange::Released(info.into()),
+                LifecycleChange::PhaseChanged(phase) => {
+                    types::LifecycleChange::PhaseChanged(phase.into())
+                }
+            },
+        })
+    }
+}
+
 impl From<plumbd_engine::SessionDecision> for types::SessionDecision {
     fn from(value: plumbd_engine::SessionDecision) -> Self {
         match value {
@@ -918,16 +986,18 @@ pub(crate) fn session_snapshot_to_wit(snapshot: &SessionSnapshot) -> types::Sess
     }
 }
 
-pub(crate) fn session_event_to_wit(event: &EngineEvent) -> types::SessionEvent {
-    match event {
-        EngineEvent::SessionOpened(snap) => {
-            types::SessionEvent::Opened(session_snapshot_to_wit(snap))
-        }
-        EngineEvent::SessionDecided(snap) => {
-            types::SessionEvent::Decided(session_snapshot_to_wit(snap))
-        }
-        EngineEvent::SessionClosed(snap) => {
-            types::SessionEvent::Closed(session_snapshot_to_wit(snap))
+impl From<EngineEvent> for types::SessionEvent {
+    fn from(event: EngineEvent) -> Self {
+        match &event {
+            EngineEvent::SessionOpened(snap) => {
+                types::SessionEvent::Opened(session_snapshot_to_wit(snap))
+            }
+            EngineEvent::SessionDecided(snap) => {
+                types::SessionEvent::Decided(session_snapshot_to_wit(snap))
+            }
+            EngineEvent::SessionClosed(snap) => {
+                types::SessionEvent::Closed(session_snapshot_to_wit(snap))
+            }
         }
     }
 }

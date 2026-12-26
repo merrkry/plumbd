@@ -36,7 +36,7 @@ pub use bindings::{wit_future, wit_stream};
 pub use dns::{DnsQuery, dns_handler, resolver};
 pub use engine::{
     UdpAffinity, UdpMapping, UdpTraffic, dial_statistics, dispatch_statistics, dns_statistics,
-    metrics, resources, session_events, sessions,
+    lifecycle, lifecycle_events, metrics, resources, session_events, sessions,
 };
 pub use fake_ip::{FakeIp, FakeIpConfig};
 pub use http::HttpRequest;
@@ -47,10 +47,11 @@ pub use session::*;
 pub use socket::*;
 pub use storage::{Blob, BlobSlot, BucketChange, BucketError, PersistentMap, TypedBucket};
 pub use types::{
-    DialMetrics, DispatchMetrics, DnsClient, DnsHandler, DnsMetrics, EngineError, InboundProtocols,
-    IpTunnels, IpWorkerMetrics, LogLevel, LogValue, Outbound, OutboundProtocols, Resolver,
-    ResourceCounts, SessionDecision, SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot,
-    SessionStage, SupportedProtocols,
+    DialMetrics, DispatchMetrics, DnsClient, DnsHandler, DnsMetrics, EngineError, EnginePhase,
+    InboundProtocols, IpTunnels, IpWorkerMetrics, LifecycleChange, LifecycleEvent,
+    LifecycleSnapshot, LifecycleUpdate, LogLevel, LogValue, Outbound, OutboundProtocols, Resolver,
+    ResourceCounts, ResourceInfo, ResourceKind, ResourceSnapshot, ResourceTier, SessionDecision,
+    SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot, SessionStage, SupportedProtocols,
 };
 
 pub use wit_bindgen::{self, spawn_local};

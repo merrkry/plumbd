@@ -74,6 +74,17 @@ pub async fn socket_io() -> Result<()> {
     .await?;
     drop(host.bind_udp(addr).await?);
     let both = host.bind_both(local).await?;
+    let (tcp, udp) = both.ids();
+    assert_ne!(tcp.raw, udp.raw);
+    let snapshot = engine::lifecycle();
+    for id in [tcp, udp] {
+        assert!(
+            snapshot
+                .resources
+                .iter()
+                .any(|r| r.info.id == id.raw && r.info.kind == types::ResourceKind::Socket)
+        );
+    }
     let address = both.local_addr();
     assert_ne!(address.port(), 0);
     let input = both.into_inbound()?;
