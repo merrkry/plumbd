@@ -32,6 +32,7 @@ impl From<EngineError> for io::Error {
                 W::ConnectionAborted => K::ConnectionAborted,
                 W::NotConnected => K::NotConnected,
                 W::BrokenPipe => K::BrokenPipe,
+                W::WriteZero => K::WriteZero,
                 W::TimedOut => K::TimedOut,
                 W::UnexpectedEof => K::UnexpectedEof,
                 W::InvalidData => K::InvalidData,

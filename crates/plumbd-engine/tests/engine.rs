@@ -96,6 +96,7 @@ async fn tcp_forward_tracks_sessions_events_and_active_close() {
         other => panic!("expected SessionClosed, got {other:?}"),
     };
     assert_eq!(closed.id, opened.id);
+    assert_eq!(closed.end, Some(plumbd_engine::SessionEnd::Aborted));
     let total = engine.metrics();
     assert_eq!((total.active, total.closed, total.cancelled), (0, 1, 1));
     assert_eq!(total.traffic, closed.traffic);

@@ -28,6 +28,8 @@ enum Input {
 struct PolicyConfig {
     origin: Cell<Option<types::SessionOrigin>>,
     outbound: RefCell<types::Outbound>,
+    backup: Option<types::Outbound>,
+    failed_target: Cell<Option<std::net::SocketAddr>>,
     default_destination: Option<types::Endpoint>,
     target_2: Option<types::Endpoint>,
     concurrent_http_authority: Option<String>,
@@ -585,7 +587,20 @@ impl PolicyHandler for TestPolicy {
         let swap_on_second_route = env_var("PLUMBD_SWAP_ON_SECOND_ROUTE").as_deref() == Some("1");
         let panic_in_route = env_var("PLUMBD_PANIC_IN_ROUTE").as_deref() == Some("1");
 
+        let backup = if let Some(server) = env_var("PLUMBD_BACKUP_HTTP") {
+            Some(engine::create_outbound(&types::OutboundConfig::Http(
+                types::HttpOutboundConfig {
+                    server: server.parse()?,
+                    credentials: None,
+                    carrier: &outbound,
+                },
+            ))?)
+        } else {
+            None
+        };
         let cfg = Rc::new(PolicyConfig {
+            backup,
+            failed_target: Cell::new(None),
             origin: Cell::new(None),
             outbound: RefCell::new(outbound),
             default_destination,
@@ -647,6 +662,7 @@ impl PolicyHandler for TestPolicy {
             .await?;
 
             if let Some(mut events) = events {
+                let cfg = cfg.clone();
                 spawn_local(async move {
                     while let Some(ev) = events.next().await {
                         let path = match ev {
@@ -660,6 +676,9 @@ impl PolicyHandler for TestPolicy {
                                     plumbd_policy_sdk::metrics().relay,
                                     plumbd_policy_sdk::dispatch_statistics().replies
                                 )
+                            }
+                            types::SessionEvent::Closed(snap) if cfg.backup.is_some() => {
+                                cfg.observe_close(snap)
                             }
                             types::SessionEvent::Closed(snap) => {
                                 format!("/event/closed/{}", snap.id.raw)
@@ -697,6 +716,40 @@ impl PolicyHandler for TestPolicy {
 }
 
 impl PolicyConfig {
+    fn observe_close(&self, snap: types::SessionSnapshot) -> String {
+        use plumbd_policy_sdk::{
+            IoErrorKind, SessionEnd, SessionStage, TcpOperation, TcpRelayError, TcpSide,
+        };
+        assert_eq!(snap.stage, SessionStage::Relaying);
+        let Some(target) = snap.target.and_then(|t| t.socket_addr()) else {
+            panic!("missing relay target")
+        };
+        assert_eq!(snap.destination.socket_addr(), Some(target));
+        let reason = match snap.end {
+            Some(SessionEnd::TcpRelayError(TcpRelayError {
+                side,
+                operation: TcpOperation::Read,
+                kind: IoErrorKind::ConnectionReset,
+            })) => {
+                assert_eq!(
+                    snap.outbound_id.map(|id| id.raw),
+                    Some(self.outbound.borrow().id().raw)
+                );
+                match side {
+                    TcpSide::Upstream => {
+                        self.failed_target.set(Some(target));
+                        "upstream-reset"
+                    }
+                    TcpSide::Client => "client-reset",
+                    TcpSide::Unknown => "unknown-reset",
+                }
+            }
+            Some(SessionEnd::Completed) => "completed",
+            other => panic!("unexpected close: {other:?}"),
+        };
+        format!("/event/closed/{reason}/{}/{}", snap.tx_bytes, snap.rx_bytes)
+    }
+
     async fn route<C: Connection>(
         &self,
         info: SessionInfo,
@@ -779,6 +832,11 @@ impl PolicyConfig {
 
         if let Some(destination) = destination {
             request.destination = destination;
+        }
+        if let (Some(backup), Some(failed)) = (&self.backup, self.failed_target.get())
+            && request.destination.socket_addr() == Some(failed)
+        {
+            return Ok(relay(backup, request));
         }
         let outbound = self.outbound.borrow().clone();
         Ok(relay(&outbound, request))

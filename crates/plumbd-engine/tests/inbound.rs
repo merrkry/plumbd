@@ -10,7 +10,6 @@ use plumbd_engine::{
     Engine, EngineEvent, Handlers, Outcome, Result, Server, SessionDecision, SessionEnd,
     TcpHandler, TcpSession, Transports, UdpHandler, UdpSession,
 };
-#[cfg(feature = "socks5-inbound")]
 use plumbd_engine::{Protocol, StreamInput};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -116,6 +115,68 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
     assert_eq!(failure.decision, None);
     assert_eq!(failure.stage, plumbd_engine::SessionStage::Deciding);
     assert_eq!(failure.end, Some(SessionEnd::Closed));
+    assert_eq!(engine.metrics().failed, 1);
+}
+
+#[tokio::test]
+async fn lazy_tcp_reset_reports_establishment_and_the_rewritten_target() {
+    use plumbd_core::{ConnMeta, CoreError, TcpOperation, TcpSide};
+    use std::io::ErrorKind;
+
+    struct Reset;
+    impl TcpHandler for Reset {
+        fn handle_tcp<'a>(&'a self, _: TcpSession<'a>) -> BoxFuture<'a, Result<Outcome<TcpConn>>> {
+            Box::pin(async {
+                let conn = TcpConn::lazy(ConnMeta::default(), |_, _| {
+                    Box::pin(async { Err(CoreError::Io(ErrorKind::ConnectionReset.into())) })
+                });
+                Ok(Outcome::Relay(conn.with_target(Endpoint::Ip(peer()))))
+            })
+        }
+    }
+
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let mut events = engine.subscribe_events();
+    let server = Server::new(
+        Protocol::Raw {
+            destination: Endpoint::Ip(local()),
+            transports: Transports::Tcp,
+            udp_idle_timeout: None,
+        },
+        Handlers::Tcp(Arc::new(Reset)),
+    )
+    .unwrap();
+    let (_client, stream) = duplex(1);
+    engine
+        .serve_stream(
+            &Context::root().0,
+            &server,
+            StreamInput::new(Box::pin(stream)),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(EngineEvent::SessionOpened(_))
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(EngineEvent::SessionDecided(_))
+    ));
+    let EngineEvent::SessionClosed(closed) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(closed.destination, Endpoint::Ip(local()));
+    assert_eq!(closed.target, Some(Endpoint::Ip(peer())));
+    assert_eq!(closed.stage, plumbd_engine::SessionStage::Establishing);
+    assert_eq!(
+        closed.end,
+        Some(SessionEnd::TcpRelayError {
+            side: TcpSide::Upstream,
+            operation: TcpOperation::Establish,
+            kind: ErrorKind::ConnectionReset,
+        })
+    );
     assert_eq!(engine.metrics().failed, 1);
 }
 

@@ -1,4 +1,4 @@
-use super::{Shared, direct, reset_error};
+use super::{Shared, TcpRelayResult, direct};
 use bytes::{Buf, Bytes};
 use plumbd_core::{BoxFuture, BoxStream, ChunkBuffer, ProxyStream, TrafficCounters};
 use std::{
@@ -34,8 +34,8 @@ impl Stream {
     fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut registered = false;
         loop {
-            if self.shared.reset.load(Ordering::Acquire) {
-                return Poll::Ready(Err(reset_error()));
+            if let Some(&failure) = self.shared.failure.get() {
+                return Poll::Ready(Err(failure.into()));
             }
             // Read EOF before the last pop. FIN is published after all data.
             let eof = self.shared.eof.load(Ordering::Acquire);
@@ -65,8 +65,8 @@ impl Stream {
         let budget = ready!(coop::poll_proceed(cx));
         let mut registered = false;
         loop {
-            if self.shared.reset.load(Ordering::Acquire) {
-                return Poll::Ready(Err(reset_error()));
+            if let Some(&failure) = self.shared.failure.get() {
+                return Poll::Ready(Err(failure.into()));
             }
             if self.write_eof {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -151,16 +151,16 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shared.reset.load(Ordering::Acquire) {
-            Poll::Ready(Err(reset_error()))
+        if let Some(&failure) = self.shared.failure.get() {
+            Poll::Ready(Err(failure.into()))
         } else {
             Poll::Ready(Ok(()))
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shared.reset.load(Ordering::Acquire) {
-            return Poll::Ready(Err(reset_error()));
+        if let Some(&failure) = self.shared.failure.get() {
+            return Poll::Ready(Err(failure.into()));
         }
         self.write_eof = true;
         self.shared.finish.store(true, Ordering::Release);
@@ -175,7 +175,7 @@ impl ProxyStream for Stream {
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'static, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, TcpRelayResult>> {
         if self.read_eof || self.write_eof {
             return None;
         }
@@ -184,10 +184,10 @@ impl ProxyStream for Stream {
         let head = std::mem::take(&mut self.head);
         self.read_eof = true;
         self.write_eof = true;
-        if self.shared.reset.load(Ordering::Acquire) || self.shared.retired.load(Ordering::Acquire)
-        {
+        if self.shared.failure.get().is_some() || self.shared.retired.load(Ordering::Acquire) {
             drop((peer, prefix, head));
-            return Some(Box::pin(async { Err(reset_error()) }));
+            let error = self.shared.relay_error();
+            return Some(Box::pin(async move { Err(error) }));
         }
         let (done, completion) = oneshot::channel();
         *self.shared.attachment.lock() = Some(direct::Attachment {
@@ -201,7 +201,7 @@ impl ProxyStream for Stream {
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.shared.retired.load(Ordering::Relaxed) {
             if let Some(attachment) = self.shared.attachment.lock().take() {
-                drop(attachment);
+                attachment.finish(Err(self.shared.relay_error()));
             }
         } else {
             self.shared.wake();
@@ -211,9 +211,11 @@ impl ProxyStream for Stream {
             armed: true,
         };
         Some(Box::pin(async move {
-            completion.await.map_err(|_| reset_error())??;
+            let (result, _peer) = completion
+                .await
+                .map_err(|_| cancellation.shared.relay_error())?;
             cancellation.complete();
-            Ok(())
+            result
         }))
     }
 

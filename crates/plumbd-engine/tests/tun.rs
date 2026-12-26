@@ -613,6 +613,7 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     assert!(worker.received_bytes > traffic.tx_bytes);
 
     // Cleanly close TCP via FIN and verify full graceful drain.
+    let mut events = engine.subscribe_events();
     in_tx
         .send(encode_ipv4_tcp(
             client_tcp,
@@ -649,6 +650,11 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
         }
     }
 
+    let plumbd_engine::EngineEvent::SessionClosed(closed) = events.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(closed.id, snaps[0].id);
+    assert_eq!(closed.end, Some(plumbd_engine::SessionEnd::Completed));
     assert_eq!(
         engine.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained
@@ -964,22 +970,18 @@ async fn external_tun_fd_survives_engine_restart() {
 }
 
 #[tokio::test]
-async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
-    for abort_whole_engine in [false, true] {
-        // Server accepts TCP and stays open without ever sending FIN, simulating
-        // an in-progress stream when the outbound or engine is aborted.
+async fn tun_relay_reports_upstream_reset_and_local_aborts_and_emits_rst() {
+    use plumbd_core::{TcpOperation, TcpSide};
+    use plumbd_engine::{EngineEvent, SessionEnd};
+    #[derive(Debug)]
+    enum Stop {
+        Upstream,
+        Outbound,
+        Engine,
+    }
+    for stop in [Stop::Upstream, Stop::Outbound, Stop::Engine] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = listener.local_addr().unwrap();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let server_task = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4];
-            sock.read_exact(&mut buf).await.unwrap();
-            sock.write_all(b"part").await.unwrap();
-            let _ = accepted_tx.send(());
-            std::future::pending::<()>().await;
-        });
-
         let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
         let outbound = engine.system().outbound().unwrap();
         let forward = Relay {
@@ -1024,7 +1026,11 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
             ))
             .await
             .unwrap();
-        accepted_rx.await.unwrap();
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+        sock.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        sock.write_all(b"part").await.unwrap();
 
         // Wait until partial response arrives at the TUN client.
         loop {
@@ -1052,11 +1058,26 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
             .await
             .unwrap();
 
-        if abort_whole_engine {
-            engine.abort().await;
-        } else {
-            outbound.abort().await;
-        }
+        let mut events = engine.subscribe_events();
+        let expected = match stop {
+            Stop::Upstream => {
+                sock.set_zero_linger().unwrap();
+                drop(sock);
+                SessionEnd::TcpRelayError {
+                    side: TcpSide::Upstream,
+                    operation: TcpOperation::Read,
+                    kind: std::io::ErrorKind::ConnectionReset,
+                }
+            }
+            Stop::Outbound => {
+                outbound.abort().await;
+                SessionEnd::Aborted
+            }
+            Stop::Engine => {
+                engine.abort().await;
+                SessionEnd::Aborted
+            }
+        };
 
         // Client MUST observe RST and MUST NEVER observe a clean FIN.
         let mut saw_rst = false;
@@ -1066,7 +1087,7 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
             assert_ne!(
                 seg.control,
                 TcpControl::Fin,
-                "aborted TUN stream sent clean FIN instead of RST (abort_whole_engine={abort_whole_engine})"
+                "aborted TUN stream sent clean FIN instead of RST (stop={stop:?})"
             );
             if seg.control == TcpControl::Rst {
                 saw_rst = true;
@@ -1075,11 +1096,17 @@ async fn tun_outbound_abort_and_engine_abort_emit_rst_instead_of_fin() {
         }
         assert!(
             saw_rst,
-            "aborted TUN stream did not emit RST (abort_whole_engine={abort_whole_engine})"
+            "aborted TUN stream did not emit RST (stop={stop:?})"
         );
 
+        let EngineEvent::SessionClosed(closed) = events.recv().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(closed.end, Some(expected), "{stop:?}");
+        assert_eq!(closed.target, Some(Endpoint::Ip(target_addr)));
+        assert_eq!(closed.outbound, Some(outbound.id()));
+        assert_eq!((closed.traffic.tx_bytes, closed.traffic.rx_bytes), (4, 4));
         engine.abort().await;
-        server_task.abort();
     }
 }
 

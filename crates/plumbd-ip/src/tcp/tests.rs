@@ -324,13 +324,69 @@ async fn time_wait_expiry_preserves_unread_payload_across_deferred_output() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_relay_distinguishes_client_reset_from_upstream_write_failure() {
+    use plumbd_core::{ProxyStream, TrafficCounters};
+    use std::pin::Pin;
+
+    for reset in [true, false] {
+        let (mut conn, mut stream, mut arena, ip, ack) = established_with_deferred_ack();
+        let (peer, reader) = tokio::io::duplex(16);
+        let done = Pin::new(&mut stream)
+            .take_over(
+                &mut Bytes::new(),
+                &mut Some(Box::pin(peer)),
+                &TrafficCounters::new(),
+            )
+            .unwrap();
+        let now = Instant::now();
+        conn.poll(now, false, false, Emit::Defer, &mut arena);
+        let segment = if reset {
+            TcpRepr {
+                control: TcpControl::Rst,
+                ..ack
+            }
+        } else {
+            drop(reader);
+            TcpRepr {
+                payload: b"data",
+                ..ack
+            }
+        };
+        conn.input(&ip, &segment, now, Emit::Defer, &mut arena);
+        conn.poll(now, false, false, Emit::Defer, &mut arena);
+        let Err(TcpRelayError::Io {
+            side,
+            operation,
+            source,
+        }) = futures_util::FutureExt::now_or_never(done).expect("worker completed the relay")
+        else {
+            panic!("expected direct relay I/O error");
+        };
+        let expected = if reset {
+            (
+                TcpSide::Client,
+                TcpOperation::Unknown,
+                io::ErrorKind::ConnectionReset,
+            )
+        } else {
+            (
+                TcpSide::Upstream,
+                TcpOperation::Write,
+                io::ErrorKind::BrokenPipe,
+            )
+        };
+        assert_eq!((side, operation, source.kind()), expected);
+    }
+}
+
 async fn stalled_direct(
     peer_buf: usize,
 ) -> (
     Connection,
     PacketArena,
     tokio::io::DuplexStream,
-    plumbd_core::BoxFuture<'static, std::io::Result<()>>,
+    plumbd_core::BoxFuture<'static, plumbd_core::TcpRelayResult>,
 ) {
     use plumbd_core::{BoxStream, ProxyStream, TrafficCounters};
     use tokio::io::AsyncWriteExt;
@@ -477,5 +533,26 @@ async fn cancelled_direct_relay_stops_writing_after_time_wait_retirement() {
     assert!(
         after.is_empty(),
         "cancelled Direct relay must not write more bytes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_relay_preserves_local_worker_abort() {
+    let (mut conn, stream, mut arena, _, _) = established_with_deferred_ack();
+    conn.abort_and_emit(Instant::now(), None, &mut arena);
+    drop(conn);
+    let (peer, _other) = tokio::io::duplex(64);
+    let (ctx, _cancel) = plumbd_core::Context::root();
+    let err = plumbd_core::relay_tcp_boxed(
+        &ctx,
+        Box::pin(stream),
+        Box::pin(peer),
+        &plumbd_core::TrafficCounters::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, TcpRelayError::Cancelled(CancelCause::Aborted)),
+        "{err:?}"
     );
 }

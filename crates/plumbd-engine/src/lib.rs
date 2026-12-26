@@ -116,6 +116,8 @@ pub enum EngineError {
     Policy(String),
     #[error(transparent)]
     Core(#[from] CoreError),
+    #[error(transparent)]
+    TcpRelay(#[from] plumbd_core::TcpRelayError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

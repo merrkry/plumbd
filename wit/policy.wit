@@ -608,7 +608,25 @@ interface types {
 
     enum session-decision { relay, reject, drop, hijack-dns }
     enum session-stage { deciding, establishing, relaying, rejecting, discarding, serving-dns }
-    enum session-end { completed, returned, cancelled, aborted, draining, timed-out, closed, policy-error, invalid-config, io-error, unsupported }
+    enum tcp-side { client, upstream, unknown }
+    enum tcp-operation { accept, establish, poll-direct, read, write, flush, shutdown, unknown }
+
+    /// The first failure observed by the relay. Side identifies the stream
+    /// reporting the error. A proxy or tunnel can obscure the original cause.
+    /// A worker may observe a reset without a specific stream operation.
+    record tcp-relay-error {
+        side: tcp-side,
+        operation: tcp-operation,
+        kind: io-error-kind,
+    }
+
+    variant session-end {
+        completed, returned, cancelled, aborted, draining, timed-out, closed,
+        policy-error, invalid-config, io-error, unsupported,
+        /// Includes I/O during relay setup. Check stage to distinguish it
+        /// from errors after both streams were established.
+        tcp-relay-error(tcp-relay-error),
+    }
 
     /// Cumulative per engine. Traffic includes active sessions. Mapping and
     /// interface traffic overlaps these totals and must be sampled separately.
@@ -740,7 +758,7 @@ interface types {
     enum io-error-kind {
         permission-denied, addr-in-use, addr-not-available, network-unreachable,
         host-unreachable, connection-refused, connection-reset, connection-aborted,
-        not-connected, broken-pipe, timed-out, unexpected-eof, invalid-data,
+        not-connected, broken-pipe, write-zero, timed-out, unexpected-eof, invalid-data,
         invalid-input, cancelled, dns, tls-certificate, tls-protocol, other,
     }
     record io-error { kind: io-error-kind, message: string }

@@ -240,6 +240,85 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
 }
 
 #[tokio::test]
+async fn wasi_policy_switches_outbound_only_after_upstream_reset() {
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = primary.local_addr().unwrap();
+    let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (report, mut reports, task) = spawn_control_http_server().await;
+    let instance = start_policy(vec![
+        ("PLUMBD_TARGET".into(), target.to_string()),
+        (
+            "PLUMBD_BACKUP_HTTP".into(),
+            backup.local_addr().unwrap().to_string(),
+        ),
+        ("PLUMBD_REPORT_AUTHORITY".into(), report.to_string()),
+        ("PLUMBD_WATCH_EVENTS".into(), "1".into()),
+    ])
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (path, body) = reports.recv().await.unwrap();
+        assert_eq!(path, "/inbound");
+        let listen: SocketAddr = String::from_utf8(body).unwrap().parse().unwrap();
+        // Wait for the guest to process each close before opening the next session.
+        let mut closed = async |reason: &str| {
+            for event in ["opened", "decided"] {
+                let (path, _) = reports.recv().await.unwrap();
+                assert!(path.starts_with(&format!("/event/{event}/")), "{path}");
+            }
+            assert_eq!(
+                reports.recv().await.unwrap().0,
+                format!("/event/closed/{reason}")
+            );
+        };
+        for reset_client in [true, false] {
+            let mut client = TcpStream::connect(listen).await.unwrap();
+            client.write_u8(42).await.unwrap();
+            let (mut peer, _) = tokio::select! {
+                result = primary.accept() => result.unwrap(),
+                _ = backup.accept() => panic!("backup selected before upstream reset"),
+            };
+            assert_eq!(peer.read_u8().await.unwrap(), 42);
+            if reset_client {
+                client.set_zero_linger().unwrap();
+                drop(client);
+                closed("client-reset/1/0").await;
+            } else {
+                peer.set_zero_linger().unwrap();
+                drop(peer);
+                closed("upstream-reset/1/0").await;
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        let (mut proxy, _) = tokio::select! {
+            result = backup.accept() => result.unwrap(),
+            _ = primary.accept() => panic!("primary reused after upstream reset"),
+        };
+        let (method, authority, _) = read_http_request_head_and_body(&mut proxy).await;
+        assert_eq!(
+            (method.as_str(), authority),
+            ("CONNECT", target.to_string())
+        );
+        proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        client.write_u8(7).await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(proxy.read_u8().await.unwrap(), 7);
+        proxy.write_u8(8).await.unwrap();
+        proxy.shutdown().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 8);
+        closed("completed/1/1").await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        instance.stop(stop_context()).await.unwrap(),
+        ShutdownOutcome::Drained
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn wasi_policy_executes_concurrent_async_routes() {
     let (target_addr, target_task) = spawn_tagged_echo(b"conc:").await;
     let (report_addr, mut report_rx, report_task) = spawn_control_http_server().await;
