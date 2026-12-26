@@ -1,7 +1,7 @@
 //! Hostname resolution over a DNS message client.
 
 use crate::{
-    DnsClient, DnsError, Result,
+    DnsClient, DnsCounters, DnsError, Result,
     cache::{CacheHandle, NameKey},
 };
 use hickory_proto::{
@@ -9,7 +9,10 @@ use hickory_proto::{
     rr::{Name, RData, RecordType},
 };
 use plumbd_core::{ConnectionPool, Context, ResolveEvent, ResolveStream, Resolver};
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    net::IpAddr,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 #[derive(Clone)]
 pub struct DnsResolver(pub(crate) DnsClient);
@@ -50,7 +53,7 @@ impl DnsResolver {
                 Some(key) => key,
                 None => NameKey::from_name(parsed.insert(parse_fqdn(host)?)),
             };
-            if let Some(stream) = cached_stream(&cache, key) {
+            if let Some(stream) = cached_stream(&cache, key, self.0.counters()) {
                 return Ok(stream.until_cancelled(ctx));
             }
         }
@@ -81,13 +84,22 @@ impl DnsResolver {
     }
 }
 
-fn cached_stream(cache: &CacheHandle, name: NameKey) -> Option<ResolveStream> {
+fn cached_stream(
+    cache: &CacheHandle,
+    name: NameKey,
+    counters: &DnsCounters,
+) -> Option<ResolveStream> {
     let [v6, v4] = cache.address_responses(name)?;
+    counters.queries.fetch_add(2, Relaxed);
+    counters.cache_hits.fetch_add(2, Relaxed);
     Some(
         [(RecordType::AAAA, v6), (RecordType::A, v4)]
             .into_iter()
             .filter_map(|(rtype, cached)| {
-                match cached.message().and_then(|msg| addresses(msg, rtype)) {
+                match counters
+                    .result(cached.message())
+                    .and_then(|msg| addresses(msg, rtype))
+                {
                     Ok(ips) if ips.is_empty() => None,
                     Ok(ips) => Some(ResolveEvent::Addresses(ips)),
                     Err(err) => Some(ResolveEvent::Error(err.to_string())),
@@ -148,7 +160,8 @@ mod tests {
     async fn cached_resolution_requires_both_families_and_keeps_negative_results() {
         let cache = ResponseCache::new(16);
         let name = parse_fqdn("Example.TEST").unwrap();
-        let cached = || cached_stream(&cache.snapshot(), NameKey::from_name(&name));
+        let counters = DnsCounters::default();
+        let cached = || cached_stream(&cache.snapshot(), NameKey::from_name(&name), &counters);
         let query = build_query(name.clone(), RecordType::AAAA);
         let mut negative = query.clone();
         negative.metadata.message_type = MessageType::Response;
@@ -160,6 +173,7 @@ mod tests {
         ));
         cache.snapshot().insert(&query, &negative);
         assert!(cached().is_none());
+        assert_eq!(counters.snapshot().cache_hits, 0);
 
         let mut request = build_query(name.clone(), RecordType::A);
         let mut answer = request.clone();
@@ -194,6 +208,8 @@ mod tests {
             Some(ResolveEvent::Addresses(vec![ip.into()]))
         );
         assert_eq!(stream.next().await, None);
+        assert_eq!(counters.snapshot().timeouts, 1);
+        assert_eq!(counters.snapshot().cache_hits, 4);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(cached().is_none());
 

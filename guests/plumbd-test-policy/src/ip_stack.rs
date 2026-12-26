@@ -51,7 +51,11 @@ async fn query(
         cache_capacity: Some(0),
     })?;
     let query = DnsQuery::new("virtual.test", record_type::A)?;
+    let before = plumbd_policy_sdk::dns_statistics();
     let reply = resolver.exchange(&query).await?;
+    let after = plumbd_policy_sdk::dns_statistics();
+    assert_eq!(after.upstream_attempts, before.upstream_attempts + 1);
+    assert_eq!(after.queries, before.queries + 1);
     let answers = reply.records(DnsSection::Answer)?;
     assert!(matches!(answers[0].data, DnsData::Address(ip)
         if IpAddr::from(ip) == Ipv4Addr::new(203, 0, 113, 7)));
@@ -125,7 +129,14 @@ pub(super) async fn exercise_proxy<I: Attachable>(
     drop(manual);
     assert!(listener.drain(None).await);
     assert!(target.drain(None).await);
+    for protocol in [types::TransportProtocol::Tcp, types::TransportProtocol::Udp] {
+        assert!(plumbd_policy_sdk::dial_statistics(protocol).established > 0);
+    }
+    let live = client.statistics();
+    assert_eq!(live[0].interface_id.raw, link.id().raw);
+    assert!(live[0].received_bytes > 0);
     assert!(client.drain(None).await);
+    assert!(client.statistics()[0].received_bytes >= live[0].received_bytes);
     assert!(matches!(link.outbound(), Err(EngineError::Closed(_))));
     assert!(matches!(
         carrier.prepare_tcp(listener_addr.into()).await,

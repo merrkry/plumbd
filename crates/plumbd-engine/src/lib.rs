@@ -16,7 +16,8 @@ pub use handler::{
 pub use inbound::Server;
 pub use ip::{Attached, IpStack, IpStackBuilder};
 pub use plumbd_ip::{
-    Attachable, InterfaceId, IpCidr, IpInterface, Origin, Route, RouteTable, RpFilter, TableId,
+    Attachable, InterfaceId, IpCidr, IpInterface, IpStatistics, IpWorkerMetrics, Origin, Route,
+    RouteTable, RpFilter, TableId,
 };
 #[cfg(feature = "tailscale")]
 pub use plumbd_tailscale as tailscale;
@@ -37,8 +38,9 @@ pub use plumbd_anytls::AnyTlsClientConfig;
 pub use plumbd_anytls::PaddingScheme;
 #[cfg(feature = "anytls-inbound")]
 pub use plumbd_anytls::server::AnyTlsServerConfig;
+pub use plumbd_core::conn::{DialCounters, DialMetrics};
 pub use plumbd_core::server::{DatagramSocket, StreamInput};
-pub use plumbd_dns::{DnsConfig, DnsUpstream};
+pub use plumbd_dns::{DnsConfig, DnsMetrics, DnsUpstream};
 #[cfg(feature = "hysteria2-outbound")]
 pub use plumbd_hysteria2::Hysteria2ClientConfig;
 #[cfg(feature = "hysteria2-inbound")]
@@ -166,6 +168,7 @@ pub(crate) struct EngineInner {
     registry: Arc<Registry>,
     internal: Graceful,
     sessions: Arc<SessionRegistry>,
+    dns: Arc<plumbd_dns::DnsCounters>,
 }
 
 impl Engine {
@@ -181,6 +184,7 @@ impl Engine {
             phase,
             shutdown: ShutdownController::new(),
             sessions: Arc::new(SessionRegistry::new()),
+            dns: Default::default(),
         });
         Self { inner }
     }
@@ -200,6 +204,17 @@ impl Engine {
     /// Samples each shard once, including live traffic. Cost scales with active sessions.
     pub fn metrics(&self) -> SessionMetrics {
         self.inner.sessions.metrics()
+    }
+
+    /// One sample per distinct lazy opener, including carrier connections.
+    /// A proxy dial and its carrier can overlap in time.
+    pub fn dials(&self) -> &DialCounters {
+        &self.inner.registry.dials
+    }
+
+    /// Cumulative across all DNS clients created by this engine.
+    pub fn dns_statistics(&self) -> DnsMetrics {
+        self.inner.dns.snapshot()
     }
 
     pub fn sessions(&self) -> Vec<SessionSnapshot> {
@@ -235,7 +250,13 @@ impl Engine {
         let carrier = Arc::new(spec.carrier.bound(DialScope::Carrier)?);
         let graceful = Graceful::new(&self.inner.root);
         let client = Arc::new(
-            DnsClient::new(spec.config, carrier, graceful.work().clone()).map_err(map_dns_error)?,
+            DnsClient::new(
+                spec.config,
+                carrier,
+                graceful.work().clone(),
+                self.inner.dns.clone(),
+            )
+            .map_err(map_dns_error)?,
         );
         self.inner.registry.service(
             DnsClientId::from_raw,
@@ -593,10 +614,11 @@ impl Outbound {
             .await
             .map_err(CoreError::Cancelled)??;
         let id = acquired.id;
-        Ok(conn
+        let conn = conn
             .with_lease(acquired.into_lease()?)
             .with_resource_id(id.get())
-            .with_target(destination.clone()))
+            .with_target(destination.clone());
+        Ok(self.track_dial(conn, DialCounters::track_tcp))
     }
 
     async fn dial_udp_scoped(
@@ -612,10 +634,11 @@ impl Outbound {
             .await
             .map_err(CoreError::Cancelled)??;
         let id = acquired.id;
-        Ok(conn
+        let conn = conn
             .with_lease(acquired.into_lease()?)
             .with_resource_id(id.get())
-            .with_target(destination.clone()))
+            .with_target(destination.clone());
+        Ok(self.track_dial(conn, DialCounters::track_udp))
     }
 
     fn bound(&self, scope: DialScope) -> Result<BoundOutbound> {

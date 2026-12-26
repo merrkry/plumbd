@@ -1,7 +1,7 @@
 //! DNS upstream transports: UDP (with TC->TCP fallback), multiplexed TCP/DoT
 //! stream pool, DoH (RFC 8484 over HTTP/1.1 or HTTP/2), and DoQ (RFC 9250).
 
-use crate::{DnsError, DnsUpstream, Result};
+use crate::{DnsCounters, DnsError, DnsUpstream, Result};
 use bytes::Bytes;
 use hickory_proto::{
     op::{Message, MessageType},
@@ -59,6 +59,21 @@ fn finish_attempt(result: Result<Message>, sent: bool) -> ExchangeResult {
     match result {
         Err(DnsError::Timeout) if sent => Err(ExchangeError::ResponseTimeout),
         other => other.map_err(Into::into),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Exchange<'a> {
+    ctx: &'a Context,
+    deadline: Instant,
+    counters: &'a DnsCounters,
+}
+
+impl Exchange<'_> {
+    fn attempt(&self) {
+        self.counters
+            .upstream_attempts
+            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -211,6 +226,7 @@ impl Transport {
         ctx: &Context,
         request: &Message,
         deadline: Instant,
+        counters: &DnsCounters,
     ) -> ExchangeResult {
         let wire = request
             .to_bytes()
@@ -219,25 +235,31 @@ impl Transport {
             return Err(DnsError::Protocol("DNS query exceeds 65535 bytes".into()).into());
         }
 
+        let exchange = Exchange {
+            ctx,
+            deadline,
+            counters,
+        };
         let response = match self {
             Self::Udp {
                 server,
                 carrier,
                 tcp_fallback,
             } => {
+                exchange.attempt();
                 let udp_resp =
                     exchange_udp(ctx, server, carrier.as_ref(), request, &wire, deadline).await?;
                 if udp_resp.metadata.truncation
                     && let Some(fallback) = tcp_fallback
                 {
-                    fallback.exchange(ctx, &wire, deadline).await?
+                    fallback.exchange(exchange, &wire).await?
                 } else {
                     udp_resp
                 }
             }
-            Self::Stream(pool) => pool.exchange(ctx, &wire, deadline).await?,
-            Self::Doh(doh) => doh.exchange(ctx, &wire, deadline).await?,
-            Self::Doq(doq) => doq.exchange(ctx, &wire, deadline).await?,
+            Self::Stream(pool) => pool.exchange(exchange, &wire).await?,
+            Self::Doh(doh) => doh.exchange(exchange, &wire).await?,
+            Self::Doq(doq) => doq.exchange(exchange, &wire).await?,
         };
         validate_response(request, response).map_err(Into::into)
     }
@@ -653,8 +675,7 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
 
     async fn run_with_retry<Dial, DialFut, Op, OpFut>(
         self: &Arc<Self>,
-        ctx: &Context,
-        deadline: Instant,
+        exchange: Exchange<'_>,
         is_usable: fn(&T) -> bool,
         mut dial: Dial,
         mut op: Op,
@@ -668,7 +689,10 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
     {
         let mut reconnected = false;
         loop {
-            let (entry, reused) = self.acquire(ctx, deadline, is_usable, &mut dial).await?;
+            exchange.attempt();
+            let (entry, reused) = self
+                .acquire(exchange.ctx, exchange.deadline, is_usable, &mut dial)
+                .await?;
             let result = op(entry.value.clone()).await;
             if let Err(ExchangeError::Other(err)) = &result
                 && should_evict(&entry.value, err)
@@ -739,16 +763,11 @@ impl StreamPool {
         self.pool.reset_pools();
     }
 
-    async fn exchange(
-        self: &Arc<Self>,
-        ctx: &Context,
-        wire: &[u8],
-        deadline: Instant,
-    ) -> ExchangeResult {
+    async fn exchange(self: &Arc<Self>, exchange: Exchange<'_>, wire: &[u8]) -> ExchangeResult {
+        let Exchange { ctx, deadline, .. } = exchange;
         self.pool
             .run_with_retry(
-                ctx,
-                deadline,
+                exchange,
                 |conn| !conn.tx.is_closed(),
                 |dial_ctx| {
                     let this = Arc::clone(self);
@@ -992,16 +1011,11 @@ impl DohTransport {
             .map_err(|err| DnsError::Protocol(format!("build DoH request: {err}")))
     }
 
-    async fn exchange(
-        self: &Arc<Self>,
-        ctx: &Context,
-        wire: &[u8],
-        deadline: Instant,
-    ) -> ExchangeResult {
+    async fn exchange(self: &Arc<Self>, exchange: Exchange<'_>, wire: &[u8]) -> ExchangeResult {
+        let Exchange { ctx, deadline, .. } = exchange;
         self.pool
             .run_with_retry(
-                ctx,
-                deadline,
+                exchange,
                 |conn| !conn.is_closed(),
                 |dial_ctx| {
                     let transport = Arc::clone(self);
@@ -1211,16 +1225,11 @@ impl DoqTransport {
         Ok((endpoint, connection, conn_drop))
     }
 
-    async fn exchange(
-        self: &Arc<Self>,
-        ctx: &Context,
-        wire: &[u8],
-        deadline: Instant,
-    ) -> ExchangeResult {
+    async fn exchange(self: &Arc<Self>, exchange: Exchange<'_>, wire: &[u8]) -> ExchangeResult {
+        let Exchange { ctx, deadline, .. } = exchange;
         self.pool
             .run_with_retry(
-                ctx,
-                deadline,
+                exchange,
                 |pooled| pooled.connection.close_reason().is_none(),
                 |dial_ctx| {
                     let transport = Arc::clone(self);

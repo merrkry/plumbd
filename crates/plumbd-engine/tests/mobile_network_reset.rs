@@ -132,6 +132,7 @@ async fn registering_only_the_resolver_resets_and_drains_its_dns_pool() {
         }),
         carrier.dialer().unwrap(),
         ctx.clone(),
+        Default::default(),
     )
     .unwrap();
     let resolver = engine.create_resolver(Arc::new(client.resolver())).unwrap();

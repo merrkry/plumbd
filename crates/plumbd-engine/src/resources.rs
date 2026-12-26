@@ -1,4 +1,4 @@
-use crate::{DialScope, EngineError, Result};
+use crate::{DialCounters, DialScope, EngineError, Result};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
@@ -388,6 +388,13 @@ impl AcquiredOutbound {
 }
 
 impl Outbound {
+    pub(crate) fn track_dial<C>(&self, conn: C, track: fn(&DialCounters, C) -> C) -> C {
+        match self.owner.control.registry.upgrade() {
+            Some(registry) => track(&registry.dials, conn),
+            None => conn,
+        }
+    }
+
     /// Capture the lifetime of cached connections before dialing. A network
     /// reset or drain stops reuse without interrupting an active exchange.
     /// The future does not keep the outbound or its registry alive.
@@ -528,6 +535,7 @@ struct State {
 
 /// Supervises shutdown without retaining an owning handle to any resource.
 pub(crate) struct Registry {
+    pub(crate) dials: DialCounters,
     root: Context,
     services: Context,
     stop_services: CancelHandle,
@@ -540,6 +548,7 @@ impl Registry {
     pub(crate) fn new(root: Context) -> Arc<Self> {
         let (services, stop_services) = root.child();
         Arc::new(Self {
+            dials: Default::default(),
             root,
             services,
             stop_services,

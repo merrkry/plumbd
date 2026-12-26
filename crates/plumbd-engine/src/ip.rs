@@ -46,7 +46,20 @@ pub struct Stack {
 /// The owner of a running userspace network stack. Dropping the last handle
 /// drains the stack, including its listeners and outbounds. Keep a handle
 /// for as long as those services should accept new work.
-pub type IpStack = Handle<IpStackId, Stack>;
+#[derive(Clone, Debug)]
+#[must_use = "dropping the last handle starts a drain"]
+pub struct IpStack {
+    handle: Handle<IpStackId, Stack>,
+    statistics: plumbd_ip::IpStatistics,
+}
+
+impl Deref for IpStack {
+    type Target = Handle<IpStackId, Stack>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
 
 /// A control handle for an interface whose packet I/O belongs to one stack.
 /// Device-specific methods are available through dereferencing. Use `as_ref`
@@ -179,6 +192,10 @@ impl IpStackBuilder {
             engine
                 .registry
                 .register(IpStackId::from_raw, Arc::new(control), Tier::Network)?;
+        let handle = IpStack {
+            handle,
+            statistics: stack.statistics(),
+        };
         handle.apply(routing)?;
         let graceful = handle.graceful();
         let inputs = intercept.clone();
@@ -212,6 +229,12 @@ impl IpStackBuilder {
 }
 
 impl IpStack {
+    /// Clone this view to sample the workers without keeping the stack alive.
+    /// The final values remain available after drain or abort.
+    pub fn statistics(&self) -> &plumbd_ip::IpStatistics {
+        &self.statistics
+    }
+
     /// Dial IP addresses using the stack's current rules for locally generated traffic.
     pub fn outbound(&self) -> Result<Outbound> {
         let stack = self.get()?;

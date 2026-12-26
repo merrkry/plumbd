@@ -563,6 +563,7 @@ mod tests {
             }),
             direct_carrier_set(),
             root.clone(),
+            Default::default(),
         )
         .unwrap();
 
@@ -600,6 +601,7 @@ mod tests {
             }),
             direct_carrier_set(),
             root.clone(),
+            Default::default(),
         )
         .unwrap();
 
@@ -621,6 +623,16 @@ mod tests {
         }
         assert_eq!(warm.next().await, None);
 
+        assert_eq!(
+            client.counters().snapshot(),
+            crate::DnsMetrics {
+                queries: 4,
+                cache_hits: 2,
+                upstream_attempts: 2,
+                ..Default::default()
+            }
+        );
+
         // 1b. Non-NoError rcodes surface as errors on `Resolver::resolve`.
         let nx_err = client
             .resolver()
@@ -641,7 +653,11 @@ mod tests {
             Name::from_ascii("big.example.").unwrap(),
             RecordType::TXT,
         ));
+        let before = client.counters().snapshot();
         let txt_resp = client.exchange_message(&root, txt_query).await.unwrap();
+        let after = client.counters().snapshot();
+        assert_eq!(after.queries - before.queries, 1);
+        assert_eq!(after.upstream_attempts - before.upstream_attempts, 2);
         assert!(!txt_resp.metadata.truncation);
         assert_eq!(txt_resp.answers.len(), 30);
 
@@ -653,6 +669,7 @@ mod tests {
                 }),
                 direct_carrier_set(),
                 root.clone(),
+                Default::default(),
             )
             .unwrap(),
         );
@@ -719,6 +736,7 @@ mod tests {
             }),
             Arc::new(UdpOnlyDirect),
             root.clone(),
+            Default::default(),
         )
         .unwrap();
         let mut tc_q = Message::new(99, MessageType::Query, OpCode::Query);
@@ -796,6 +814,7 @@ mod tests {
             }),
             direct_carrier_set(),
             root.clone(),
+            Default::default(),
         )
         .unwrap();
         let dot_ips = resolve_ips(&dot_client, &root, "dot.example")
@@ -859,6 +878,7 @@ mod tests {
             }),
             direct_carrier_set(),
             root.clone(),
+            Default::default(),
         )
         .unwrap();
         let doh_ips = resolve_ips(&doh_client, &root, "doh.example")
@@ -921,6 +941,7 @@ mod tests {
             }),
             direct_carrier_set(),
             root.clone(),
+            Default::default(),
         )
         .unwrap();
         let doq_ips = resolve_ips(&doq_client, &root, "doq.example")
@@ -1024,6 +1045,7 @@ mod tests {
             }),
             direct_carrier_set(),
             graceful.work().clone(),
+            Default::default(),
         )
         .unwrap();
 
@@ -1178,6 +1200,7 @@ mod tests {
                     release: dial_release.clone(),
                 }),
                 client_graceful.work().clone(),
+                Default::default(),
             )
             .unwrap(),
         );

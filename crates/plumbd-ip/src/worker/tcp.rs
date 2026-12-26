@@ -581,7 +581,7 @@ impl Worker {
                 .assign_owner(RouteKey::tcp(key.flow), Some(self.id));
             if queue != self.id {
                 // A stale forwarded SYN arrived after the original flow closed.
-                self.stats.forwarding_drops += 1;
+                self.stats.handoff_drops += 1;
                 return Ok(false);
             }
             queue_owner = assigned;
@@ -827,8 +827,8 @@ impl Worker {
         let tx = &link.inboxes[queue];
         let total = batch.segments.len();
         let sent = batch.send(tx);
-        self.stats.forwarded_packets += sent as u64;
-        self.stats.forwarding_drops += (total - sent) as u64;
+        self.stats.handed_off_packets += sent as u64;
+        self.stats.handoff_drops += (total - sent) as u64;
     }
 
     pub(super) fn receive_local(&mut self, batch: Batch, now: Instant) -> io::Result<usize> {

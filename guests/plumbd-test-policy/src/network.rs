@@ -392,6 +392,8 @@ pub async fn happy_eyeballs(system: types::Outbound, gate: String, port: u16) ->
 }
 
 pub async fn udp(system: types::Outbound) -> Result<()> {
+    let statistics = || engine::dial_statistics(types::TransportProtocol::Udp);
+    let before = statistics();
     let dial = Dialer::default()
         .ip_udp(async move |target| {
             let carrier = system.clone();
@@ -426,7 +428,14 @@ pub async fn udp(system: types::Outbound) -> Result<()> {
         unreachable!()
     };
     assert_eq!(conn.info().state, ConnectionState::Lazy);
+    let prepared = statistics();
+    assert_eq!(prepared.prepared - before.prepared, 2);
+    assert_eq!(prepared.started, before.started);
     let conn = conn.establish().await?;
+    // The guest opener uses one more lazy handle for its system carrier.
+    let done = statistics();
+    assert_eq!(done.prepared - before.prepared, 3);
+    assert_eq!(done.established - before.established, 2);
     assert_eq!(conn.info().state, ConnectionState::Established);
     Ok(())
 }
