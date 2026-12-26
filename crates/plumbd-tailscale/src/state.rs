@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::sync::watch;
 use ts_runtime::network::{Addresses, Observer, dns};
@@ -34,7 +35,7 @@ pub struct DnsResolver {
 pub struct DnsConfig {
     pub resolvers: Vec<DnsResolver>,
     pub fallback: Vec<DnsResolver>,
-    pub routes: Vec<(String, Vec<DnsResolver>)>,
+    pub routes: BTreeMap<String, Vec<DnsResolver>>,
     pub magic_dns: bool,
     pub search_domains: Vec<String>,
     pub records: Vec<(String, String, String)>,

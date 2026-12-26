@@ -469,7 +469,7 @@ async fn network_and_dns_have_independent_versions_and_stop_is_terminal() {
     state.configure(Some(first), Some(&dns));
     assert_eq!(node.network(), ready);
     let current = node.wait_dns(0).await;
-    assert_eq!(current.config.routes, vec![("local.".into(), vec![])]);
+    assert_eq!(current.config.routes, [("local.".into(), vec![])].into());
     state.configure(Some(([100, 64, 0, 2].into(), first.1)), Some(&dns));
     state.configure(Some(first), None);
     assert_eq!(node.dns(), current);

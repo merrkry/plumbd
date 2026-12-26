@@ -240,18 +240,19 @@ async fn check_subprocess(mode: &str) -> Result<(), types::EngineError> {
     let sh = |cmd: &str| process::SpawnOptions {
         program: "sh".to_owned(),
         args: vec!["-c".to_owned(), cmd.to_owned()],
-        env: Vec::new(),
+        env: [("PLUMBD_TEST_STDERR".into(), "err-line".into())].into(),
         clear_env: false,
         cwd: None,
     };
     match mode {
         "echo" => {
             let (mut stdin_tx, stdin_rx) = wit_stream::new::<u8>();
-            let spawned = process::spawn(sh("cat; echo err-line >&2"), Some(stdin_rx))
-                .await
-                .map_err(|err| {
-                    types::EngineError::Other(format!("subprocess spawn failed: {err:?}"))
-                })?;
+            let spawned =
+                process::spawn(sh("cat; echo \"$PLUMBD_TEST_STDERR\" >&2"), Some(stdin_rx))
+                    .await
+                    .map_err(|err| {
+                        types::EngineError::Other(format!("subprocess spawn failed: {err:?}"))
+                    })?;
 
             let write_task = spawn_local(async move {
                 let _ = stdin_tx.write_all(b"hello-from-wasm".to_vec()).await;
