@@ -58,6 +58,66 @@ fn populated_table(link: InterfaceId) -> RouteTable {
 }
 
 #[test]
+fn indexed_ipv4_buckets_preserve_gaps_alternating_interfaces_and_extremes() {
+    let (_, a) = link("a");
+    let (_, b) = link("b");
+    let ids = [a.id(), b.id()];
+    let stack = IpStack::new(vec![a, b]).unwrap();
+    let router = stack.router();
+    let mut table = RouteTable::new();
+    // 256 non-coalesceable /24s with /24 gaps plus spanning parent and extreme routes.
+    for i in 0..256u32 {
+        let base = Ipv4Addr::new(10, (i >> 7) as u8, ((i * 2) & 0xff) as u8, 0);
+        table.add(Route::new(
+            IpCidr::new(base.into(), 24),
+            ids[(i & 1) as usize],
+        ));
+    }
+    table.add(Route::new(
+        IpCidr::new(Ipv4Addr::new(10, 0, 0, 0).into(), 16),
+        ids[0],
+    ));
+    table.add(Route::new(
+        IpCidr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 32),
+        ids[1],
+    ));
+    table.add(Route::new(
+        IpCidr::new(Ipv4Addr::new(255, 255, 255, 255).into(), 32),
+        ids[1],
+    ));
+
+    let mut routing = Routing::default();
+    routing.replace_table(TableId::MAIN, table);
+    router.apply(&routing).unwrap();
+
+    assert_eq!(router.egress(Ipv4Addr::new(0, 0, 0, 0).into()).unwrap(), 1);
+    assert!(router.egress(Ipv4Addr::new(0, 0, 0, 1).into()).is_err());
+    assert_eq!(
+        router
+            .egress(Ipv4Addr::new(255, 255, 255, 255).into())
+            .unwrap(),
+        1
+    );
+    assert!(
+        router
+            .egress(Ipv4Addr::new(255, 255, 255, 254).into())
+            .is_err()
+    );
+
+    for i in 0..256u32 {
+        let routed = Ipv4Addr::new(10, (i >> 7) as u8, ((i * 2) & 0xff) as u8, 42);
+        assert_eq!(router.egress(routed.into()).unwrap(), (i & 1) as usize);
+        let gap = Ipv4Addr::new(10, (i >> 7) as u8, (((i * 2) + 1) & 0xff) as u8, 42);
+        if i < 128 {
+            // Covered by the spanning 10.0.0.0/16 route on ids[0].
+            assert_eq!(router.egress(gap.into()).unwrap(), 0);
+        } else {
+            assert!(router.egress(gap.into()).is_err());
+        }
+    }
+}
+
+#[test]
 fn nested_and_adjacent_routes_restore_the_parent_up_to_the_last_address() {
     let (_, a) = link("a");
     let (_, b) = link("b");

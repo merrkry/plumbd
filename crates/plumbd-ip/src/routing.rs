@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
     sync::Arc,
 };
 use tokio::sync::watch;
@@ -277,20 +278,33 @@ impl CompiledPrefix {
 
 enum CompiledTable {
     Linear(Box<[(CompiledPrefix, usize)]>),
-    Indexed { v4: Ranges<u32>, v6: Ranges<u128> },
+    Indexed { v4: Ipv4Ranges, v6: Ranges<u128> },
 }
 
 // Each boundary records the selected interface until the next boundary.
 // None marks an unrouted gap, where policy lookup continues with the next rule.
-struct Ranges<T>(Box<[(T, Option<usize>)]>);
+struct Ranges<T>(Box<[(T, Option<NonZeroU32>)]>);
+
+#[inline]
+fn encode_target(index: usize) -> Option<NonZeroU32> {
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| i.checked_add(1))
+        .and_then(NonZeroU32::new)
+}
+
+#[inline]
+fn decode_target(target: Option<NonZeroU32>) -> Option<usize> {
+    target.map(|i| (i.get() - 1) as usize)
+}
 
 impl<T: Ord + Copy> Ranges<T> {
-    fn new(mut boundaries: Vec<(T, Option<usize>)>) -> Self {
+    fn new(mut boundaries: Vec<(T, Option<NonZeroU32>)>) -> Self {
         // CIDRs are disjoint or nested. End old prefixes before starting
         // new ones at the same address, preserving the order of starts.
         boundaries.sort_by_key(|&(addr, route)| (addr, route.is_some()));
         let mut active = Vec::new();
-        let mut ranges = Vec::with_capacity(boundaries.len());
+        let mut ranges: Vec<(T, Option<NonZeroU32>)> = Vec::with_capacity(boundaries.len());
         for group in boundaries.chunk_by(|a, b| a.0 == b.0) {
             for &(_, route) in group {
                 if let Some(index) = route {
@@ -300,14 +314,96 @@ impl<T: Ord + Copy> Ranges<T> {
                     debug_assert!(removed.is_some());
                 }
             }
-            ranges.push((group[0].0, active.last().copied()));
+            let selected = active.last().copied();
+            if ranges
+                .last()
+                .map_or(selected.is_some(), |&(_, prev)| prev != selected)
+            {
+                ranges.push((group[0].0, selected));
+            }
         }
         Self(ranges.into_boxed_slice())
     }
 
+    #[inline]
     fn lookup(&self, addr: T) -> Option<usize> {
         let end = self.0.partition_point(|&(start, _)| start <= addr);
-        self.0[..end].last()?.1
+        decode_target(self.0[..end].last()?.1)
+    }
+}
+
+struct Ipv4Buckets {
+    min: u32,
+    base: u32,
+    shift: u32,
+    offsets: Box<[u32]>,
+}
+
+impl Ipv4Buckets {
+    fn new(entries: &[(u32, Option<NonZeroU32>)]) -> Option<Self> {
+        if entries.len() < 64 || entries.len() > u32::MAX as usize {
+            return None;
+        }
+        let tail = entries.len() / 64;
+        let base = entries[tail].0;
+        let span = entries[entries.len() - 1 - tail].0 - base;
+        let limit = entries.len() as u32 / 4;
+        let shift = (span / limit).checked_ilog2().map_or(0, |bits| bits + 1);
+        let count = (span >> shift) + 1;
+        debug_assert!(count <= limit);
+        let mut offsets = Vec::with_capacity(count as usize + 1);
+        offsets.push(0);
+        let mut cursor = 0usize;
+        for i in 1..count {
+            let start = u64::from(base) + (u64::from(i) << shift);
+            while cursor + 1 < entries.len() && u64::from(entries[cursor + 1].0) <= start {
+                cursor += 1;
+            }
+            offsets.push(cursor as u32);
+        }
+        offsets.push(entries.len() as u32 - 1);
+        if offsets.windows(2).any(|pair| pair[1] - pair[0] >= limit) {
+            return None;
+        }
+        Some(Self {
+            min: entries[0].0,
+            base,
+            shift,
+            offsets: offsets.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn candidates(&self, addr: u32) -> std::ops::RangeInclusive<usize> {
+        let i = (addr.saturating_sub(self.base) >> self.shift) as usize;
+        let i = i.min(self.offsets.len() - 2);
+        self.offsets[i] as usize..=self.offsets[i + 1] as usize
+    }
+}
+
+struct Ipv4Ranges {
+    entries: Ranges<u32>,
+    buckets: Option<Ipv4Buckets>,
+}
+
+impl Ipv4Ranges {
+    fn new(boundaries: Vec<(u32, Option<NonZeroU32>)>) -> Self {
+        let entries = Ranges::new(boundaries);
+        let buckets = Ipv4Buckets::new(&entries.0);
+        Self { entries, buckets }
+    }
+
+    #[inline]
+    fn lookup(&self, addr: u32) -> Option<usize> {
+        let Some(buckets) = &self.buckets else {
+            return self.entries.lookup(addr);
+        };
+        if addr < buckets.min {
+            return None;
+        }
+        let slice = &self.entries.0[buckets.candidates(addr)];
+        let end = slice.partition_point(|&(start, _)| start <= addr);
+        decode_target(slice[..end].last()?.1)
     }
 }
 
@@ -329,15 +425,17 @@ impl CompiledTable {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         for (prefix, index) in entries.into_iter().rev() {
+            let target = encode_target(index);
+            debug_assert!(target.is_some());
             match CompiledPrefix::from_cidr(prefix) {
                 CompiledPrefix::V4 { net, mask } => {
-                    v4.push((net, Some(index)));
+                    v4.push((net, target));
                     if let Some(after) = (net | !mask).checked_add(1) {
                         v4.push((after, None));
                     }
                 }
                 CompiledPrefix::V6 { net, mask } => {
-                    v6.push((net, Some(index)));
+                    v6.push((net, target));
                     if let Some(after) = (net | !mask).checked_add(1) {
                         v6.push((after, None));
                     }
@@ -345,7 +443,7 @@ impl CompiledTable {
             }
         }
         Self::Indexed {
-            v4: Ranges::new(v4),
+            v4: Ipv4Ranges::new(v4),
             v6: Ranges::new(v6),
         }
     }
