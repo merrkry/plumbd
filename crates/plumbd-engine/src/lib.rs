@@ -747,7 +747,7 @@ impl EngineInner {
                 let bound = carrier.bound(DialScope::Carrier)?;
                 bound.require_tcp(&config.server)?;
                 Arc::new(
-                    plumbd_vless::VlessConnector::new(config, bound)
+                    plumbd_vless::VlessConnector::new(config, bound, graceful.work().clone())
                         .map_err(map_proto_error)?
                         .with_uot(Xudp),
                 )

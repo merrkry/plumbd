@@ -1,5 +1,6 @@
 //! Exercise both sides through the guest policy and the reference Xray binary.
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ID: &str = "355450e7-35b5-48a5-b359-3f164ba95664";
 const HOST: &str = "proxy.test";
@@ -68,6 +69,39 @@ impl VlessMode {
     }
 }
 
+// Count the actual TCP connections carrying TLS, excluding readiness
+// probes which connect directly to Xray.
+async fn forward(
+    listener: AsyncTcpListener,
+    peer: SocketAddr,
+    count: Arc<AtomicUsize>,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        let (mut client, _) = listener.accept().await?;
+        count.fetch_add(1, Ordering::Relaxed);
+        connections.spawn(async move {
+            let mut server = TcpStream::connect(peer).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut server).await
+        });
+    }
+}
+
+async fn verify_xmux(entry: SocketAddr, count: &AtomicUsize) -> Result<()> {
+    let (first, mut second) = tokio::try_join!(open_echo_stream(entry), open_echo_stream(entry))?;
+    ensure!(
+        count.load(Ordering::Relaxed) == 1,
+        "XHTTP tunnels did not share one connection"
+    );
+    first.set_zero_linger()?;
+    drop(first);
+    second.write_all(b"still open").await?;
+    let mut echo = [0; 10];
+    second.read_exact(&mut echo).await?;
+    ensure!(&echo == b"still open", "sibling echo mismatch");
+    Ok(())
+}
+
 impl InteropCtx {
     pub(super) async fn run_vless_suite(&self, xray: &Path) -> Result<()> {
         eprintln!("=== Interop: VLESS over TLS and XHTTP (Xray) ===");
@@ -119,9 +153,23 @@ impl InteropCtx {
         let tmp = create_temp_dir("plumbd-interop-xray-")?;
         let root = tmp.path();
         let certs = self.certs.write_to(root)?;
+        let monitor = if xray_server && mode.is_xhttp() {
+            Some(AsyncTcpListener::bind("127.0.0.1:0").await?)
+        } else {
+            None
+        };
         let [proxy, entry_port] = reserve_free_ports()?;
         let entry = SocketAddr::from(([127, 0, 0, 1], entry_port));
         let peer = SocketAddr::from(([127, 0, 0, 1], proxy));
+        let mut relay = JoinSet::new();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_addr = if let Some(listener) = monitor {
+            let addr = listener.local_addr()?;
+            relay.spawn(forward(listener, peer, connections.clone()));
+            addr
+        } else {
+            peer
+        };
         let mut envs = vec![("VLESS_ID", ID.into())];
         let mut stream = json!({"network":"raw","security":"tls"});
         if mode.is_xhttp() {
@@ -145,7 +193,7 @@ impl InteropCtx {
             });
             envs.extend([
                 ("OUTBOUND_KIND", "vless".into()),
-                ("OUTBOUND_SERVER", peer.to_string()),
+                ("OUTBOUND_SERVER", server_addr.to_string()),
                 ("OUTBOUND_SNI", HOST.into()),
                 ("OUTBOUND_CA_PEM", self.certs.ca_pem.clone()),
                 ("VLESS_ENCRYPTION", auth.encryption.clone()),
@@ -220,8 +268,14 @@ impl InteropCtx {
             if !xray_server {
                 wait_udp_bound(entry_port, &mut child, Duration::from_secs(10)).await?;
             }
-            // Warm up the ticket cache before parallel dials on 0-RTT profiles.
-            verify_tcp_streams(entry, 1, 1).await?;
+            // Exercise a cold pool before the larger transfers reuse 0-RTT tickets.
+            if xray_server && mode.is_xhttp() {
+                tokio::time::timeout(Duration::from_secs(15), verify_xmux(entry, &connections))
+                    .await
+                    .context("XMUX echo timeout")??;
+            } else {
+                verify_tcp_streams(entry, 1, 1).await?;
+            }
             verify_tcp_streams(entry, 4, 64 * 1024).await?;
             if xray_server && mode == VlessMode::PacketUp {
                 // Span several full POSTs and reuse their sequence slots.

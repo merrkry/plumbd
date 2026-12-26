@@ -91,11 +91,11 @@ const H2_WINDOW: u32 = 5 * 1024 * 1024;
 
 // The response owns the HTTP workers, including pending uploads on other
 // connections. Cancel them even when the response is dropped before polling.
-struct Scoped<S> {
+struct Scoped<S, G> {
     stream: S,
-    _cancel: plumbd_core::context::CancelOnDrop,
+    _guard: G,
 }
-impl<S: futures_util::Stream + Unpin> futures_util::Stream for Scoped<S> {
+impl<S: futures_util::Stream + Unpin, G: Unpin> futures_util::Stream for Scoped<S, G> {
     type Item = S::Item;
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,

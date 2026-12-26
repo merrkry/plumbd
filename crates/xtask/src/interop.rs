@@ -296,21 +296,24 @@ async fn start_echo_server() -> Result<(u16, oneshot::Sender<()>, tokio::task::J
     Ok((port, stop_tx, handle))
 }
 
+async fn open_echo_stream(entry: SocketAddr) -> Result<TcpStream> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(entry))
+        .await
+        .context("TCP connect timeout")??;
+    stream.set_nodelay(true)?;
+    let mut greeting = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut greeting))
+        .await
+        .context("TCP greeting timeout")??;
+    ensure!(&greeting == b"ready\n", "unexpected greeting: {greeting:?}");
+    Ok(stream)
+}
+
 async fn verify_tcp_streams(entry: SocketAddr, count: usize, payload_len: usize) -> Result<()> {
     let mut set = JoinSet::new();
     for idx in 0..count {
         set.spawn(async move {
-            let mut stream =
-                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(entry))
-                    .await
-                    .context("TCP connect timeout")??;
-            stream.set_nodelay(true)?;
-            let mut greeting = [0u8; 6];
-            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut greeting))
-                .await
-                .context("TCP greeting timeout")??;
-            ensure!(&greeting == b"ready\n", "unexpected greeting: {greeting:?}");
-
+            let stream = open_echo_stream(entry).await?;
             let payload: Vec<u8> = (0..payload_len)
                 .map(|i| ((i + idx * 31) & 0xFF) as u8)
                 .collect();
