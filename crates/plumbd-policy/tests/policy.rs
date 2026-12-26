@@ -1896,16 +1896,22 @@ async fn http_client_multiplexes_h2_and_retires_connections_on_reset_and_drain()
             }
         }
         let mut active = active.unwrap();
-        let (upload, mut reply) = first.accept().await.unwrap().unwrap();
-        assert_eq!(upload.uri().path(), "/upload");
-        let mut response = reply.send_response(http::Response::new(()), false).unwrap();
-        let mut upload = upload.into_body();
-        let remaining = async {
+        let (early, mut reply) = first.accept().await.unwrap().unwrap();
+        assert_eq!(early.uri().path(), "/early");
+        reply.send_response(http::Response::new(()), true).unwrap();
+        let read_upload = async |mut upload: h2::RecvStream| {
             let mut data = Vec::new();
             while let Some(chunk) = upload.data().await {
                 data.extend_from_slice(&chunk.unwrap());
             }
             assert_eq!(data, b"after headers");
+        };
+        let ((), next) = tokio::join!(read_upload(early.into_body()), first.accept());
+        let (upload, mut reply) = next.unwrap().unwrap();
+        assert_eq!(upload.uri().path(), "/upload");
+        let mut response = reply.send_response(http::Response::new(()), false).unwrap();
+        let remaining = async {
+            read_upload(upload.into_body()).await;
             response
                 .send_data(Bytes::from_static(b"received"), true)
                 .unwrap();
