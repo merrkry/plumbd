@@ -48,10 +48,11 @@ pub use socket::*;
 pub use storage::{Blob, BlobSlot, BucketChange, BucketError, PersistentMap, TypedBucket};
 pub use types::{
     DialMetrics, DispatchMetrics, DnsClient, DnsHandler, DnsMetrics, EngineError, EnginePhase,
-    InboundProtocols, IpTunnels, IpWorkerMetrics, LifecycleChange, LifecycleEvent,
+    InboundProtocols, IoErrorKind, IpTunnels, IpWorkerMetrics, LifecycleChange, LifecycleEvent,
     LifecycleSnapshot, LifecycleUpdate, LogLevel, LogValue, Outbound, OutboundProtocols, Resolver,
     ResourceCounts, ResourceInfo, ResourceKind, ResourceSnapshot, ResourceTier, SessionDecision,
     SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot, SessionStage, SupportedProtocols,
+    TcpOperation, TcpRelayError, TcpSide,
 };
 
 pub use wit_bindgen::{self, spawn_local};

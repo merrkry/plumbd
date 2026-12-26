@@ -3,8 +3,8 @@ use crate::{EngineError, OutboundId, SessionInfo, SessionOrigin, resources::defi
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    CancelCause, CancelHandle, CoreError, Endpoint, TrafficCounters, TrafficSnapshot,
-    TransportProtocol,
+    CancelCause, CancelHandle, CoreError, Endpoint, TcpOperation, TcpRelayError, TcpSide,
+    TrafficCounters, TrafficSnapshot, TransportProtocol,
 };
 use std::{
     net::SocketAddr,
@@ -52,7 +52,24 @@ pub enum SessionEnd {
     PolicyError,
     InvalidConfig,
     IoError,
+    /// First observed I/O failure while establishing or running a TCP relay.
+    TcpRelayError {
+        side: TcpSide,
+        operation: TcpOperation,
+        kind: std::io::ErrorKind,
+    },
     Unsupported,
+}
+
+impl From<&CancelCause> for SessionEnd {
+    fn from(cause: &CancelCause) -> Self {
+        match cause {
+            CancelCause::Cancelled => Self::Cancelled,
+            CancelCause::DeadlineExceeded => Self::TimedOut,
+            CancelCause::Draining => Self::Draining,
+            CancelCause::Aborted => Self::Aborted,
+        }
+    }
 }
 
 impl From<&EngineError> for SessionEnd {
@@ -65,12 +82,17 @@ impl From<&EngineError> for SessionEnd {
             EngineError::InvalidConfig(_) | EngineError::Core(CoreError::InvalidTarget(_)) => {
                 Self::InvalidConfig
             }
-            EngineError::Core(CoreError::Cancelled(cause)) => match cause {
-                CancelCause::Cancelled => Self::Cancelled,
-                CancelCause::DeadlineExceeded => Self::TimedOut,
-                CancelCause::Draining => Self::Draining,
-                CancelCause::Aborted => Self::Aborted,
+            EngineError::TcpRelay(TcpRelayError::Io {
+                side,
+                operation,
+                source,
+            }) => Self::TcpRelayError {
+                side: *side,
+                operation: *operation,
+                kind: source.kind(),
             },
+            EngineError::TcpRelay(TcpRelayError::Cancelled(cause))
+            | EngineError::Core(CoreError::Cancelled(cause)) => cause.into(),
             EngineError::Core(CoreError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                 Self::TimedOut
             }
@@ -266,7 +288,7 @@ impl SessionRegistry {
         }
         SessionGuard {
             id: info.id,
-            end: SessionEnd::Cancelled,
+            end: None,
             shards: self.shards.clone(),
             events: self.events.clone(),
         }
@@ -326,7 +348,7 @@ impl SessionRegistry {
 
 pub(crate) struct SessionGuard {
     id: SessionId,
-    end: SessionEnd,
+    end: Option<SessionEnd>,
     shards: Arc<[SessionShard; SHARDS]>,
     events: broadcast::Sender<EngineEvent>,
 }
@@ -388,7 +410,7 @@ impl SessionGuard {
     }
 
     pub(crate) fn finish<T>(&mut self, result: &crate::Result<T>, success: SessionEnd) {
-        self.end = result.as_ref().map_or_else(SessionEnd::from, |_| success);
+        self.end = Some(result.as_ref().map_or_else(SessionEnd::from, |_| success));
     }
 }
 
@@ -402,12 +424,20 @@ impl Drop for SessionGuard {
             let mut snapshot = session.snapshot;
             snapshot.elapsed_us = session.started.elapsed().as_micros() as u64;
             snapshot.traffic = session.counters.snapshot();
-            snapshot.end = Some(self.end);
+            // The parent task can drop a session before finish runs.
+            let end = self.end.unwrap_or_else(|| {
+                session
+                    .cancel
+                    .cause()
+                    .as_ref()
+                    .map_or(SessionEnd::Cancelled, SessionEnd::from)
+            });
+            snapshot.end = Some(end);
             let totals = &mut shard.totals;
             totals.closed += 1;
             totals.lifetime_us += snapshot.elapsed_us;
             add_traffic(&mut totals.traffic, snapshot.traffic);
-            match self.end {
+            match end {
                 SessionEnd::Completed => totals.completed += 1,
                 SessionEnd::Returned => totals.returned += 1,
                 SessionEnd::Cancelled | SessionEnd::Aborted | SessionEnd::Draining => {

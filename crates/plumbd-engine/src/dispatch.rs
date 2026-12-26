@@ -6,8 +6,8 @@ use crate::{
 };
 use plumbd_core::{
     BoxFuture, CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, CoreError, Endpoint,
-    Graceful, InboundHandler, IncomingTcp, TrafficCounters, TransportProtocol, UdpFlow, WorkGuard,
-    relay_tcp_boxed, relay_udp_flow,
+    Graceful, InboundHandler, IncomingTcp, TcpOperation, TcpSide, TrafficCounters,
+    TransportProtocol, UdpFlow, WorkGuard, relay_tcp_boxed, relay_udp_flow,
 };
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, sync::Arc};
@@ -84,6 +84,16 @@ struct DnsSession {
     _link: CancelGuard,
     _inbound: CancelGuard,
     _work: WorkGuard,
+}
+
+fn relay_setup_error(
+    side: TcpSide,
+    operation: TcpOperation,
+) -> impl FnOnce(CoreError) -> EngineError {
+    move |error| match error {
+        CoreError::Io(source) => side.error(operation, source).into(),
+        other => other.into(),
+    }
 }
 
 impl EngineInboundHandler {
@@ -195,8 +205,14 @@ impl EngineInboundHandler {
         match outcome {
             Outcome::Relay(conn) => {
                 let _link = session.link_peer(conn.lease_ctx());
-                let client = incoming.into_datapath(ctx).await?;
-                let peer = conn.into_datapath(ctx).await?;
+                let client = incoming
+                    .into_datapath(ctx)
+                    .await
+                    .map_err(relay_setup_error(TcpSide::Client, TcpOperation::Accept))?;
+                let peer = conn.into_datapath(ctx).await.map_err(relay_setup_error(
+                    TcpSide::Upstream,
+                    TcpOperation::Establish,
+                ))?;
                 session.registration.relaying();
                 relay_tcp_boxed(ctx, client, peer, &session.counters).await?;
             }

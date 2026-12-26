@@ -418,10 +418,7 @@ async fn deferred_tcp_keepalive_and_blocked_handshake_still_expire() {
     let error = dial.await.err().expect("blocked dial must time out");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(start.elapsed(), Duration::from_secs(30));
-    assert_eq!(
-        net.closed.recv().await,
-        Some(std::io::ErrorKind::ConnectionReset)
-    );
+    assert_eq!(net.closed.recv().await, Some(std::io::ErrorKind::TimedOut));
     assert_eq!(start.elapsed(), Duration::from_secs(120));
 
     net.gate.set_open(true);

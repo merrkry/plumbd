@@ -1,6 +1,8 @@
 //! Established sockets execute on the flow's worker after policy routing.
 
 use super::*;
+use TcpOperation::{Flush, Read, Shutdown, Write};
+use TcpSide::{Client, Upstream};
 use bytes::Buf;
 use plumbd_core::{BoxStream, ChunkBuffer, TrafficCounters};
 use std::{
@@ -18,7 +20,15 @@ pub(super) struct Attachment {
     /// Unread suffix of the chunk partially consumed by `Stream` (still counted in `rx.outstanding`).
     pub head: Bytes,
     pub counters: Arc<TrafficCounters>,
-    pub done: oneshot::Sender<io::Result<()>>,
+    pub done: oneshot::Sender<(TcpRelayResult, BoxStream)>,
+}
+
+impl Attachment {
+    pub fn finish(self, result: TcpRelayResult) {
+        // Dropping the peer releases its lease and can cancel the waiting
+        // session. Keep it alive until the session receives the result.
+        let _ = self.done.send((result, self.peer));
+    }
 }
 
 pub(super) struct Cancellation {
@@ -87,15 +97,19 @@ impl Direct {
         }
     }
 
-    pub fn poll(&mut self, socket: &mut tcp::Socket<Storage>, shared: &Shared) -> io::Result<bool> {
+    pub fn poll(
+        &mut self,
+        socket: &mut tcp::Socket<Storage>,
+        shared: &Shared,
+    ) -> TcpRelayResult<bool> {
         let mut cx = Context::from_waker(&self.waker);
         let upload = self.state.upload(socket, shared, &mut cx)?;
         let download = self.state.download(socket, shared, &mut cx)?;
         Ok(upload.is_ready() && download.is_ready())
     }
 
-    pub fn finish(self, result: io::Result<()>) {
-        let _ = self.state.attachment.done.send(result);
+    pub fn finish(self, result: TcpRelayResult) {
+        self.state.attachment.finish(result);
     }
 }
 
@@ -113,7 +127,7 @@ impl State {
         socket: &mut tcp::Socket<Storage>,
         shared: &Shared,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<TcpRelayResult> {
         if self.upload_done {
             return Poll::Ready(Ok(()));
         }
@@ -138,7 +152,7 @@ impl State {
                     shared.rx.outstanding.fetch_add(count, Ordering::Relaxed);
                     (count, ())
                 })
-                .map_err(io::Error::other)?;
+                .map_err(|e| Client.error(Read, io::Error::other(e)))?;
         }
 
         for _ in 0..32 {
@@ -146,18 +160,19 @@ impl State {
                 break;
             };
             let count = if self.vectored {
-                ready!(self.write_vectors(cx))?
+                ready!(self.write_vectors(cx)).map_err(|e| Upstream.error(Write, e))?
             } else {
                 // A stream without writev would consume only the first slice.
                 // Give it a chance to take the storage as well.
-                let n = ready!(self.attachment.peer.as_mut().poll_write_chunk(cx, front))?;
+                let n = ready!(self.attachment.peer.as_mut().poll_write_chunk(cx, front))
+                    .map_err(|e| Upstream.error(Write, e))?;
                 if front.is_empty() {
                     self.upload.pop_front();
                 }
                 n
             };
             if count == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                return Poll::Ready(Err(Upstream.error(Write, io::ErrorKind::WriteZero)));
             }
             // Sniffed bytes have already returned their receive credit.
             let prefix = count.min(self.prefix_len);
@@ -172,11 +187,13 @@ impl State {
         if !self.upload.is_empty() || socket.can_recv() || !shared.incoming.is_empty() {
             shared.wake();
         } else if !socket.may_recv() {
-            ready!(self.attachment.peer.as_mut().poll_shutdown(cx))?;
+            ready!(self.attachment.peer.as_mut().poll_shutdown(cx))
+                .map_err(|e| Upstream.error(Shutdown, e))?;
             self.upload_done = true;
             return Poll::Ready(Ok(()));
         } else {
-            ready!(self.attachment.peer.as_mut().poll_flush(cx))?;
+            ready!(self.attachment.peer.as_mut().poll_flush(cx))
+                .map_err(|e| Upstream.error(Flush, e))?;
         }
         Poll::Pending
     }
@@ -213,11 +230,11 @@ impl State {
         socket: &mut tcp::Socket<Storage>,
         shared: &Shared,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<TcpRelayResult> {
         while let Some(bytes) = shared.outgoing.pop() {
             socket
                 .send_buffer(|storage| (storage.as_tx_mut().push(bytes), ()))
-                .map_err(io::Error::other)?;
+                .map_err(|e| Client.error(Write, io::Error::other(e)))?;
         }
         let mut rx_bytes = 0u64;
         for _ in 0..32 {
@@ -244,7 +261,7 @@ impl State {
                     Poll::Ready(Ok(chunk)) => self.download = chunk,
                     Poll::Ready(Err(err)) => {
                         self.attachment.counters.add_rx_bytes(rx_bytes);
-                        return Poll::Ready(Err(err));
+                        return Poll::Ready(Err(Upstream.error(Read, err)));
                     }
                     Poll::Pending => {
                         self.attachment.counters.add_rx_bytes(rx_bytes);
@@ -266,7 +283,7 @@ impl State {
                 .map_err(io::Error::other)
             {
                 self.attachment.counters.add_rx_bytes(rx_bytes);
-                return Poll::Ready(Err(err));
+                return Poll::Ready(Err(Client.error(Write, err)));
             }
             if self.needs_consume {
                 self.attachment.peer.as_mut().consume_chunk(count);

@@ -18,7 +18,9 @@ use crate::{
 use bytes::Bytes;
 use futures_util::task::AtomicWaker;
 use parking_lot::Mutex;
-use plumbd_core::{pool::Pool, queue};
+use plumbd_core::{
+    CancelCause, TcpOperation, TcpRelayError, TcpRelayResult, TcpSide, pool::Pool, queue,
+};
 use plumbd_netstack::{
     socket::{
         PollAt,
@@ -31,7 +33,7 @@ use std::result::Result;
 use std::{
     io,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::Context,
@@ -144,10 +146,27 @@ struct Shared {
     eof: AtomicBool,
     finish: AtomicBool,
     abort: AtomicBool,
-    reset: AtomicBool,
+    failure: OnceLock<Failure>,
     retired: AtomicBool,
     ready: FlowWake,
     pool: Pool,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    LocalAbort,
+    Io(io::ErrorKind),
+}
+
+impl From<Failure> for io::Error {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::LocalAbort => {
+                Self::new(io::ErrorKind::ConnectionAborted, CancelCause::Aborted)
+            }
+            Failure::Io(kind) => kind.into(),
+        }
+    }
 }
 
 impl std::task::Wake for Shared {
@@ -163,10 +182,22 @@ impl Shared {
     pub(super) fn wake(&self) {
         self.ready.schedule();
     }
-}
 
-pub(super) fn reset_error() -> io::Error {
-    io::ErrorKind::ConnectionReset.into()
+    fn relay_error(&self) -> TcpRelayError {
+        match self.failure.get() {
+            Some(Failure::LocalAbort) => TcpRelayError::Cancelled(CancelCause::Aborted),
+            None | Some(Failure::Io(io::ErrorKind::ConnectionAborted)) => {
+                TcpSide::Unknown.error(TcpOperation::Unknown, io::ErrorKind::ConnectionAborted)
+            }
+            Some(&Failure::Io(kind)) => TcpSide::Client.error(TcpOperation::Unknown, kind),
+        }
+    }
+
+    fn abort_stream(&self) {
+        let _ = self
+            .failure
+            .set(Failure::Io(io::ErrorKind::ConnectionAborted));
+    }
 }
 
 struct Host {
@@ -308,7 +339,7 @@ impl Connection {
             eof: AtomicBool::new(false),
             finish: AtomicBool::new(false),
             abort: AtomicBool::new(false),
-            reset: AtomicBool::new(false),
+            failure: OnceLock::new(),
             retired: AtomicBool::new(false),
             ready: FlowWake::new(FlowId::Tcp(key, generation), ready),
             pool: pool.clone(),
@@ -431,10 +462,11 @@ impl Connection {
         output: Option<&queue::Sender<Transmit>>,
         arena: &mut PacketArena,
     ) {
+        let _ = self.shared.failure.set(Failure::LocalAbort);
         if let Attachment::Direct(direct) =
             std::mem::replace(&mut self.attachment, Attachment::DirectClosed)
         {
-            direct.finish(Err(reset_error()));
+            direct.finish(Err(self.shared.relay_error()));
         }
         if matches!(
             self.socket.state(),
@@ -529,6 +561,12 @@ impl Connection {
             self.socket.abort();
         }
         if self.socket.state() == State::Closed {
+            if repr.control == TcpControl::Rst && !self.closed_normally {
+                let _ = self
+                    .shared
+                    .failure
+                    .set(Failure::Io(io::ErrorKind::ConnectionReset));
+            }
             self.pending_reply = None;
         }
         self.wake();
@@ -608,6 +646,12 @@ impl Connection {
         self.refresh(now);
         let aborted = self.shared.abort.load(Ordering::Acquire);
         let expired = self.handshake_expired(now) || self.socket.is_timed_out(self.host.now);
+        if expired {
+            let _ = self
+                .shared
+                .failure
+                .set(Failure::Io(io::ErrorKind::TimedOut));
+        }
         if aborted || (!self.attachment.is_admitted() && stopping) || expired {
             self.pending_reply = None;
             self.closed_normally = false;
@@ -624,7 +668,7 @@ impl Connection {
         }
         if let Attachment::Direct(direct) = &mut self.attachment {
             let result = if self.socket.state() == State::Closed && !self.closed_normally {
-                Err(reset_error())
+                Err(self.shared.relay_error())
             } else {
                 direct.poll(&mut self.socket, &self.shared)
             };
@@ -675,7 +719,7 @@ impl Connection {
             }
             let closed = self.socket.state() == State::Closed;
             if closed && !self.closed_normally {
-                self.shared.reset.store(true, Ordering::Release);
+                self.shared.abort_stream();
                 self.shared.reader.wake();
             }
             if self.tx_wake_pending || closed {
@@ -772,7 +816,7 @@ impl Connection {
                             self.shared.reader.wake();
                         }
                     } else {
-                        self.shared.reset.store(true, Ordering::Release);
+                        self.shared.abort_stream();
                         self.shared.reader.wake();
                     }
                     self.tx_wake_pending = false;
@@ -868,12 +912,17 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.closed_normally {
-            self.shared.reset.store(true, Ordering::Release);
+            self.shared.abort_stream();
+        }
+        if let Attachment::Direct(direct) =
+            std::mem::replace(&mut self.attachment, Attachment::DirectClosed)
+        {
+            direct.finish(Err(self.shared.relay_error()));
         }
         self.shared.retired.store(true, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
         if let Some(attachment) = self.shared.attachment.lock().take() {
-            drop(attachment);
+            attachment.finish(Err(self.shared.relay_error()));
         }
         self.shared.reader.wake();
         self.shared.writer.wake();

@@ -63,7 +63,11 @@ async fn direct_tcp_replays_a_prefix_and_streams_across_receive_windows() -> std
         sink.write_all(b"ack").await?;
         sink.shutdown().await
     };
-    tokio::try_join!(relay, send, receive)?;
+    tokio::try_join!(
+        async { relay.await.map_err(std::io::Error::other) },
+        send,
+        receive
+    )?;
     let stats = counters.snapshot();
     assert_eq!(
         stats.tx_bytes,

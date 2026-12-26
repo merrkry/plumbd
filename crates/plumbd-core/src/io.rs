@@ -165,6 +165,59 @@ impl Default for ChunkBuffer {
     }
 }
 
+/// The stream reporting an error, which may itself wrap a proxy or tunnel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TcpSide {
+    Client,
+    Upstream,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TcpOperation {
+    Accept,
+    Establish,
+    PollDirect,
+    Read,
+    Write,
+    Flush,
+    Shutdown,
+    Unknown,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TcpRelayError {
+    #[error("cancelled: {0}")]
+    Cancelled(#[from] crate::CancelCause),
+    #[error("{side:?} {operation:?}: {source}")]
+    Io {
+        side: TcpSide,
+        operation: TcpOperation,
+        source: io::Error,
+    },
+}
+
+pub type TcpRelayResult<T = ()> = std::result::Result<T, TcpRelayError>;
+
+impl TcpSide {
+    pub fn error(self, operation: TcpOperation, source: impl Into<io::Error>) -> TcpRelayError {
+        let source = source.into();
+        // Scoped streams can report a local cancellation through AsyncRead
+        // or AsyncWrite before the relay's own context observes it.
+        if let Some(cause) = source
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::CancelCause>())
+        {
+            return TcpRelayError::Cancelled(cause.clone());
+        }
+        TcpRelayError::Io {
+            side: self,
+            operation,
+            source,
+        }
+    }
+}
+
 /// Unified bidirectional byte stream supporting optional zero-copy chunk I/O
 /// and zero-hop direct worker handoff (`take_over`).
 pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
@@ -183,7 +236,7 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
         _prefix: &mut Bytes,
         _peer: &mut Option<BoxStream>,
         _counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'static, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, TcpRelayResult>> {
         None
     }
 
@@ -274,7 +327,7 @@ impl ProxyStream for BoxStream {
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'static, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, TcpRelayResult>> {
         self.get_mut().as_mut().take_over(prefix, peer, counters)
     }
 
@@ -349,7 +402,7 @@ impl ProxyStream for PrefixStream {
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'static, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, TcpRelayResult>> {
         let this = self.get_mut();
         if this.bytes.is_empty() {
             return this.inner.as_mut().take_over(prefix, peer, counters);
@@ -1120,8 +1173,9 @@ impl RelayDirection {
         cx: &mut TaskContext<'_>,
         mut reader: Pin<&mut dyn ProxyStream>,
         mut writer: Pin<&mut dyn ProxyStream>,
+        (read, write): (TcpSide, TcpSide),
         record: impl Fn(u64),
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<TcpRelayResult> {
         if self.done {
             return Poll::Ready(Ok(()));
         }
@@ -1129,26 +1183,32 @@ impl RelayDirection {
             if self.bytes.is_empty() && !self.eof {
                 match reader.as_mut().poll_read_chunk(cx, &mut self.buffer) {
                     Poll::Ready(result) => {
-                        self.bytes = result?;
+                        self.bytes = result.map_err(|e| read.error(TcpOperation::Read, e))?;
                         self.eof = self.bytes.is_empty();
                     }
                     Poll::Pending => {
-                        ready!(writer.as_mut().poll_flush(cx))?;
+                        ready!(writer.as_mut().poll_flush(cx))
+                            .map_err(|e| write.error(TcpOperation::Flush, e))?;
                         return Poll::Pending;
                     }
                 }
             }
             if self.eof {
-                ready!(writer.as_mut().poll_flush(cx))?;
-                ready!(writer.as_mut().poll_shutdown(cx))?;
+                ready!(writer.as_mut().poll_flush(cx))
+                    .map_err(|e| write.error(TcpOperation::Flush, e))?;
+                ready!(writer.as_mut().poll_shutdown(cx))
+                    .map_err(|e| write.error(TcpOperation::Shutdown, e))?;
                 self.done = true;
                 return Poll::Ready(Ok(()));
             }
             let before = self.bytes.len();
-            let n = ready!(writer.as_mut().poll_write_chunk(cx, &mut self.bytes))?;
+            let n = ready!(writer.as_mut().poll_write_chunk(cx, &mut self.bytes))
+                .map_err(|e| write.error(TcpOperation::Write, e))?;
             debug_assert_eq!(before - self.bytes.len(), n);
             if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                return Poll::Ready(Err(
+                    write.error(TcpOperation::Write, io::ErrorKind::WriteZero)
+                ));
             }
             reader.as_mut().consume_chunk(n);
             record(n as u64);
@@ -1162,16 +1222,29 @@ async fn copy_bidirectional_streams(
     mut inbound: Pin<&mut dyn ProxyStream>,
     mut outbound: Pin<&mut dyn ProxyStream>,
     counters: &TrafficCounters,
-) -> io::Result<()> {
+) -> TcpRelayResult {
+    use TcpSide::{Client, Upstream};
     let mut upload = RelayDirection::default();
     let mut download = RelayDirection::default();
     std::future::poll_fn(|cx| {
-        let first = upload.poll(cx, inbound.as_mut(), outbound.as_mut(), |n| {
-            counters.add_tx(n, 0);
-        })?;
-        let second = download.poll(cx, outbound.as_mut(), inbound.as_mut(), |n| {
-            counters.add_rx(n, 0);
-        })?;
+        let first = upload.poll(
+            cx,
+            inbound.as_mut(),
+            outbound.as_mut(),
+            (Client, Upstream),
+            |n| {
+                counters.add_tx(n, 0);
+            },
+        )?;
+        let second = download.poll(
+            cx,
+            outbound.as_mut(),
+            inbound.as_mut(),
+            (Upstream, Client),
+            |n| {
+                counters.add_rx(n, 0);
+            },
+        )?;
         ready!(first);
         ready!(second);
         Poll::Ready(Ok(()))
@@ -1186,15 +1259,16 @@ pub async fn relay_tcp_boxed(
     mut inbound: BoxStream,
     mut outbound: BoxStream,
     counters: &Arc<TrafficCounters>,
-) -> Result<()> {
+) -> TcpRelayResult {
     let work = async {
-        let direct = std::future::poll_fn(|cx| outbound.as_mut().poll_direct(cx)).await?;
+        let direct = std::future::poll_fn(|cx| outbound.as_mut().poll_direct(cx))
+            .await
+            .map_err(|e| TcpSide::Upstream.error(TcpOperation::PollDirect, e))?;
         if direct {
             let mut prefix = Bytes::new();
             let mut peer = Some(outbound);
             if let Some(completion) = inbound.as_mut().take_over(&mut prefix, &mut peer, counters) {
-                completion.await?;
-                return Ok::<(), CoreError>(());
+                return completion.await;
             }
             #[expect(
                 clippy::expect_used,
@@ -1204,8 +1278,7 @@ pub async fn relay_tcp_boxed(
                 outbound = peer.expect("declined stream takeover");
             }
         }
-        copy_bidirectional_streams(inbound.as_mut(), outbound.as_mut(), counters).await?;
-        Ok::<(), CoreError>(())
+        copy_bidirectional_streams(inbound.as_mut(), outbound.as_mut(), counters).await
     };
     ctx.run(work).await?
 }
@@ -1399,7 +1472,24 @@ mod tests {
         let err = relay_tcp_boxed(&ctx, Box::pin(ResetReader), Box::pin(idle_out), &counters)
             .await
             .unwrap_err();
-        assert!(matches!(err, CoreError::Io(ref e) if e.kind() == io::ErrorKind::ConnectionReset));
+        assert!(matches!(err, TcpRelayError::Io {
+            side: TcpSide::Client, operation: TcpOperation::Read, source
+        } if source.kind() == io::ErrorKind::ConnectionReset));
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_reports_the_writer_when_delivery_to_client_fails() {
+        let (ctx, _cancel) = Context::root();
+        let (client, inbound) = tokio::io::duplex(8);
+        let (outbound, mut target) = tokio::io::duplex(8);
+        target.write_all(b"reply").await.unwrap();
+        drop(client);
+        let counters = TrafficCounters::new();
+        let result = relay_tcp_boxed(&ctx, Box::pin(inbound), Box::pin(outbound), &counters).await;
+        assert!(matches!(result, Err(TcpRelayError::Io {
+            side: TcpSide::Client, operation: TcpOperation::Write, source
+        }) if source.kind() == io::ErrorKind::BrokenPipe));
+        assert_eq!(counters.snapshot().rx_bytes, 0);
     }
 
     #[tokio::test]

@@ -423,7 +423,7 @@ impl ProxyStream for LeasedStream {
         prefix: &mut Bytes,
         peer: &mut Option<BoxStream>,
         counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'static, io::Result<()>>> {
+    ) -> Option<BoxFuture<'static, crate::TcpRelayResult>> {
         Pin::new(&mut self.get_mut().stream).take_over(prefix, peer, counters)
     }
 
@@ -1164,7 +1164,7 @@ mod tests {
                 _prefix: &mut Bytes,
                 peer: &mut Option<BoxStream>,
                 _counters: &Arc<TrafficCounters>,
-            ) -> Option<BoxFuture<'static, io::Result<()>>> {
+            ) -> Option<BoxFuture<'static, crate::TcpRelayResult>> {
                 let _peer = peer.take()?;
                 struct OnDrop(Arc<AtomicBool>);
                 impl Drop for OnDrop {
@@ -1175,7 +1175,7 @@ mod tests {
                 let guard = OnDrop(self.cancelled.clone());
                 Some(Box::pin(async move {
                     let _guard = guard;
-                    std::future::pending::<io::Result<()>>().await
+                    std::future::pending().await
                 }))
             }
         }
@@ -1208,7 +1208,12 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(100), resource_ctx.wait())
             .await
             .expect("resource work must release even while takeover future is unpolled");
-        assert!(fut.await.is_err());
+        assert!(matches!(
+            fut.await,
+            Err(crate::TcpRelayError::Cancelled(
+                crate::CancelCause::Cancelled
+            ))
+        ));
         drop(stream);
     }
 

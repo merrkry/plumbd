@@ -304,6 +304,10 @@ impl CancelHandle {
         self.node.is_chain_cancelled()
     }
 
+    pub fn cause(&self) -> Option<CancelCause> {
+        self.node.chain_cause()
+    }
+
     pub fn cancel_on_drop(self, cause: CancelCause) -> CancelOnDrop {
         CancelOnDrop {
             handle: Some(self),
@@ -1020,9 +1024,9 @@ impl<T: Send> SharedSlot<T> {
         &self,
         waker_slot: WakerSlot,
         cx: &mut TaskContext<'_>,
-        op: impl FnOnce(&mut T, &mut TaskContext<'_>) -> Poll<io::Result<R>>,
-        on_closed: impl FnOnce(Option<&CancelCause>) -> io::Result<R>,
-    ) -> Poll<io::Result<R>> {
+        op: impl FnOnce(&mut T, &mut TaskContext<'_>) -> Poll<R>,
+        on_closed: impl FnOnce(Option<&CancelCause>) -> R,
+    ) -> Poll<R> {
         let waker = match waker_slot {
             WakerSlot::Read => &self.reader,
             WakerSlot::Write => &self.writer,
@@ -1135,10 +1139,10 @@ impl<T: Send + 'static> Drop for ScopedStream<T> {
 }
 
 fn stream_closed_error(kind: io::ErrorKind, cause: Option<&CancelCause>) -> io::Error {
-    io::Error::new(
-        kind,
-        cause.map_or_else(|| "stream closed".to_string(), ToString::to_string),
-    )
+    match cause {
+        Some(cause) => io::Error::new(kind, cause.clone()),
+        None => io::Error::new(kind, "stream closed"),
+    }
 }
 
 impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
@@ -1221,11 +1225,11 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
         prefix: &mut bytes::Bytes,
         peer: &mut Option<crate::BoxStream>,
         counters: &Arc<crate::TrafficCounters>,
-    ) -> Option<crate::BoxFuture<'static, io::Result<()>>> {
+    ) -> Option<crate::BoxFuture<'static, crate::TcpRelayResult>> {
         struct ScopedTakeOver<T: Send + 'static> {
             // Tuple field order drops `fut` strictly before `io`, and `SlotValue`
             // drops `(fut, io)` strictly before `_work`, even on panic or unpolled abort.
-            slot: Arc<SharedSlot<(crate::BoxFuture<'static, io::Result<()>>, T)>>,
+            slot: Arc<SharedSlot<(crate::BoxFuture<'static, crate::TcpRelayResult>, T)>>,
             _cancel_guard: CancelGuard,
         }
 
@@ -1236,14 +1240,18 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
         }
 
         impl<T: Send + 'static> Future for ScopedTakeOver<T> {
-            type Output = io::Result<()>;
+            type Output = crate::TcpRelayResult;
 
             fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
                 let poll = self.slot.poll_checked_out(
                     WakerSlot::Read,
                     cx,
                     |(fut, _io), cx| fut.as_mut().poll(cx),
-                    |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
+                    |cause| {
+                        Err(crate::TcpRelayError::Cancelled(
+                            cause.cloned().unwrap_or(CancelCause::Cancelled),
+                        ))
+                    },
                 );
                 if poll.is_ready() {
                     self.slot.close(None);

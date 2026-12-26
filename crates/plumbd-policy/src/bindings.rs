@@ -1,4 +1,4 @@
-use plumbd_core::{Endpoint, SocketHints, TransportProtocol};
+use plumbd_core::{Endpoint, SocketHints, TcpOperation, TcpSide, TransportProtocol};
 #[cfg(feature = "anytls-outbound")]
 use plumbd_engine::AnyTlsClientConfig;
 #[cfg(any(
@@ -323,8 +323,6 @@ impl From<types::EngineError> for std::io::Error {
 
 impl From<std::io::Error> for types::EngineError {
     fn from(error: std::io::Error) -> Self {
-        use std::io::ErrorKind as K;
-        use types::IoErrorKind as W;
         if let Some(inner) = error
             .get_ref()
             .and_then(|e| e.downcast_ref::<SharedError>())
@@ -332,7 +330,15 @@ impl From<std::io::Error> for types::EngineError {
         {
             return inner.clone();
         }
-        let kind = match error.kind() {
+        Self::io(error.kind().into(), error.to_string())
+    }
+}
+
+impl From<std::io::ErrorKind> for types::IoErrorKind {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind as K;
+        use types::IoErrorKind as W;
+        match kind {
             K::PermissionDenied => W::PermissionDenied,
             K::AddrInUse => W::AddrInUse,
             K::AddrNotAvailable => W::AddrNotAvailable,
@@ -343,13 +349,13 @@ impl From<std::io::Error> for types::EngineError {
             K::ConnectionAborted => W::ConnectionAborted,
             K::NotConnected => W::NotConnected,
             K::BrokenPipe => W::BrokenPipe,
+            K::WriteZero => W::WriteZero,
             K::TimedOut => W::TimedOut,
             K::UnexpectedEof => W::UnexpectedEof,
             K::InvalidData => W::InvalidData,
             K::InvalidInput => W::InvalidInput,
             _ => W::Other,
-        };
-        Self::io(kind, error.to_string())
+        }
     }
 }
 
@@ -960,6 +966,28 @@ impl From<plumbd_engine::SessionEnd> for types::SessionEnd {
             plumbd_engine::SessionEnd::PolicyError => Self::PolicyError,
             plumbd_engine::SessionEnd::InvalidConfig => Self::InvalidConfig,
             plumbd_engine::SessionEnd::IoError => Self::IoError,
+            plumbd_engine::SessionEnd::TcpRelayError {
+                side,
+                operation,
+                kind,
+            } => Self::TcpRelayError(types::TcpRelayError {
+                side: match side {
+                    TcpSide::Client => types::TcpSide::Client,
+                    TcpSide::Upstream => types::TcpSide::Upstream,
+                    TcpSide::Unknown => types::TcpSide::Unknown,
+                },
+                operation: match operation {
+                    TcpOperation::Accept => types::TcpOperation::Accept,
+                    TcpOperation::Establish => types::TcpOperation::Establish,
+                    TcpOperation::PollDirect => types::TcpOperation::PollDirect,
+                    TcpOperation::Read => types::TcpOperation::Read,
+                    TcpOperation::Write => types::TcpOperation::Write,
+                    TcpOperation::Flush => types::TcpOperation::Flush,
+                    TcpOperation::Shutdown => types::TcpOperation::Shutdown,
+                    TcpOperation::Unknown => types::TcpOperation::Unknown,
+                },
+                kind: kind.into(),
+            }),
             plumbd_engine::SessionEnd::Unsupported => Self::Unsupported,
         }
     }
