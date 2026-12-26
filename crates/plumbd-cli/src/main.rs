@@ -1,5 +1,4 @@
 #[cfg(all(target_os = "linux", feature = "bench"))]
-#[path = "../../bench/observer.rs"]
 mod observer;
 
 use clap::{Parser, ValueEnum};
