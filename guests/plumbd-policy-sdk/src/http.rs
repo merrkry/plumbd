@@ -1,4 +1,5 @@
 use crate::{
+    HttpTarget, Outbound,
     http_types::{ErrorCode, Fields, Method, Request, RequestOptions, Response, Scheme},
     spawn_local, wit_future, wit_stream,
 };
@@ -6,6 +7,23 @@ use futures_util::{Stream, TryStreamExt, stream};
 use wit_bindgen::StreamReader;
 
 type Result<T> = std::result::Result<T, ErrorCode>;
+
+impl Copy for HttpTarget<'_> {}
+
+impl Clone for HttpTarget<'_> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a> From<&'a Outbound> for HttpTarget<'a> {
+    fn from(outbound: &'a Outbound) -> Self {
+        Self {
+            outbound,
+            trust: None,
+        }
+    }
+}
 
 /// Prepare a request for the default WASI HTTP client or an explicit outbound.
 /// Set headers and timeouts before providing the body.

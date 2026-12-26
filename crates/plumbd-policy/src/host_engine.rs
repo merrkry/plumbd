@@ -799,21 +799,11 @@ impl wit_engine::Host for PolicyState {
         }
     }
 
-    fn set_default_http_outbound(
+    fn set_default_http_target(
         &mut self,
-        target: Option<Resource<Outbound>>,
+        target: Option<wit_engine::HttpTarget>,
     ) -> Result<(), types::EngineError> {
-        let resolved = target
-            .as_ref()
-            .map(|t| borrow_handle(&self.table, t))
-            .transpose()?;
-        if resolved
-            .as_ref()
-            .is_some_and(|target| !target.is_admitting())
-        {
-            return Err(types::EngineError::Closed("outbound is closed".into()));
-        }
-        self.http_hooks.default_outbound = resolved;
+        self.http_hooks.default_target = target.map(|t| self.http_target(t)).transpose()?;
         Ok(())
     }
 
@@ -1314,7 +1304,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
 
     async fn send_http(
         accessor: &Accessor<PolicyState, Self>,
-        target: Resource<Outbound>,
+        target: wit_engine::HttpTarget,
         req: Resource<WasiRequest>,
     ) -> Result<Resource<WasiResponse>, ErrorCode> {
         http_transport::send_http(accessor, target, req).await

@@ -35,8 +35,9 @@ pub use bindings::wasi::{clocks, sockets};
 pub use bindings::{wit_future, wit_stream};
 pub use dns::{DnsQuery, dns_handler, resolver};
 pub use engine::{
-    UdpAffinity, UdpMapping, UdpTraffic, dial_statistics, dispatch_statistics, dns_statistics,
-    lifecycle, lifecycle_events, metrics, resources, session_events, sessions,
+    HttpTarget, HttpTrust, UdpAffinity, UdpMapping, UdpTraffic, dial_statistics,
+    dispatch_statistics, dns_statistics, lifecycle, lifecycle_events, metrics, resources,
+    session_events, sessions,
 };
 pub use fake_ip::{FakeIp, FakeIpConfig};
 pub use http::HttpRequest;

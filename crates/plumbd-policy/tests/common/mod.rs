@@ -25,7 +25,9 @@ pub async fn spawn_tagged_echo(tag: &'static [u8]) -> (SocketAddr, tokio::task::
     (addr, handle)
 }
 
-pub async fn read_http_request_head_and_body(stream: &mut TcpStream) -> (String, String, Vec<u8>) {
+pub async fn read_http_request_head_and_body(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> (String, String, Vec<u8>) {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     reader.read_line(&mut req_line).await.unwrap();

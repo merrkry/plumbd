@@ -722,18 +722,153 @@ pub async fn outbound_io(outbound: types::Outbound, target: types::Endpoint) -> 
     Ok(())
 }
 
+fn http_error(error: impl std::fmt::Debug) -> types::EngineError {
+    types::EngineError::Other(format!("HTTP: {error:?}"))
+}
+
+pub async fn https(outbound: types::Outbound, authority: &str, ca: &str, h2: bool) -> Result<()> {
+    use plumbd_policy_sdk::{
+        HttpRequest, HttpTarget, HttpTrust, http_client,
+        http_types::{ErrorCode, Method, Scheme},
+    };
+    assert!(matches!(
+        HttpTrust::from_pem(b"invalid"),
+        Err(types::EngineError::InvalidConfig(_))
+    ));
+    let trust = HttpTrust::from_pem(ca.as_bytes())?;
+    let target = HttpTarget {
+        outbound: &outbound,
+        trust: Some(&trust),
+    };
+    engine::set_default_http_target(Some(&target))?;
+    let request = |path| {
+        HttpRequest::new(Method::Get, Scheme::Https, authority, path)
+            .body(None)
+            .map_err(http_error)
+    };
+    if !h2 {
+        let first = http_client::send(request("/default")?)
+            .await
+            .map_err(http_error)?;
+        assert_eq!(first.read_body(2).await.map_err(http_error)?, b"ok");
+        let second = engine::send_http(target, request("/explicit")?)
+            .await
+            .map_err(http_error)?;
+        assert_eq!(second.read_body(2).await.map_err(http_error)?, b"ok");
+        assert!(outbound.drain(None).await);
+        return Ok(());
+    }
+
+    let duplicate = outbound.clone();
+    let (active, second) = futures_util::future::join(
+        http_client::send(request("/active")?),
+        engine::send_http(
+            HttpTarget {
+                outbound: &duplicate,
+                ..target
+            },
+            request("/explicit?q=1")?,
+        ),
+    )
+    .await;
+    let active = active.map_err(http_error)?;
+    assert_eq!(
+        second
+            .map_err(http_error)?
+            .read_body(2)
+            .await
+            .map_err(http_error)?,
+        b"ok"
+    );
+
+    // The response headers arrive before the first upload byte.
+    let (mut writer, reader) = plumbd_policy_sdk::wit_stream::new();
+    let (trailers_tx, trailers_rx) = plumbd_policy_sdk::wit_future::new(|| Ok(None));
+    spawn_local(async move {
+        let _ = trailers_tx.write(Ok(None)).await;
+    });
+    let (upload, done) = plumbd_policy_sdk::http_types::Request::new(
+        plumbd_policy_sdk::http_types::Fields::new(),
+        Some(reader),
+        trailers_rx,
+        None,
+    );
+    upload.set_method(&Method::Post).map_err(http_error)?;
+    upload
+        .set_scheme(Some(&Scheme::Https))
+        .map_err(http_error)?;
+    upload.set_authority(Some(authority)).map_err(http_error)?;
+    upload
+        .set_path_with_query(Some("/upload"))
+        .map_err(http_error)?;
+    let response = engine::send_http(target, upload)
+        .await
+        .map_err(http_error)?;
+    let mut done = pin!(done.into_future());
+    assert!(done.as_mut().now_or_never().is_none());
+    let _ = writer.write_all(b"after headers".to_vec()).await;
+    drop(writer);
+    done.await.map_err(http_error)?;
+    assert_eq!(
+        response.read_body(8).await.map_err(http_error)?,
+        b"received"
+    );
+
+    // Neither entry point may borrow the other one's trust implicitly.
+    assert!(matches!(
+        engine::send_http((&outbound).into(), request("/untrusted")?).await,
+        Err(ErrorCode::TlsCertificateError)
+    ));
+    engine::set_default_http_target(Some(&HttpTarget::from(&outbound)))?;
+    assert!(matches!(
+        http_client::send(request("/untrusted")?).await,
+        Err(ErrorCode::TlsCertificateError)
+    ));
+    // A separate trust handle isolates connections even with the same PEM.
+    let separate = HttpTrust::from_pem(ca.as_bytes())?;
+    let response = engine::send_http(
+        HttpTarget {
+            trust: Some(&separate),
+            ..target
+        },
+        request("/separate")?,
+    )
+    .await
+    .map_err(http_error)?;
+    assert_eq!(response.read_body(2).await.map_err(http_error)?, b"ok");
+    drop(separate);
+
+    let other = plumbd_policy_sdk::system().outbound()?;
+    let response = engine::send_http(
+        HttpTarget {
+            outbound: &other,
+            ..target
+        },
+        request("/other")?,
+    )
+    .await
+    .map_err(http_error)?;
+    assert_eq!(response.read_body(2).await.map_err(http_error)?, b"ok");
+    assert!(other.drain(None).await);
+
+    engine::reset_pools();
+    let fresh = engine::send_http(target, request("/fresh")?)
+        .await
+        .map_err(http_error)?;
+    assert_eq!(fresh.read_body(2).await.map_err(http_error)?, b"ok");
+    assert_eq!(active.read_body(4).await.map_err(http_error)?, b"done");
+    assert!(outbound.drain(None).await);
+    Ok(())
+}
+
 pub async fn http(outbound: types::Outbound, authority: &str) -> Result<()> {
     use plumbd_policy_sdk::{
-        HttpRequest, http_client,
+        HttpRequest, HttpTarget, http_client,
         http_types::{ErrorCode, Method, Scheme},
         wit_stream,
     };
 
-    fn http_error(error: impl std::fmt::Debug) -> types::EngineError {
-        types::EngineError::Other(format!("HTTP: {error:?}"))
-    }
-
-    engine::set_default_http_outbound(Some(&outbound))?;
+    engine::set_default_http_target(Some(&HttpTarget::from(&outbound)))?;
     let request = HttpRequest::new(Method::Post, Scheme::Http, authority, "/upload");
     request
         .headers
@@ -763,12 +898,12 @@ pub async fn http(outbound: types::Outbound, authority: &str) -> Result<()> {
             .body(None)
             .map_err(http_error)
     };
-    let response = engine::send_http(&outbound, request("/same")?)
+    let response = engine::send_http((&outbound).into(), request("/same")?)
         .await
         .map_err(http_error)?;
     assert_eq!(response.read_body(4).await.map_err(http_error)?, b"same");
     let other = plumbd_policy_sdk::system().outbound()?;
-    let response = engine::send_http(&other, request("/other")?)
+    let response = engine::send_http((&other).into(), request("/other")?)
         .await
         .map_err(http_error)?;
     assert!(response.read_body(0).await.map_err(http_error)?.is_empty());

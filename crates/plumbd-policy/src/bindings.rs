@@ -169,6 +169,7 @@ mod generated {
             default: async | store,
         },
         with: {
+            "plumbd:policy/engine.http-trust": crate::http_transport::HttpTrust,
             "plumbd:policy/engine.udp-affinity": plumbd_core::udp_mapping::UdpAffinity,
             "plumbd:policy/engine.udp-mapping": plumbd_core::udp_mapping::UdpMapping,
             "plumbd:policy/types.session-handler": plumbd_engine::Handler,

@@ -1074,13 +1074,25 @@ interface engine {
     /// JSON output. Later values replace duplicate keys. Non-finite reals become null.
     log: func(level: log-level, event: string, message: string, fields: list<log-field>);
 
-    /// Configure the default outbound used by standard `wasi:http/client@0.3.0.send`.
-    /// Passing `none` clears it so standard `wasi:http` calls fail with `configuration-error`
-    /// instead of bypassing Plumbd's outbounds.
-    set-default-http-outbound: func(target: option<borrow<outbound>>) -> result<_, engine-error>;
+    /// Immutable HTTPS trust settings. Each handle adds the supplied PEM
+    /// certificates to the built-in roots and owns a separate connection pool.
+    resource http-trust {
+        from-pem: static func(ca-pem: list<u8>) -> result<http-trust, engine-error>;
+    }
 
-    /// Send an HTTP request explicitly through a chosen outbound.
-    send-http: async func(target: borrow<outbound>, req: http-request) -> result<http-response, http-error-code>;
+    /// Both HTTP entry points share connections for the same outbound, trust
+    /// handle, scheme and authority. Omit trust to use only the built-in roots.
+    record http-target {
+        outbound: borrow<outbound>,
+        trust: option<borrow<http-trust>>,
+    }
+
+    /// Retain the target for wasi:http/client@0.3.0.send. Passing none clears
+    /// it so standard calls fail with configuration-error.
+    set-default-http-target: func(target: option<http-target>) -> result<_, engine-error>;
+
+    /// HTTPS negotiates HTTP/2 or HTTP/1.1. Cleartext uses HTTP/1.1.
+    send-http: async func(target: http-target, req: http-request) -> result<http-response, http-error-code>;
 
     /// Report the protocols and IP tunnels compiled into the running host build.
     /// Reflects compile-time build support only (distinct from runtime socket or
