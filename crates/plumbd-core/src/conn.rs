@@ -20,6 +20,9 @@
 //! - Graceful drain waits for callers to finish and drop admitted handles,
 //!   falling back to abort on timeout (see `docs/design.md`).
 
+mod metrics;
+pub use metrics::{DialCounters, DialMetrics};
+
 use crate::udp_mapping::UdpOrigin;
 use crate::{
     BoxFuture, BoxStream, CancelCause, CancelGuard, ChunkBuffer, Context, CoreError, Endpoint,
@@ -177,7 +180,7 @@ type Opener<T, P> = Box<
 >;
 
 enum ConnInner<T, P = ()> {
-    Lazy(Opener<T, P>),
+    Lazy(Opener<T, P>, Option<Arc<metrics::Counters>>),
     Established(T),
     Closed,
 }
@@ -197,7 +200,7 @@ impl<T, P> ConnCore<T, P> {
             + 'static,
     {
         Self {
-            inner: ConnInner::Lazy(Box::new(opener)),
+            inner: ConnInner::Lazy(Box::new(opener), None),
             meta,
             pending_leases: Vec::new(),
             lease_ctxs: Vec::new(),
@@ -218,7 +221,7 @@ impl<T, P> ConnCore<T, P> {
             return ConnState::Closed;
         }
         match &self.inner {
-            ConnInner::Lazy(_) => ConnState::Lazy,
+            ConnInner::Lazy(..) => ConnState::Lazy,
             ConnInner::Established(transport) => {
                 if transport_closed(transport) {
                     ConnState::Closed
@@ -237,8 +240,8 @@ impl<T, P> ConnCore<T, P> {
     ) -> Self {
         self.lease_ctxs.insert(0, lease.ctx.clone());
         match std::mem::replace(&mut self.inner, ConnInner::Closed) {
-            ConnInner::Lazy(opener) => {
-                self.inner = ConnInner::Lazy(opener);
+            lazy @ ConnInner::Lazy(..) => {
+                self.inner = lazy;
                 self.pending_leases.insert(0, lease);
             }
             ConnInner::Established(transport) => {
@@ -284,7 +287,7 @@ impl<T, P> ConnCore<T, P> {
                 Ok(())
             }
             ConnInner::Closed => Err(CoreError::Closed),
-            ConnInner::Lazy(opener) => {
+            ConnInner::Lazy(opener, counters) => {
                 // Keep in-flight work guards declared before `pending_leases` and the
                 // opener future so dropping this future mid-await drops the opener first,
                 // then cancels pending leases, and releases work accounting last.
@@ -315,19 +318,27 @@ impl<T, P> ConnCore<T, P> {
                     .collect();
                 let _caller_link = attempt_ctx.link_cancel(dial_cancel);
 
-                let (transport, remote_addr) = dial_ctx
-                    .run(opener(dial_ctx.clone(), conn_ctx, params))
-                    .await??;
+                let attempt = counters.as_deref().map(metrics::Counters::start);
+                let result = async {
+                    let (transport, remote_addr) = dial_ctx
+                        .run(opener(dial_ctx.clone(), conn_ctx, params))
+                        .await??;
 
-                let transport = attach_leases(transport, pending_leases)?;
-                if transport_closed(&transport) {
-                    return Err(CoreError::Closed);
+                    let transport = attach_leases(transport, pending_leases)?;
+                    if transport_closed(&transport) {
+                        return Err(CoreError::Closed);
+                    }
+                    if remote_addr.is_some() {
+                        self.meta.remote_addr = remote_addr;
+                    }
+                    self.inner = ConnInner::Established(transport);
+                    Ok(())
                 }
-                if remote_addr.is_some() {
-                    self.meta.remote_addr = remote_addr;
+                .await;
+                if let Some(attempt) = attempt {
+                    attempt.finish(&result);
                 }
-                self.inner = ConnInner::Established(transport);
-                Ok(())
+                result
             }
         }
     }
@@ -1201,12 +1212,12 @@ mod tests {
         drop(stream);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dropped_establish_unleased_workers_and_closed_udp_enforce_lifetime() {
         // 1. Dropping an in-flight `establish` future releases pending lease work immediately.
         let (resource_ctx, _resource_cancel) = Context::root();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let mut lazy = TcpConn::lazy(ConnMeta::default(), move |_dial, _conn| {
+        let lazy = TcpConn::lazy(ConnMeta::default(), move |_dial, _conn| {
             Box::pin(async move {
                 let _ = started_tx.send(());
                 std::future::pending::<Result<(BoxStream, Option<SocketAddr>)>>().await
@@ -1214,6 +1225,9 @@ mod tests {
         })
         .with_lease(ConnLease::new(&resource_ctx).unwrap());
 
+        let counters = DialCounters::default();
+        let mut lazy = counters.track_tcp(lazy);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
         {
             let establish_fut = lazy.establish(&resource_ctx);
             tokio::pin!(establish_fut);
@@ -1222,7 +1236,19 @@ mod tests {
                 _ = &mut establish_fut => panic!("establish should remain pending"),
                 _ = &mut started_rx => {}
             }
+            assert_eq!(counters.snapshot(crate::TransportProtocol::Tcp).started, 1);
+            tokio::time::advance(std::time::Duration::from_millis(5)).await;
         }
+        assert_eq!(
+            counters.snapshot(crate::TransportProtocol::Tcp),
+            DialMetrics {
+                prepared: 1,
+                started: 1,
+                cancelled: 1,
+                establish_us: 5000,
+                ..DialMetrics::default()
+            }
+        );
         assert_eq!(lazy.state(), ConnState::Closed);
         tokio::time::timeout(std::time::Duration::from_millis(100), resource_ctx.wait())
             .await

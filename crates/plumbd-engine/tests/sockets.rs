@@ -2,7 +2,9 @@
 
 mod common;
 
-use plumbd_core::{ConnState, Context, CoreError, DefaultPlatformHost, ShutdownOutcome};
+use plumbd_core::{
+    ConnState, Context, CoreError, DefaultPlatformHost, ShutdownOutcome, TransportProtocol,
+};
 use plumbd_engine::{Engine, EngineError, IpInterface, IpStack, Rule, TcpSocket, UdpSocket};
 use plumbd_ip::memory;
 use std::{net::SocketAddr, sync::Arc, task::Waker};
@@ -117,6 +119,8 @@ async fn prepared_connect_uses_the_route_at_establishment() {
     assert!(matches!(result,
         Err(CoreError::Io(error)) if error.kind() == std::io::ErrorKind::NetworkUnreachable));
     assert_eq!(conn.state(), ConnState::Closed);
+    let dial = engine.dials().snapshot(TransportProtocol::Tcp);
+    assert_eq!((dial.prepared, dial.started, dial.failed), (1, 1, 1));
     drop(stack.bind_tcp(source).unwrap());
     engine.abort().await;
 }
@@ -135,6 +139,13 @@ async fn dropping_a_prepared_connection_releases_its_port() {
     drop(system.bind_tcp(local).unwrap());
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
     assert!(matches!(system.bind_tcp(local), Err(EngineError::Stopped)));
+    assert_eq!(
+        engine.dials().snapshot(TransportProtocol::Tcp),
+        plumbd_engine::DialMetrics {
+            prepared: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test]

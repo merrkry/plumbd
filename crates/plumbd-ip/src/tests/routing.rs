@@ -271,6 +271,7 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         let ((mut second, _other), c) = link("c");
         let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
         let stack = IpStack::new(vec![a, b, c]).unwrap();
+        let statistics = stack.statistics();
         let running = start(stack, forward(&[(a_id, b_id), (b_id, a_id)]));
         let flow = test_flow(ipv6, 1000, 2000);
         // A failed update must not publish the valid first rule either.
@@ -284,6 +285,10 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         input.send(opaque(flow, 32, 1280)).await.unwrap();
         input.send(opaque(flow, 32, 20)).await.unwrap();
         assert_eq!(first.recv().await.unwrap(), opaque(flow, 31, 20));
+        let ingress = statistics.snapshot()[0];
+        assert_eq!(ingress.forwarded_packets, 1);
+        assert_eq!(ingress.forwarding_drops, 2);
+        assert_eq!(ingress.capacity_drops, 0);
         let reply = FlowKey {
             source: flow.destination,
             destination: flow.source,
@@ -318,6 +323,41 @@ async fn transit_preserves_fragments_and_switches_egress_on_the_next_packet() {
         }
         running.drain().await;
     }
+}
+
+#[tokio::test]
+async fn local_capacity_drop_is_separate_from_transit_on_the_same_queue() {
+    let ((_replies, input), a) = link("a");
+    let ((mut output, _sender), b) = link("b");
+    let flow = test_flow(false, 42000, 8080);
+    let mut routing = forward(&[(a.id(), b.id())]);
+    routing
+        .add_address(a.id(), host_address(flow.destination.ip()))
+        .unwrap();
+    routing.replace_rules([
+        Rule::all().lookup(TableId::LOCAL),
+        routing.rules()[0].clone(),
+    ]);
+    let mut stack = IpStack::new(vec![a, b]).unwrap();
+    let stats = stack.statistics();
+    let (tx, _rx) = queue::channel(1, |frame: &Received| frame.allocation_size);
+    stack.deliver_local_to(tx);
+    let running = start(stack, routing);
+
+    // Leave the first local packet queued, then forward a marker past both.
+    for _ in 0..2 {
+        input.send(opaque(flow, 32, 8)).await.unwrap();
+    }
+    let mut marker = flow;
+    marker.destination.set_ip("203.0.113.7".parse().unwrap());
+    input.send(opaque(marker, 32, 8)).await.unwrap();
+    assert_eq!(output.recv().await.unwrap(), opaque(marker, 31, 8));
+    running.drain().await;
+    let ingress = stats.snapshot()[0];
+    assert_eq!(ingress.received_packets, 3);
+    assert_eq!(ingress.capacity_drops, 1);
+    assert_eq!(ingress.forwarded_packets, 1);
+    assert_eq!(ingress.forwarding_drops, 0);
 }
 
 #[tokio::test]
@@ -530,16 +570,15 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
         let (a_id, b_id) = (a.id(), b.id());
         let flow = test_flow(ipv6, 47000, 53);
         let handler = EchoHandler::new();
-        let running = start(
-            IpStack::new(vec![a, b]).unwrap(),
-            Routing::intercept_all(handler.clone() as Handler),
-        );
+        let stack = IpStack::new(vec![a, b]).unwrap();
+        let stats = stack.statistics();
+        let running = start(stack, Routing::intercept_all(handler.clone() as Handler));
         let encoder = udp::Encoder::new(1280, 1);
         let first = encoder
             .encode(flow.source, flow.destination, b"hello")
             .unwrap()
             .remove(0);
-        inputs[0].send(first).await.unwrap();
+        inputs[0].send(first.clone()).await.unwrap();
         let response = replies.recv().await.unwrap();
         assert_eq!(
             Decoder::default()
@@ -550,14 +589,21 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
                 .1,
             b"hello"
         );
+        // The second packet must reach the same flow from a different queue.
+        inputs[1].send(first).await.unwrap();
+        replies.recv().await.unwrap();
         running.router.apply(&forward(&[(a_id, b_id)])).unwrap();
 
+        let mut transit_frames = 0;
         for (port, output) in [(47000, &mut replies), (47001, &mut transit)] {
             let flow = test_flow(ipv6, port, 53);
             let payload = vec![port as u8; 3000];
             let fragments = encoder
                 .encode(flow.source, flow.destination, &payload)
                 .unwrap();
+            if port == 47001 {
+                transit_frames = fragments.len() as u64;
+            }
             for (index, fragment) in fragments.into_iter().rev().enumerate() {
                 inputs[index % 2].send(fragment).await.unwrap();
             }
@@ -579,6 +625,13 @@ async fn reordered_fragments_follow_the_live_udp_flow_but_not_other_ports() {
         }
         assert_eq!(handler.udp_active.load(Ordering::SeqCst), 1);
         running.drain().await;
+        let workers = stats.snapshot();
+        assert_eq!((workers[1].interface, workers[1].queue), (a_id, 1));
+        assert_eq!(
+            workers.iter().map(|w| w.forwarded_packets).sum::<u64>(),
+            transit_frames
+        );
+        assert!(workers.iter().any(|w| w.handed_off_packets > 0));
     }
 }
 

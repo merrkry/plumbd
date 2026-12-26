@@ -9,7 +9,8 @@ use common::{CountingDialer, spawn_tcp_echo, spawn_udp_echo};
 use parking_lot::Mutex;
 use plumbd_core::{
     AnyDialer, BoxFuture, ConnState, Context, CoreError, DefaultPlatformHost, Endpoint,
-    PlatformHost, Resolver, ShutdownOutcome, SocketHints, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    PlatformHost, Resolver, ShutdownOutcome, SocketHints, TcpConn, TcpDialer, TransportProtocol,
+    UdpConn, UdpDialer,
 };
 use plumbd_engine::{
     Engine, EngineError, EngineEvent, EnginePhase, Handlers, Outbound, OutboundSpec, Protocol,
@@ -769,6 +770,14 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
         .unwrap();
     assert_eq!(tcp_conn.state(), ConnState::Lazy);
     assert_eq!(tcp_conn.resource_id(), Some(sys_out.id().get()));
+    let tcp = || engine.dials().snapshot(TransportProtocol::Tcp);
+    assert_eq!(
+        tcp(),
+        plumbd_engine::DialMetrics {
+            prepared: 1,
+            ..Default::default()
+        }
+    );
     tcp_conn.establish(&ctx).await.unwrap();
     assert_eq!(tcp_conn.state(), ConnState::Established);
     assert_eq!(tcp_conn.remote_addr(), Some(tcp_echo_addr));
@@ -794,6 +803,9 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
         bytes::Bytes::from_static(b"u:hi")
     );
     drop(udp_io);
+    let udp = engine.dials().snapshot(TransportProtocol::Udp);
+    assert_eq!((udp.prepared, udp.started, udp.established), (1, 1, 1));
+    assert_eq!(engine.metrics().opened, 0);
 
     // 3. Domain target on bare System outbound fails with `CoreError::InvalidTarget`.
     let domain_err = sys_out
@@ -831,6 +843,11 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
     assert_eq!(
         engine.drain(Some(Duration::from_secs(5))).await,
         ShutdownOutcome::Drained
+    );
+    let done = tcp();
+    assert_eq!(
+        (done.prepared, done.started, done.established, done.failed),
+        (1, 1, 1, 0)
     );
     tcp_echo_task.abort();
     udp_echo_task.abort();
@@ -1140,12 +1157,16 @@ async fn registered_handler_can_save_an_established_peer_for_a_later_session() {
     let mut first = TcpStream::connect(addr).await.unwrap();
     let (mut saved, _) = listener.accept().await.unwrap();
     assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+    let dials = engine.dials().snapshot(TransportProtocol::Tcp);
+    assert_eq!(dials.established, 1);
+    assert_eq!(engine.metrics().reject, 1);
     saved.write_all(b"saved").await.unwrap();
 
     let mut second = TcpStream::connect(addr).await.unwrap();
     let mut buf = [0; 5];
     second.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"saved");
+    assert_eq!(engine.dials().snapshot(TransportProtocol::Tcp), dials);
     // The returned connection no longer belongs to the handler.
     assert_eq!(handler.drain(None).await, ShutdownOutcome::Drained);
     saved.write_all(b"again").await.unwrap();

@@ -295,11 +295,28 @@ interface types {
         outbound: func() -> result<outbound, engine-error>;
     }
 
+    /// Cumulative by ingress queue. Forwarding counts transit to egress.
+    /// Handoffs move work between workers within the stack.
+    record ip-worker-metrics {
+        interface-id: interface-id,
+        queue: u32,
+        received-packets: u64,
+        received-bytes: u64,
+        forwarded-packets: u64,
+        forwarding-drops: u64,
+        processed-packets: u64,
+        capacity-drops: u64,
+        handed-off-packets: u64,
+        handoff-drops: u64,
+    }
+
     /// Keep a stack handle while using its listeners and outbounds.
     /// Dropping the last stack handle drains the stack and its services.
     resource ip-stack {
         id: func() -> ip-stack-id;
         duplicate: func() -> ip-stack;
+        /// Interface and queue order. Remains readable after drain and abort.
+        statistics: func() -> list<ip-worker-metrics>;
         /// Dial using the stack's current rules for locally generated traffic.
         outbound: func() -> result<outbound, engine-error>;
         routing: func() -> result<ip-routing, engine-error>;
@@ -609,6 +626,27 @@ interface types {
         rx-packets: u64,
     }
 
+    /// One count per distinct lazy opener, including nested carriers.
+    /// Time sums completed attempts, including failures and cancellations.
+    record dial-metrics {
+        prepared: u64,
+        started: u64,
+        established: u64,
+        failed: u64,
+        cancelled: u64,
+        establish-us: u64,
+    }
+
+    /// Questions count each address family separately. Attempts include retries
+    /// and TCP fallback. Timeouts count results, including cached and shared ones.
+    record dns-metrics {
+        queries: u64,
+        cache-hits: u64,
+        inflight-joins: u64,
+        upstream-attempts: u64,
+        timeouts: u64,
+    }
+
     /// Registered resources by shutdown tier, including those still draining.
     record resource-counts {
         entry-points: u64,
@@ -686,7 +724,7 @@ interface engine {
         ip-interface, ip-routing, ip-stack-builder, ip-stack, wireguard, wireguard-config, socket-hints, tailscale-config, tailscale,
         transports, transport-protocol, session-handler, dns-handler, socket-address, ip-address,
         inbound, session-info, log-level, log-field, outbound-config, outbound, outbound-id,
-        session-metrics, resource-counts, dispatch-metrics,
+        session-metrics, resource-counts, dispatch-metrics, dial-metrics, dns-metrics,
         supported-protocols as protocol-support,
         session-event, session-id, session-snapshot, sniff-config, sniff-info,
     };
@@ -980,6 +1018,8 @@ interface engine {
     supported-protocols: func() -> protocol-support;
 
     metrics: func() -> session-metrics;
+    dial-statistics: func(protocol: transport-protocol) -> dial-metrics;
+    dns-statistics: func() -> dns-metrics;
     resources: func() -> resource-counts;
     dispatch-statistics: func() -> dispatch-metrics;
 

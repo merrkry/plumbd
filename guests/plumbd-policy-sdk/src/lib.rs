@@ -35,8 +35,8 @@ pub use bindings::wasi::{clocks, sockets};
 pub use bindings::{wit_future, wit_stream};
 pub use dns::{DnsQuery, dns_handler, resolver};
 pub use engine::{
-    UdpAffinity, UdpMapping, UdpTraffic, dispatch_statistics, metrics, resources, session_events,
-    sessions,
+    UdpAffinity, UdpMapping, UdpTraffic, dial_statistics, dispatch_statistics, dns_statistics,
+    metrics, resources, session_events, sessions,
 };
 pub use fake_ip::{FakeIp, FakeIpConfig};
 pub use http::HttpRequest;
@@ -47,9 +47,10 @@ pub use session::*;
 pub use socket::*;
 pub use storage::{Blob, BlobSlot, BucketChange, BucketError, PersistentMap, TypedBucket};
 pub use types::{
-    DispatchMetrics, DnsClient, DnsHandler, EngineError, InboundProtocols, IpTunnels, LogLevel,
-    LogValue, Outbound, OutboundProtocols, Resolver, ResourceCounts, SessionDecision, SessionEnd,
-    SessionEvent, SessionMetrics, SessionSnapshot, SessionStage, SupportedProtocols,
+    DialMetrics, DispatchMetrics, DnsClient, DnsHandler, DnsMetrics, EngineError, InboundProtocols,
+    IpTunnels, IpWorkerMetrics, LogLevel, LogValue, Outbound, OutboundProtocols, Resolver,
+    ResourceCounts, SessionDecision, SessionEnd, SessionEvent, SessionMetrics, SessionSnapshot,
+    SessionStage, SupportedProtocols,
 };
 
 pub use wit_bindgen::{self, spawn_local};

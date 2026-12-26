@@ -27,6 +27,8 @@ pub use routing::{Action, Origin, Route, RouteTable, Router, Routing, RpFilter, 
 pub use sockets::{IpDialer, IpSockets, TcpListener, TcpSocket};
 pub use stack::{Attachable, Handler, InterfaceId, IpInterface, IpStack};
 
+pub use worker::{IpStatistics, IpWorkerMetrics};
+
 pub mod memory;
 
 #[cfg(test)]

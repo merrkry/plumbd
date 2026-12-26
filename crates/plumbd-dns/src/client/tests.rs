@@ -50,7 +50,13 @@ fn stream_client(
         connections,
     });
     (
-        DnsClient::new(DnsConfig::new(upstream), carrier, owner.clone()).unwrap(),
+        DnsClient::new(
+            DnsConfig::new(upstream),
+            carrier,
+            owner.clone(),
+            Default::default(),
+        )
+        .unwrap(),
         rx,
     )
 }
@@ -84,7 +90,13 @@ fn setup(owner: &Context, capacity: u64) -> (DnsClient, mpsc::UnboundedReceiver<
     });
     config.cache_capacity = capacity;
     (
-        DnsClient::new(config, Arc::new(Carrier(tx)), owner.clone()).unwrap(),
+        DnsClient::new(
+            config,
+            Arc::new(Carrier(tx)),
+            owner.clone(),
+            Default::default(),
+        )
+        .unwrap(),
         rx,
     )
 }
@@ -221,6 +233,21 @@ async fn upstream_deadline_is_fixed_and_shared_failures_end_the_attempt() {
     assert!(started.elapsed() < DEFAULT_DNS_TIMEOUT + DEFAULT_DNS_TIMEOUT / 2);
     assert!(flow.is_closed());
     assert!(upstream.is_empty());
+
+    assert!(matches!(
+        client.exchange_message(&caller, q).await,
+        Err(DnsError::Timeout)
+    ));
+    assert_eq!(
+        client.counters().snapshot(),
+        crate::DnsMetrics {
+            queries: 3,
+            inflight_joins: 1,
+            upstream_attempts: 1,
+            cache_hits: 1,
+            timeouts: 3,
+        }
+    );
 
     let q = query(1, "closed.test.");
     let first = start(&client, &caller, q.clone());
@@ -488,6 +515,14 @@ async fn only_an_upstream_timeout_suppresses_retries() {
         Err(DnsError::Timeout)
     ));
     assert!(upstream.is_empty());
+    assert_eq!(
+        client.counters().snapshot(),
+        crate::DnsMetrics {
+            queries: 1,
+            timeouts: 1,
+            ..Default::default()
+        }
+    );
     drop(full);
 
     let sent = start(&client, &caller, q.clone());

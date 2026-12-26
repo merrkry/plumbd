@@ -186,6 +186,7 @@ async fn attached_interface_only_dials_while_its_stack_is_running() {
     stack
         .apply(Routing::intercept_all(Relay::new(routed)))
         .unwrap();
+    let statistics = stack.statistics().clone();
     let last = stack.clone();
     drop(stack);
     assert!(direct.is_admitting());
@@ -198,6 +199,7 @@ async fn attached_interface_only_dials_while_its_stack_is_running() {
     ));
     assert!(matches!(link.outbound(), Err(EngineError::Closed)));
     assert!(peer.0.recv().await.is_none());
+    assert_eq!(statistics.snapshot()[0].interface, link.id());
     assert_eq!(engine.resource_count(), 0);
 }
 
@@ -464,7 +466,20 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
     let packet = output.recv().await.unwrap();
     assert_eq!(decode_ipv4_udp(&packet), (src, dst, b"transit".to_vec()));
     assert!(engine.sessions().is_empty());
+    assert_eq!(engine.metrics(), Default::default());
+    let live = stack.statistics().snapshot();
+    assert_eq!(live.len(), 2);
+    assert_eq!((live[0].interface, live[0].queue), (left.id(), 0));
+    assert_eq!(live[0].received_packets, 2);
+    assert_eq!(live[0].received_bytes, 2 * (20 + 8) + 9 + 7);
+    assert_eq!(live[0].forwarded_packets, 1);
+    assert_eq!(live[0].processed_packets, 0);
+    assert_eq!(live[1].interface, right.id());
+    assert_eq!(live[1].received_packets, 0);
+    assert_eq!(other.statistics().snapshot()[0].received_packets, 0);
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+    assert_eq!(stack.statistics().snapshot(), live);
+    assert_eq!(engine.resource_count(), 0);
 }
 
 #[tokio::test]
@@ -581,6 +596,14 @@ async fn wildcard_interception_preserves_ingress_and_live_counters_across_route_
     assert_eq!(reply_src, remote_udp);
     assert_eq!(reply_dst, client_udp);
     assert_eq!(&udp_data, b"tun:dns?");
+    let udp = engine.dials().snapshot(plumbd_core::TransportProtocol::Udp);
+    assert_eq!((udp.prepared, udp.established), (1, 1));
+    let traffic = engine.metrics().traffic;
+    assert_eq!((traffic.tx_bytes, traffic.rx_bytes), (13 + 4, 13 + 8));
+    let worker = stack.statistics().snapshot()[1];
+    assert_eq!(worker.received_packets, 3);
+    assert_eq!(worker.forwarded_packets, 0);
+    assert!(worker.received_bytes > traffic.tx_bytes);
 
     // Cleanly close TCP via FIN and verify full graceful drain.
     in_tx

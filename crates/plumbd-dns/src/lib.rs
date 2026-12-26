@@ -3,12 +3,14 @@
 
 mod cache;
 mod client;
+mod metrics;
 mod resolver;
 pub mod server;
 mod transport;
 
 pub use client::{DnsClient, DnsConfig, DnsUpstream};
 pub use hickory_proto::op::Message;
+pub use metrics::{DnsCounters, DnsMetrics};
 pub use resolver::DnsResolver;
 pub use server::{DnsHandler, DnsHandlerResult, Responder};
 

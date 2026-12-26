@@ -1,3 +1,4 @@
+mod statistics;
 mod tcp;
 mod udp;
 mod udp_direct;
@@ -15,6 +16,9 @@ use crate::{
 };
 use ahash::AHashMap as HashMap;
 use plumbd_core::{Context as CoreContext, pool::Pool, queue};
+pub(crate) use statistics::Slot;
+use statistics::Statistics;
+pub use statistics::{IpStatistics, IpWorkerMetrics};
 use std::{
     collections::BTreeMap,
     future::poll_fn,
@@ -98,31 +102,6 @@ enum ForwardedPacket {
     },
     LocalTcp(tcp::Batch),
     Fragments(crate::fragments::Delivery),
-}
-
-struct Statistics {
-    queue: usize,
-    received_packets: u64,
-    received_bytes: u64,
-    forwarded_packets: u64,
-    processed_packets: u64,
-    capacity_drops: u64,
-    forwarding_drops: u64,
-}
-
-impl Drop for Statistics {
-    fn drop(&mut self) {
-        tracing::debug!(
-            queue = self.queue,
-            received_packets = self.received_packets,
-            received_bytes = self.received_bytes,
-            forwarded_packets = self.forwarded_packets,
-            processed_packets = self.processed_packets,
-            capacity_drops = self.capacity_drops,
-            forwarding_drops = self.forwarding_drops,
-            "IP receive worker stopped"
-        );
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -506,16 +485,17 @@ impl Worker {
                 if delivery.owner == self.id {
                     self.fragments(delivery, decoder, now)?;
                 } else {
-                    let Ok(entry) = self.context.ingress.link().inboxes[delivery.owner]
-                        .try_reserve(delivery.size())
-                    else {
-                        self.stats.forwarding_drops += 1;
-                        return Ok(());
-                    };
-                    self.stats.forwarded_packets += 1 + delivery
+                    let count = 1 + delivery
                         .pending
                         .as_ref()
                         .map_or(0, |pending| pending.frames.len() as u64);
+                    let Ok(entry) = self.context.ingress.link().inboxes[delivery.owner]
+                        .try_reserve(delivery.size())
+                    else {
+                        self.stats.handoff_drops += count;
+                        return Ok(());
+                    };
+                    self.stats.handed_off_packets += count;
                     entry.send(Forwarded {
                         packet: ForwardedPacket::Fragments(delivery),
                     });
@@ -692,13 +672,13 @@ impl Worker {
         let Ok(entry) =
             self.context.ingress.link().inboxes[owner].try_reserve(frame.allocation_size)
         else {
-            self.stats.forwarding_drops += 1;
+            self.stats.handoff_drops += 1;
             return;
         };
         entry.send(Forwarded {
             packet: ForwardedPacket::Frame { frame, queue_owner },
         });
-        self.stats.forwarded_packets += 1;
+        self.stats.handed_off_packets += 1;
     }
 
     fn forward_packet(
@@ -712,7 +692,7 @@ impl Worker {
         let Ok(entry) =
             self.context.ingress.link().inboxes[owner].try_reserve(packet.storage_size())
         else {
-            self.stats.forwarding_drops += 1;
+            self.stats.handoff_drops += 1;
             return;
         };
         let packet = packet.into_owned();
@@ -722,7 +702,7 @@ impl Worker {
                 queue_owner,
             },
         });
-        self.stats.forwarded_packets += 1;
+        self.stats.handed_off_packets += 1;
     }
 
     fn reassembled(
@@ -868,6 +848,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     let pool = Pool::shared();
     let limits = shared.limits;
     let routes = crate::routing::RouteCache::new(&context.ingress.ports.router);
+    let stats = Statistics::new(id, context.ingress.link().statistics.clone());
     let mut worker = Worker {
         id,
         context,
@@ -890,15 +871,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         routes,
         generation: Generation::default(),
         stopping: false,
-        stats: Statistics {
-            queue: id,
-            received_packets: 0,
-            received_bytes: 0,
-            forwarded_packets: 0,
-            processed_packets: 0,
-            capacity_drops: 0,
-            forwarding_drops: 0,
-        },
+        stats,
     };
     let mut decoder = Decoder::new(shared.reassembly.clone());
     let mut buffer = crate::ReceiveBuffer::new(worker.pool.clone());
@@ -1063,6 +1036,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         // Never wait for another read to deliver the last segment of a burst.
         worker.flush_transit();
         worker.flush_remote();
+        worker.stats.publish();
         if std::mem::take(&mut worker.woke_peer) {
             yield_to_peer().await;
             turns = 0;

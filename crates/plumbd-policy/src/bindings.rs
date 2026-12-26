@@ -107,6 +107,7 @@ mod generated {
             "plumbd:policy/types.[method]inbound.drain": store | trappable,
             "plumbd:policy/types.[method]inbound.abort": store | trappable,
             "plumbd:policy/types.[method]ip-stack.id": trappable,
+            "plumbd:policy/types.[method]ip-stack.statistics": trappable,
             "plumbd:policy/types.[method]ip-stack.duplicate": trappable,
             "plumbd:policy/types.[method]ip-stack.drain": store | trappable,
             "plumbd:policy/types.[method]ip-stack.abort": store | trappable,

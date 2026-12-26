@@ -6,7 +6,7 @@ use crate::{
     endpoint::{run_workers, validate_runtime_params},
     sockets::{IpSockets, Ports},
     transmit::Transmit,
-    worker::Forwarded,
+    worker::{Forwarded, IpStatistics, Slot},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use plumbd_core::{BoxFuture, Context, InboundHandler, TcpCongestionControl, queue};
@@ -226,6 +226,7 @@ pub(crate) struct Egress {
     pub mtu: usize,
     pub dedicated: bool,
     pub congestion_control: TcpCongestionControl,
+    pub statistics: Arc<[Slot]>,
     pub capabilities: Vec<std::sync::OnceLock<crate::tcp::Link>>,
     pub queues: Vec<queue::Sender<Transmit>>,
 }
@@ -267,6 +268,7 @@ impl Egress {
                 mtu: link.mtu,
                 dedicated: link.dedicated,
                 congestion_control: link.congestion_control,
+                statistics: (0..link.queues).map(|_| Slot::default()).collect(),
                 capabilities: (0..link.queues).map(|_| Default::default()).collect(),
                 queues,
             },
@@ -357,6 +359,16 @@ impl IpStack {
             router,
             local: None,
         })
+    }
+
+    pub fn statistics(&self) -> IpStatistics {
+        IpStatistics(
+            self.interfaces
+                .iter()
+                .zip(&self.ports.links)
+                .map(|(interface, link)| (interface.id(), link.statistics.clone()))
+                .collect(),
+        )
     }
 
     pub fn router(&self) -> Router {

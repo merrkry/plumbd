@@ -169,6 +169,20 @@ host_handle!(
     HostIpStackWithStore,
     IpStack,
     types::IpStackId;
+    fn statistics(&mut self, stack: Resource<IpStack>) -> wasmtime::Result<Vec<types::IpWorkerMetrics>> {
+        Ok(self.table.get(&stack)?.statistics().snapshot().into_iter().map(|m| types::IpWorkerMetrics {
+            interface_id: m.interface.into(),
+            queue: m.queue as u32,
+            received_packets: m.received_packets,
+            received_bytes: m.received_bytes,
+            forwarded_packets: m.forwarded_packets,
+            forwarding_drops: m.forwarding_drops,
+            processed_packets: m.processed_packets,
+            capacity_drops: m.capacity_drops,
+            handed_off_packets: m.handed_off_packets,
+            handoff_drops: m.handoff_drops,
+        }).collect())
+    };
     fn outbound(&mut self, stack: Resource<IpStack>) -> Result<Resource<Outbound>, types::EngineError> {
         let outbound = borrow_handle(&self.table, &stack)?.outbound().map_err(map_engine_error)?;
         self.push(outbound)
@@ -787,6 +801,32 @@ impl wit_engine::Host for PolicyState {
         Ok(())
     }
 
+    fn dial_statistics(&mut self, protocol: types::TransportProtocol) -> types::DialMetrics {
+        let m = self.engine.dials().snapshot(match protocol {
+            types::TransportProtocol::Tcp => plumbd_core::TransportProtocol::Tcp,
+            types::TransportProtocol::Udp => plumbd_core::TransportProtocol::Udp,
+        });
+        types::DialMetrics {
+            prepared: m.prepared,
+            started: m.started,
+            established: m.established,
+            failed: m.failed,
+            cancelled: m.cancelled,
+            establish_us: m.establish_us,
+        }
+    }
+
+    fn dns_statistics(&mut self) -> types::DnsMetrics {
+        let m = self.engine.dns_statistics();
+        types::DnsMetrics {
+            queries: m.queries,
+            cache_hits: m.cache_hits,
+            inflight_joins: m.inflight_joins,
+            upstream_attempts: m.upstream_attempts,
+            timeouts: m.timeouts,
+        }
+    }
+
     fn dispatch_statistics(&mut self) -> types::DispatchMetrics {
         let m = self.dispatch.snapshot();
         types::DispatchMetrics {
@@ -955,7 +995,12 @@ fn take_conn_with_ctx<C: Send + 'static>(
 fn lazy_conn<C: Send + 'static>(
     store: &mut Access<'_, PolicyState, HasSelf<PolicyState>>,
     target: types::Endpoint,
-    build: impl FnOnce(ConnMeta, mpsc::Sender<network::Dial>, Endpoint) -> C,
+    build: impl FnOnce(
+        &plumbd_engine::DialCounters,
+        ConnMeta,
+        mpsc::Sender<network::Dial>,
+        Endpoint,
+    ) -> C,
 ) -> Result<(Resource<Stored<C>>, StreamReader<wit_engine::Dial>), types::EngineError> {
     let target = endpoint_from_wit(target)?;
     let (tx, rx) = mpsc::channel(1);
@@ -963,7 +1008,7 @@ fn lazy_conn<C: Send + 'static>(
         target: Some(target.clone()),
         ..ConnMeta::default()
     };
-    let conn = build(meta, tx, target);
+    let conn = build(store.get().engine.dials(), meta, tx, target);
     let requests = StreamReader::new(&mut *store, dispatch::Requests(rx)).map_err(stream_error)?;
     let conn = store.get().push_conn(conn)?;
     Ok((conn, requests))
@@ -1258,8 +1303,8 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         mut store: Access<'_, PolicyState, Self>,
         target: types::Endpoint,
     ) -> Result<wit_engine::LazyTcpConnection, types::EngineError> {
-        let (conn, requests) = lazy_conn(&mut store, target, |meta, tx, target| {
-            TcpConn::lazy(meta, move |ctx, lifetime| {
+        let (conn, requests) = lazy_conn(&mut store, target, |dials, meta, tx, target| {
+            dials.track_tcp(TcpConn::lazy(meta, move |ctx, lifetime| {
                 Box::pin(async move {
                     let mut peer = network::dial(&tx, &ctx, types::TransportProtocol::Tcp, &target)
                         .await?
@@ -1268,7 +1313,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
                     let remote = peer.remote_addr();
                     Ok((peer.into_datapath(&ctx).await?, remote))
                 })
-            })
+            }))
         })?;
         Ok(wit_engine::LazyTcpConnection { conn, requests })
     }
@@ -1299,8 +1344,8 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
         mut store: Access<'_, PolicyState, Self>,
         target: types::Endpoint,
     ) -> Result<wit_engine::LazyUdpConnection, types::EngineError> {
-        let (conn, requests) = lazy_conn(&mut store, target, |meta, tx, target| {
-            UdpConn::lazy(meta, move |ctx, lifetime| {
+        let (conn, requests) = lazy_conn(&mut store, target, |dials, meta, tx, target| {
+            dials.track_udp(UdpConn::lazy(meta, move |ctx, lifetime| {
                 Box::pin(async move {
                     let mut peer = network::dial(&tx, &ctx, types::TransportProtocol::Udp, &target)
                         .await?
@@ -1309,7 +1354,7 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
                     let remote = peer.remote_addr();
                     Ok((peer.into_datapath(&ctx).await?, remote))
                 })
-            })
+            }))
         })?;
         Ok(wit_engine::LazyUdpConnection { conn, requests })
     }

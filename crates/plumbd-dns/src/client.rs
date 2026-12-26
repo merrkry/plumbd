@@ -1,7 +1,7 @@
 //! High-level DNS client combining SOA-aware caching and UDP/TCP/DoT/DoH/DoQ upstreams.
 
 use crate::{
-    DnsError, Result,
+    DnsCounters, DnsError, Result,
     cache::{Admission, CacheHandle, PendingQuery, ResponseCache, can_share},
     transport::{ExchangeError, Transport, run_with_deadline},
 };
@@ -10,6 +10,7 @@ use hickory_proto::{
     rr::RecordType,
 };
 use plumbd_core::{AnyDialer, Context, CoreError, Endpoint};
+use std::sync::atomic::Ordering::Relaxed;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
 
@@ -69,6 +70,7 @@ struct DnsClientInner {
     timeout: Duration,
     cache: ResponseCache,
     transport: Transport,
+    counters: Arc<DnsCounters>,
 }
 
 impl DnsClientInner {
@@ -89,6 +91,7 @@ impl DnsClientInner {
             .map_err(|_| CoreError::Closed)?;
         // A previous exchange may have filled the cache since our first miss.
         if let Some(hit) = cache.get(&request) {
+            self.counters.cache_hits.fetch_add(1, Relaxed);
             query.finish(hit);
             return Ok(());
         }
@@ -115,7 +118,11 @@ impl DnsClientInner {
         if Instant::now() >= deadline {
             return Err(DnsError::Timeout);
         }
-        match self.transport.exchange(ctx, request, deadline).await {
+        match self
+            .transport
+            .exchange(ctx, request, deadline, &self.counters)
+            .await
+        {
             Ok(response) => {
                 cache.insert(request, &response);
                 Ok(response)
@@ -154,7 +161,12 @@ impl plumbd_core::ConnectionPool for DnsClient {
 }
 
 impl DnsClient {
-    pub fn new(config: DnsConfig, carrier: Arc<dyn AnyDialer>, owner_ctx: Context) -> Result<Self> {
+    pub fn new(
+        config: DnsConfig,
+        carrier: Arc<dyn AnyDialer>,
+        owner_ctx: Context,
+        counters: Arc<DnsCounters>,
+    ) -> Result<Self> {
         if config.timeout.is_zero() {
             return Err(DnsError::InvalidConfig(
                 "DNS timeout must be positive".into(),
@@ -173,6 +185,7 @@ impl DnsClient {
                 timeout: config.timeout,
                 cache: ResponseCache::new(config.cache_capacity),
                 transport,
+                counters,
             }),
         })
     }
@@ -183,18 +196,26 @@ impl DnsClient {
         if let Some(cause) = ctx.cause() {
             return Err(CoreError::Cancelled(cause).into());
         }
+        let counters = self.counters();
+        counters.queries.fetch_add(1, Relaxed);
         let cache = self.cache();
         if let Some(hit) = cache.get(&request) {
-            return hit;
+            counters.cache_hits.fetch_add(1, Relaxed);
+            return counters.result(hit);
         }
         let deadline = Instant::now() + self.inner.timeout;
         // Keep the transport and subscription futures off the cache-hit path.
-        Box::pin(run_with_deadline(
+        let result = Box::pin(run_with_deadline(
             ctx,
             deadline,
             self.exchange_miss(ctx, request, cache, deadline),
         ))
-        .await
+        .await;
+        counters.result(result)
+    }
+
+    pub(crate) fn counters(&self) -> &DnsCounters {
+        &self.inner.counters
     }
 
     async fn exchange_miss(
@@ -211,7 +232,10 @@ impl DnsClient {
                     self.inner.start(query, request, cache, deadline).await?;
                     return reply.wait().await.ok_or(CoreError::Closed)?;
                 }
-                Admission::Join(reply) => reply,
+                Admission::Join(reply) => {
+                    self.counters().inflight_joins.fetch_add(1, Relaxed);
+                    reply
+                }
             };
             // The caller waiting for a slot may have left before dispatch.
             // A completed upstream failure is a result and is never retried here.

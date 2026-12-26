@@ -429,6 +429,17 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
         assert_eq!(reply.answers.len(), 1);
     }
 
+    assert_eq!(auth.dns_statistics(), Default::default());
+    assert_eq!(
+        engine.dns_statistics(),
+        plumbd_engine::DnsMetrics {
+            queries: 6,
+            cache_hits: 4,
+            upstream_attempts: 2,
+            ..Default::default()
+        }
+    );
+
     // The resolving outbound accepts a domain target.
     let server = Server::new(
         Protocol::Raw {
@@ -479,6 +490,7 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
         ShutdownOutcome::Drained
     );
     assert_eq!(engine.resource_count(), 0);
+    assert_eq!(engine.dns_statistics().cache_hits, 5);
 
     auth.abort().await;
     echo_task.abort();

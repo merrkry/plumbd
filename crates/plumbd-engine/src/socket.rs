@@ -193,14 +193,15 @@ impl TcpSocket {
         if self.local_addr().is_ipv4() != peer.is_ipv4() || peer.port() == 0 {
             return Err(CoreError::Io(io::ErrorKind::InvalidInput.into()).into());
         }
-        let platform = self.0.engine()?.platform.clone();
+        let engine = self.0.engine()?;
+        let platform = engine.platform.clone();
         let (lease, slot) = self.0.resource.into_connection()?;
         let meta = ConnMeta {
             target: Some(Endpoint::Ip(peer)),
             remote_addr: Some(peer),
             resource_id: None,
         };
-        Ok(TcpConn::lazy(meta, move |dial, _| {
+        let conn = TcpConn::lazy(meta, move |dial, _| {
             Box::pin(async move {
                 let socket = slot
                     .upgrade()
@@ -213,7 +214,8 @@ impl TcpSocket {
                 Ok((stream, Some(peer)))
             })
         })
-        .with_lease(lease))
+        .with_lease(lease);
+        Ok(engine.registry.dials.track_tcp(conn))
     }
 
     /// Transfer the reservation. The first successful serve starts listening.
