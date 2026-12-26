@@ -1714,6 +1714,154 @@ async fn outbound_io_preserves_datagrams_and_upgrades_tcp_to_tls() {
     peer.await.unwrap();
 }
 
+async fn https_policy(
+    protocols: Vec<Vec<u8>>,
+) -> (PolicySession, TcpListener, tokio_rustls::TlsAcceptor) {
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let ca = identity.cert.pem();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut env = vec![
+        (
+            "PLUMBD_HTTP_CLIENT".into(),
+            listener.local_addr().unwrap().to_string(),
+        ),
+        ("PLUMBD_TLS_CA".into(), ca.clone()),
+    ];
+    if protocols.iter().any(|p| p == b"h2") {
+        env.push(("PLUMBD_HTTP2".into(), "1".into()));
+    }
+    let config = plumbd_proto::tls::server_config(
+        ca.as_bytes(),
+        identity.signing_key.serialize_pem().as_bytes(),
+        protocols,
+    )
+    .unwrap();
+    let session = start_policy_with(
+        Arc::new(DefaultPlatformHost),
+        PolicyInstanceConfig {
+            env,
+            inherit_stdio: true,
+            allow_direct_network: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    (
+        session,
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+    )
+}
+
+#[tokio::test]
+async fn http_client_reuses_https_with_and_without_http11_alpn() {
+    for protocols in [vec![b"http/1.1".to_vec()], vec![]] {
+        let (instance, listener, acceptor) = https_policy(protocols.clone()).await;
+        let server = async {
+            let mut socket = acceptor
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert_eq!(
+                socket.get_ref().1.alpn_protocol(),
+                protocols.first().map(Vec::as_slice)
+            );
+            for path in ["/default", "/explicit"] {
+                assert_eq!(read_http_request_head_and_body(&mut socket).await.1, path);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+            // Leave keep-alive open until the client's drain closes the socket.
+            assert_eq!(socket.get_mut().0.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(server, instance.wait())
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
+    }
+}
+
+#[tokio::test]
+async fn http_client_multiplexes_h2_and_retires_connections_on_reset_and_drain() {
+    use bytes::Bytes;
+    let (instance, listener, acceptor) =
+        https_policy(vec![b"h2".to_vec(), b"http/1.1".to_vec()]).await;
+    let authority = listener.local_addr().unwrap().to_string();
+    let accept = async || {
+        let tls = acceptor
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        h2::server::handshake(tls).await.unwrap()
+    };
+    let server = async {
+        let mut first = accept().await;
+        // Hold both responses until both entry points have opened streams on this socket.
+        let a = first.accept().await.unwrap().unwrap();
+        let b = first.accept().await.unwrap().unwrap();
+        let mut active = None;
+        for (request, mut reply) in [a, b] {
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert_eq!(request.uri().authority().unwrap().as_str(), authority);
+            assert!(!request.headers().contains_key(http::header::HOST));
+            let mut body = reply.send_response(http::Response::new(()), false).unwrap();
+            match request.uri().path_and_query().unwrap().as_str() {
+                "/active" => active = Some(body),
+                "/explicit?q=1" => body.send_data(Bytes::from_static(b"ok"), true).unwrap(),
+                path => panic!("unexpected path {path}"),
+            }
+        }
+        let mut active = active.unwrap();
+        let (upload, mut reply) = first.accept().await.unwrap().unwrap();
+        assert_eq!(upload.uri().path(), "/upload");
+        let mut response = reply.send_response(http::Response::new(()), false).unwrap();
+        let mut upload = upload.into_body();
+        let remaining = async {
+            let mut data = Vec::new();
+            while let Some(chunk) = upload.data().await {
+                data.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(data, b"after headers");
+            response
+                .send_data(Bytes::from_static(b"received"), true)
+                .unwrap();
+            for _ in 0..2 {
+                let tcp = listener.accept().await.unwrap().0;
+                assert!(acceptor.accept(tcp).await.is_err());
+            }
+            for path in ["/separate", "/other", "/fresh"] {
+                let mut conn = accept().await;
+                let (request, mut reply) = conn.accept().await.unwrap().unwrap();
+                assert_eq!(request.uri().path(), path);
+                reply
+                    .send_response(http::Response::new(()), false)
+                    .unwrap()
+                    .send_data(Bytes::from_static(b"ok"), true)
+                    .unwrap();
+                if path == "/fresh" {
+                    // The original exchange remains usable across the network change.
+                    active.send_data(Bytes::from_static(b"done"), true).unwrap();
+                }
+                // Dropping the trust handle or draining the outbound closes the idle socket.
+                assert!(conn.accept().await.is_none());
+            }
+        };
+        let (_, closed) = tokio::join!(remaining, first.accept());
+        assert!(closed.is_none());
+    };
+    let (_, outcome) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(server, instance.wait())
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
+}
+
 #[tokio::test]
 async fn http_client_reuses_only_idle_connections_on_the_same_outbound() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

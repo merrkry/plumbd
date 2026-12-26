@@ -11,7 +11,7 @@ mod tailscale;
 mod wireguard;
 
 use plumbd_policy_sdk::{
-    Connection, HttpRequest, IncomingRequest, Outcome, PolicyHandler, SessionInfo,
+    Connection, HttpRequest, HttpTarget, IncomingRequest, Outcome, PolicyHandler, SessionInfo,
     default_sniff_config, engine, export_policy, handler, http_client, http_types, process, relay,
     relay_handler, spawn_local, system, types, wit_stream,
 };
@@ -52,7 +52,7 @@ async fn http_send(
         .body(body)
         .map_err(|err| types::EngineError::Other(format!("build http req {path}: {err:?}")))?;
     let resp = match outbound {
-        Some(outbound) => engine::send_http(outbound, req).await,
+        Some(outbound) => engine::send_http(outbound.into(), req).await,
         None => http_client::send(req).await,
     }
     .map_err(|err| types::EngineError::Other(format!("http send {path}: {err:?}")))?;
@@ -139,7 +139,7 @@ async fn check_http_interception(
         }
     }
 
-    engine::set_default_http_outbound(Some(outbound))?;
+    engine::set_default_http_target(Some(&HttpTarget::from(outbound)))?;
 
     let (status, body) = http_send(
         http_types::Method::Get,
@@ -192,7 +192,7 @@ async fn check_http_interception(
     let closed = system().outbound()?;
     closed.clone().abort().await;
     if !matches!(
-        engine::send_http(&closed, invalid_req).await,
+        engine::send_http((&closed).into(), invalid_req).await,
         Err(http_types::ErrorCode::ConnectionTerminated)
     ) {
         return Err(types::EngineError::Other(
@@ -448,6 +448,15 @@ impl PolicyHandler for TestPolicy {
                 .map_err(|e| types::EngineError::Other(format!("{e:?}")));
         }
         if let Some(authority) = env_var("PLUMBD_HTTP_CLIENT") {
+            if let Some(ca) = env_var("PLUMBD_TLS_CA") {
+                return network::https(
+                    outbound,
+                    &authority,
+                    &ca,
+                    env_var("PLUMBD_HTTP2").is_some(),
+                )
+                .await;
+            }
             return network::http(outbound, &authority).await;
         }
         if let Some(target) = env_var("PLUMBD_TLS_TARGET") {
@@ -475,7 +484,7 @@ impl PolicyHandler for TestPolicy {
         } else if env_var("PLUMBD_CONCURRENT_HTTP_AUTHORITY").is_some()
             || env_var("PLUMBD_REPORT_AUTHORITY").is_some()
         {
-            engine::set_default_http_outbound(Some(&outbound))?;
+            engine::set_default_http_target(Some(&HttpTarget::from(&outbound)))?;
         }
         if let Some(tcp_echo_raw) = env_var("PLUMBD_TCP_ECHO") {
             check_tcp_echo(&outbound, &tcp_echo_raw).await?;
@@ -766,7 +775,7 @@ impl PolicyConfig {
         if self.swap_on_second_route && n >= 2 {
             if n == 2 {
                 let next_out = system().outbound()?;
-                engine::set_default_http_outbound(Some(&next_out))?;
+                engine::set_default_http_target(Some(&HttpTarget::from(&next_out)))?;
                 let previous = self.outbound.replace(next_out);
                 if !previous.drain(Some(5_000)).await {
                     return Err(types::EngineError::Other(

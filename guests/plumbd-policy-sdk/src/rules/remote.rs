@@ -1,6 +1,6 @@
 use super::{LoadError, input_limit};
 use crate::{
-    Blob, BlobSlot, HttpRequest, Outbound, engine, http_client,
+    Blob, BlobSlot, HttpRequest, HttpTarget, engine, http_client,
     http_types::{ErrorCode, HeaderError, Method, Response, Scheme},
     storage::StorageError,
 };
@@ -38,7 +38,7 @@ type Result<T> = std::result::Result<T, FetchError>;
 #[derive(Clone)]
 pub struct Remote<'a> {
     url: Url,
-    outbound: Option<&'a Outbound>,
+    target: Option<HttpTarget<'a>>,
     headers: Vec<(String, Vec<u8>)>,
     limit: u64,
 }
@@ -57,14 +57,14 @@ impl<'a> Remote<'a> {
         }
         Ok(Self {
             url,
-            outbound: None,
+            target: None,
             headers: Vec::new(),
             limit: input_limit(),
         })
     }
 
-    pub fn via(mut self, outbound: &'a Outbound) -> Self {
-        self.outbound = Some(outbound);
+    pub fn via(mut self, target: impl Into<HttpTarget<'a>>) -> Self {
+        self.target = Some(target.into());
         self
     }
 
@@ -141,8 +141,8 @@ impl<'a> Remote<'a> {
                 request.headers.set(name, &[value.to_vec()])?;
             }
             let request = request.body(None)?;
-            let response = match self.outbound {
-                Some(outbound) => engine::send_http(outbound, request).await?,
+            let response = match self.target {
+                Some(target) => engine::send_http(target, request).await?,
                 None => http_client::send(request).await?,
             };
             match response.get_status_code() {

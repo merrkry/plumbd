@@ -635,9 +635,9 @@ impl PolicyRuntime {
             wasi,
             http_ctx: WasiHttpCtx::new(),
             http_hooks: PlumbdHttpHooks {
-                pool: Default::default(),
+                builtin: Default::default(),
                 driver_ctx: driver_ctx.clone(),
-                default_outbound: None,
+                default_target: None,
             },
             table: ResourceTable::new(),
             engine: engine.clone(),
