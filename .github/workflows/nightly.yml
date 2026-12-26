@@ -31,6 +31,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+        with:
+          install_args: --include-lazy
       - &cargo-deps
         name: Cache Cargo downloads
         uses: ./.github/actions/cargo-cache
