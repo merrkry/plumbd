@@ -6,6 +6,9 @@ mod interop;
 #[cfg(target_os = "linux")]
 mod netns;
 #[cfg(target_os = "linux")]
+#[path = "../../bench/observer.rs"]
+mod observer;
+#[cfg(target_os = "linux")]
 mod packets;
 #[cfg(target_os = "linux")]
 mod procfs;

@@ -179,7 +179,28 @@ async fn policy_forwards_tcp_and_shuts_down_cleanly_on_sigterm() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_plumbd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_plumbd"));
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    let snapshot = {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let (parent, child) = UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        command
+            .args(["--bench-observer", "events"])
+            .stdin(Stdio::from(OwnedFd::from(child)));
+        move || {
+            use std::io::{BufRead, Write};
+            (&parent).write_all(b"?").unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&parent)
+                .read_line(&mut line)
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        }
+    };
+    let mut child = command
         .args([
             "--log-format",
             "json",
@@ -203,6 +224,8 @@ async fn policy_forwards_tcp_and_shuts_down_cleanly_on_sigterm() {
     assert_eq!(ready["attributes"]["has_stack"], false);
     assert!(ready["attributes"]["handlers"].as_u64().unwrap() >= 1);
     let listen_addr = listening["address"].as_str().unwrap();
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    assert_eq!(snapshot()["counters"]["dispatch_started"], 0);
     let mut client = TcpStream::connect(listen_addr).await.unwrap();
     client.write_all(b"hello-wasi-cli").await.unwrap();
     client.shutdown().await.unwrap();
@@ -210,6 +233,26 @@ async fn policy_forwards_tcp_and_shuts_down_cleanly_on_sigterm() {
     client.read_to_end(&mut resp).await.unwrap();
     assert_eq!(resp, b"hello-wasi-cli");
     drop(client);
+
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    {
+        let sample = snapshot();
+        let counts = &sample["counters"];
+        for key in [
+            "opened",
+            "relay",
+            "dispatch_started",
+            "dispatch_delivered",
+            "dispatch_replies",
+            "dispatch_batches",
+            "tcp_established",
+        ] {
+            assert_eq!(counts[key], 1, "{key}: {sample}");
+        }
+        assert_eq!(counts["tx_bytes"], resp.len());
+        assert_eq!(counts["rx_bytes"], resp.len());
+        assert_eq!(sample["gauges"]["largest_batch"], 1);
+    }
 
     let pid = child.id().unwrap();
     let kill_status = Command::new("kill")

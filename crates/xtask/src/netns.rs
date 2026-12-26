@@ -2,6 +2,7 @@
 //! TUN correctness tests and benchmarks.
 #![cfg(target_os = "linux")]
 
+use crate::observer::Observer;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde_json::Value;
@@ -9,7 +10,10 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Lines, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::unix::process::ExitStatusExt,
+    os::{
+        fd::OwnedFd,
+        unix::{net::UnixStream, process::ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
@@ -334,6 +338,7 @@ pub struct TunDaemonConfig<'a> {
     pub shutdown_timeout: u64,
     pub rust_log: &'a str,
     pub cpu_list: Option<&'a str>,
+    pub observer: Option<Observer>,
 }
 
 impl<'a> TunDaemonConfig<'a> {
@@ -346,6 +351,7 @@ impl<'a> TunDaemonConfig<'a> {
             shutdown_timeout: 10,
             rust_log: "warn,plumbd=info,xtask=info",
             cpu_list: None,
+            observer: None,
         }
     }
 }
@@ -353,6 +359,7 @@ impl<'a> TunDaemonConfig<'a> {
 /// Managed Plumbd daemon process (`plumbd <wasm>` or `xtask tun-fixture`)
 /// with structured JSON stderr event reader and `SIGKILL` cleanup on drop.
 pub struct PlumbdDaemon {
+    pub metrics: Option<UnixStream>,
     child: Child,
     events: mpsc::Receiver<String>,
     _reader: Option<thread::JoinHandle<()>>,
@@ -427,7 +434,7 @@ impl PlumbdDaemon {
                 c
             }
         };
-        Self::spawn_with_cmd(cmd.env("RUST_LOG", cfg.rust_log))
+        Self::spawn_with_cmd(cmd.env("RUST_LOG", cfg.rust_log), cfg.observer)
     }
 
     /// Spawn a TUN daemon, wait for `ip_stack_started` and interface UP, then install TUN routes.
@@ -458,15 +465,29 @@ impl PlumbdDaemon {
             cmd.args(["--env", &format!("{k}={v}")]);
         }
         cmd.arg(policy_wasm).env("RUST_LOG", rust_log);
-        let mut daemon = Self::spawn_with_cmd(&mut cmd)?;
+        let mut daemon = Self::spawn_with_cmd(&mut cmd, None)?;
         daemon.wait_event("inbound_listening", WASI_STARTUP_TIMEOUT)?;
         Ok(daemon)
     }
 
-    fn spawn_with_cmd(cmd: &mut Command) -> Result<Self> {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+    fn spawn_with_cmd(cmd: &mut Command, observer: Option<Observer>) -> Result<Self> {
+        let metrics = if let Some(mode) = observer {
+            let (parent, child) = UnixStream::pair()?;
+            parent.set_read_timeout(Some(Duration::from_secs(5)))?;
+            parent.set_write_timeout(Some(Duration::from_secs(5)))?;
+            cmd.arg("--bench-observer")
+                .arg(
+                    mode.to_possible_value()
+                        .context("missing observer name")?
+                        .get_name(),
+                )
+                .stdin(OwnedFd::from(child));
+            Some(parent)
+        } else {
+            cmd.stdin(Stdio::null());
+            None
+        };
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = cmd.spawn().context("spawn plumbd daemon")?;
         let stderr = child.stderr.take().context("daemon stderr not piped")?;
         let (tx, rx) = mpsc::channel();
@@ -481,6 +502,7 @@ impl PlumbdDaemon {
         Ok(Self {
             child,
             events: rx,
+            metrics,
             _reader: Some(reader),
             captured: Vec::new(),
         })
