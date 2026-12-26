@@ -1315,6 +1315,10 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
     fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
         let _ = self.slot.with(|io| Pin::new(io).consume_chunk(bytes));
     }
+
+    fn prefers_chunk_io(&self) -> bool {
+        self.slot.with(|io| io.prefers_chunk_io()).unwrap_or(false)
+    }
 }
 
 /// Wraps a [`crate::PacketIo`] handle with a [`Context`] using the same
