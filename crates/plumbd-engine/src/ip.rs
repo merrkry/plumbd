@@ -35,6 +35,7 @@ pub struct IpStackBuilder {
 }
 
 pub struct Stack {
+    pub(crate) statistics: plumbd_ip::IpStatistics,
     engine: Weak<EngineInner>,
     pub(crate) sockets: IpSockets,
     router: Router,
@@ -180,7 +181,9 @@ impl IpStackBuilder {
         // Draining entry points stops interception while the stack can
         // still serve outbound calls.
         let intercept = Graceful::new(engine.internal.work());
+        let statistics = stack.statistics();
         let control = Stack {
+            statistics: statistics.clone(),
             intercept: intercept.clone(),
             engine: self.engine,
             sockets: stack.sockets(),
@@ -192,10 +195,7 @@ impl IpStackBuilder {
             engine
                 .registry
                 .register(IpStackId::from_raw, Arc::new(control), Tier::Network)?;
-        let handle = IpStack {
-            handle,
-            statistics: stack.statistics(),
-        };
+        let handle = IpStack { handle, statistics };
         handle.apply(routing)?;
         let graceful = handle.graceful();
         let inputs = intercept.clone();

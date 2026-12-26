@@ -13,6 +13,9 @@ mod wireguard;
 
 #[derive(Debug, Args)]
 pub struct TunFixtureArgs {
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub bench_observer: Option<crate::observer::Observer>,
     /// TUN interface name.
     #[arg(long, default_value = "ptest0")]
     pub name: String,
@@ -118,7 +121,15 @@ pub fn run_tun_fixture(args: TunFixtureArgs) -> Result<()> {
 
         let timeout = Duration::from_secs(args.shutdown_timeout);
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
+        #[cfg(target_os = "linux")]
+        let observer = args.bench_observer;
         let _resources = start(&engine, args).context("start native TUN fixture")?;
+        #[cfg(target_os = "linux")]
+        tokio::select! {
+            () = &mut shutdown_signal => (),
+            result = crate::observer::serve(observer, &engine, |_| {}) => return Ok(result?),
+        }
+        #[cfg(not(target_os = "linux"))]
         shutdown_signal.await;
         tracing::info!(event = "engine_stopping", "fixture stopping");
         let outcome = engine.drain(Some(timeout)).await;

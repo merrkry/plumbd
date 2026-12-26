@@ -98,6 +98,7 @@ impl<'a> Network<'a> {
         runner: RunnerMode,
         mtu: u16,
         cpu_list: Option<&str>,
+        observer: Option<crate::observer::Observer>,
     ) -> Result<(Self, PlumbdDaemon)> {
         ensure!(
             in_isolated_netns()?,
@@ -161,6 +162,7 @@ impl<'a> Network<'a> {
             &TunDaemonConfig {
                 path: TunPath::WireGuard(&settings),
                 cpu_list,
+                observer,
                 ..TunDaemonConfig::new(runner, mtu)
             },
         )?;
@@ -215,7 +217,8 @@ pub(super) fn verify(artifacts: &TunArtifacts, wg: &Path) -> Result<()> {
     for runner in [RunnerMode::Native, RunnerMode::Wasi] {
         for mode in [Mode::Forward, Mode::Proxy, Mode::Between] {
             eprintln!("WireGuard {} via {}", mode.label(), runner.label());
-            let (network, mut daemon) = Network::start(wg, mode, artifacts, runner, 1420, None)?;
+            let (network, mut daemon) =
+                Network::start(wg, mode, artifacts, runner, 1420, None, None)?;
             let mut cases = vec![
                 (CLIENT_V4, REMOTE_V4, "198.18.0.2", None),
                 (CLIENT_V6, REMOTE_V6, "2001:db8::2", None),

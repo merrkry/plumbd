@@ -436,6 +436,7 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
     other.apply(overlapping.clone()).unwrap();
     let stack = builder.start(config).unwrap();
     assert_ne!(stack.id(), other.id());
+    assert_eq!(engine.ip_statistics().len(), 2);
     assert!(stack.apply(overlapping).is_err());
     let mut invalid = stack.routing().unwrap();
     invalid.remove_address(&left, address);
@@ -477,7 +478,13 @@ async fn forwarding_survives_foreign_routes_and_shutdown_of_an_overlapping_stack
     assert_eq!(live[1].interface, right.id());
     assert_eq!(live[1].received_packets, 0);
     assert_eq!(other.statistics().snapshot()[0].received_packets, 0);
+    let views = engine.ip_statistics();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].0, stack.id());
+    assert_eq!(views[0].1.snapshot(), live);
     assert_eq!(engine.drain(None).await, ShutdownOutcome::Drained);
+    assert!(engine.ip_statistics().is_empty());
+    assert_eq!(views[0].1.snapshot(), live);
     assert_eq!(stack.statistics().snapshot(), live);
     assert_eq!(engine.resource_count(), 0);
 }

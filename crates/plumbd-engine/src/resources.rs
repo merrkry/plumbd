@@ -590,6 +590,18 @@ impl Registry {
         self.state.lock().entries.len()
     }
 
+    pub(crate) fn ip_statistics(&self) -> Vec<(IpStackId, plumbd_ip::IpStatistics)> {
+        self.state
+            .lock()
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| {
+                let stack = entry.payload.downcast_ref::<Arc<crate::ip::Stack>>()?;
+                Some((IpStackId(id), stack.statistics.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn inbound_address(&self, id: InboundId) -> Option<SocketAddr> {
         let state = self.state.lock();
         let entry = state.entries.get(&id.0)?;

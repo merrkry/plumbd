@@ -1,3 +1,6 @@
+#[cfg(all(target_os = "linux", feature = "bench"))]
+mod observer;
+
 use clap::{Parser, ValueEnum};
 use plumbd_core::{Context, DefaultPlatformHost, ShutdownOutcome};
 use plumbd_policy::{PolicyInstanceConfig, PolicyRuntime, PolicySource, PreopenedDir};
@@ -38,6 +41,9 @@ struct Cli {
     /// Host log format on stderr. RUST_LOG controls filtering.
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    #[arg(long, hide = true)]
+    bench_observer: Option<observer::Observer>,
     /// Print licenses, third-party notices and source locations.
     #[arg(long, exclusive = true)]
     licenses: bool,
@@ -121,12 +127,16 @@ async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
     let mut signals = ShutdownSignals::install()?;
     let runtime = PolicyRuntime::new(Default::default()).map_err(|e| e.to_string())?;
     let (startup, cancel) = Context::root();
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    let inherit_stdio = cli.bench_observer.is_none();
+    #[cfg(not(all(target_os = "linux", feature = "bench")))]
+    let inherit_stdio = true;
     let config = PolicyInstanceConfig {
         args: std::iter::once(policy.to_string_lossy().into_owned())
             .chain(cli.args)
             .collect(),
         env: cli.envs,
-        inherit_stdio: true,
+        inherit_stdio,
         preopened_dirs: cli.preopens,
         storage: cli.storage,
         ..Default::default()
@@ -150,8 +160,32 @@ async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
         }
         result = &mut start => result.map_err(|e| e.to_string())?,
     };
+    let wait = session.wait();
+    #[cfg(all(target_os = "linux", feature = "bench"))]
+    let wait = async {
+        let observe = observer::serve(cli.bench_observer, session.engine(), |sample| {
+            let d = session.dispatch_statistics();
+            sample.gauges.largest_batch = Some(d.largest_batch);
+            sample.counters.extend([
+                ("dispatch_started".into(), d.started),
+                ("dispatch_queued".into(), d.queued),
+                ("dispatch_queue_full".into(), d.queue_full),
+                ("dispatch_capacity_wait_us".into(), d.capacity_wait_us),
+                ("dispatch_delivered".into(), d.delivered),
+                ("dispatch_delivery_us".into(), d.delivery_us),
+                ("dispatch_replies".into(), d.replies),
+                ("dispatch_reply_us".into(), d.reply_us),
+                ("dispatch_cancelled".into(), d.cancelled),
+                ("dispatch_batches".into(), d.batches),
+            ]);
+        });
+        tokio::select! {
+            result = wait => result,
+            result = observe => Err(plumbd_policy::PolicyError::Execution(format!("benchmark channel closed: {result:?}"))),
+        }
+    };
     let outcome = tokio::select! {
-        result = session.wait() => result,
+        result = wait => result,
         () = signals.next() => {
             tracing::info!(event = "engine_stopping", "engine stopping");
             let (deadline, _cancel) = Context::root().0.with_timeout(cli.shutdown_timeout);

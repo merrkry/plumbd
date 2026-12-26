@@ -7,11 +7,12 @@ use crate::{
     interop::wireguard::paths::{self, Mode, Network},
     netns::{
         CLIENT_V4, CLIENT_V6, ControlledTraffic, PlumbdDaemon, REMOTE_V4, REMOTE_V6, RunnerMode,
-        TUN_NAME, TunArtifacts, TunDaemonConfig, available_cpus, build_e2e_artifacts,
+        TUN_NAME, TunArtifacts, TunDaemonConfig, available_cpus, build_e2e_policy_wasm,
         command_with_cpu_pin, configure_isolated_network, configure_tun_routes, in_isolated_netns,
         reexec_in_isolated_netns, resolve_cpu_partitions, send_sigterm_pid, thread_siblings,
         wait_tun_removed,
     },
+    observer::{Gauges, Observer, Snapshot},
     packets::PacketInjector,
     procfs::{PeakSampler, ResourceSummary, sample_pid},
 };
@@ -23,6 +24,7 @@ use std::{
     collections::BTreeMap,
     fmt, fs,
     net::IpAddr,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -39,13 +41,21 @@ pub enum BenchProfile {
     Smoke,
     Quick,
     Full,
+    /// Rotate no subscriber, a live event reader and a stalled reader at MTU 1500.
+    Observe,
 }
 
 #[derive(Debug, Args)]
 pub struct BenchArgs {
-    /// Benchmark profile (`smoke`, `quick`, `full`).
+    /// Benchmark profile.
     #[arg(long, value_enum, default_value_t = BenchProfile::Quick)]
     pub profile: BenchProfile,
+    /// Run one event configuration (default: none, or all three for observe).
+    #[arg(long, value_enum, conflicts_with = "udp_churn_check")]
+    pub observer: Option<Observer>,
+    /// Isolate one named workload in this profile for profiling or reruns.
+    #[arg(long, conflicts_with = "udp_churn_check")]
+    pub case: Option<String>,
     /// Runner mode for the Plumbd candidate (`wasi` default, or `native` fixture).
     #[arg(long, value_enum, default_value_t = RunnerMode::Wasi)]
     pub runner: RunnerMode,
@@ -55,7 +65,7 @@ pub struct BenchArgs {
     /// Run the dedicated 64-port ephemeral UDP churn regression check instead of standard benchmarks.
     #[arg(long, default_value_t = false)]
     pub udp_churn_check: bool,
-    /// Build release binaries (enabled automatically for `quick`/`full` profiles; `smoke` and
+    /// Build release binaries (enabled automatically for `quick`, `full` and `observe` profiles; `smoke` and
     /// `--udp-churn-check` default to debug unless `--release` is passed).
     #[arg(long, default_value_t = false)]
     pub release: bool,
@@ -198,14 +208,56 @@ struct MergedHistogram {
     max: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
+struct InternalMetrics {
+    delta: BTreeMap<String, u64>,
+    before: Gauges,
+    after: Gauges,
+}
+
+fn snapshot(mut socket: &UnixStream) -> Result<Snapshot> {
+    use std::io::{BufRead, BufReader, Write};
+    socket
+        .write_all(b"?")
+        .context("request benchmark snapshot")?;
+    let mut line = String::new();
+    BufReader::new(socket)
+        .read_line(&mut line)
+        .context("receive benchmark snapshot")?;
+    serde_json::from_str(&line).context("decode benchmark snapshot")
+}
+
+impl InternalMetrics {
+    fn between(before: Snapshot, after: Snapshot) -> Result<Self> {
+        ensure!(
+            before.counters.keys().eq(after.counters.keys()),
+            "benchmark counters changed"
+        );
+        let mut delta = after.counters;
+        for (name, value) in &mut delta {
+            *value = value
+                .checked_sub(before.counters[name])
+                .with_context(|| format!("benchmark counter {name} decreased"))?;
+        }
+        Ok(Self {
+            delta,
+            before: before.gauges,
+            after: after.gauges,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct SampleMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    internal: Option<InternalMetrics>,
     window_seconds: f64,
     wall_seconds: f64,
     active_seconds: f64,
     confirmed_bytes: u64,
     bytes_per_second: f64,
     operations: u64,
+    tcp_connections: u64,
     operations_per_second: f64,
     udp_sent: u64,
     udp_received: u64,
@@ -214,7 +266,7 @@ struct SampleMetrics {
     latency_us_by_kind: BTreeMap<String, MergedHistogram>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 struct SampleRecord {
     case: String,
     mtu: u16,
@@ -406,6 +458,16 @@ fn cases_for(
             3000,
             5,
         ),
+        BenchProfile::Observe => {
+            let (_, mut cases, warmup, dur, reps) = cases_for(BenchProfile::Quick, wireguard);
+            cases.retain(|c| {
+                matches!(
+                    c.name,
+                    "tcp-bulk-4" | "tcp-churn" | "tcp-sparse" | "udp-paced"
+                )
+            });
+            (vec![1500], cases, warmup, dur, reps)
+        }
         BenchProfile::Full => {
             let (_, mut cases, warmup, dur, reps) = cases_for(BenchProfile::Quick, wireguard);
             cases.extend([
@@ -428,10 +490,39 @@ fn cases_for(
 }
 
 pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
+    let rotate = args.profile == BenchProfile::Observe && args.observer.is_none();
+    ensure!(
+        !rotate || args.sing_box.is_none(),
+        "select one --observer for sing-box comparisons"
+    );
+    let (mtus, mut cases, def_warmup, def_dur, def_reps) = cases_for(args.profile, args.wireguard);
+    if let Some(name) = &args.case {
+        cases.retain(|c| c.name == name);
+        ensure!(
+            !cases.is_empty(),
+            "case {name} is absent from {:?}",
+            args.profile
+        );
+    }
     let use_release =
         args.release || (args.profile != BenchProfile::Smoke && !args.udp_churn_check);
     if !in_isolated_netns()? {
-        let _ = build_e2e_artifacts(root, use_release)?;
+        // Use the same feature set and generator binary for both runners.
+        let mut build = vec![
+            "build",
+            "--locked",
+            "-p",
+            "plumbd-tun-traffic",
+            "-p",
+            "plumbd-cli",
+            "--features",
+            "plumbd-cli/bench",
+        ];
+        if use_release {
+            build.extend(["-p", "xtask", "--release"]);
+        }
+        crate::exec(root, "cargo", &build)?;
+        build_e2e_policy_wasm(root, use_release)?;
         return reexec_in_isolated_netns();
     }
 
@@ -453,6 +544,22 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         None => args.runner.label().to_owned(),
     };
 
+    let observers = if rotate {
+        vec![Observer::None, Observer::Events, Observer::Lagged]
+    } else {
+        vec![args.observer.unwrap_or(Observer::None)]
+    };
+    let candidates: Vec<_> = observers
+        .into_iter()
+        .map(|mode| {
+            let label = match mode {
+                Observer::None => candidate.clone(),
+                Observer::Events => format!("{candidate}-events"),
+                Observer::Lagged => format!("{candidate}-lagged"),
+            };
+            (label, Some(mode))
+        })
+        .collect();
     let (daemon_cpus, generator_cpus) = resolve_cpu_partitions(
         &available_cpus(),
         args.daemon_cpus.as_deref(),
@@ -460,7 +567,6 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
         thread_siblings,
     );
 
-    let (mtus, cases, def_warmup, def_dur, def_reps) = cases_for(args.profile, args.wireguard);
     let warmup_ms = args.warmup_ms.unwrap_or(def_warmup);
     let duration_ms = args.duration_ms.unwrap_or(def_dur);
     let repetitions = args.repetitions.unwrap_or(def_reps);
@@ -501,16 +607,15 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
     for mtu in mtus {
         for case in &cases {
             for rep in 0..repetitions {
-                let mut order: Vec<&str> = vec![&candidate];
+                let mut order = candidates.clone();
                 if args.sing_box.is_some() && !case.malformed {
-                    order.push("sing-box");
-                    if rep % 2 == 1 {
-                        order.reverse();
-                    }
+                    order.push(("sing-box".to_owned(), None));
                 }
+                let shift = rep % order.len();
+                order.rotate_left(shift);
                 let seed = args.seed.wrapping_add(rep as u64);
 
-                for impl_name in order {
+                for (impl_name, observer) in order {
                     let warmup_port = next_port;
                     next_port = next_port.wrapping_add(1);
                     let measure_port = if case.uses_tcp() {
@@ -529,7 +634,8 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
                         case.name
                     );
                     let spec = SampleSpec {
-                        impl_name,
+                        impl_name: &impl_name,
+                        observer,
                         mtu,
                         case,
                         warmup_port,
@@ -563,7 +669,7 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
                             samples.push(SampleRecord {
                                 case: case.name.to_owned(),
                                 mtu,
-                                implementation: impl_name.to_owned(),
+                                implementation: impl_name,
                                 repetition: rep,
                                 seed,
                                 status: SampleStatus::Error,
@@ -580,13 +686,13 @@ pub fn run(root: &Path, args: BenchArgs) -> Result<()> {
     }
 
     let summaries = summarize_samples(&samples);
-    let comparisons = if use_release {
-        compute_comparisons(&samples, &candidate)
+    let comparisons = if use_release && args.sing_box.is_some() {
+        compute_comparisons(&samples, &candidates[0].0)
     } else {
         Vec::new()
     };
     let report = json!({
-        "schema_version": 3,
+        "schema_version": 4,
         "runner": candidate,
         "release": use_release,
         "daemon_cpus": daemon_cpus,
@@ -631,6 +737,7 @@ struct BenchRunner<'a> {
 
 struct SampleSpec<'a> {
     impl_name: &'a str,
+    observer: Option<Observer>,
     mtu: u16,
     case: &'a BenchCase,
     warmup_port: u16,
@@ -647,11 +754,12 @@ struct TrafficRun<'a> {
     duration_ms: u64,
     seed: u64,
     inject_malformed: bool,
+    channel: Option<&'a UnixStream>,
 }
 
 impl BenchRunner<'_> {
     fn run_single_sample(&self, spec: &SampleSpec<'_>) -> Result<SampleRecord> {
-        let sample = if spec.impl_name == "sing-box" {
+        let sample = if spec.observer.is_none() {
             let sb_path = self
                 .args
                 .sing_box
@@ -665,7 +773,7 @@ impl BenchRunner<'_> {
                 }
             };
             configure_tun_routes(TUN_NAME)?;
-            let res = self.measure_sample(sb.pid(), None, spec);
+            let res = self.measure_sample(sb.pid(), None, None, spec);
             sb.stop();
             wait_tun_removed(TUN_NAME, Duration::from_secs(5))?;
             res?
@@ -678,6 +786,7 @@ impl BenchRunner<'_> {
                     self.args.runner,
                     spec.mtu,
                     self.daemon_cpus,
+                    spec.observer,
                 )?;
                 (Some(network), daemon)
             } else {
@@ -685,12 +794,17 @@ impl BenchRunner<'_> {
                     self.artifacts,
                     &TunDaemonConfig {
                         cpu_list: self.daemon_cpus,
+                        observer: spec.observer,
                         ..TunDaemonConfig::new(self.args.runner, spec.mtu)
                     },
                 )?;
                 (None, daemon)
             };
-            let res = self.measure_sample(daemon.pid(), network.as_ref(), spec);
+            let channel = daemon
+                .metrics
+                .as_ref()
+                .context("missing benchmark channel")?;
+            let res = self.measure_sample(daemon.pid(), Some(channel), network.as_ref(), spec);
             let stop_res = daemon.stop_graceful(Duration::from_secs(15));
             let remove_res = if self.args.wireguard == Some(Mode::Between) {
                 Ok(())
@@ -716,6 +830,7 @@ impl BenchRunner<'_> {
     fn measure_sample(
         &self,
         daemon_pid: u32,
+        channel: Option<&UnixStream>,
         network: Option<&Network<'_>>,
         spec: &SampleSpec<'_>,
     ) -> Result<SampleRecord> {
@@ -728,6 +843,7 @@ impl BenchRunner<'_> {
                 duration_ms: self.warmup_ms,
                 seed: spec.seed.wrapping_add(1_000_000),
                 inject_malformed: false,
+                channel: None,
             })?;
         }
         let before = network.map(Network::transfers).transpose()?;
@@ -739,6 +855,7 @@ impl BenchRunner<'_> {
             duration_ms: self.duration_ms,
             seed: spec.seed,
             inject_malformed: spec.case.malformed,
+            channel,
         })?;
         if let (Some(network), Some(before)) = (network, before) {
             network.check_transfers(&before, metrics.confirmed_bytes)?;
@@ -805,6 +922,7 @@ impl BenchRunner<'_> {
         let mut traffic = ControlledTraffic::spawn(cmd)?;
         let gen_pid = traffic.pid();
 
+        let before = run.channel.map(snapshot).transpose()?;
         let daemon_before = sample_pid(run.daemon_pid)?;
         let gen_before = sample_pid(gen_pid)?;
         let daemon_sampler = PeakSampler::start(run.daemon_pid, daemon_before);
@@ -832,9 +950,13 @@ impl BenchRunner<'_> {
 
         let daemon_after = sample_pid(run.daemon_pid)?;
         let gen_after = sample_pid(gen_pid)?;
+        let after = run.channel.map(snapshot).transpose()?;
         traffic.finish()?;
 
-        let metrics = compute_metrics(&complete, wall_seconds)?;
+        let mut metrics = compute_metrics(&complete, wall_seconds)?;
+        if let Some((before, after)) = before.zip(after) {
+            metrics.internal = Some(InternalMetrics::between(before, after)?);
+        }
         let daemon_res = daemon_sampler.finish(
             daemon_before,
             daemon_after,
@@ -946,6 +1068,7 @@ fn compute_metrics(complete: &Value, wall_seconds: f64) -> Result<SampleMetrics>
 
     let mut confirmed_bytes = 0u64;
     let mut operations = 0u64;
+    let mut tcp_connections = 0u64;
     let mut udp_sent = 0u64;
     let mut udp_received = 0u64;
     let mut buckets_by_kind: BTreeMap<String, BTreeMap<u64, u64>> = BTreeMap::new();
@@ -963,14 +1086,31 @@ fn compute_metrics(complete: &Value, wall_seconds: f64) -> Result<SampleMetrics>
         };
         confirmed_bytes = confirmed_bytes.saturating_add(confirmed);
         operations = operations.saturating_add(flow["operations"].as_u64().unwrap_or(0));
-        if is_udp {
+        if !is_udp {
+            tcp_connections += flow["connections"]
+                .as_u64()
+                .context("missing TCP connection count")?;
+        } else {
             udp_sent = udp_sent.saturating_add(flow["sent_datagrams"].as_u64().unwrap_or(0));
             udp_received =
                 udp_received.saturating_add(flow["received_datagrams"].as_u64().unwrap_or(0));
         }
 
-        if let Some(buckets) = flow["latency_us"]["buckets"].as_array() {
-            let entry = buckets_by_kind.entry(kind).or_default();
+        for field in [
+            "latency_us",
+            "connect_us",
+            "first_response_us",
+            "scheduled_latency_us",
+        ] {
+            let Some(buckets) = flow[field]["buckets"].as_array().filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            let label = if field == "latency_us" {
+                kind.clone()
+            } else {
+                format!("{kind}.{field}")
+            };
+            let entry = buckets_by_kind.entry(label).or_default();
             for pair in buckets {
                 if let (Some(upper), Some(cnt)) = (
                     pair.get(0).and_then(Value::as_u64),
@@ -988,12 +1128,14 @@ fn compute_metrics(complete: &Value, wall_seconds: f64) -> Result<SampleMetrics>
     }
 
     Ok(SampleMetrics {
+        internal: None,
         window_seconds,
         wall_seconds,
         active_seconds,
         confirmed_bytes,
         bytes_per_second: confirmed_bytes as f64 / window_seconds,
         operations,
+        tcp_connections,
         operations_per_second: operations as f64 / window_seconds,
         udp_sent,
         udp_received,
@@ -1212,6 +1354,76 @@ fn write_csv(path: &Path, samples: &[SampleRecord]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_reader_reports_loss_without_losing_sessions_or_counting_warmup() {
+        use plumbd_core::{DefaultPlatformHost, Endpoint, UdpFlow};
+        use plumbd_engine::{Engine, Relay};
+        use std::sync::Arc;
+
+        let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
+        let (parent, child) = UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let host = engine.clone();
+        let task = tokio::spawn(async move {
+            crate::observer::observe(child, Observer::Lagged, &host, |_| {})
+                .await
+                .unwrap();
+        });
+        let (ctx, _cancel) = plumbd_core::Context::root();
+        let outbound = engine.system().outbound().unwrap();
+        let route = async |count| {
+            for _ in 0..count {
+                let (_peer, mut flow) = UdpFlow::pair(1024);
+                engine
+                    .handle_udp(
+                        &ctx,
+                        Relay::new(outbound.clone()),
+                        None,
+                        Endpoint::Ip("127.0.0.1:1234".parse().unwrap()),
+                        &mut flow,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let read = || tokio::task::block_in_place(|| snapshot(&parent).unwrap());
+        read();
+        route(500).await;
+        let before = read();
+        route(400).await;
+        let after = read();
+        task.abort();
+        let sample = InternalMetrics::between(before, after).unwrap();
+        assert_eq!(sample.delta["opened"], 400);
+        assert_eq!(sample.delta["returned"], 400);
+        assert!(sample.delta["events_skipped"] > 0);
+        assert_eq!(
+            sample.delta["events_received"] + sample.delta["events_skipped"],
+            1200
+        );
+        assert!(sample.after.largest_batch.is_none());
+    }
+
+    #[test]
+    fn window_keeps_gauges_and_rejects_counter_resets() {
+        let sample = |opened, active, largest_batch| Snapshot {
+            counters: BTreeMap::from([("opened".into(), opened)]),
+            gauges: Gauges {
+                active,
+                largest_batch: Some(largest_batch),
+                ..Default::default()
+            },
+        };
+        let metrics = InternalMetrics::between(sample(18, 8, 6), sample(20, 1, 6)).unwrap();
+        assert_eq!(metrics.delta["opened"], 2);
+        assert_eq!((metrics.before.active, metrics.after.active), (8, 1));
+        assert_eq!(metrics.after.largest_batch, Some(6));
+        let error = InternalMetrics::between(sample(18, 8, 6), sample(1, 1, 1)).unwrap_err();
+        assert!(error.to_string().contains("opened decreased"));
+    }
 
     #[test]
     fn merged_histogram_computes_exact_quantiles_across_buckets() {

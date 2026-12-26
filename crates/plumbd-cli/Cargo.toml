@@ -8,6 +8,21 @@ publish.workspace = true
 name = "plumbd"
 path = "src/main.rs"
 
+[features]
+bench = [
+  "dep:plumbd-engine",
+  "dep:serde",
+  "dep:serde_json",
+  "tokio/net",
+  "tokio/sync",
+  "tokio/io-util",
+]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+plumbd-engine = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
 [dependencies]
 clap.workspace = true
 jiff.workspace = true

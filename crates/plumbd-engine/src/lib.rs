@@ -217,6 +217,12 @@ impl Engine {
         self.inner.dns.snapshot()
     }
 
+    /// Read-only views of registered stacks, including those owned by a policy.
+    /// Keeping a view preserves the final counters without keeping the stack alive.
+    pub fn ip_statistics(&self) -> Vec<(IpStackId, IpStatistics)> {
+        self.inner.registry.ip_statistics()
+    }
+
     pub fn sessions(&self) -> Vec<SessionSnapshot> {
         self.inner.sessions.list()
     }
