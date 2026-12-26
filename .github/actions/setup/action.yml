@@ -1,11 +1,16 @@
 name: Set up build tools
 description: Install pinned tools and configure Cargo for CI.
+inputs:
+  install_args:
+    description: Arguments to pass to mise install.
+    default: ""
 runs:
   using: composite
   steps:
     - uses: jdx/mise-action@v5
       with:
         version: 2026.12.7
+        install_args: ${{ inputs.install_args }}
     - name: Configure Cargo
       shell: bash
       run: |

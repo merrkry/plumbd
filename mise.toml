@@ -1,6 +1,6 @@
 [tools]
 rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "wasm32-wasip3" }
-"github:EmbarkStudios/cargo-about" = { version = "0.9.3", lazy = true, lazy_bins = ["cargo-about"] }
+"github:EmbarkStudios/cargo-about" = "0.9.3"
 
 actionlint = { version = "1.7.12", lazy = true }
 "github:EmbarkStudios/cargo-deny" = { version = "0.22.3", lazy = true, lazy_bins = ["cargo-deny"] }
