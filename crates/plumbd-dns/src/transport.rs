@@ -840,44 +840,21 @@ pub(crate) struct DoqTransport {
 
 impl DoqTransport {
     async fn dial(&self, ctx: &Context) -> Result<quinn::Connection> {
-        // An unpolled exchange can retain Quinn's socket past peer close.
-        let (carrier_ctx, close_carrier) = ctx.scoped_child();
-        let flow = self
-            .carrier
-            .dial_udp(&carrier_ctx, &self.server)
-            .await?
-            .into_datapath(&carrier_ctx)
-            .await?;
-
-        let remote_addr = carrier_remote_addr(&self.server);
-        let (endpoint, connection, on_closed) = connect_carrier(
+        let pool = Arc::downgrade(&self.pool);
+        Ok(connect_carrier(
             ctx,
-            flow,
-            remote_addr,
+            async |ctx| self.carrier.dial_udp(ctx, &self.server).await,
+            carrier_remote_addr(&self.server),
             &self.sni,
             self.client_cfg.clone(),
             |sock| Arc::new(sock),
+            move |closed| {
+                if let Some(pool) = pool.upgrade() {
+                    pool.evict_if(|conn| conn.stable_id() == closed.stable_id());
+                }
+            },
         )
-        .await?;
-
-        let watch_conn = connection.clone();
-        let watch_ctx = ctx.clone();
-        let pool = Arc::downgrade(&self.pool);
-        ctx.spawn_cooperative(async move {
-            let reason = tokio::select! {
-                _ = watch_ctx.cancelled() => b"cancelled".as_slice(),
-                () = on_closed.wait() => b"carrier closed",
-                _ = watch_conn.closed() => b"peer closed",
-            };
-            watch_conn.close(0u32.into(), reason);
-            endpoint.close(0u32.into(), reason);
-            drop(close_carrier);
-            if let Some(pool) = pool.upgrade() {
-                pool.evict_if(|conn| conn.stable_id() == watch_conn.stable_id());
-            }
-        })
-        .map_err(CoreError::Cancelled)?;
-        Ok(connection)
+        .await?)
     }
 
     async fn exchange(self: &Arc<Self>, exchange: Exchange<'_>, wire: &[u8]) -> ExchangeResult {

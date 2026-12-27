@@ -148,49 +148,24 @@ where
     }
 
     async fn dial_session(&self, sess_ctx: &Context) -> Result<ActiveSession> {
-        // A retained Quinn stream can keep its socket alive past peer close.
-        let (carrier_ctx, close_carrier) = sess_ctx.scoped_child();
-        let udp_flow = self
-            .carrier
-            .dial_udp(&carrier_ctx, &self.server)
-            .await?
-            .into_datapath(&carrier_ctx)
-            .await?;
-
-        let obfs_password = self.obfs_password.as_deref();
-        let (endpoint, connection, carrier_closed) = connect_carrier(
+        let pool = Arc::downgrade(&self.pool);
+        let connection = connect_carrier(
             sess_ctx,
-            udp_flow,
+            async |ctx| self.carrier.dial_udp(ctx, &self.server).await,
             self.quinn_remote,
             &self.sni,
             self.quinn_cfg.clone(),
-            move |sock| match obfs_password {
+            |sock| match self.obfs_password.as_deref() {
                 Some(pwd) => Arc::new(SalamanderSocket::wrap(sock, pwd)),
                 None => Arc::new(sock),
             },
+            move |closed| {
+                if let Some(pool) = pool.upgrade() {
+                    pool.evict_if(|s| s.connection.stable_id() == closed.stable_id());
+                }
+            },
         )
         .await?;
-
-        // Owner cancellation must close Quinn even if a detached stream
-        // still holds its own Connection reference.
-        let watcher_conn = connection.clone();
-        let watcher_pool = Arc::downgrade(&self.pool);
-        let watcher_ctx = sess_ctx.clone();
-        sess_ctx
-            .spawn_cooperative(async move {
-                let reason = tokio::select! {
-                    _ = watcher_ctx.cancelled() => b"cancelled".as_slice(),
-                    () = carrier_closed.wait() => b"carrier closed",
-                    _ = watcher_conn.closed() => b"peer closed",
-                };
-                watcher_conn.close(0u32.into(), reason);
-                endpoint.close(0u32.into(), reason);
-                drop(close_carrier);
-                if let Some(pool) = watcher_pool.upgrade() {
-                    pool.evict_if(|s| s.connection.stable_id() == watcher_conn.stable_id());
-                }
-            })
-            .map_err(CoreError::Cancelled)?;
 
         let (mut h3_driver, mut h3_sender) =
             h3::client::new(h3_quinn::Connection::new(connection.clone()))
