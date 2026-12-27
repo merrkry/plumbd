@@ -624,8 +624,7 @@ pub(crate) struct Registry {
     pub(crate) dials: DialCounters,
     root: Context,
     pub(crate) handler_work: Context,
-    services: Context,
-    stop_services: CancelHandle,
+    services: CancelHandle,
     pool_reset: watch::Sender<()>,
     next_id: AtomicU64,
     state: Mutex<State>,
@@ -633,13 +632,12 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(crate) fn new(root: Context) -> Arc<Self> {
-        let (services, stop_services) = root.child();
+        let (_, services) = root.child();
         Arc::new(Self {
             dials: Default::default(),
             handler_work: root.child().0,
             root,
             services,
-            stop_services,
             pool_reset: watch::Sender::new(()),
             next_id: AtomicU64::new(0),
             state: Mutex::new(State {
@@ -693,7 +691,7 @@ impl Registry {
                     info: entry.info,
                     draining: entry.draining
                         || !entry.control.graceful.is_admitting()
-                        || self.services.is_cancelled(),
+                        || self.services.ctx().is_cancelled(),
                     active_work: entry.control.graceful.work().active_work() as u64,
                 })
                 .collect(),
@@ -802,7 +800,10 @@ impl Registry {
                 _resource_drain: graceful
                     .admission()
                     .after_cancel(move |_| resource.begin_drain()),
-                _engine_drain: self.services.after_cancel(move |_| engine.begin_drain()),
+                _engine_drain: self
+                    .services
+                    .ctx()
+                    .after_cancel(move |_| engine.begin_drain()),
                 control: control.clone(),
             }
         });
@@ -888,7 +889,7 @@ impl Registry {
                 id: I::new(raw),
                 value: weak,
                 control,
-                services: self.services.clone(),
+                services: self.services.ctx().clone(),
                 _stack_drain: stack_drain,
             }),
         })
@@ -963,7 +964,7 @@ impl Registry {
         // Registered handlers can hold idle connections. Release them before
         // waiting for leases, then stop pooling while accepted work finishes.
         self.begin_drain(ResourceTier::Handler).await;
-        self.stop_services.cancel_with(CancelCause::Draining);
+        self.services.cancel_with(CancelCause::Draining);
         {
             let mut state = self.state.lock();
             let State {

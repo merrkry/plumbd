@@ -172,8 +172,7 @@ pub struct Engine {
 }
 
 pub(crate) struct EngineInner {
-    root: Context,
-    root_cancel: CancelHandle,
+    root: CancelHandle,
     platform: Arc<dyn PlatformHost>,
     phase: watch::Sender<EnginePhase>,
     shutdown: ShutdownController,
@@ -192,8 +191,7 @@ impl Engine {
             sessions: Arc::new(SessionRegistry::new(registry.handler_work.clone())),
             registry,
             internal: Graceful::new(&root),
-            root,
-            root_cancel,
+            root: root_cancel,
             platform,
             phase,
             shutdown: ShutdownController::default(),
@@ -280,7 +278,7 @@ impl Engine {
 
     pub fn create_dns_client(&self, spec: DnsClientSpec) -> Result<DnsClientHandle> {
         let carrier = Arc::new(spec.carrier.bound(DialScope::Carrier)?);
-        let graceful = Graceful::new(&self.inner.root);
+        let graceful = Graceful::new(self.inner.root.ctx());
         let client = Arc::new(
             DnsClient::new(
                 spec.config,
@@ -299,7 +297,7 @@ impl Engine {
         let pool = resolver.connection_pool();
         self.inner
             .registry
-            .service(Graceful::new(&self.inner.root), resolver, pool)
+            .service(Graceful::new(self.inner.root.ctx()), resolver, pool)
     }
 
     pub fn create_handler(&self, handlers: Handlers) -> Result<Handler> {
@@ -334,7 +332,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.inner.registry.stop_accepting();
-        self.inner.root_cancel.cancel_with(CancelCause::Aborted);
+        self.inner.root.cancel_with(CancelCause::Aborted);
     }
 }
 
@@ -675,7 +673,7 @@ impl Outbound {
 
 impl EngineInner {
     fn create_outbound(&self, spec: OutboundSpec) -> Result<Outbound> {
-        let graceful = Graceful::new(&self.root);
+        let graceful = Graceful::new(self.root.ctx());
         let dialer: Arc<dyn AnyDialer> = match spec {
             OutboundSpec::Resolve { resolver, carrier } => {
                 if !resolver.is_admitting() {
@@ -804,7 +802,7 @@ impl EngineInner {
 
     async fn shutdown(self: &Arc<Self>, request: ShutdownRequest) -> ShutdownOutcome {
         self.registry.stop_accepting();
-        let inputs = match request {
+        let mut inputs = match request {
             ShutdownRequest::Drain(_) => {
                 self.advance_phase(EnginePhase::Draining);
                 self.internal.begin_drain();
@@ -816,31 +814,34 @@ impl EngineInner {
             }
         };
 
-        let engine = self.clone();
         self.shutdown
-            .run(request, move |drain| async move {
-                let orderly = async {
-                    if let Some(inputs) = inputs {
-                        tokio::join!(engine.internal.work().wait(), inputs);
-                    }
-                    engine.registry.drain_services().await;
-                };
-                let outcome = match drain.run(orderly).await {
-                    Ok(()) => ShutdownOutcome::Drained,
-                    Err(cause) => {
-                        if cause == CancelCause::DeadlineExceeded {
-                            let snapshot = engine.registry.snapshot(*engine.phase.borrow());
-                            snapshot.warn_pending_work();
+            .run(request, |drain| {
+                let engine = self.clone();
+                let inputs = inputs.take();
+                async move {
+                    let orderly = async {
+                        if let Some(inputs) = inputs {
+                            tokio::join!(engine.internal.work().wait(), inputs);
                         }
-                        engine.advance_phase(EnginePhase::Aborting);
-                        engine.root_cancel.cancel_with(cause);
-                        engine.root.wait().await;
-                        debug_assert_eq!(engine.registry.resource_count(), 0);
-                        ShutdownOutcome::Aborted
-                    }
-                };
-                engine.advance_phase(EnginePhase::Stopped);
-                outcome
+                        engine.registry.drain_services().await;
+                    };
+                    let outcome = match drain.run(orderly).await {
+                        Ok(()) => ShutdownOutcome::Drained,
+                        Err(cause) => {
+                            if cause == CancelCause::DeadlineExceeded {
+                                let snapshot = engine.registry.snapshot(*engine.phase.borrow());
+                                snapshot.warn_pending_work();
+                            }
+                            engine.advance_phase(EnginePhase::Aborting);
+                            engine.root.cancel_with(cause);
+                            engine.root.ctx().wait().await;
+                            debug_assert_eq!(engine.registry.resource_count(), 0);
+                            ShutdownOutcome::Aborted
+                        }
+                    };
+                    engine.advance_phase(EnginePhase::Stopped);
+                    outcome
+                }
             })
             .await
     }

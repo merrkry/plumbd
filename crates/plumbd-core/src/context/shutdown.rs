@@ -1,6 +1,8 @@
 use super::{CancelCause, CancelHandle, Context, WorkGuard};
+use futures_util::FutureExt;
 use std::{
-    sync::{Arc, OnceLock},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
@@ -65,48 +67,85 @@ impl Drain {
     }
 }
 
-struct Shutdown {
-    request: watch::Sender<ShutdownRequest>,
-    done: watch::Receiver<Option<ShutdownOutcome>>,
+#[derive(Clone, Copy)]
+enum Status {
+    Running,
+    Finished(ShutdownOutcome),
+    Panicked,
 }
 
-/// Run exactly one shutdown driver. Later requests join its result and can
+#[derive(Clone)]
+struct Shutdown {
+    request: watch::Sender<ShutdownRequest>,
+    status: watch::Receiver<Status>,
+}
+
+/// Run one shutdown driver at a time. Later requests join its result and can
 /// shorten the drain or force an abort, even if the first waiter has gone.
+/// If the runtime drops the driver, a surviving caller takes over with abort.
+/// A panic during construction or execution is terminal for every caller.
 #[derive(Default)]
 pub struct ShutdownController {
-    started: OnceLock<Shutdown>,
+    started: parking_lot::Mutex<Option<Shutdown>>,
 }
 
 impl ShutdownController {
+    fn join(&self, request: ShutdownRequest) -> (Shutdown, Option<watch::Sender<Status>>) {
+        let mut started = self.started.lock();
+        let initial = match &*started {
+            None => request,
+            Some(driver)
+                if driver.status.has_changed().is_err()
+                    && matches!(*driver.status.borrow(), Status::Running) =>
+            {
+                ShutdownRequest::Abort
+            }
+            Some(driver) => return (driver.clone(), None),
+        };
+        let (request, _) = watch::channel(initial);
+        let (finish, status) = watch::channel(Status::Running);
+        let driver = Shutdown { request, status };
+        *started = Some(driver.clone());
+        (driver, Some(finish))
+    }
+
     pub async fn run<F>(
         &self,
         request: ShutdownRequest,
-        start: impl FnOnce(Drain) -> F + Send + 'static,
+        mut start: impl FnMut(Drain) -> F,
     ) -> ShutdownOutcome
     where
         F: Future<Output = ShutdownOutcome> + Send + 'static,
     {
-        let shutdown = self.started.get_or_init(|| {
-            let (request, _) = watch::channel(request);
-            let (finish, done) = watch::channel(None);
-            let drain = Drain(request.clone());
-            tokio::spawn(async move {
-                let outcome = start(drain).await;
-                finish.send_replace(Some(outcome));
-            });
-            Shutdown { request, done }
-        });
-        shutdown
-            .request
-            .send_if_modified(|current| current.tighten(request));
-        let mut done = shutdown.done.clone();
-        let Ok(outcome) = done.wait_for(Option::is_some).await else {
-            panic!("shutdown driver terminated before cleanup completed");
-        };
-        let Some(outcome) = *outcome else {
-            unreachable!()
-        };
-        outcome
+        loop {
+            let (mut shutdown, launch) = self.join(request);
+            if let Some(finish) = launch {
+                let driver = catch_unwind(AssertUnwindSafe(|| start(Drain(shutdown.request))))
+                    .unwrap_or_else(|payload| {
+                        finish.send_replace(Status::Panicked);
+                        resume_unwind(payload)
+                    });
+                tokio::spawn(async move {
+                    let result = AssertUnwindSafe(driver).catch_unwind().await;
+                    finish.send_replace(result.map_or(Status::Panicked, Status::Finished));
+                });
+            } else {
+                shutdown
+                    .request
+                    .send_if_modified(|current| current.tighten(request));
+            }
+            if let Ok(result) = shutdown
+                .status
+                .wait_for(|s| !matches!(s, Status::Running))
+                .await
+            {
+                match *result {
+                    Status::Finished(outcome) => return outcome,
+                    Status::Panicked => panic!("shutdown driver panicked"),
+                    Status::Running => unreachable!(),
+                }
+            }
+        }
     }
 }
 
@@ -164,18 +203,20 @@ impl Graceful {
             ShutdownRequest::Drain(_) => CancelCause::Draining,
             ShutdownRequest::Abort => CancelCause::Aborted,
         });
-        let scope = self.clone();
         self.0
             .shutdown
-            .run(request, move |drain| async move {
-                if let Err(cause) = drain.run(scope.work().wait()).await {
-                    scope.0.work.cancel_with(cause);
-                    scope.work().wait().await;
-                }
-                if scope.work().is_cancelled() {
-                    ShutdownOutcome::Aborted
-                } else {
-                    ShutdownOutcome::Drained
+            .run(request, |drain| {
+                let scope = self.clone();
+                async move {
+                    if let Err(cause) = drain.run(scope.work().wait()).await {
+                        scope.0.work.cancel_with(cause);
+                        scope.work().wait().await;
+                    }
+                    if scope.work().is_cancelled() {
+                        ShutdownOutcome::Aborted
+                    } else {
+                        ShutdownOutcome::Drained
+                    }
                 }
             })
             .await
@@ -193,7 +234,6 @@ impl Graceful {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::FutureExt;
 
     #[tokio::test(start_paused = true)]
     async fn deadlines_survive_busy_io() {
@@ -326,27 +366,31 @@ mod tests {
         let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
         let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
 
+        let mut signals = Some((started_tx, aborted_tx, completed_tx));
         let runner = controller.clone();
         let task = tokio::spawn(async move {
             runner
                 .run(
                     ShutdownRequest::drain(Some(Duration::from_secs(5))),
-                    move |drain| async move {
-                        let result = drain
-                            .run(async move {
-                                let _ = started_tx.send(());
-                                std::future::pending::<()>().await;
-                            })
-                            .await;
-                        let outcome = match result {
-                            Err(cause) => {
-                                let _ = aborted_tx.send(cause);
-                                ShutdownOutcome::Aborted
-                            }
-                            Ok(()) => ShutdownOutcome::Drained,
-                        };
-                        let _ = completed_tx.send(outcome);
-                        outcome
+                    move |drain| {
+                        let (started_tx, aborted_tx, completed_tx) = signals.take().unwrap();
+                        async move {
+                            let result = drain
+                                .run(async move {
+                                    let _ = started_tx.send(());
+                                    std::future::pending::<()>().await;
+                                })
+                                .await;
+                            let outcome = match result {
+                                Err(cause) => {
+                                    let _ = aborted_tx.send(cause);
+                                    ShutdownOutcome::Aborted
+                                }
+                                Ok(()) => ShutdownOutcome::Drained,
+                            };
+                            let _ = completed_tx.send(outcome);
+                            outcome
+                        }
                     },
                 )
                 .await
@@ -361,5 +405,22 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(aborted_rx.await.unwrap(), CancelCause::DeadlineExceeded);
         assert_eq!(completed_rx.await.unwrap(), ShutdownOutcome::Aborted);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_shutdown_is_never_replayed_by_another_waiter() {
+        for panic_on_start in [true, false] {
+            let controller = ShutdownController::default();
+            let mut starts = 0;
+            for _ in 0..2 {
+                let join = controller.run(ShutdownRequest::Abort, |_| {
+                    starts += 1;
+                    assert!(!panic_on_start, "driver creation failed");
+                    async { panic!("driver failed during shutdown") }
+                });
+                assert!(AssertUnwindSafe(join).catch_unwind().await.is_err());
+            }
+            assert_eq!(starts, 1);
+        }
     }
 }

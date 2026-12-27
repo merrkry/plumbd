@@ -256,7 +256,7 @@ impl TcpListener {
                     .socket
                     .stack
                     .as_ref()
-                    .map_or(&engine.root, Graceful::work);
+                    .map_or(engine.root.ctx(), Graceful::work);
                 input.stream = Box::pin(ScopedIo::new(work, input.stream)?);
                 Poll::Ready(Ok(input))
             })

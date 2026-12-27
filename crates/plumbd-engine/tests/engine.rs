@@ -726,6 +726,67 @@ async fn engine_drop_does_not_deadlock_while_holding_phase_borrow() {
     ));
 }
 
+fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn another_runtime_can_complete_an_abandoned_engine_shutdown() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
+    let caller = Context::background();
+    let mut stream = current_thread_runtime().block_on(async {
+        let stream = resolver.resolve(&caller, "echo.test");
+        tokio::select! {
+            biased;
+            result = engine.drain(None) => panic!("retained stream drained early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        stream
+    });
+    current_thread_runtime().block_on(async {
+        engine.abort().await;
+        assert!(stream.next().await.is_none());
+    });
+    assert_eq!(engine.phase(), EnginePhase::Stopped);
+    assert_eq!(engine.resource_count(), 0);
+    assert_eq!(caller.active_work(), 0);
+}
+
+#[test]
+fn a_surviving_waiter_aborts_when_the_runtime_drops_a_running_drain() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine.system().outbound().unwrap();
+    let mut drain = std::pin::pin!(engine.drain(None));
+    let retained = current_thread_runtime().block_on(async {
+        let target = Endpoint::Ip("127.0.0.1:9".parse().unwrap());
+        let retained = outbound
+            .dial_tcp(&Context::background(), &target)
+            .await
+            .unwrap();
+        let invalidated = outbound.pool_invalidated();
+        tokio::select! {
+            outcome = &mut drain => panic!("lazy dial drained early: {outcome:?}"),
+            () = invalidated => {}
+        }
+        retained
+    });
+    assert_eq!(retained.state(), ConnState::Lazy);
+    assert_eq!(
+        current_thread_runtime().block_on(drain),
+        ShutdownOutcome::Aborted
+    );
+    assert_eq!(retained.state(), ConnState::Closed);
+    assert_eq!(
+        current_thread_runtime().block_on(engine.drain(None)),
+        ShutdownOutcome::Aborted
+    );
+    assert_eq!(engine.resource_count(), 0);
+}
+
 #[tokio::test]
 async fn direct_inbound_rejects_zero_udp_idle_timeout_and_clamps_large_timeout() {
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
