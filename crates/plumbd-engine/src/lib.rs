@@ -188,7 +188,7 @@ impl Engine {
         let (phase, _) = watch::channel(EnginePhase::Running);
         let registry = Registry::new(root.clone());
         let inner = Arc::new(EngineInner {
-            sessions: Arc::new(SessionRegistry::new(registry.handler_work.clone())),
+            sessions: Arc::new(SessionRegistry::new(registry.handler_work())),
             registry,
             internal: Graceful::new(&root),
             root: root_cancel,
