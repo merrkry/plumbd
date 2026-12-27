@@ -156,11 +156,10 @@ pub async fn with_handshake_timeout<T>(
     timeout: Duration,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    match ctx.run(tokio::time::timeout(timeout, fut)).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err(ProtoError::Timeout),
-        Err(cause) => Err(ProtoError::Core(CoreError::Cancelled(cause))),
-    }
+    ctx.run_timeout(timeout, fut)
+        .await
+        .map_err(CoreError::Cancelled)?
+        .unwrap_or(Err(ProtoError::Timeout))
 }
 
 #[cfg(test)]

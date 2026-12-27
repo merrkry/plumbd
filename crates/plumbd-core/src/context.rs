@@ -241,10 +241,9 @@ impl ContextNode {
             else {
                 unreachable!()
             };
-            // Count propagation at the root and hook execution at each owner
-            // before publishing cancellation. A hook can release the last lease.
-            let propagating = Arc::ptr_eq(&node, root) && !children.is_empty();
-            if propagating || !callbacks.is_empty() {
+            // Each subtree stays busy until its descendants' hooks have run.
+            // Publish the count first, since a hook can release the last lease.
+            if !children.is_empty() || !callbacks.is_empty() {
                 pending.push((callbacks, node.start_work()));
             }
             node.cancelled.store(true, Ordering::SeqCst);
@@ -375,6 +374,14 @@ impl CancelGuard {
     /// Detach before cancellation takes the hook. Otherwise return the cause
     /// even if the hook has not yet forwarded it to its target.
     pub fn unregister(mut self) -> Result<(), CancelCause> {
+        // An ancestor may have published cancellation before reaching this
+        // node. Leave the registration in place so the cause still propagates.
+        if let Some(Registration::Active(node, _)) = &self.registration
+            && let Some(cause) = node.chain_cause()
+        {
+            self.registration = None;
+            return Err(cause);
+        }
         self.remove()
     }
 
@@ -684,6 +691,12 @@ impl Context {
     /// cancellation. Stop admission first if no more work should be started.
     pub async fn wait(&self) {
         loop {
+            // An ancestor can wake its waiters before propagation reaches us.
+            // Wait for this node to account for its own subtree in that case.
+            let propagated = self.node.cancel_notify.notified();
+            if !self.node.cancelled.load(Ordering::SeqCst) && self.is_cancelled() {
+                propagated.await;
+            }
             let notified = self.node.idle_notify.notified();
             if self.node.is_idle() {
                 return;
@@ -692,30 +705,44 @@ impl Context {
         }
     }
 
+    /// Check cancellation before every poll. Only a pending operation needs
+    /// a subscription, which rechecks for cancellation during the first poll.
     pub async fn run<T>(&self, work: impl Future<Output = T>) -> Result<T, CancelCause> {
         let mut work = std::pin::pin!(work);
-        loop {
-            // notify_waiters covers Notified from creation, even before its first poll.
-            let notified = self.node.cancel_notify.notified();
-            if let Some(cause) = self.cause() {
-                return Err(cause);
+        let mut cancelled = std::pin::pin!(self.cancelled());
+        std::future::poll_fn(|cx| {
+            self.check()?;
+            if let Poll::Ready(value) = work.as_mut().poll(cx) {
+                return Poll::Ready(Ok(value));
             }
+            cancelled.as_mut().poll(cx).map(Err)
+        })
+        .await
+    }
 
-            // Only pending work needs a waiter. On later polls, give cancellation
-            // priority even when work is also ready.
-            let run = std::future::poll_fn(|cx| {
-                if self.node.cancelled.load(Ordering::Acquire) {
-                    Poll::Pending
-                } else {
-                    work.as_mut().poll(cx)
-                }
-            });
-            tokio::select! {
-                biased;
-                output = run => return Ok(output),
-                _ = notified => {}
-            }
+    /// A local deadline returns `Ok(None)` and leaves the context usable.
+    /// An owner cancellation, including its own deadline, returns its cause.
+    /// Already ready work wins a tie with the local timer.
+    pub async fn run_until<T>(
+        &self,
+        deadline: Option<Instant>,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, CancelCause> {
+        tokio::select! {
+            biased;
+            result = self.run(work) => result.map(Some),
+            () = crate::util::sleep_until(deadline) => Ok(None),
         }
+    }
+
+    /// Bound a single operation without creating a child or spawning a timer task.
+    pub async fn run_timeout<T>(
+        &self,
+        timeout: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, CancelCause> {
+        self.run_until(Instant::now().checked_add(timeout), work)
+            .await
     }
 
     pub fn spawn<F>(
@@ -965,6 +992,88 @@ mod tests {
 
         let skipped = ctx.run::<()>(async { panic!("cancelled work ran") });
         assert_eq!(skipped.await, Err(CancelCause::Aborted));
+    }
+
+    #[test]
+    fn ready_work_needs_no_runtime_even_at_its_deadline() {
+        let (ctx, _) = Context::root();
+        let result = ctx.run_timeout(Duration::ZERO, std::future::ready(1));
+        assert_eq!(result.now_or_never(), Some(Ok(Some(1))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_expiry_and_owner_deadlines_are_distinct() {
+        let (root, cancel) = Context::root();
+        let pending = std::future::pending::<()>;
+        let start = Instant::now();
+        assert_eq!(
+            root.run_timeout(Duration::from_secs(3), pending()).await,
+            Ok(None)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert!(!root.is_cancelled());
+        let mut operation = std::pin::pin!(root.run_timeout(Duration::MAX, pending()));
+        assert!(operation.as_mut().now_or_never().is_none());
+        cancel.cancel_with(CancelCause::DeadlineExceeded);
+        assert_eq!(operation.await, Err(CancelCause::DeadlineExceeded));
+        assert_eq!(
+            root.run_until(Some(start), std::future::ready(1)).await,
+            Err(CancelCause::DeadlineExceeded)
+        );
+    }
+
+    #[test]
+    fn parent_wakeup_cannot_race_a_child_poll_or_skip_a_descendant_hook() {
+        use std::{
+            sync::Barrier,
+            task::{Wake, Waker},
+        };
+        struct Pause(Barrier);
+        impl Wake for Pause {
+            fn wake(self: Arc<Self>) {
+                self.0.wait();
+                self.0.wait();
+            }
+        }
+
+        let (root, cancel) = Context::root();
+        let (child, _) = root.child();
+        let (grandchild, _) = child.child();
+        let (dependent, stop) = Context::root();
+        let link = child.link_cancel(stop);
+        let work = child.track().unwrap();
+        let mut join = std::pin::pin!(child.wait());
+        assert!(join.as_mut().now_or_never().is_none());
+        let (hook_tx, hook_rx) = std::sync::mpsc::channel();
+        let _hook = grandchild.after_cancel(move |cause| hook_tx.send(cause).unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut run = std::pin::pin!(child.run(rx));
+        assert!(run.as_mut().now_or_never().is_none());
+        tx.send(()).unwrap();
+
+        let pause = Arc::new(Pause(Barrier::new(2)));
+        let waker = Waker::from(pause.clone());
+        let mut observe = std::pin::pin!(root.cancelled());
+        assert!(
+            observe
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+        );
+        let task = std::thread::spawn(move || cancel.cancel_with(CancelCause::Aborted));
+        pause.0.wait();
+        let result = run.as_mut().now_or_never();
+        let detached = link.unregister();
+        drop(work);
+        let joined = join.as_mut().now_or_never().is_some();
+        let hook_ran = hook_rx.try_recv().ok();
+        pause.0.wait();
+        task.join().unwrap();
+        assert!(matches!(result, Some(Err(CancelCause::Aborted))));
+        assert!(!joined || hook_ran == Some(CancelCause::Aborted));
+        assert_eq!(detached, Err(CancelCause::Aborted));
+        assert_eq!(dependent.cause(), Some(CancelCause::Aborted));
+        assert!(child.wait().now_or_never().is_some());
     }
 
     #[tokio::test]

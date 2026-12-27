@@ -307,11 +307,10 @@ pub(crate) async fn run_with_deadline<T>(
     deadline: Instant,
     fut: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    match ctx.run(tokio::time::timeout_at(deadline, fut)).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err(DnsError::Timeout),
-        Err(cause) => Err(DnsError::Core(CoreError::Cancelled(cause))),
-    }
+    ctx.run_until(Some(deadline), fut)
+        .await
+        .map_err(CoreError::Cancelled)?
+        .unwrap_or(Err(DnsError::Timeout))
 }
 
 async fn exchange_udp(

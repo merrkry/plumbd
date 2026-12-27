@@ -7,7 +7,7 @@ mod tls;
 
 use bytes::{Bytes, BytesMut};
 use plumbd_core::{BoxStream, Context, TransportProtocol, UdpFlow, prefix_stream};
-use std::{future::poll_fn, io, pin::pin, task::Poll, time::Duration};
+use std::{io, time::Duration};
 use tokio::io::AsyncReadExt;
 
 pub const MAX_BYTES: usize = 64 * 1024;
@@ -83,33 +83,6 @@ pub(super) enum Outcome {
     Unknown,
 }
 
-// Start the single timeout before any reads. Only subscribe to cancellation
-// if I/O actually suspends. The subscription rechecks cancellation on poll.
-async fn inspect<T>(ctx: &Context, timeout: Duration, work: impl Future<Output = T>) -> Option<T> {
-    let deadline = tokio::time::Instant::now().checked_add(timeout);
-    let mut work = pin!(work);
-    let mut cancelled = pin!(ctx.cancelled());
-    let mut expired = pin!(async {
-        match deadline {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    });
-    poll_fn(|cx| {
-        if ctx.is_cancelled() {
-            return Poll::Ready(None);
-        }
-        if let Poll::Ready(result) = work.as_mut().poll(cx) {
-            return Poll::Ready(Some(result));
-        }
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        expired.as_mut().poll(cx).map(|()| None)
-    })
-    .await
-}
-
 /// Losslessly inspect the opening bytes of a TCP stream.
 ///
 /// Cancellation-safe: even if the returned future is dropped mid-flight or an
@@ -150,13 +123,16 @@ pub async fn tcp(
         .slot
         .as_mut()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream unavailable"))?;
-    inspect(
-        ctx,
-        config.timeout,
-        inspect_tcp(config, stream, &mut guard.bytes),
-    )
-    .await
-    .unwrap_or(Ok(None))
+    match ctx
+        .run_timeout(
+            config.timeout,
+            inspect_tcp(config, stream, &mut guard.bytes),
+        )
+        .await
+    {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(_) => Ok(None),
+    }
 }
 
 async fn inspect_tcp(
@@ -237,7 +213,7 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
     };
     let mut total_bytes = 0usize;
     let mut inspector = quic::Inspector::new();
-    inspect(ctx, config.timeout, async {
+    ctx.run_timeout(config.timeout, async {
         while guard.packets.len() < MAX_PACKETS && total_bytes < MAX_BYTES {
             let packet = guard.flow.recv().await?;
             total_bytes += packet.len();
@@ -257,6 +233,7 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
         None
     })
     .await
+    .ok()?
     .flatten()
 }
 
