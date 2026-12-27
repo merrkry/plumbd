@@ -146,7 +146,8 @@ pub fn bind<S: AsRef<dyn DatagramSocket> + Send + Sync + 'static>(
     };
     let handle = tailnet.runtime.clone();
     let stop = Stop(Arc::new(Publisher(tx)));
-    let interface = IpInterface::driven(name, 1280, 256, move |_, work, mut link| {
+    let interface = IpInterface::driven(name, 1280, 256, move |admission, work, mut link| {
+        let admission = admission.clone();
         let (ctx, cancel) = work.child();
         let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
         let network = open(&ctx).and_then(|u| u.network(ctx));
@@ -161,10 +162,7 @@ pub fn bind<S: AsRef<dyn DatagramSocket> + Send + Sync + 'static>(
                 let set = handle.set(Arc::downgrade(&runtime.0));
                 debug_assert!(set.is_ok());
                 tokio::select! {
-                    result = async {
-                        let overlay = rx.await.map_err(io::Error::other)?;
-                        bridge(overlay, &mut link, &updates).await
-                    } => result,
+                    result = bridge(&admission, rx, &mut link, &updates) => result,
                     () = runtime.0.wait_for_shutdown() => Err(io::Error::other("Tailscale runtime stopped")),
                 }
             };
@@ -200,10 +198,17 @@ impl Drop for Node {
 }
 
 async fn bridge(
-    mut overlay: Overlay,
+    admission: &Context,
+    transport: oneshot::Receiver<Overlay>,
     (outgoing, incoming): &mut memory::Interface,
     updates: &watch::Receiver<Snapshot>,
 ) -> io::Result<()> {
+    // Drain can abandon startup. Once connected, serve existing flows
+    // until the last worker closes its sender.
+    let Ok(overlay) = admission.run(transport).await else {
+        return Ok(());
+    };
+    let mut overlay = overlay.map_err(io::Error::other)?;
     let mut out_batch = Vec::with_capacity(64);
     loop {
         tokio::select! {
