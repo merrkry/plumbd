@@ -7,10 +7,6 @@ use crate::{
 };
 use bytes::Bytes;
 use plumbd_core::{Activity, CancelCause, CancelHandle, Context, Endpoint, UdpFlow, queue};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use tokio::{sync::mpsc, time::Instant};
 
 pub(super) enum UdpState {
@@ -205,7 +201,6 @@ impl Worker {
             let activity = Activity::default();
             let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
             let (reply_tx, reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-            let handed_off = Arc::new(AtomicBool::new(false));
             let output = self.output.clone();
             let (origin, claim) = self.shared.udp_scope.bind(
                 flow.source,
@@ -233,7 +228,6 @@ impl Worker {
                     sender: self.events.clone(),
                     activity: activity.clone(),
                     cancel: flow_cancel.clone(),
-                    handed_off: handed_off.clone(),
                 }));
 
             let output = self.output.clone();
@@ -246,7 +240,7 @@ impl Worker {
             };
             let task_activity = activity.clone();
             let cancel_on_drop = flow_cancel.clone().cancel_on_drop();
-            let mut handler_fut = handler.handle_udp(
+            let handler_fut = handler.handle_udp(
                 &flow_ctx,
                 Some(flow.source),
                 Endpoint::Ip(flow.destination),
@@ -258,12 +252,16 @@ impl Worker {
                     let _completion = completion;
                     let task_cancel = cancel_on_drop.handle();
                     let reply_activity = task_activity.clone();
-                    let replies = async {
-                        udp_replies(flow, reply_rx, output, reply_activity).await;
-                        if handed_off.load(Ordering::Acquire) {
-                            std::future::pending::<()>().await;
-                        }
+                    // A queued handler can finish first with replies still buffered.
+                    // A direct handoff closes the reply queue first and keeps running.
+                    let relay = async {
+                        let _ = tokio::try_join!(
+                            biased;
+                            async { handler_fut.await; Ok(()) },
+                            udp_replies(flow, reply_rx, output, reply_activity),
+                        );
                     };
+                    tokio::pin!(relay);
                     // Set the cause before dropping the handler's direct handoff.
                     tokio::select! {
                         biased;
@@ -271,8 +269,7 @@ impl Worker {
                         () = task_activity.until_idle(idle_timeout) => {
                             task_cancel.cancel_with(CancelCause::DeadlineExceeded);
                         }
-                        () = &mut handler_fut => {}
-                        () = replies => {}
+                        () = &mut relay => {}
                     }
                 })
                 .is_err()
@@ -339,9 +336,9 @@ async fn udp_replies(
     mut replies: queue::Receiver<Bytes>,
     output: queue::Sender<Transmit>,
     activity: Activity,
-) {
+) -> Result<(), queue::Error> {
     let Some((source, destination)) = udp::reply_flow(flow, flow.destination) else {
-        return;
+        return Err(queue::Error::Closed);
     };
     let mut batch = Vec::with_capacity(32);
     while replies.recv_many(&mut batch, 32).await != 0 {
@@ -355,18 +352,15 @@ async fn udp_replies(
                 bytes += Transmit::datagram_size(next.len());
                 payload.push(next);
             }
-            if output
+            output
                 .send(Transmit::Datagrams {
                     source,
                     destination,
                     payload,
                 })
-                .await
-                .is_err()
-            {
-                return;
-            }
+                .await?;
             activity.record();
         }
     }
+    Ok(())
 }

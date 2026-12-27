@@ -1334,9 +1334,7 @@ pub async fn relay_udp_flow(
     outbound: UdpFlow,
     counters: &Arc<TrafficCounters>,
 ) -> Result<()> {
-    if let Some(cause) = ctx.cause() {
-        return Err(CoreError::Cancelled(cause));
-    }
+    ctx.check()?;
     let (inbound, outbound) = match (inbound, outbound) {
         (
             UdpFlow {
@@ -1673,7 +1671,7 @@ mod tests {
     #[tokio::test]
     async fn split_packet_io_flow_retains_batch_under_backpressure_and_keeps_send_runnable() {
         struct BatchIo {
-            replies: Option<Vec<Bytes>>,
+            replies: Option<(Vec<Bytes>, tokio::sync::oneshot::Sender<()>)>,
             sent: tokio::sync::mpsc::UnboundedSender<Bytes>,
         }
         impl PacketIo for BatchIo {
@@ -1682,9 +1680,10 @@ mod tests {
                 _cx: &mut TaskContext<'_>,
                 out: &mut Vec<Bytes>,
             ) -> Poll<io::Result<usize>> {
-                if let Some(batch) = self.replies.take() {
+                if let Some((batch, delivered)) = self.replies.take() {
                     let n = batch.len();
                     out.extend(batch);
+                    delivered.send(()).unwrap();
                     Poll::Ready(Ok(n))
                 } else {
                     Poll::Pending
@@ -1704,22 +1703,21 @@ mod tests {
 
         let (ctx, cancel) = Context::root();
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
-        // Three 60 KiB replies exceed queue::INITIAL_BYTES (128 KiB), forcing the 3rd to wait.
-        let batch = vec![
-            Bytes::from(vec![1u8; 60_000]),
-            Bytes::from(vec![2u8; 60_000]),
-            Bytes::from(vec![3u8; 60_000]),
-        ];
+        let (delivered, batch_ready) = tokio::sync::oneshot::channel();
+        // Force backpressure without relying on a particular queue size.
+        let batch: Vec<_> = (0..=queue::INITIAL_BYTES / 60_000)
+            .map(|index| Bytes::from(vec![index as u8; 60_000]))
+            .collect();
         let flow = UdpFlow::from_packet_io(
             &ctx,
             BatchIo {
-                replies: Some(batch),
+                replies: Some((batch.clone(), delivered)),
                 sent: sent_tx,
             },
         )
         .unwrap();
         let (tx, mut rx) = flow.split();
-        tokio::task::yield_now().await;
+        batch_ready.await.unwrap();
 
         // Reverse direction must remain runnable while receive queue is full.
         tx.send(Bytes::from_static(b"outbound-ok")).await.unwrap();
@@ -1728,13 +1726,11 @@ mod tests {
             Bytes::from_static(b"outbound-ok")
         );
 
-        let got = [
-            rx.recv().await.unwrap()[0],
-            rx.recv().await.unwrap()[0],
-            rx.recv().await.unwrap()[0],
-        ];
-        assert_eq!(got, [1, 2, 3]);
+        for expected in batch {
+            assert_eq!(rx.recv().await.unwrap(), expected);
+        }
         cancel.cancel();
+        ctx.wait().await;
     }
 
     #[test]

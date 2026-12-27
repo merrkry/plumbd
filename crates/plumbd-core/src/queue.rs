@@ -538,6 +538,15 @@ impl<T> Receiver<T> {
         self.prefix.as_ref().is_none_or(|prefix| prefix.is_empty()) && self.shared.items.is_empty()
     }
 
+    /// Stop accepting sends and return the buffered prefix. Bound the snapshot
+    /// even if a retained producer keeps filling newly released capacity.
+    pub(crate) fn into_pending(mut self) -> Vec<T> {
+        let count = self.prefix.as_ref().map_or(0, |p| p.len()) + self.shared.items.len();
+        let mut pending = Vec::new();
+        let _ = self.try_recv_many(&mut pending, count);
+        pending
+    }
+
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         self.poll_read(cx, Self::try_recv)
     }

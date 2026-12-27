@@ -13,10 +13,7 @@ use std::{
     collections::VecDeque,
     io,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, Wake, Waker},
 };
 use tokio::{
@@ -40,7 +37,6 @@ pub(super) struct Handoff {
     pub sender: mpsc::UnboundedSender<FlowEvent>,
     pub activity: Activity,
     pub cancel: CancelHandle,
-    pub handed_off: Arc<AtomicBool>,
 }
 
 impl UdpDirectHandoff for Handoff {
@@ -50,7 +46,6 @@ impl UdpDirectHandoff for Handoff {
         incoming: queue::Receiver<Bytes>,
         counters: Arc<TrafficCounters>,
     ) -> BoxFuture<'static, io::Result<()>> {
-        self.handed_off.store(true, Ordering::Release);
         let (done, completion) = oneshot::channel();
         let result = self.sender.send(FlowEvent::UdpTransfer(Box::new(Transfer {
             flow: self.flow,
@@ -398,7 +393,7 @@ fn cost(packet: &Bytes) -> usize {
 mod tests {
     use super::*;
     use plumbd_core::PacketIo;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Partial(mpsc::UnboundedSender<u8>);
 

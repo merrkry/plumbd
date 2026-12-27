@@ -1,6 +1,6 @@
 use crate::{DatagramSocket, EngineError, Result, dispatch::EngineInboundHandler};
 use bytes::Bytes;
-use plumbd_core::{CancelCause, CancelHandle, Endpoint, ExpiringTable, Graceful, UdpFlow, queue};
+use plumbd_core::{CancelCause, CancelOnDrop, Endpoint, ExpiringTable, Graceful, UdpFlow, queue};
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -17,7 +17,7 @@ struct UdpPeerEntry {
     idle_timeout: Duration,
     generation: u64,
     tx: queue::Sender<Bytes>,
-    cancel: CancelHandle,
+    cancel: CancelOnDrop,
 }
 
 enum UdpEvent {
@@ -68,7 +68,7 @@ pub(crate) fn serve_udp(
                     () = expiry.wait(peers.next_expiry()) => {
                         let expired = peers.evict_expired(Instant::now());
                         for (_, entry) in expired {
-                            entry.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                            entry.cancel.handle().cancel_with(CancelCause::DeadlineExceeded);
                         }
                     }
                     count = event_rx.recv_many(&mut events, MAX_UDP_EVENTS) => {
@@ -99,7 +99,7 @@ pub(crate) fn serve_udp(
                         if peers.len() >= MAX_UDP_SESSIONS {
                             let expired = peers.evict_expired(now);
                             for (_, entry) in expired {
-                                entry.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                                entry.cancel.handle().cancel_with(CancelCause::DeadlineExceeded);
                             }
                             if peers.len() >= MAX_UDP_SESSIONS {
                                 continue;
@@ -111,7 +111,7 @@ pub(crate) fn serve_udp(
                         let gen_id = generation;
                         let (peer_ctx, peer_cancel) = udp_work.scoped_child();
                         let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                        let (reply_tx, mut reply_rx) =
+                        let (reply_tx, reply_rx) =
                             queue::channel(queue::INITIAL_BYTES, Bytes::len);
                         let _ = in_tx.try_send(payload);
                         peers.insert(
@@ -120,54 +120,28 @@ pub(crate) fn serve_udp(
                                 idle_timeout,
                                 generation: gen_id,
                                 tx: in_tx,
-                                cancel: peer_cancel.handle().clone(),
+                                cancel: peer_cancel,
                             },
                             now + idle_timeout,
                         );
 
-                        let reply_events = event_tx.clone();
-                        let _ = peer_ctx.spawn(async move {
-                            while let Some(reply) = reply_rx.recv().await {
-                                if reply_events
-                                    .send(UdpEvent::Reply {
-                                        peer,
-                                        generation: gen_id,
-                                        payload: reply,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        });
-
                         let flow = UdpFlow::new(reply_tx, in_rx);
-
-                        let finish_events = event_tx.clone();
+                        let events = event_tx.clone();
                         let session_parent = peer_ctx.clone();
                         let _ = peer_ctx.spawn(async move {
-                            let _guard = peer_cancel;
-                            engine
-                                .handle_udp_flow_session(
-                                    &session_parent,
-                                    Some(peer),
-                                    dest,
-                                    flow,
-                                )
-                                .await;
-                            let _ = finish_events
-                                .send(UdpEvent::Finished {
-                                    peer,
-                                    generation: gen_id,
-                                })
-                                .await;
+                            plumbd_core::server::dispatch_udp_events(
+                                engine.handle_udp_flow_session(&session_parent, Some(peer), dest, flow),
+                                reply_rx,
+                                events,
+                                |payload| UdpEvent::Reply { peer, generation: gen_id, payload },
+                                UdpEvent::Finished { peer, generation: gen_id },
+                            ).await;
                         });
                     }
                 }
             };
             for (_, entry) in peers.drain_all() {
-                entry.cancel.cancel_with(cause.clone());
+                entry.cancel.handle().cancel_with(cause.clone());
             }
         })
         .map_err(|_| EngineError::Stopped)?;
@@ -258,7 +232,7 @@ mod tests {
                 generation: 2,
                 idle_timeout,
                 tx,
-                cancel,
+                cancel: cancel.cancel_on_drop(),
             },
             Instant::now() + idle_timeout,
         );
