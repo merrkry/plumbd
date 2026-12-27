@@ -13,10 +13,7 @@ use plumbd_core::{
 use plumbd_proto::{MAX_IDLE_TIMEOUT, tls, with_handshake_timeout};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
@@ -56,23 +53,46 @@ impl<S> AnyTlsClientConfig<S> {
 }
 
 struct IdleEntry {
-    session: Arc<ClientSession>,
+    session: ClientSession,
     idle_since: Instant,
 }
 
+impl IdleEntry {
+    fn expired(&self, now: Instant, timeout: Duration) -> bool {
+        self.session.is_closed() || now.duration_since(self.idle_since) >= timeout
+    }
+}
+
+#[derive(Default)]
 struct PoolState {
     draining: bool,
     reset_epoch: u64,
-    active: HashMap<u64, Arc<ClientSession>>,
+    next_id: u64,
+    active: HashMap<u64, ClientSession>,
     idle: BTreeMap<u64, IdleEntry>,
 }
 
 impl PoolState {
-    fn drain_idle(&mut self) -> Vec<Arc<ClientSession>> {
-        std::mem::take(&mut self.idle)
-            .into_values()
-            .map(|e| e.session)
-            .collect()
+    fn release(&mut self, id: u64, dial_epoch: u64) -> Option<ClientSession> {
+        let session = self.active.remove(&id)?;
+        if self.draining || session.is_closed() || dial_epoch != self.reset_epoch {
+            return Some(session);
+        }
+        let previous = self.idle.insert(
+            id,
+            IdleEntry {
+                session,
+                idle_since: Instant::now(),
+            },
+        );
+        debug_assert!(previous.is_none());
+        None
+    }
+
+    fn remove(&mut self, id: u64) -> Option<ClientSession> {
+        self.active
+            .remove(&id)
+            .or_else(|| self.idle.remove(&id).map(|entry| entry.session))
     }
 }
 
@@ -86,9 +106,26 @@ struct AnyTlsInner<S, D> {
     owner_ctx: Context,
     scheme_tx: watch::Sender<Arc<PaddingScheme>>,
     scheme_rx: watch::Receiver<Arc<PaddingScheme>>,
-    next_session_id: AtomicU64,
     pool: Arc<Mutex<PoolState>>,
     cleanup_cancel: CancelHandle,
+}
+
+impl<S, D> AnyTlsInner<S, D> {
+    fn begin_drain(&self) {
+        let evicted = {
+            let mut state = self.pool.lock();
+            state.draining = true;
+            std::mem::take(&mut state.idle)
+        };
+        self.cleanup_cancel.cancel_with(CancelCause::Draining);
+        drop(evicted);
+    }
+}
+
+impl<S, D> Drop for AnyTlsInner<S, D> {
+    fn drop(&mut self) {
+        self.begin_drain();
+    }
 }
 
 /// AnyTLS v2 outbound with LIFO idle session reuse.
@@ -125,60 +162,28 @@ where
         let tls_cfg = tls::client_config(config.ca_pem.as_deref(), Vec::new())?;
         let (scheme_tx, scheme_rx) = watch::channel(Arc::new(PaddingScheme::default()));
 
-        let pool = Arc::new(Mutex::new(PoolState {
-            draining: false,
-            reset_epoch: 0,
-            active: HashMap::new(),
-            idle: BTreeMap::new(),
-        }));
+        let pool = Arc::new(Mutex::new(PoolState::default()));
 
         // Spawn idle session cleanup task under a dedicated child context so
         // `begin_drain()` interrupts the timer immediately.
         let cleanup_pool = pool.clone();
         let (cleanup_ctx, cleanup_cancel) = owner_ctx.child();
-        let cleanup_task_ctx = cleanup_ctx.clone();
         let idle_timeout = config.idle_session_timeout.min(MAX_IDLE_TIMEOUT);
         let check_interval = idle_timeout.min(Duration::from_secs(30));
-        let _ = cleanup_ctx.spawn(async move {
-            loop {
-                if cleanup_task_ctx
-                    .run(tokio::time::sleep(check_interval))
-                    .await
-                    .is_err()
-                {
-                    break;
+        cleanup_ctx
+            .spawn(async move {
+                loop {
+                    tokio::time::sleep(check_interval).await;
+                    let now = Instant::now();
+                    let expired: Vec<_> = cleanup_pool
+                        .lock()
+                        .idle
+                        .extract_if(.., |_, entry| entry.expired(now, idle_timeout))
+                        .collect();
+                    drop(expired);
                 }
-                let now = Instant::now();
-                let (draining, expired): (bool, Vec<Arc<ClientSession>>) = {
-                    let mut state = cleanup_pool.lock();
-                    if state.draining {
-                        (true, Vec::new())
-                    } else {
-                        let mut to_remove = Vec::new();
-                        let mut to_close = Vec::new();
-                        for (&id, entry) in &state.idle {
-                            if entry.session.is_closed()
-                                || now.duration_since(entry.idle_since) >= idle_timeout
-                            {
-                                to_remove.push(id);
-                            }
-                        }
-                        for id in to_remove {
-                            if let Some(entry) = state.idle.remove(&id) {
-                                to_close.push(entry.session);
-                            }
-                        }
-                        (false, to_close)
-                    }
-                };
-                for sess in expired {
-                    sess.close();
-                }
-                if draining {
-                    break;
-                }
-            }
-        });
+            })
+            .map_err(CoreError::Cancelled)?;
 
         Ok(Self {
             inner: Arc::new(AnyTlsInner {
@@ -191,7 +196,6 @@ where
                 owner_ctx,
                 scheme_tx,
                 scheme_rx,
-                next_session_id: AtomicU64::new(1),
                 pool,
                 cleanup_cancel,
             }),
@@ -199,7 +203,7 @@ where
     }
 
     fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
+        if let Some(cause) = ctx.cause().or_else(|| self.inner.owner_ctx.cause()) {
             return Err(CoreError::Cancelled(cause));
         }
         let inner = self.inner.clone();
@@ -212,9 +216,9 @@ where
         Ok(TcpConn::lazy(meta, move |dial_ctx, _conn_ctx| {
             Box::pin(async move {
                 let stream = inner
-                    .open_stream(&dial_ctx, &target)
-                    .await
-                    .map_err(CoreError::from)?;
+                    .owner_ctx
+                    .run(inner.open_stream(&dial_ctx, &target))
+                    .await??;
                 Ok((stream, remote_addr))
             })
         }))
@@ -226,121 +230,86 @@ where
     S: Send + Sync + 'static,
     D: TcpDialer<S> + 'static,
 {
-    fn pop_idle(&self) -> Option<Arc<ClientSession>> {
+    fn pop_idle(&self) -> Option<(u64, ClientSession)> {
         let now = Instant::now();
-        let mut stale = Vec::new();
-        let picked = {
-            let mut state = self.pool.lock();
-            let mut found = None;
-            // LIFO: pop newest idle session so oldest idle sessions expire naturally.
-            while let Some((id, entry)) = state.idle.pop_last() {
-                if entry.session.is_closed()
-                    || now.duration_since(entry.idle_since) >= self.idle_timeout
-                {
-                    stale.push(entry.session);
-                } else {
-                    state.active.insert(id, entry.session.clone());
-                    found = Some(entry.session);
-                    break;
-                }
+        // LIFO: pop newest idle session so oldest idle sessions expire naturally.
+        loop {
+            let (id, entry) = self.pool.lock().idle.pop_last()?;
+            if !entry.expired(now, self.idle_timeout) {
+                return Some((id, entry.session));
             }
-            found
-        };
-        for s in stale {
-            s.close();
         }
-        picked
     }
 
-    async fn dial_session(&self, ctx: &Context) -> Result<Arc<ClientSession>> {
-        let dial_epoch = self.pool.lock().reset_epoch;
+    async fn dial_session(&self, ctx: &Context) -> Result<(u64, ClientSession)> {
+        let (id, dial_epoch) = {
+            let mut state = self.pool.lock();
+            state.next_id = state.next_id.wrapping_add(1);
+            (state.next_id, state.reset_epoch)
+        };
         // Dial the underlying carrier stream under `owner_ctx` (bounded by caller `ctx`
         // during handshake) so the pooled TLS session outlives its first logical stream.
-        let (dial_ctx, dial_cancel) = self.owner_ctx.child();
-        let _caller_link = ctx.link_cancel(dial_cancel);
-        let raw_tcp = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
+        let raw_tcp = with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
             let mut conn = self.carrier.dial_tcp(&self.owner_ctx, &self.server).await?;
-            conn.establish_with(&dial_ctx, &self.owner_ctx).await?;
+            conn.establish_with(ctx, &self.owner_ctx).await?;
             Ok(conn.into_datapath(&self.owner_ctx).await?)
         })
         .await?;
-        let tls_stream = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
-            Ok(self.tls.connect(self.sni.clone(), raw_tcp).await?)
+
+        let pool_idle = Arc::downgrade(&self.pool);
+        // The reader owns this registration until it exits. Active streams can
+        // outlive the last connector without the pool owning its own registration.
+        let pool_closed = self.pool.clone();
+
+        let session = with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
+            let tls_stream = self.tls.connect(self.sni.clone(), raw_tcp).await?;
+            ClientSession::connect(
+                &self.owner_ctx,
+                tls_stream,
+                &self.password_hash,
+                self.scheme_tx.clone(),
+                self.scheme_rx.clone(),
+                move || {
+                    if let Some(pool) = pool_idle.upgrade() {
+                        let retired = pool.lock().release(id, dial_epoch);
+                        drop(retired);
+                    }
+                },
+                move || {
+                    let retired = pool_closed.lock().remove(id);
+                    drop(retired);
+                },
+            )
+            .await
         })
         .await?;
+        Ok((id, session))
+    }
 
-        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let pool_idle = Arc::downgrade(&self.pool);
-        let pool_closed = Arc::downgrade(&self.pool);
-
-        let session = ClientSession::connect(
-            &self.owner_ctx,
-            tls_stream,
-            &self.password_hash,
-            self.scheme_tx.clone(),
-            self.scheme_rx.clone(),
-            move || {
-                let Some(pool) = pool_idle.upgrade() else {
-                    return;
-                };
-                let to_close = {
-                    let mut state = pool.lock();
-                    let Some(sess) = state.active.remove(&id) else {
-                        return;
-                    };
-                    if state.draining || sess.is_closed() || dial_epoch != state.reset_epoch {
-                        Some(sess)
-                    } else {
-                        state.idle.insert(
-                            id,
-                            IdleEntry {
-                                session: sess,
-                                idle_since: Instant::now(),
-                            },
-                        );
-                        None
-                    }
-                };
-                if let Some(sess) = to_close {
-                    sess.close();
-                }
-            },
-            move || {
-                if let Some(pool) = pool_closed.upgrade() {
-                    let mut state = pool.lock();
-                    state.active.remove(&id);
-                    state.idle.remove(&id);
-                }
-            },
-        )
-        .await?;
-
-        {
-            let mut state = self.pool.lock();
-            if !session.is_closed() {
-                state.active.insert(id, session.clone());
-            }
+    async fn open_session(
+        &self,
+        (id, mut session): (u64, ClientSession),
+        target: &Endpoint,
+    ) -> Result<BoxStream> {
+        // Until open commits, the future alone owns the session. Dropping it
+        // closes the transport even if no logical stream was ever registered.
+        let stream = session.open(target).await?;
+        let mut state = self.pool.lock();
+        if !session.is_closed() {
+            let previous = state.active.insert(id, session);
+            debug_assert!(previous.is_none());
         }
-        Ok(session)
+        Ok(Box::pin(stream))
     }
 
     async fn open_stream(&self, ctx: &Context, target: &Endpoint) -> Result<BoxStream> {
-        if let Some(reused) = self.pop_idle() {
-            match reused.open(target).await {
-                Ok(stream) => return Ok(Box::pin(stream) as BoxStream),
-                Err(_) => {
-                    reused.close();
-                }
-            }
+        if let Some(reused) = self.pop_idle()
+            && let Ok(stream) = self.open_session(reused, target).await
+        {
+            return Ok(stream);
         }
         let fresh = self.dial_session(ctx).await?;
-        match fresh.open(target).await {
-            Ok(stream) => Ok(Box::pin(stream) as BoxStream),
-            Err(err) => {
-                fresh.close();
-                Err(err)
-            }
-        }
+        self.open_session(fresh, target).await
     }
 }
 
@@ -358,15 +327,7 @@ where
     /// One-way drain transition: evicts all idle sessions, stops the idle cleanup
     /// timer, and prevents future idle pooling while allowing active streams to finish.
     fn begin_drain(&self) {
-        self.inner.cleanup_cancel.cancel_with(CancelCause::Draining);
-        let evicted = {
-            let mut state = self.inner.pool.lock();
-            state.draining = true;
-            state.drain_idle()
-        };
-        for sess in evicted {
-            sess.close();
-        }
+        self.inner.begin_drain();
     }
 
     /// Evict all cached idle sessions and mark in-flight sessions non-poolable
@@ -375,11 +336,9 @@ where
         let evicted = {
             let mut state = self.inner.pool.lock();
             state.reset_epoch = state.reset_epoch.wrapping_add(1);
-            state.drain_idle()
+            std::mem::take(&mut state.idle)
         };
-        for sess in evicted {
-            sess.close();
-        }
+        drop(evicted);
     }
 }
 
