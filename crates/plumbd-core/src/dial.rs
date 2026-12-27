@@ -80,6 +80,7 @@ impl<Target, D: UdpDialer<Target> + ?Sized> UdpDialer<Target> for &D {
 pub trait ConnectionPool: Send + Sync {
     /// Release idle leases and stop pooling as active requests finish.
     /// Both resource and engine shutdown can signal this transition.
+    /// Already admitted operations may still need to dial through this pool.
     fn begin_drain(&self);
 
     /// Evict cached connections while allowing the pool to refill.

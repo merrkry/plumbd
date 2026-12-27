@@ -392,17 +392,25 @@ impl CancelHandle {
     }
 
     pub fn cancel_on_drop(self) -> CancelOnDrop {
-        CancelOnDrop(self)
+        CancelOnDrop(Some(self))
     }
 }
 
 /// Cancels its context on drop, including when a task never starts.
 #[must_use]
-pub struct CancelOnDrop(CancelHandle);
+pub struct CancelOnDrop(Option<CancelHandle>);
 
 impl CancelOnDrop {
     pub fn handle(&self) -> &CancelHandle {
-        &self.0
+        match &self.0 {
+            Some(handle) => handle,
+            None => unreachable!("disarm consumes the guard"),
+        }
+    }
+
+    /// Another owner has taken over cancellation of this context.
+    pub(crate) fn disarm(mut self) {
+        self.0.take();
     }
 
     /// Cancel after the future completes or is dropped.
@@ -417,7 +425,9 @@ impl CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        if let Some(handle) = &self.0 {
+            handle.cancel();
+        }
     }
 }
 
