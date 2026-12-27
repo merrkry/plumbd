@@ -1,7 +1,7 @@
 use super::*;
 use plumbd_core::{
-    ConnMeta, Graceful, InboundHandler, IncomingTcp, ShutdownOutcome, UdpFlow,
-    udp_mapping::UdpScope,
+    ConnMeta, Graceful, InboundHandler, IncomingTcp, ShutdownOutcome, UdpFlow, UdpFlowSender,
+    queue, udp_mapping::UdpScope,
 };
 use tokio::{
     io::{DuplexStream, duplex},
@@ -28,6 +28,111 @@ async fn expect_bytes(peer: &mut DuplexStream, expected: &[u8]) {
     let mut actual = vec![0; expected.len()];
     peer.read_exact(&mut actual).await.unwrap();
     assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn connected_handler_can_finish_before_its_last_replies_are_written() {
+    struct Once;
+
+    impl InboundHandler for Once {
+        fn handle_tcp(&self, _: &Context, _: IncomingTcp) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+
+        fn handle_udp(
+            &self,
+            _: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            mut flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                assert_eq!(flow.recv().await.unwrap(), b"q"[..]);
+                flow.send(Bytes::from_static(b"one")).await.unwrap();
+                flow.send(Bytes::from_static(b"two")).await.unwrap();
+            })
+        }
+    }
+
+    for abort in [false, true] {
+        let (ctx, cancel) = Context::root();
+        let (mut peer, stream) = duplex(3);
+        peer.write_all(b"\0\x01q").await.unwrap();
+        let serve = serve_length_prefixed(
+            &ctx,
+            None,
+            Box::pin(stream),
+            Arc::new(Once),
+            Endpoint::domain("dns.test", 53),
+        );
+        let receive = async {
+            expect_bytes(&mut peer, b"\0\x03o").await;
+            if abort {
+                cancel.cancel();
+            }
+            let mut tail = Vec::new();
+            peer.read_to_end(&mut tail).await.unwrap();
+            if abort {
+                assert!(tail.is_empty());
+            } else {
+                assert_eq!(tail, b"ne\0\x03two");
+            }
+        };
+        tokio::join!(serve, receive);
+    }
+}
+
+#[tokio::test]
+async fn connected_drains_a_partial_write_and_queued_replies_with_a_retained_sender() {
+    struct Finish(mpsc::UnboundedSender<(Context, UdpFlowSender)>);
+
+    impl InboundHandler for Finish {
+        fn handle_tcp(&self, _: &Context, _: IncomingTcp) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+
+        fn handle_udp(
+            &self,
+            ctx: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            let finished = self.0.clone();
+            let child = ctx.clone();
+            Box::pin(async move {
+                let (tx, mut rx) = flow.split();
+                tx.send(Bytes::from_static(b"first")).await.unwrap();
+                tx.send(Bytes::from_static(b"next")).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), b"q"[..]);
+                tx.send(Bytes::from_static(b"last")).await.unwrap();
+                finished.send((child, tx)).unwrap();
+            })
+        }
+    }
+
+    let ctx = Context::background();
+    let (mut peer, stream) = duplex(3);
+    let (tx, mut retained) = mpsc::unbounded_channel();
+    let serve = serve_length_prefixed(
+        &ctx,
+        None,
+        Box::pin(stream),
+        Arc::new(Finish(tx)),
+        Endpoint::domain("dns.test", 53),
+    );
+    let receive = async {
+        // Even after reading the header the first frame cannot fit in the pipe.
+        expect_bytes(&mut peer, b"\0\x05").await;
+        peer.write_all(b"\0\x01q").await.unwrap();
+        let (child, sender) = retained.recv().await.unwrap();
+        assert_eq!(sender.try_send(Bytes::new()), Err(queue::Error::Closed));
+        let mut tail = Vec::new();
+        peer.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"first\0\x04next\0\x04last");
+        assert!(child.is_cancelled());
+    };
+    tokio::join!(serve, receive);
 }
 
 #[tokio::test]

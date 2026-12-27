@@ -540,7 +540,7 @@ impl<T> Receiver<T> {
 
     /// Stop accepting sends and return the buffered prefix. Bound the snapshot
     /// even if a retained producer keeps filling newly released capacity.
-    pub(crate) fn into_pending(mut self) -> Vec<T> {
+    pub fn into_pending(mut self) -> Vec<T> {
         let count = self.prefix.as_ref().map_or(0, |p| p.len()) + self.shared.items.len();
         let mut pending = Vec::new();
         let _ = self.try_recv_many(&mut pending, count);

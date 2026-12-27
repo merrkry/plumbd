@@ -1,7 +1,6 @@
 //! Inbound adaptation after the carrier has authenticated a stream.
 use super::{DatagramCodec, PacketBatch, ready_packets};
 use bytes::Bytes;
-use futures_util::FutureExt;
 use plumbd_core::{
     BoxFuture, BoxStream, Context, Endpoint, InboundHandler, IncomingTcp, UdpFlow, UdpFlowSender,
     queue,
@@ -44,8 +43,9 @@ pub async fn serve_length_prefixed(
     let codec = super::sing::SingCodec(Some(target.clone()));
     let (ctx, _guard) = ctx.scoped_child();
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (flow, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
-    let (tx, mut rx) = drv.split();
+    let (tx, uploads) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+    let (replies, mut rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+    let flow = UdpFlow::new(replies, uploads);
     let up = async {
         while let Ok(Some((_, payload))) = codec.read_packet(&mut reader).await {
             if tx.send(payload).await.is_err() {
@@ -53,25 +53,47 @@ pub async fn serve_length_prefixed(
             }
         }
     };
-    let down = async {
+    let session = async {
+        tokio::pin!(up);
+        let mut handler = handler.handle_udp(&ctx, source, target.clone(), flow);
         let mut batch = PacketBatch::new();
-        while let Some(first) = rx.recv().await {
-            let packets = ready_packets(first, || rx.recv().now_or_never().flatten());
+        let pending = loop {
+            let first = tokio::select! {
+                () = &mut up => return,
+                () = &mut handler => break rx.into_pending(),
+                first = rx.recv() => first,
+            };
+            let Some(first) = first else { return };
+            let packets = ready_packets(first, || rx.try_recv().ok());
             batch.fill(
                 &codec,
                 packets.map(|data| (&target, data)),
                 |(peer, data)| (*peer, data),
             );
+            let flush = batch.flush(&mut writer, |_| {});
+            tokio::pin!(flush);
+            tokio::select! {
+                () = &mut up => return,
+                result = &mut flush => if result.is_err() { return; },
+                () = &mut handler => {
+                    // Close the queue before waiting for a partial write.
+                    let pending = rx.into_pending();
+                    if flush.await.is_err() {
+                        return;
+                    }
+                    break pending;
+                }
+            }
+        };
+        let mut packets = pending.into_iter().map(|data| (&target, data));
+        while packets.len() != 0 {
+            batch.fill(&codec, &mut packets, |(peer, data)| (*peer, data));
             if batch.flush(&mut writer, |_| {}).await.is_err() {
-                break;
+                return;
             }
         }
     };
-    tokio::select! {
-        () = up => {}
-        () = down => {}
-        () = handler.handle_udp(&ctx, source, target.clone(), flow) => {}
-    }
+    let _ = ctx.run(session).await;
 }
 
 /// Destination routes and reply queues live as long as the association.
@@ -267,6 +289,7 @@ impl<U: UotServer> InboundHandler for Handler<U> {
 mod tests {
     use super::*;
     use crate::uot::sing::SingCodec;
+    use futures_util::FutureExt;
     use tokio::io::{AsyncReadExt, duplex};
 
     #[tokio::test]
