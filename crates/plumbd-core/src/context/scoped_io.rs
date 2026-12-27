@@ -1,4 +1,4 @@
-use super::{CancelCause, CancelGuard, Context, WorkGuard};
+use super::{CancelCause, CancelGuard, Context, OwnedContext, WorkGuard};
 use futures_util::task::AtomicWaker;
 use std::{
     io,
@@ -12,9 +12,12 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+// Cancel owned workers first, then drop the transport, then release work.
+// The entire value moves together when a relay takes over the transport.
 struct SlotValue<T> {
+    owner: Option<OwnedContext>,
     io: T,
-    _work: WorkGuard,
+    work: WorkGuard,
 }
 
 /// Lock-free ownership slot pairing an I/O handle with its [`WorkGuard`] so
@@ -28,8 +31,8 @@ struct SharedSlot<T: Send> {
 }
 
 impl<T: Send> SharedSlot<T> {
-    fn new(io: T, work: WorkGuard) -> Arc<Self> {
-        let boxed = Box::into_raw(Box::new(SlotValue { io, _work: work }));
+    fn new(value: SlotValue<T>) -> Arc<Self> {
+        let boxed = Box::into_raw(Box::new(value));
         Arc::new(Self {
             value: AtomicPtr::new(boxed),
             cause: OnceLock::new(),
@@ -76,7 +79,6 @@ impl<T: Send> SharedSlot<T> {
                 .compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed)
         {
             // SAFETY: CAS failed so `ptr` remains exclusively owned by this caller.
-            // Dropping `SlotValue` drops `io` strictly before `_work`.
             drop(unsafe { Box::from_raw(ptr) });
             debug_assert_eq!(state, Self::closed_ptr(), "occupied I/O slot");
         }
@@ -196,53 +198,64 @@ impl<T: Send> Drop for SharedSlot<T> {
     }
 }
 
-fn attach_slot_cancel<T: Send + 'static>(ctx: &Context, slot: &Arc<SharedSlot<T>>) -> CancelGuard {
-    let weak = Arc::downgrade(slot);
-    ctx.after_cancel(move |cause| {
-        if let Some(slot) = weak.upgrade() {
-            slot.close(Some(cause));
-        }
-    })
-}
-
-/// Wraps an `AsyncRead + AsyncWrite` stream with a [`Context`] using `after_cancel`:
-/// when the context cancels, the underlying stream is dropped immediately (even if
-/// never polled again) and any waiting reader/writer is woken, with zero mutexes
-/// on the hot path, zero parked background tasks, and strict `io`-before-`work`
-/// drop ordering even if an inner poll panics.
-pub struct ScopedStream<T: Send + 'static> {
-    ctx: Context,
+/// Revokes a stream or packet transport even when the owner never polls it
+/// again. Cancellation wakes pending readers and writers. A concurrent poll
+/// keeps the work guard until it has returned and dropped the transport.
+pub struct ScopedIo<T: Send + 'static> {
     slot: Arc<SharedSlot<T>>,
     _cancel_guard: CancelGuard,
 }
 
-impl<T: Send + 'static> ScopedStream<T> {
+impl<T: Send + 'static> ScopedIo<T> {
     pub fn new(ctx: &Context, io: T) -> Result<Self, CancelCause> {
-        let work = ctx.track()?;
-        let slot = SharedSlot::new(io, work);
-        let cancel_guard = attach_slot_cancel(ctx, &slot);
-        Ok(Self {
-            ctx: ctx.clone(),
+        Ok(Self::bind(SlotValue {
+            owner: None,
+            io,
+            work: ctx.track()?,
+        }))
+    }
+
+    pub(crate) fn owned(owner: OwnedContext, io: T) -> Result<Self, CancelCause> {
+        let work = owner.ctx.track()?;
+        Ok(Self::bind(SlotValue {
+            owner: Some(owner),
+            io,
+            work,
+        }))
+    }
+
+    fn bind(value: SlotValue<T>) -> Self {
+        let ctx = Context {
+            node: value.work.node.clone(),
+        };
+        let slot = SharedSlot::new(value);
+        let weak = Arc::downgrade(&slot);
+        let guard = ctx.after_cancel(move |cause| {
+            if let Some(slot) = weak.upgrade() {
+                slot.close(Some(cause));
+            }
+        });
+        Self {
             slot,
-            _cancel_guard: cancel_guard,
-        })
+            _cancel_guard: guard,
+        }
     }
 }
 
-impl<T: Send + 'static> Drop for ScopedStream<T> {
+impl<T: Send + 'static> Drop for ScopedIo<T> {
     fn drop(&mut self) {
         self.slot.close(None);
     }
 }
 
-fn stream_closed_error(kind: io::ErrorKind, cause: Option<&CancelCause>) -> io::Error {
+fn closed_error(kind: io::ErrorKind, cause: Option<&CancelCause>) -> io::Error {
     match cause {
         Some(cause) => io::Error::new(kind, cause.clone()),
-        None => io::Error::new(kind, "stream closed"),
+        None => io::Error::new(kind, "transport closed"),
     }
 }
 
-impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
+impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedIo<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -252,12 +265,12 @@ impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
             WakerSlot::Read,
             cx,
             |io, cx| Pin::new(io).poll_read(cx, buf),
-            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
+            |cause| Err(closed_error(io::ErrorKind::ConnectionAborted, cause)),
         )
     }
 }
 
-impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
+impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedIo<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -267,7 +280,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_write(cx, buf),
-            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
+            |cause| Err(closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -280,7 +293,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_write_vectored(cx, bufs),
-            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
+            |cause| Err(closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -293,7 +306,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_flush(cx),
-            |_| Err(io::ErrorKind::BrokenPipe.into()),
+            |cause| Err(closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -302,12 +315,12 @@ impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
             WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_shutdown(cx),
-            |_| Err(io::ErrorKind::BrokenPipe.into()),
+            |cause| Err(closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 }
 
-impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
+impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedIo<T> {
     fn poll_direct(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
         self.slot.poll_checked_out(
             WakerSlot::Write,
@@ -323,40 +336,6 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
         peer: &mut Option<crate::BoxStream>,
         counters: &Arc<crate::TrafficCounters>,
     ) -> Option<crate::BoxFuture<'static, crate::TcpRelayResult>> {
-        struct ScopedTakeOver<T: Send + 'static> {
-            // Tuple field order drops `fut` strictly before `io`, and `SlotValue`
-            // drops `(fut, io)` strictly before `_work`, even on panic or unpolled abort.
-            slot: Arc<SharedSlot<(crate::BoxFuture<'static, crate::TcpRelayResult>, T)>>,
-            _cancel_guard: CancelGuard,
-        }
-
-        impl<T: Send + 'static> Drop for ScopedTakeOver<T> {
-            fn drop(&mut self) {
-                self.slot.close(None);
-            }
-        }
-
-        impl<T: Send + 'static> Future for ScopedTakeOver<T> {
-            type Output = crate::TcpRelayResult;
-
-            fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-                let poll = self.slot.poll_checked_out(
-                    WakerSlot::Read,
-                    cx,
-                    |(fut, _io), cx| fut.as_mut().poll(cx),
-                    |cause| {
-                        Err(crate::TcpRelayError::Cancelled(
-                            cause.cloned().unwrap_or(CancelCause::Cancelled),
-                        ))
-                    },
-                );
-                if poll.is_ready() {
-                    self.slot.close(None);
-                }
-                poll
-            }
-        }
-
         let this = self.get_mut();
         let mut value = this.slot.take()?;
         let mut close_on_unwind = UnwindClose::new(&this.slot);
@@ -366,15 +345,28 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             this.slot.put(value);
             return None;
         };
-        let SlotValue { io, _work: work } = *value;
-        let take_over_slot = SharedSlot::new((fut, io), work);
-        let cancel_guard = attach_slot_cancel(&this.ctx, &take_over_slot);
-        let scoped = ScopedTakeOver {
-            slot: take_over_slot,
-            _cancel_guard: cancel_guard,
-        };
+        let SlotValue { owner, io, work } = *value;
+        let takeover = ScopedIo::bind(SlotValue {
+            owner,
+            io: (fut, io),
+            work,
+        });
         this.slot.close(None);
-        Some(Box::pin(scoped))
+        Some(Box::pin(async move {
+            std::future::poll_fn(|cx| {
+                takeover.slot.poll_checked_out(
+                    WakerSlot::Read,
+                    cx,
+                    |(fut, _io), cx| fut.as_mut().poll(cx),
+                    |cause| {
+                        Err(crate::TcpRelayError::Cancelled(
+                            cause.cloned().unwrap_or(CancelCause::Cancelled),
+                        ))
+                    },
+                )
+            })
+            .await
+        }))
     }
 
     fn poll_read_chunk(
@@ -386,7 +378,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             WakerSlot::Read,
             cx,
             |io, cx| Pin::new(io).poll_read_chunk(cx, buffer),
-            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
+            |cause| Err(closed_error(io::ErrorKind::ConnectionAborted, cause)),
         )
     }
 
@@ -399,7 +391,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
             WakerSlot::Write,
             cx,
             |io, cx| Pin::new(io).poll_write_chunk(cx, bytes),
-            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
+            |cause| Err(closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 
@@ -418,32 +410,7 @@ impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
     }
 }
 
-/// Wraps a [`crate::PacketIo`] handle with a [`Context`] using the same
-/// lock-free revocation slot as [`ScopedStream`].
-pub struct ScopedPacketIo<T: crate::PacketIo + 'static> {
-    slot: Arc<SharedSlot<T>>,
-    _cancel_guard: CancelGuard,
-}
-
-impl<T: crate::PacketIo + 'static> ScopedPacketIo<T> {
-    pub fn new(ctx: &Context, io: T) -> Result<Self, CancelCause> {
-        let work = ctx.track()?;
-        let slot = SharedSlot::new(io, work);
-        let cancel_guard = attach_slot_cancel(ctx, &slot);
-        Ok(Self {
-            slot,
-            _cancel_guard: cancel_guard,
-        })
-    }
-}
-
-impl<T: crate::PacketIo + 'static> Drop for ScopedPacketIo<T> {
-    fn drop(&mut self) {
-        self.slot.close(None);
-    }
-}
-
-impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedPacketIo<T> {
+impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedIo<T> {
     fn poll_recv(
         &mut self,
         cx: &mut TaskContext<'_>,
@@ -466,7 +433,7 @@ impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedPacketIo<T> {
             WakerSlot::Write,
             cx,
             |io, cx| io.poll_send(cx, packets),
-            |_| Err(io::ErrorKind::BrokenPipe.into()),
+            |cause| Err(closed_error(io::ErrorKind::BrokenPipe, cause)),
         )
     }
 }
@@ -475,47 +442,64 @@ impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedPacketIo<T> {
 mod tests {
     use super::*;
     use crate::CancelHandle;
+    use futures_util::FutureExt;
     use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn revoked_writes_preserve_the_cancellation_cause() {
+        let (root, cancel) = Context::root();
+        let (stream, _peer) = tokio::io::duplex(16);
+        let mut io = ScopedIo::new(&root, stream).unwrap();
+        cancel.cancel_with(CancelCause::DeadlineExceeded);
+        for error in [
+            io.write_all(b"message").await.unwrap_err(),
+            io.flush().await.unwrap_err(),
+            io.shutdown().await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<CancelCause>()),
+                Some(&CancelCause::DeadlineExceeded)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn scoped_stream_revokes_idle_io_allows_self_cancel_and_preserves_panic_drop_order() {
         let (root, cancel) = Context::root();
         let (client, mut peer) = tokio::io::duplex(64);
-        let mut scoped = ScopedStream::new(&root, client).unwrap();
+        let mut scoped = ScopedIo::new(&root, client).unwrap();
 
         peer.write_all(b"ok").await.unwrap();
         let mut buf = [0u8; 2];
         scoped.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ok");
 
-        let read_task = tokio::spawn(async move {
-            let mut out = [0u8; 4];
-            scoped.read(&mut out).await
-        });
-        tokio::task::yield_now().await;
-
+        let mut read = std::pin::pin!(scoped.read(&mut buf));
+        assert!(read.as_mut().now_or_never().is_none());
         cancel.cancel();
-        let err = read_task.await.unwrap().unwrap_err();
+        let err = read.await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         root.wait().await;
 
-        struct SelfCancellingReader(Option<CancelHandle>);
+        struct SelfCancellingReader(Context, CancelHandle);
         impl AsyncRead for SelfCancellingReader {
             fn poll_read(
-                mut self: Pin<&mut Self>,
+                self: Pin<&mut Self>,
                 _cx: &mut TaskContext<'_>,
                 _buf: &mut ReadBuf<'_>,
             ) -> Poll<io::Result<()>> {
-                if let Some(cancel) = self.0.take() {
-                    cancel.cancel();
-                }
+                self.1.cancel();
+                assert!(self.0.wait().now_or_never().is_none());
                 Poll::Pending
             }
         }
         let (ctx2, cancel2) = Context::root();
         let mut self_cancel =
-            ScopedStream::new(&ctx2, SelfCancellingReader(Some(cancel2))).unwrap();
+            ScopedIo::new(&ctx2, SelfCancellingReader(ctx2.clone(), cancel2)).unwrap();
         let mut out = [0u8; 4];
         let err = self_cancel.read(&mut out).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
@@ -543,7 +527,7 @@ mod tests {
         }
         let (ctx3, _c3) = Context::root();
         let saw_active = Arc::new(AtomicBool::new(false));
-        let mut panicking = ScopedStream::new(
+        let mut panicking = ScopedIo::new(
             &ctx3,
             PanickingReader {
                 ctx: ctx3.clone(),
@@ -563,6 +547,18 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_packet_io_revokes_unpolled_io_and_wakes_waiter_on_cancel() {
+        use crate::PacketIo;
+        use std::task::{Wake, Waker};
+
+        #[derive(Default)]
+        struct Signal(AtomicBool);
+
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
         struct IdlePacketIo(Arc<AtomicBool>);
         impl Drop for IdlePacketIo {
             fn drop(&mut self) {
@@ -588,12 +584,37 @@ mod tests {
 
         let (ctx, cancel) = Context::root();
         let dropped = Arc::new(AtomicBool::new(false));
-        let mut scoped = ScopedPacketIo::new(&ctx, IdlePacketIo(dropped.clone())).unwrap();
+        let mut scoped = ScopedIo::new(&ctx, IdlePacketIo(dropped.clone())).unwrap();
+        let idle_dropped = Arc::new(AtomicBool::new(false));
+        let _idle = ScopedIo::new(&ctx, IdlePacketIo(idle_dropped.clone())).unwrap();
+        let reader = Arc::new(Signal::default());
+        let writer = Arc::new(Signal::default());
+        let mut out = Vec::new();
+        assert!(
+            scoped
+                .poll_recv(
+                    &mut TaskContext::from_waker(&Waker::from(reader.clone())),
+                    &mut out
+                )
+                .is_pending()
+        );
+        assert!(
+            scoped
+                .poll_send(
+                    &mut TaskContext::from_waker(&Waker::from(writer.clone())),
+                    &[bytes::Bytes::new()]
+                )
+                .is_pending()
+        );
+        assert!(!reader.0.load(Ordering::SeqCst));
+        assert!(!writer.0.load(Ordering::SeqCst));
         cancel.cancel();
         ctx.wait().await;
+        assert!(reader.0.load(Ordering::SeqCst));
+        assert!(writer.0.load(Ordering::SeqCst));
+        assert!(idle_dropped.load(Ordering::Acquire));
         assert!(dropped.load(Ordering::Acquire));
 
-        let mut out = Vec::new();
         assert_eq!(
             std::future::poll_fn(|cx| crate::PacketIo::poll_recv(&mut scoped, cx, &mut out))
                 .await
@@ -606,5 +627,9 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            err.get_ref().and_then(|e| e.downcast_ref::<CancelCause>()),
+            Some(&CancelCause::Cancelled)
+        );
     }
 }

@@ -478,7 +478,7 @@ mod tests {
     mod batches;
     mod tcp;
 
-    use plumbd_core::{BoxStream, ScopedStream};
+    use plumbd_core::{BoxStream, ScopedIo};
     use tokio::net::{TcpListener, UdpSocket};
 
     async fn listen(config: ServerConfig, graceful: &Graceful) -> SocketAddr {
@@ -517,7 +517,7 @@ mod tests {
             Box::pin(async move {
                 let s = tokio::net::TcpStream::connect(addr).await?;
                 Ok(TcpConn::established(
-                    Box::pin(ScopedStream::new(ctx, s)?) as BoxStream,
+                    Box::pin(ScopedIo::new(ctx, s)?) as BoxStream,
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()

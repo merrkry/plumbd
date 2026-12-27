@@ -1114,7 +1114,7 @@ mod tests {
                                     .map_err(CoreError::Cancelled)?;
                                 let s = tokio::net::TcpStream::connect(addr).await?;
                                 Ok((
-                                    Box::pin(plumbd_core::ScopedStream::new(&ctx, s)?) as BoxStream,
+                                    Box::pin(plumbd_core::ScopedIo::new(&ctx, s)?) as BoxStream,
                                     Some(addr),
                                 ))
                             })

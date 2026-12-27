@@ -7,7 +7,7 @@ use hyper::client::conn::http2;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelOnDrop, ConnectionPool, CoreError, ScopedStream, box_stream,
+    BoxStream, CancelCause, CancelOnDrop, ConnectionPool, CoreError, ScopedIo, box_stream,
 };
 use std::{mem, sync::Arc, time::Duration};
 use tokio::{
@@ -225,7 +225,7 @@ impl Client {
         let io = tokio::io::join(StreamReader::new(down), writer);
         // A failed POST must also wake a pending GET on this tunnel.
         Ok(box_stream(
-            ScopedStream::new(&ctx, io).map_err(CoreError::Cancelled)?,
+            ScopedIo::new(&ctx, io).map_err(CoreError::Cancelled)?,
         ))
     }
 }

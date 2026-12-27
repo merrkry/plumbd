@@ -25,9 +25,8 @@ pub use metrics::{DialCounters, DialMetrics};
 
 use crate::udp_mapping::UdpOrigin;
 use crate::{
-    BoxFuture, BoxStream, CancelCause, CancelGuard, ChunkBuffer, Context, CoreError, Endpoint,
-    Operation, ProxyStream, Result, ScopedStream, TrafficCounters, UdpFlow, UdpFlowReceiver,
-    UdpFlowSender, context::OwnedContext,
+    BoxFuture, BoxStream, CancelCause, CancelGuard, Context, CoreError, Endpoint, Operation,
+    Result, ScopedIo, UdpFlow, UdpFlowReceiver, UdpFlowSender, context::OwnedContext,
 };
 use bytes::Bytes;
 use std::{
@@ -303,20 +302,8 @@ impl<T, P> ConnCore<T, P> {
     }
 }
 
-/// Field order ensures `_guard` cancels the lease context before `stream` drops
-/// (triggering immediate `ScopedStream` revocation and `io`-before-`work` drop order).
-struct LeasedStream {
-    _guard: OwnedContext,
-    stream: ScopedStream<BoxStream>,
-}
-
 fn attach_tcp_lease(stream: BoxStream, lease: ConnLease) -> Result<BoxStream> {
-    let scoped = ScopedStream::new(lease.ctx(), stream)?;
-    let guard = lease.owner;
-    Ok(Box::pin(LeasedStream {
-        _guard: guard,
-        stream: scoped,
-    }) as BoxStream)
+    Ok(Box::pin(ScopedIo::owned(lease.owner, stream)?))
 }
 
 fn attach_tcp_leases(mut stream: BoxStream, leases: Vec<ConnLease>) -> Result<BoxStream> {
@@ -339,61 +326,6 @@ fn attach_udp_leases(mut flow: UdpFlow, leases: Vec<ConnLease>) -> Result<UdpFlo
         flow = attach_udp_lease(flow, lease)?;
     }
     Ok(flow)
-}
-
-impl AsyncRead for LeasedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-crate::io::delegate_async_write!(LeasedStream, stream);
-
-impl ProxyStream for LeasedStream {
-    fn poll_direct(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
-        Pin::new(&mut self.stream).poll_direct(cx)
-    }
-
-    fn take_over(
-        self: Pin<&mut Self>,
-        prefix: &mut Bytes,
-        peer: &mut Option<BoxStream>,
-        counters: &Arc<TrafficCounters>,
-    ) -> Option<BoxFuture<'static, crate::TcpRelayResult>> {
-        Pin::new(&mut self.get_mut().stream).take_over(prefix, peer, counters)
-    }
-
-    fn poll_read_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buffer: &mut ChunkBuffer,
-    ) -> Poll<io::Result<Bytes>> {
-        Pin::new(&mut self.stream).poll_read_chunk(cx, buffer)
-    }
-
-    fn poll_write_chunk(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &mut Bytes,
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_chunk(cx, bytes)
-    }
-
-    fn needs_consume_chunk(&self) -> bool {
-        self.stream.needs_consume_chunk()
-    }
-
-    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        Pin::new(&mut self.stream).consume_chunk(bytes);
-    }
-
-    fn prefers_chunk_io(&self) -> bool {
-        self.stream.prefers_chunk_io()
-    }
 }
 
 /// Opaque, lazy-by-default TCP connection handle carrying resource leases and
@@ -936,6 +868,7 @@ impl UdpIoReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ProxyStream, TrafficCounters};
     use futures_util::FutureExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1159,39 +1092,43 @@ mod tests {
             }
         }
 
-        let (resource_ctx, resource_cancel) = Context::root();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let transport_dropped = Arc::new(AtomicBool::new(false));
-        let conn = TcpConn::established(
-            Box::pin(TakeOverStream {
-                cancelled: cancelled.clone(),
-                transport_dropped: transport_dropped.clone(),
-            }),
-            ConnMeta::default(),
-        )
-        .with_lease(ConnLease::new(&resource_ctx).unwrap());
+        for retain_stream in [true, false] {
+            let (resource_ctx, resource_cancel) = Context::root();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let transport_dropped = Arc::new(AtomicBool::new(false));
+            let conn = TcpConn::established(
+                Box::pin(TakeOverStream {
+                    cancelled: cancelled.clone(),
+                    transport_dropped: transport_dropped.clone(),
+                }),
+                ConnMeta::default(),
+            )
+            .with_lease(ConnLease::new(&resource_ctx).unwrap());
 
-        let mut stream = conn.into_datapath(&resource_ctx).await.unwrap();
-        let (peer, _other) = tokio::io::duplex(16);
-        let mut peer = Some(Box::pin(peer) as BoxStream);
-        let fut = stream
-            .as_mut()
-            .take_over(&mut Bytes::new(), &mut peer, &TrafficCounters::new())
-            .expect("leased datapath must preserve ProxyStream::take_over");
+            let mut stream = conn.into_datapath(&resource_ctx).await.unwrap();
+            let (peer, _other) = tokio::io::duplex(16);
+            let mut peer = Some(Box::pin(peer) as BoxStream);
+            let fut = stream
+                .as_mut()
+                .take_over(&mut Bytes::new(), &mut peer, &TrafficCounters::new())
+                .expect("leased datapath must preserve ProxyStream::take_over");
 
-        // Cancelling the resource aborts takeover, drops the transport, and releases work
-        // immediately even while `fut` is unpolled and `stream` is still held.
-        resource_cancel.cancel();
-        assert!(cancelled.load(Ordering::SeqCst));
-        assert!(transport_dropped.load(Ordering::SeqCst));
-        assert!(resource_ctx.wait().now_or_never().is_some());
-        assert!(matches!(
-            fut.await,
-            Err(crate::TcpRelayError::Cancelled(
-                crate::CancelCause::Cancelled
-            ))
-        ));
-        drop(stream);
+            let stream = retain_stream.then_some(stream);
+            assert!(!cancelled.load(Ordering::SeqCst));
+            assert!(!transport_dropped.load(Ordering::SeqCst));
+            assert!(resource_ctx.wait().now_or_never().is_none());
+
+            // The takeover owns the transport whether or not the old stream is retained.
+            resource_cancel.cancel_with(CancelCause::Aborted);
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert!(transport_dropped.load(Ordering::SeqCst));
+            assert!(resource_ctx.wait().now_or_never().is_some());
+            assert!(matches!(
+                fut.await,
+                Err(crate::TcpRelayError::Cancelled(CancelCause::Aborted))
+            ));
+            drop(stream);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -110,7 +110,7 @@ mod tests {
         BoxFuture, BoxStream, ConnMeta, Context, DomainEndpoint, Endpoint, ShutdownOutcome,
         TcpConn, TcpDialer, UdpDialer, UdpFlow,
     };
-    use plumbd_core::{Graceful, ScopedStream};
+    use plumbd_core::{Graceful, ScopedIo};
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -125,7 +125,7 @@ mod tests {
             Box::pin(async move {
                 let s = tokio::net::TcpStream::connect(addr).await?;
                 Ok(TcpConn::established(
-                    Box::pin(ScopedStream::new(ctx, s)?) as BoxStream,
+                    Box::pin(ScopedIo::new(ctx, s)?) as BoxStream,
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()

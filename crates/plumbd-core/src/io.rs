@@ -764,7 +764,7 @@ impl UdpFlow {
     }
 
     /// Create an outbound UDP flow backed directly by a batched [`PacketIo`],
-    /// bound to `ctx` via [`crate::ScopedPacketIo`] so both direct handoff and channel
+    /// bound to `ctx` via [`crate::ScopedIo`] so both direct handoff and channel
     /// fallback revoke `io` when `ctx` cancels. Captures the current Tokio
     /// runtime handle so later synchronous [`UdpFlow::split`] calls never panic;
     /// returns an I/O error if called outside a Tokio runtime.
@@ -774,7 +774,7 @@ impl UdpFlow {
                 "UdpFlow::from_packet_io requires a Tokio runtime",
             ))
         })?;
-        let scoped = crate::ScopedPacketIo::new(ctx, io)?;
+        let scoped = crate::ScopedIo::new(ctx, io)?;
         Ok(Self {
             inner: UdpFlowInner::Direct {
                 ctx: ctx.clone(),
@@ -816,7 +816,7 @@ impl UdpFlow {
                 } => {
                     if !transport.same_as(ctx) && !transport.is_descendant_of(ctx) {
                         let prev = std::mem::replace(io, Box::new(ClosedPacketIo));
-                        if let Ok(scoped) = crate::ScopedPacketIo::new(ctx, prev) {
+                        if let Ok(scoped) = crate::ScopedIo::new(ctx, prev) {
                             *io = Box::new(scoped);
                         }
                     }

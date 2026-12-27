@@ -1,6 +1,6 @@
 //! Transport inputs for protocol servers.
 
-use crate::{BoxFuture, BoxStream, CancelCause, Context, Graceful, InboundHandler, ScopedStream};
+use crate::{BoxFuture, BoxStream, CancelCause, Context, Graceful, InboundHandler, ScopedIo};
 use std::{
     future::poll_fn,
     io,
@@ -260,7 +260,7 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
             };
             let (ctx, cancel) = work.child();
             let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-            let Ok(stream) = ScopedStream::new(&ctx, input.stream) else {
+            let Ok(stream) = ScopedIo::new(&ctx, input.stream) else {
                 break;
             };
             input.stream = Box::pin(stream);

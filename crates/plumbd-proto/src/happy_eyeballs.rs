@@ -881,7 +881,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_dialer_preserves_unleased_winner_io_and_erases_typed_carriers() {
-        use plumbd_core::ScopedStream;
+        use plumbd_core::ScopedIo;
         use tokio::io::AsyncWriteExt;
 
         struct StaticResolver;
@@ -906,7 +906,7 @@ mod tests {
                             Box::pin(async move {
                                 let stream = tokio::net::TcpStream::connect(addr).await?;
                                 Ok((
-                                    Box::pin(ScopedStream::new(&conn_ctx, stream)?) as BoxStream,
+                                    Box::pin(ScopedIo::new(&conn_ctx, stream)?) as BoxStream,
                                     Some(addr),
                                 ))
                             })

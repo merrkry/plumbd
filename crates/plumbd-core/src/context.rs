@@ -6,7 +6,7 @@
 mod scoped_io;
 mod shutdown;
 
-pub use scoped_io::{ScopedPacketIo, ScopedStream};
+pub use scoped_io::ScopedIo;
 pub use shutdown::{Drain, Graceful, ShutdownController, ShutdownOutcome, ShutdownRequest};
 
 use ahash::AHashMap;

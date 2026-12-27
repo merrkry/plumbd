@@ -5,7 +5,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxStream, ConnMeta, CoreError, Endpoint, Graceful, PlatformHost, ScopedStream, TcpConn,
+    BoxStream, ConnMeta, CoreError, Endpoint, Graceful, PlatformHost, ScopedIo, TcpConn,
     server::StreamListener,
 };
 use std::{
@@ -258,7 +258,7 @@ impl TcpListener {
             .stack
             .as_ref()
             .map_or(&engine.root, Graceful::work);
-        input.stream = Box::pin(ScopedStream::new(work, input.stream)?);
+        input.stream = Box::pin(ScopedIo::new(work, input.stream)?);
         Ok(input)
     }
 }
