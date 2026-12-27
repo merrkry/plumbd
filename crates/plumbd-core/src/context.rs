@@ -85,6 +85,43 @@ struct ContextNode {
     idle_callbacks: OnceLock<Box<Mutex<IdleCallbacks>>>,
 }
 
+// Cancellation visits parents first and releases them last. Each descendant
+// only needs to hold itself and the additional owners it introduced.
+struct Cancelling {
+    node: Arc<ContextNode>,
+    subtree_root: bool,
+}
+
+impl Cancelling {
+    fn new(node: &Arc<ContextNode>, root: &Arc<ContextNode>) -> Self {
+        let hold = Self {
+            node: node.clone(),
+            subtree_root: Arc::ptr_eq(node, root),
+        };
+        for tracker in hold.trackers() {
+            tracker.active_work.fetch_add(1, Ordering::SeqCst);
+        }
+        hold
+    }
+
+    fn trackers(&self) -> impl Iterator<Item = &Arc<ContextNode>> {
+        let count = if self.subtree_root {
+            usize::MAX
+        } else {
+            1 + self.node.extra_trackers.len()
+        };
+        self.node.tracked().take(count)
+    }
+}
+
+impl Drop for Cancelling {
+    fn drop(&mut self) {
+        for tracker in self.trackers() {
+            tracker.finish_work();
+        }
+    }
+}
+
 impl ContextNode {
     fn new(
         parent: Option<(Arc<Self>, u64)>,
@@ -138,11 +175,7 @@ impl ContextNode {
 
     fn new_cancelled_child(parent: &Arc<Self>, fallback_cause: CancelCause) -> Arc<Self> {
         let cause = Self::chain_cause(parent).unwrap_or(fallback_cause);
-        Self::new(
-            Some((parent.clone(), 0)),
-            parent.extra_trackers.clone(),
-            Some(cause),
-        )
+        Self::new(Some((parent.clone(), 0)), Box::new([]), Some(cause))
     }
 
     fn ancestors(&self) -> impl Iterator<Item = &Self> {
@@ -161,14 +194,27 @@ impl ContextNode {
     }
 
     fn chain_cause(&self) -> Option<CancelCause> {
-        let cancelled = self
-            .ancestors()
-            .find(|node| node.cancelled.load(Ordering::SeqCst))?;
-        let state = cancelled.state.lock();
-        let CancelState::Cancelled(cause) = &*state else {
-            unreachable!("cancellation is published after recording the cause")
-        };
-        Some(cause.clone())
+        if !self.is_chain_cancelled() {
+            return None;
+        }
+        // A nearer node may be choosing its cause as an ancestor publishes
+        // cancellation. Synchronize with that choice before reporting either.
+        for node in self.ancestors() {
+            if let CancelState::Cancelled(cause) = &*node.state.lock() {
+                return Some(cause.clone());
+            }
+        }
+        unreachable!("cancellation is published after recording the cause")
+    }
+
+    // Parents keep weak references. A wakeup during propagation can release
+    // the last guard before the parent reaches this node.
+    fn finish_propagation(self: &Arc<Self>) {
+        if !self.cancelled.load(Ordering::SeqCst)
+            && let Some(cause) = self.parent_chain_cause()
+        {
+            Self::cancel_subtree(self, cause);
+        }
     }
 
     fn start_work(self: &Arc<Self>) -> WorkGuard {
@@ -186,7 +232,7 @@ impl ContextNode {
             })
     }
 
-    fn finish_work(&self) {
+    fn finish_work(self: &Arc<Self>) {
         let prev = self.active_work.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0, "WorkGuard underflow");
         if prev != 1 {
@@ -194,6 +240,7 @@ impl ContextNode {
         }
 
         if let Some(callbacks) = self.idle_callbacks.get() {
+            self.finish_propagation();
             let mut queue = callbacks.lock();
             if queue.running {
                 return;
@@ -215,17 +262,18 @@ impl ContextNode {
         self.idle_notify.notify_waiters();
     }
 
-    // Inherited trackers are unique and exclude the parent chain.
+    // Visit each branch before the ancestors it shares with the parent.
+    // A child only stores the caller's additional branch, never an inherited
+    // copy. Releasing in this order joins cleanup on both sides of a call.
     fn tracked(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
         std::iter::successors(Some(self), |node| node.parent.as_ref().map(|(p, _)| p))
-            .chain(&self.extra_trackers)
+            .flat_map(|node| std::iter::once(node).chain(&node.extra_trackers))
     }
 
-    fn cancel_subtree(root: &Arc<Self>, cause: CancelCause) {
+    fn cancel_subtree(root: &Arc<Self>, mut cause: CancelCause) {
         if root.cancelled.load(Ordering::SeqCst) {
             return;
         }
-        let cause = root.parent_chain_cause().unwrap_or(cause);
         let mut stack = Vec::new();
         let mut pending = Vec::new();
         let mut current = Some(root.clone());
@@ -233,6 +281,9 @@ impl ContextNode {
             let mut state = node.state.lock();
             if matches!(*state, CancelState::Cancelled(_)) {
                 continue;
+            }
+            if Arc::ptr_eq(&node, root) {
+                cause = node.parent_chain_cause().unwrap_or(cause);
             }
             let CancelState::Active {
                 callbacks,
@@ -243,11 +294,11 @@ impl ContextNode {
             else {
                 unreachable!()
             };
-            // Each subtree stays busy until its descendants' hooks have run.
             // Publish the count first, since a hook can release the last lease.
-            if !children.is_empty() || !callbacks.is_empty() {
-                pending.push((callbacks, node.start_work()));
-            }
+            let hold = (!children.is_empty()
+                || !callbacks.is_empty()
+                || node.idle_callbacks.get().is_some())
+            .then(|| Cancelling::new(&node, root));
             node.cancelled.store(true, Ordering::SeqCst);
             drop(state);
 
@@ -256,6 +307,14 @@ impl ContextNode {
             }
             node.cancel_notify.notify_waiters();
             stack.extend(children.into_values().filter_map(|child| child.upgrade()));
+            if stack.is_empty() {
+                // A leaf cancellation needs no traversal buffers.
+                for callback in callbacks.into_values() {
+                    run_cancel_hook(callback, cause.clone());
+                }
+            } else if let Some(hold) = hold {
+                pending.push((callbacks, hold));
+            }
         }
 
         for (callbacks, _work) in pending.into_iter().rev() {
@@ -377,13 +436,8 @@ impl CancelGuard {
     /// Detach before cancellation takes the hook. Otherwise return the cause
     /// even if the hook has not yet forwarded it to its target.
     pub fn unregister(mut self) -> Result<(), CancelCause> {
-        // An ancestor may have published cancellation before reaching this
-        // node. Leave the registration in place so the cause still propagates.
-        if let Some(Registration::Active(node, _)) = &self.registration
-            && let Some(cause) = node.chain_cause()
-        {
-            self.registration = None;
-            return Err(cause);
+        if let Some(Registration::Active(node, _)) = &self.registration {
+            node.finish_propagation();
         }
         self.remove()
     }
@@ -484,7 +538,7 @@ impl Drop for WorkGuard {
 
 pub(crate) struct OwnedContext {
     pub(crate) ctx: Context,
-    _caller: Option<CancelGuard>,
+    caller: Option<CancelGuard>,
 }
 
 impl OwnedContext {
@@ -497,7 +551,12 @@ impl OwnedContext {
 
 impl Drop for OwnedContext {
     fn drop(&mut self) {
-        ContextNode::cancel_subtree(&self.ctx.node, CancelCause::Cancelled);
+        let cause = self
+            .caller
+            .take()
+            .and_then(|link| link.unregister().err())
+            .unwrap_or(CancelCause::Cancelled);
+        ContextNode::cancel_subtree(&self.ctx.node, cause);
     }
 }
 
@@ -542,7 +601,7 @@ impl Context {
     }
 
     pub fn child(&self) -> (Self, CancelHandle) {
-        self.child_with_trackers(self.node.extra_trackers.clone())
+        self.child_with_trackers(Box::new([]))
     }
 
     /// A child whose lifetime ends when the returned guard is dropped.
@@ -560,19 +619,17 @@ impl Context {
         let additional = caller
             .node
             .tracked()
-            .filter(|node| !own.contains(&Arc::as_ptr(node)));
-        let inherited = &self.node.extra_trackers;
-        let mut trackers = Vec::with_capacity(inherited.len() + caller.node.tracked().count());
-        trackers.extend_from_slice(inherited);
-        trackers.extend(additional.cloned());
-        self.child_with_trackers(trackers.into_boxed_slice())
+            .filter(|node| !own.contains(&Arc::as_ptr(node)))
+            .cloned()
+            .collect();
+        self.child_with_trackers(additional)
     }
 
     pub fn operation(&self) -> Result<Operation, CancelCause> {
         let (ctx, _) = self.child();
         let work = ctx.track()?;
         Ok(Operation {
-            owner: OwnedContext { ctx, _caller: None },
+            owner: OwnedContext { ctx, caller: None },
             work,
         })
     }
@@ -590,7 +647,7 @@ impl Context {
         Ok(Operation {
             owner: OwnedContext {
                 ctx,
-                _caller: Some(link),
+                caller: Some(link),
             },
             work,
         })
@@ -681,6 +738,7 @@ impl Context {
                 }
             }
         };
+        let _work = self.node.start_work();
         run_cancel_hook(f, cause.clone());
         CancelGuard {
             registration: Some(Registration::Fired(cause)),
@@ -731,26 +789,20 @@ impl Context {
     /// without an async runtime. The caller must first stop new admission.
     pub fn after_idle(&self, cleanup: impl FnOnce() + Send + 'static) {
         // Pin the count during registration so we cannot miss the last release.
-        self.node.active_work.fetch_add(1, Ordering::SeqCst);
+        let _registration = self.node.start_work();
         self.node
             .idle_callbacks
             .get_or_init(Default::default)
             .lock()
             .pending
             .push(Box::new(cleanup));
-        self.node.finish_work();
     }
 
     /// Wait for tracked work and its cleanup, including hooks taken during
     /// cancellation. Stop admission first if no more work should be started.
     pub async fn wait(&self) {
         loop {
-            // An ancestor can wake its waiters before propagation reaches us.
-            // Wait for this node to account for its own subtree in that case.
-            let propagated = self.node.cancel_notify.notified();
-            if !self.node.cancelled.load(Ordering::SeqCst) && self.is_cancelled() {
-                propagated.await;
-            }
+            self.node.finish_propagation();
             let notified = self.node.idle_notify.notified();
             if self.node.is_idle() {
                 return;
@@ -940,6 +992,16 @@ mod tests {
         cancel.cancel();
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None, None]);
         assert_eq!(root.wait().now_or_never(), Some(()));
+
+        // Inline registrations also run on behalf of the whole subtree.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = root.clone();
+        let on_idle = tx.clone();
+        child.after_idle(move || on_idle.send(observed.wait().now_or_never()).unwrap());
+        let observed = root.clone();
+        let _late = child.after_cancel(move |_| tx.send(observed.wait().now_or_never()).unwrap());
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None, None]);
+        assert_eq!(root.wait().now_or_never(), Some(()));
     }
 
     #[tokio::test]
@@ -1033,6 +1095,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_ancestors_join_cleanup_on_both_branches_of_a_call() {
+        let (root, cancel) = Context::root();
+        let (caller, _) = root.child();
+        let (carrier, _) = root.child();
+        let operation = carrier.operation_for(&caller).unwrap();
+        let (child, _) = operation.ctx().child();
+        let work = child.track().unwrap();
+        cancel.cancel_with(CancelCause::Aborted);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for owner in [operation.ctx(), &caller, &carrier] {
+            let parent = root.clone();
+            let tx = tx.clone();
+            owner.after_idle(move || tx.send(parent.wait().now_or_never()).unwrap());
+        }
+        drop(tx);
+        drop(operation);
+        drop(work);
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None; 3]);
+        assert!(root.wait().now_or_never().is_some());
+    }
+
+    #[test]
+    fn cancelling_a_subtree_joins_hooks_on_each_inherited_and_new_owner() {
+        let (root, _) = Context::root();
+        let (caller, _) = Context::root();
+        let (peer, _) = Context::root();
+        let (a, stop) = root.child_also_tracked_by(&caller);
+        let (b, _) = a.child_also_tracked_by(&peer);
+        let (leaf, _) = b.child();
+        let owners = [root, caller, peer, a, b];
+        let waiting = owners.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _hook = leaf.after_cancel(move |_| {
+            tx.send(waiting.map(|owner| owner.wait().now_or_never()))
+                .unwrap();
+        });
+        stop.cancel();
+        assert_eq!(rx.recv().unwrap(), [None; 5]);
+        assert!(
+            owners
+                .iter()
+                .all(|owner| owner.wait().now_or_never().is_some())
+        );
+    }
+
     #[tokio::test]
     async fn run_prioritizes_cancellation_even_when_work_becomes_ready() {
         let (ctx, cancel) = Context::root();
@@ -1076,6 +1184,52 @@ mod tests {
     }
 
     #[test]
+    fn parent_cancellation_joins_cleanup_even_if_only_the_last_guard_keeps_a_child_alive() {
+        use std::task::{Wake, Waker};
+
+        struct Release(Mutex<Option<WorkGuard>>);
+        impl Wake for Release {
+            fn wake(self: Arc<Self>) {
+                drop(self.0.lock().take());
+            }
+        }
+
+        let (root, cancel) = Context::root();
+        let scope = Graceful::new(&root.child().0);
+        let work = scope.try_admit().unwrap();
+        scope.begin_drain();
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.work().after_idle(move || tx.send(()).unwrap());
+        drop(scope);
+
+        let waker = Waker::from(Arc::new(Release(Mutex::new(Some(work)))));
+        let mut observe = std::pin::pin!(root.cancelled());
+        assert!(
+            observe
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+        );
+        cancel.cancel();
+        assert_eq!(root.wait().now_or_never(), Some(()));
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn an_operation_dropped_during_caller_abort_keeps_the_callers_cause() {
+        let (caller, abort) = Context::root();
+        let resource = Context::background();
+        let call = resource.operation_for(&caller).unwrap();
+        let observed = call.ctx().clone();
+        let lease = call.into_lease();
+        let _drop = caller.child().0.after_cancel(move |_| drop(lease));
+        abort.cancel_with(CancelCause::Aborted);
+        assert_eq!(observed.cause(), Some(CancelCause::Aborted));
+        assert_eq!(resource.wait().now_or_never(), Some(()));
+        assert!(!resource.is_cancelled());
+    }
+
+    #[test]
     fn parent_wakeup_cannot_race_a_child_poll_or_skip_a_descendant_hook() {
         use std::{
             sync::Barrier,
@@ -1092,8 +1246,17 @@ mod tests {
         let (root, cancel) = Context::root();
         let (child, _) = root.child();
         let (grandchild, _) = child.child();
+        let releasing = root.child().0;
+        let last_work = releasing.track().unwrap();
+        let (order, events) = std::sync::mpsc::channel();
+        let inline = order.clone();
+        let _release_hook = releasing.after_cancel(move |_| inline.send("cancel").unwrap());
+        releasing.after_idle(move || order.send("idle").unwrap());
         let (dependent, stop) = Context::root();
         let link = child.link_cancel(stop);
+        let (other, stop_other) = Context::root();
+        // Only the registration keeps this sibling alive during propagation.
+        let last_link = root.child().0.link_cancel(stop_other);
         let work = child.track().unwrap();
         let mut join = std::pin::pin!(child.wait());
         assert!(join.as_mut().now_or_never().is_none());
@@ -1115,17 +1278,22 @@ mod tests {
         );
         let task = std::thread::spawn(move || cancel.cancel_with(CancelCause::Aborted));
         pause.0.wait();
+        drop(last_work);
         let result = run.as_mut().now_or_never();
         let detached = link.unregister();
+        let last_detached = last_link.unregister();
         drop(work);
         let joined = join.as_mut().now_or_never().is_some();
         let hook_ran = hook_rx.try_recv().ok();
         pause.0.wait();
         task.join().unwrap();
+        assert_eq!(events.into_iter().collect::<Vec<_>>(), ["cancel", "idle"]);
         assert!(matches!(result, Some(Err(CancelCause::Aborted))));
         assert!(!joined || hook_ran == Some(CancelCause::Aborted));
         assert_eq!(detached, Err(CancelCause::Aborted));
         assert_eq!(dependent.cause(), Some(CancelCause::Aborted));
+        assert_eq!(last_detached, Err(CancelCause::Aborted));
+        assert_eq!(other.cause(), Some(CancelCause::Aborted));
         assert!(child.wait().now_or_never().is_some());
     }
 
