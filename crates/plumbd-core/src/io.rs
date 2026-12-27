@@ -798,29 +798,39 @@ impl UdpFlow {
     /// Revoke this flow and its owned carrier leases on outer cancellation,
     /// even when the caller retains split halves or a direct handoff.
     pub fn with_lease(mut self, lease: ConnLease) -> Self {
+        let ctx = lease.ctx();
+        // A prior send or receive may already have moved the transport into
+        // a single driver task. Join its teardown even for a later owner.
+        if let Some(driver) = &self.guards.driver_cancel
+            && let Ok(work) = ctx.track()
+        {
+            driver.handle().ctx().after_idle(move || drop(work));
+        }
         if let Some(inner) = self.guards.leases.first_mut() {
             inner.follow(&lease);
-        } else {
-            let ctx = lease.ctx();
-            match &mut self.inner {
-                UdpFlowInner::Channel { tx, rx, .. } => {
-                    let tx = tx.close_handle();
-                    let rx = rx.close_handle();
-                    self.guards.close_guards.push(ctx.after_cancel(move |_| {
-                        tx.close();
-                        rx.close();
-                    }));
-                }
-                UdpFlowInner::Direct {
-                    ctx: transport, io, ..
-                } => {
-                    if !transport.same_as(ctx) && !transport.is_descendant_of(ctx) {
-                        let prev = std::mem::replace(io, Box::new(ClosedPacketIo));
-                        if let Ok(scoped) = crate::ScopedIo::new(ctx, prev) {
-                            *io = Box::new(scoped);
-                        }
-                    }
-                }
+        } else if let Some(driver) = &self.guards.driver_cancel {
+            self.guards
+                .close_guards
+                .push(ctx.link_cancel(driver.handle().clone()));
+        } else if let UdpFlowInner::Channel { tx, rx, .. } = &self.inner {
+            let tx = tx.close_handle();
+            let rx = rx.close_handle();
+            self.guards.close_guards.push(ctx.after_cancel(move |_| {
+                tx.close();
+                rx.close();
+            }));
+        }
+        // Cancellation links revoke leases immediately. Each independent
+        // owner must also join an I/O poll that has checked the transport out.
+        if let UdpFlowInner::Direct {
+            ctx: transport, io, ..
+        } = &mut self.inner
+            && !transport.same_as(ctx)
+            && !transport.is_descendant_of(ctx)
+        {
+            let prev = std::mem::replace(io, Box::new(ClosedPacketIo));
+            if let Ok(scoped) = crate::ScopedIo::new(ctx, prev) {
+                *io = Box::new(scoped);
             }
         }
         self.guards.leases.insert(0, lease);
@@ -1971,6 +1981,130 @@ mod tests {
             Err(CoreError::Cancelled(crate::CancelCause::Cancelled))
         ));
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn outer_lease_joins_a_revoked_packet_poll_and_its_destructor() {
+        use futures_util::FutureExt;
+
+        struct Revoke {
+            outer: Context,
+            stop: crate::CancelHandle,
+            events: tokio::sync::mpsc::UnboundedSender<(&'static str, Option<()>)>,
+        }
+
+        impl PacketIo for Revoke {
+            fn poll_recv(
+                &mut self,
+                _: &mut TaskContext<'_>,
+                _: &mut Vec<Bytes>,
+            ) -> Poll<io::Result<usize>> {
+                self.stop.cancel();
+                self.events
+                    .send(("poll", self.outer.wait().now_or_never()))
+                    .unwrap();
+                Poll::Pending
+            }
+
+            fn poll_send(
+                &mut self,
+                _: &mut TaskContext<'_>,
+                _: &[Bytes],
+            ) -> Poll<io::Result<usize>> {
+                unreachable!()
+            }
+        }
+
+        impl Drop for Revoke {
+            fn drop(&mut self) {
+                self.events
+                    .send(("drop", self.outer.wait().now_or_never()))
+                    .unwrap();
+            }
+        }
+
+        for started in [false, true] {
+            let carrier = Context::background();
+            let inner = ConnLease::new(&carrier).unwrap();
+            let (outer, stop) = Context::root();
+            let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let io = Revoke {
+                outer: outer.clone(),
+                stop,
+                events,
+            };
+            let mut flow = UdpFlow::from_packet_io(inner.ctx(), io)
+                .unwrap()
+                .with_lease(inner);
+            if started {
+                assert!(flow.recv().now_or_never().is_none());
+            }
+            let flow = flow.with_lease(ConnLease::new(&outer).unwrap());
+            let (tx, mut rx) = flow.split();
+            assert_eq!(observed.recv().await, Some(("poll", None)));
+            assert_eq!(observed.recv().await, Some(("drop", None)));
+            outer.wait().await;
+            carrier.wait().await;
+            assert!(tx.is_closed());
+            assert_eq!(rx.recv().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_lease_on_a_running_driver_joins_a_pending_send() {
+        use futures_util::FutureExt;
+        use tokio::sync::oneshot;
+
+        struct Sending {
+            entered: Option<oneshot::Sender<()>>,
+            _held: oneshot::Sender<()>,
+        }
+        impl PacketIo for Sending {
+            fn poll_send(
+                &mut self,
+                _: &mut TaskContext<'_>,
+                _: &[Bytes],
+            ) -> Poll<io::Result<usize>> {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                }
+                Poll::Pending
+            }
+
+            fn poll_recv(
+                &mut self,
+                _: &mut TaskContext<'_>,
+                _: &mut Vec<Bytes>,
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+        }
+
+        let transport = Context::background();
+        let (owner, cancel) = Context::root();
+        let (entered, sending) = oneshot::channel();
+        let (held, mut dropped) = oneshot::channel::<()>();
+        let mut flow = UdpFlow::from_packet_io(
+            &transport,
+            Sending {
+                entered: Some(entered),
+                _held: held,
+            },
+        )
+        .unwrap();
+        assert!(flow.recv().now_or_never().is_none());
+        let mut flow = flow.with_lease(ConnLease::new(&owner).unwrap());
+        flow.send(Bytes::from_static(b"packet")).await.unwrap();
+        sending.await.unwrap();
+        cancel.cancel();
+        owner.wait().await;
+        assert_eq!(
+            dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(flow.is_closed());
+        assert!(!transport.is_cancelled());
+        transport.wait().await;
     }
 
     #[tokio::test]
