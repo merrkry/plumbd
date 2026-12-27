@@ -142,11 +142,12 @@ pub struct DnsClient {
 }
 
 impl plumbd_core::ConnectionPool for DnsClient {
-    /// Transition upstream connection pools into a one-way draining state:
-    /// detaches cached idle connections and prevents future dials from being
-    /// pooled, while allowing already-admitted in-flight queries to finish.
+    /// Release idle connections. Admitted queries can still share a busy
+    /// connection until its last user leaves, even if it connects during drain.
     fn begin_drain(&self) {
-        self.inner.transport.begin_drain();
+        if let Some(pool) = self.inner.transport.pool() {
+            pool.begin_drain();
+        }
     }
 
     /// Evict cached upstream connections and clear the DNS response cache
@@ -155,7 +156,9 @@ impl plumbd_core::ConnectionPool for DnsClient {
         // Clear transport pools before swapping the cache instance so every
         // query snapshotting the new cache is guaranteed to use post-reset
         // connections, while in-flight pre-reset queries cannot populate it.
-        self.inner.transport.reset_pools();
+        if let Some(pool) = self.inner.transport.pool() {
+            pool.reset_pools();
+        }
         self.inner.cache.clear();
     }
 }

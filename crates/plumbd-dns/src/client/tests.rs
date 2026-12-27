@@ -12,7 +12,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     task::Waker,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 struct StreamCarrier {
     capacity: usize,
@@ -59,6 +59,86 @@ fn stream_client(
         .unwrap(),
         rx,
     )
+}
+
+struct GatedTcp(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+impl TcpDialer<SocketAddr> for GatedTcp {
+    fn dial_tcp<'a>(
+        &'a self,
+        _: &'a Context,
+        _: &'a SocketAddr,
+    ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+        Box::pin(async move {
+            let (release, wait) = oneshot::channel();
+            self.0.send(release).unwrap();
+            wait.await.expect("simulated carrier panic");
+            Err(CoreError::Io(std::io::ErrorKind::ConnectionRefused.into()))
+        })
+    }
+}
+
+impl AnyDialer for GatedTcp {
+    fn as_ip_tcp(&self) -> Option<&dyn TcpDialer<SocketAddr>> {
+        Some(self)
+    }
+}
+
+fn gated_tcp(owner: &Context) -> (DnsClient, mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut config = DnsConfig::new(DnsUpstream::Tcp {
+        server: Endpoint::Ip("192.0.2.1:53".parse().unwrap()),
+    });
+    config.cache_capacity = 0;
+    let client = DnsClient::new(
+        config,
+        Arc::new(GatedTcp(tx)),
+        owner.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    (client, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_uncached_query_releases_a_stalled_shared_dial() {
+    let owner = Context::root().0;
+    let caller = Context::root().0;
+    let (client, mut dials) = gated_tcp(&owner);
+    let first = start(&client, &caller, query(1, "first.test."));
+    let dial = dials.recv().await.unwrap();
+    let other = start(&client, &caller, query(2, "other.test."));
+    drop(first);
+    assert!(!dial.is_closed());
+    assert!(matches!(other.await, Err(DnsError::Timeout)));
+    let expired = Instant::now();
+    owner.wait().await;
+    assert_eq!(expired.elapsed(), Duration::ZERO);
+    assert!(dial.is_closed());
+    assert!(dials.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_dial_wakes_all_queries_and_allows_redial() {
+    let owner = Context::root().0;
+    let caller = Context::root().0;
+    let (client, mut dials) = gated_tcp(&owner);
+    let first = start(&client, &caller, query(1, "first.test."));
+    let second = start(&client, &caller, query(2, "second.test."));
+    drop(dials.recv().await.unwrap());
+    for request in [first, second] {
+        assert!(matches!(
+            request.await,
+            Err(DnsError::Core(CoreError::Closed))
+        ));
+    }
+    let retry = client.exchange_message(&caller, query(3, "retry.test."));
+    tokio::pin!(retry);
+    tokio::select! {
+        result = &mut retry => panic!("retry did not dial: {result:?}"),
+        dial = dials.recv() => dial.unwrap().send(()).unwrap(),
+    }
+    assert!(matches!(retry.await, Err(DnsError::Io(_))));
 }
 
 struct Carrier(mpsc::UnboundedSender<UdpFlow>);
@@ -548,6 +628,42 @@ async fn only_an_upstream_timeout_suppresses_retries() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stalled_partial_tcp_frame_does_not_block_the_next_query() {
+    use tokio::io::AsyncReadExt;
+
+    let owner = Context::root().0;
+    let caller = Context::root().0;
+    let (client, mut connections) = stream_client(
+        &owner,
+        DnsUpstream::Tcp {
+            server: Endpoint::Ip("192.0.2.1:53".parse().unwrap()),
+        },
+        2,
+    );
+    let stalled = start(&client, &caller, query(1, "stalled.test."));
+    let mut blocked = connections.recv().await.unwrap();
+    let body_len = blocked.read_u16().await.unwrap();
+    assert!(body_len > 2);
+    assert!(matches!(stalled.await, Err(DnsError::Timeout)));
+    let mut next = start(&client, &caller, query(2, "next.test."));
+    let mut peer = tokio::select! {
+        result = &mut next => panic!("a partially written frame blocked redial: {result:?}"),
+        stream = connections.recv() => stream.unwrap(),
+    };
+    let len = peer.read_u16().await.unwrap();
+    let mut wire = vec![0; usize::from(len)];
+    peer.read_exact(&mut wire).await.unwrap();
+    let mut reply = Message::from_bytes(&wire).unwrap();
+    reply.metadata.message_type = MessageType::Response;
+    crate::transport::write_dns_frame(&mut peer, &reply.to_bytes().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(next.await.unwrap().metadata.id, 2);
+    client.begin_drain();
+    owner.wait().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn tcp_writer_skips_expired_queued_queries_and_accepts_retries() {
     use tokio::io::AsyncReadExt;
 
@@ -604,38 +720,110 @@ async fn tcp_writer_skips_expired_queued_queries_and_accepts_retries() {
     owner.wait().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn doh_http1_queue_timeout_allows_an_immediate_retry() {
-    use http_body_util::{BodyExt, Full};
-    use hyper_util::rt::TokioIo;
-    use tokio::sync::oneshot;
-
-    let (owner, abort) = Context::root();
+fn doh_client(
+    owner: &Context,
+    protocol: &str,
+    capacity: usize,
+) -> (
+    DnsClient,
+    mpsc::UnboundedReceiver<tokio::io::DuplexStream>,
+    tokio_rustls::TlsAcceptor,
+) {
     let cert = rcgen::generate_simple_self_signed(vec!["dns.test".to_owned()]).unwrap();
     let pem = cert.cert.pem().into_bytes();
     let tls = plumbd_proto::tls::server_config(
         &pem,
         cert.signing_key.serialize_pem().as_bytes(),
-        vec![b"http/1.1".to_vec()],
+        vec![protocol.as_bytes().to_vec()],
     )
     .unwrap();
-    let (client, mut connections) = stream_client(
-        &owner,
+    let (client, connections) = stream_client(
+        owner,
         DnsUpstream::Doh {
             server: Endpoint::Ip("192.0.2.1:443".parse().unwrap()),
             server_name: Some("dns.test".into()),
             path: "/dns-query".into(),
             ca_pem: Some(pem),
         },
-        8192,
+        capacity,
     );
-    let (slow_requests, mut waiting) = mpsc::unbounded_channel();
+    (
+        client,
+        connections,
+        tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn retiring_doh_interrupts_a_blocked_http_driver_after_the_last_query() {
+    use hickory_proto::rr::rdata::TXT;
+    use plumbd_core::{Graceful, ShutdownOutcome};
+    use tokio::io::AsyncReadExt;
+
+    for (protocol, retry) in [
+        ("h2", false),
+        ("http/1.1", false),
+        ("http/1.1", true),
+        ("h2", true),
+    ] {
+        let caller = Context::root().0;
+        let owner = Graceful::new(&caller);
+        let (client, mut connections, acceptor) = doh_client(owner.work(), protocol, 4096);
+        // An uncacheable query much larger than the transport buffer leaves
+        // Hyper writing after the peer stops reading midway through the body.
+        let mut request = query(1, "blocked.test.");
+        let txt = TXT::try_new((0..200).map(|_| vec![b'x'; 240])).unwrap();
+        request.add_additional(Record::from_rdata(Name::root(), 0, RData::TXT(txt)));
+        let mut exchange = start(&client, &caller, request.clone());
+        let server = async {
+            let stream = connections.recv().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            tls.read_exact(&mut [0u8; 8192]).await.unwrap();
+            tls
+        };
+        let _blocked_peer = tokio::select! {
+            result = &mut exchange => panic!("unexpected early result {result:?}"),
+            peer = server => peer,
+        };
+        if retry {
+            let mut next = if protocol == "h2" {
+                drop(exchange);
+                start(&client, &caller, request)
+            } else {
+                let queued = start(&client, &caller, request);
+                drop(exchange);
+                queued
+            };
+            let _new_peer = tokio::select! {
+                result = &mut next => panic!("a blocked {protocol} body prevented redial: {result:?}"),
+                peer = connections.recv() => peer.unwrap(),
+            };
+            client.begin_drain();
+            drop(next);
+        } else {
+            client.begin_drain();
+            drop(exchange);
+        }
+        assert_eq!(
+            owner.drain(Some(DEFAULT_DNS_TIMEOUT)).await,
+            ShutdownOutcome::Drained,
+            "{protocol}"
+        );
+    }
+}
+
+fn gated_doh(
+    owner: &Context,
+    protocol: &'static str,
+) -> (DnsClient, mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let (client, mut connections, acceptor) = doh_client(owner, protocol, 8192);
+    let (slow_requests, waiting) = mpsc::unbounded_channel();
     let server = async move {
         let tcp = connections.recv().await.unwrap();
-        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
-            .accept(tcp)
-            .await
-            .unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
         let service =
             hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
                 let slow_requests = slow_requests.clone();
@@ -653,12 +841,55 @@ async fn doh_http1_queue_timeout_allows_an_immediate_retry() {
                         .body(Full::new(bytes::Bytes::from(msg.to_bytes().unwrap())))
                 }
             });
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(tls), service)
-            .await
-            .unwrap();
+        if protocol == "h2" {
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await
+                .unwrap();
+        } else {
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(tls), service)
+                .await
+                .unwrap();
+        }
     };
     owner.spawn(server).unwrap();
+    (client, waiting)
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoning_a_doh_http2_request_preserves_the_other_active_stream() {
+    let (owner, abort) = Context::root();
+    let (client, mut waiting) = gated_doh(&owner, "h2");
+    let mut request = query(1, "abandoned.test.");
+    // Keep this exchange independent of any background cache fill.
+    request.add_additional(Record::from_rdata(
+        Name::root(),
+        0,
+        RData::A(A(Ipv4Addr::LOCALHOST)),
+    ));
+    let mut first = start(&client, &owner, request);
+    let _unanswered = tokio::select! {
+        request = waiting.recv() => request.unwrap(),
+        result = &mut first => panic!("unexpected early result {result:?}"),
+    };
+    let other = query(1, "survivor.test.");
+    let mut second = start(&client, &owner, other.clone());
+    let release = tokio::select! {
+        request = waiting.recv() => request.unwrap(),
+        result = &mut second => panic!("unexpected early result {result:?}"),
+    };
+    drop(first);
+    release.send(()).unwrap();
+    assert_eq!(second.await.unwrap().queries, other.queries);
+    abort.cancel();
+    owner.wait().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn doh_http1_queue_timeout_allows_an_immediate_retry() {
+    let (owner, abort) = Context::root();
+    let (client, mut waiting) = gated_doh(&owner, "http/1.1");
 
     // Hold the only HTTP/1.1 sender past the queued exchange's deadline.
     let cache = client.cache();

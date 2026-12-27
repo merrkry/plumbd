@@ -226,14 +226,10 @@ pub mod listener {
             if let Some(counters) = &counters {
                 counters.add_tx_bytes(len as u64 + 2);
             }
-            let q_permit = tokio::select! {
-                biased;
-                _ = admission.cancelled() => break,
-                _ = task_ctx.cancelled() => break,
-                res = query_permits.clone().acquire_owned() => match res {
-                    Ok(p) => p,
-                    Err(_) => break,
-                },
+            // A complete frame has been accepted even if all handlers are busy.
+            // Drain stops the next read. Abort still interrupts this wait.
+            let Ok(Ok(q_permit)) = task_ctx.run(query_permits.clone().acquire_owned()).await else {
+                break;
             };
 
             let responder = responder.clone();
@@ -380,14 +376,25 @@ mod tests {
     }
 
     async fn listen(graceful: &Graceful, responder: Arc<Responder>, udp: bool) -> SocketAddr {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
+        let mut tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Arc::new(listener::Server::new(responder));
         if udp {
-            let sock = UdpSocket::bind(addr).await.unwrap();
+            // An ephemeral TCP port can already be in use on UDP.
+            let mut retries = 7;
+            let sock = loop {
+                match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                    Ok(sock) => break sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                        retries -= 1;
+                        tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    }
+                    Err(err) => panic!("bind UDP on the DNS server port: {err}"),
+                }
+            };
             let server = server.clone();
             listener::serve_udp(Arc::new(sock), graceful, move || server.clone()).unwrap();
         }
+        let addr = tcp.local_addr().unwrap();
         plumbd_core::server::accept_tcp(tcp, graceful, move |ctx, admission, input| {
             let server = server.clone();
             async move { server.serve(&ctx, &admission, input.stream).await }
@@ -544,6 +551,60 @@ mod tests {
             cert.cert.pem().into_bytes(),
             cert.signing_key.serialize_pem().into_bytes(),
         )
+    }
+
+    #[tokio::test]
+    async fn tcp_drain_answers_every_frame_read_before_the_pipeline_filled() {
+        let root = Context::root().0;
+        let graceful = Graceful::new(&root);
+        let counters = plumbd_core::TrafficCounters::new();
+        let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
+            truncate_udp_txt: false,
+        })));
+        let (mut client, stream) = tokio::io::duplex(128 * 1024);
+        let mut query = Message::new(0, MessageType::Query, OpCode::Query);
+        query.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("drain.test.").unwrap(),
+            RecordType::A,
+        ));
+        let mut wire = query.to_bytes().unwrap();
+        for id in 1u16..=256 {
+            wire[..2].copy_from_slice(&id.to_be_bytes());
+            crate::transport::write_dns_frame(&mut client, &wire)
+                .await
+                .unwrap();
+        }
+
+        // Fill the pipeline in one poll, before any handler can return a permit.
+        let mut server = Box::pin(tokio::task::unconstrained(listener::serve_tcp(
+            graceful.work(),
+            graceful.admission(),
+            stream,
+            responder,
+            Some(counters.clone()),
+        )));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        let accepted = counters.snapshot().tx_bytes / (wire.len() as u64 + 2);
+        assert!(accepted > 0 && accepted < 256);
+        graceful.begin_drain();
+        server.await;
+
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        let mut rest = replies.as_slice();
+        let mut ids = Vec::new();
+        while !rest.is_empty() {
+            let len = rest.read_u16().await.unwrap();
+            let (body, next) = rest.split_at(usize::from(len));
+            ids.push(Message::from_bytes(body).unwrap().metadata.id);
+            rest = next;
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (1..=u16::try_from(accepted).unwrap()).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
