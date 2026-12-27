@@ -43,7 +43,10 @@ async fn build<T: Send + 'static>(
     store: &Store,
     work: impl FnOnce() -> std::result::Result<T, Error> + Send + 'static,
 ) -> Result<Resource<T>> {
-    let item = tokio::task::spawn_blocking(work).await.map_err(io)??;
+    let task = store
+        .with(|mut ctx| ctx.get().driver_ctx.spawn_blocking(work))
+        .map_err(io)?;
+    let item = task.await.map_err(io)??;
     store.with(|mut ctx| ctx.get().table.push(item)).map_err(io)
 }
 

@@ -1,4 +1,4 @@
-use super::{Result, StorageError, Store, io, storage};
+use super::{Result, StorageError, Store, io, serialized, storage};
 use crate::PolicyState;
 use bytes::Bytes;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::{sync::oneshot, task::spawn_blocking};
+use tokio::sync::oneshot;
 use wasmtime::{
     StoreContextMut,
     component::{Access, HasSelf, Resource, Source, StreamConsumer, StreamReader, StreamResult},
@@ -131,18 +131,17 @@ async fn access<T: Send + 'static>(
     slot: Resource<BlobSlot>,
     operation: impl FnOnce(&Path, &Path) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let (dir, key) = store.with(|mut ctx| {
+    let (driver, dir, key) = store.with(|mut ctx| {
         let state = ctx.get();
         let storage = state.storage.as_ref().ok_or(StorageError::NotGranted)?;
         let slot = state.table.get(&slot).map_err(io)?;
-        Ok((storage.blobs.clone(), slot.0.clone()))
+        Ok((
+            state.driver_ctx.clone(),
+            storage.blobs.clone(),
+            slot.0.clone(),
+        ))
     })?;
-    // A cancelled write must finish before a retry or the next instance.
-    // Blob I/O does not hold the database lock used for KV transactions.
-    let dir = dir.lock_owned().await;
-    spawn_blocking(move || operation(&dir, &dir.join(&*key)))
-        .await
-        .map_err(io)?
+    serialized(driver, dir, move |dir| operation(dir, &dir.join(&*key))).await
 }
 
 impl storage::HostBlobSlotWithStore<PolicyState> for HasSelf<PolicyState> {

@@ -598,13 +598,14 @@ impl PolicyRuntime {
         instance: PolicyInstanceConfig,
     ) -> Result<PolicySession> {
         let runtime_for_compile = self.clone();
+        let cancelled = |_| PolicyError::Startup("startup cancelled during compilation".into());
+        let compile = startup_ctx
+            .spawn_blocking(move || runtime_for_compile.load_component(&source))
+            .map_err(cancelled)?;
         let component = startup_ctx
-            .run(async move {
-                tokio::task::spawn_blocking(move || runtime_for_compile.load_component(&source))
-                    .await
-            })
+            .run(compile)
             .await
-            .map_err(|_| PolicyError::Startup("startup cancelled during compilation".into()))?
+            .map_err(cancelled)?
             .map_err(|err| PolicyError::Startup(format!("compile task failed: {err}")))??;
 
         let wasi = self.build_wasi_ctx(&instance)?;
@@ -762,7 +763,8 @@ async fn cleanup(
             }
         }
     };
-    let (outcome, (), ()) = tokio::join!(stop, driver_ctx.wait(), async {
+    let (outcome, ()) = tokio::join!(stop, async {
+        driver_ctx.wait().await;
         if let Some(storage) = storage {
             storage.close().await;
         }
