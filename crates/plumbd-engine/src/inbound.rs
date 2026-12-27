@@ -195,7 +195,7 @@ impl Server {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
                         Ok(stream_service(
-                            Arc::new(prepared.attach(source.graceful.work())),
+                            Arc::new(prepared.attach(&source.graceful)),
                             prepare(source)?,
                         ))
                     }),

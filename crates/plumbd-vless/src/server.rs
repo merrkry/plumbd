@@ -6,7 +6,7 @@ use crate::{
     xhttp,
 };
 use plumbd_core::{
-    BoxStream, Context, InboundHandler, IncomingTcp, box_stream,
+    BoxStream, Context, Graceful, InboundHandler, IncomingTcp, box_stream,
     server::{StreamInput, StreamServer},
 };
 use plumbd_proto::{
@@ -84,7 +84,7 @@ impl Prepared {
         })
     }
 
-    pub fn attach(self: &Arc<Self>, owner: &Context) -> Server {
+    pub fn attach(self: &Arc<Self>, owner: &Graceful) -> Server {
         Server(Arc::new(State {
             config: self.clone(),
             xudp: XudpServer::new(owner),

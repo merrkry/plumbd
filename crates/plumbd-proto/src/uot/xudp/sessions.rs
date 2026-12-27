@@ -5,7 +5,7 @@ use crate::uot::server::Routes;
 use ahash::AHashMap;
 use bytes::Bytes;
 use parking_lot::Mutex;
-use plumbd_core::{BoxStream, Context, Endpoint, InboundHandler};
+use plumbd_core::{BoxStream, Context, Endpoint, Graceful, InboundHandler};
 use std::{
     net::SocketAddr,
     num::NonZeroU64,
@@ -21,11 +21,12 @@ const MAX_SESSIONS: usize = 4096;
 type Sessions = Mutex<AHashMap<NonZeroU64, mpsc::Sender<Attachment>>>;
 
 /// Create one server per authenticated principal and routing scope. Clones
-/// share associations across carriers. Cancelling the owner ends them all.
+/// share associations across carriers. Drain skips retention after detachment.
+/// Aborting the owner ends all associations.
 /// Never share a server across independent users based on Global ID alone.
 #[derive(Clone)]
 pub struct XudpServer {
-    owner: Context,
+    owner: Graceful,
     sessions: Arc<Sessions>,
 }
 
@@ -39,7 +40,7 @@ struct Attachment {
 }
 
 impl XudpServer {
-    pub fn new(owner: &Context) -> Self {
+    pub fn new(owner: &Graceful) -> Self {
         Self {
             owner: owner.clone(),
             sessions: Arc::default(),
@@ -66,7 +67,7 @@ impl XudpServer {
             rx,
             stream,
         );
-        if self.owner.spawn(worker).is_ok() {
+        if self.owner.work().spawn(worker).is_ok() {
             sessions.insert(id, tx);
         }
     }
@@ -114,7 +115,7 @@ impl UotServer for XudpServer {
         };
         tokio::select! {
             biased;
-            _ = self.owner.cancelled() => {}
+            _ = self.owner.work().cancelled() => {}
             _ = ctx.cancelled() => {}
             () = serve => {}
         }
@@ -122,13 +123,13 @@ impl UotServer for XudpServer {
 }
 
 async fn run(
-    owner: Context,
+    owner: Graceful,
     sessions: Weak<Sessions>,
     id: NonZeroU64,
     mut rx: mpsc::Receiver<Attachment>,
     mut current: Attachment,
 ) {
-    let mut routes = Routes::new(&owner);
+    let mut routes = Routes::new(owner.work());
     loop {
         let Attachment {
             source,
@@ -152,8 +153,8 @@ async fn run(
         drop(done);
         current = tokio::select! {
             next = next_live(&mut rx) => match next {Some(next) => next, None => return},
-            _ = tokio::time::sleep(RETENTION) => {
-                // Serialize expiry with attachment so no accepted stream is
+            _ = owner.admission().run(tokio::time::sleep(RETENTION)) => {
+                // Serialize expiry and drain with attachment so no accepted stream is
                 // stranded in a queue belonging to a retired session.
                 let Some(sessions) = sessions.upgrade() else {return};
                 let mut sessions = sessions.lock();

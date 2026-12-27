@@ -1,5 +1,8 @@
 use super::*;
-use plumbd_core::{ConnMeta, InboundHandler, IncomingTcp, UdpFlow, udp_mapping::UdpScope};
+use plumbd_core::{
+    ConnMeta, Graceful, InboundHandler, IncomingTcp, ShutdownOutcome, UdpFlow,
+    udp_mapping::UdpScope,
+};
 use tokio::{
     io::{DuplexStream, duplex},
     sync::mpsc,
@@ -196,7 +199,7 @@ async fn xray_single_xudp_new_then_addressless_keep() {
         Endpoint::domain("v1.mux.cool", 666),
         Box::pin(stream),
     );
-    let server = XudpServer::new(&ctx)
+    let server = XudpServer::new(&Graceful::new(&ctx))
         .wrap(Arc::new(Echo))
         .handle_tcp(&ctx, request);
     let client = async {
@@ -355,11 +358,68 @@ async fn new_packet(peer: &mut DuplexStream, id: u64, payload: u8, count: u8) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn drain_skips_retention_and_finishes_live_and_queued_streams() {
+    let (owner, _) = Context::root();
+    let graceful = Graceful::new(&owner);
+    let server = XudpServer::new(&graceful);
+    let (tx, mut flows) = mpsc::unbounded_channel();
+    let handler = Arc::new(Probe(tx));
+    let mut live = connect(&server, &handler);
+    new_packet(&mut live, 1, b'a', 1).await;
+    let active = flows.try_recv().unwrap();
+    let mut detach = async |id| {
+        let mut peer = connect(&server, &handler);
+        new_packet(&mut peer, id, b'b', 1).await;
+        peer.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        flows.try_recv().unwrap()
+    };
+    let idle = detach(2).await;
+    let replacing = detach(3).await;
+
+    // Queue a complete New before the detached worker can run again.
+    let (mut peer, stream) = duplex(1024);
+    write_new_header(&mut peer, 3).await;
+    peer.write_all(&[0, 1, b'c']).await.unwrap();
+    let queued = server.serve(graceful.work(), None, Box::pin(stream), handler);
+    tokio::pin!(queued);
+    assert!(queued.as_mut().now_or_never().is_none());
+    let start = tokio::time::Instant::now();
+    graceful.begin_drain();
+    idle.closed().await;
+    assert!(
+        start.elapsed().is_zero(),
+        "idle session held drain for {:?}",
+        start.elapsed()
+    );
+    assert!(!active.is_closed());
+    assert!(!replacing.is_closed());
+
+    live.write_all(&[0, 4, 0, 0, 2, 1, 0, 1, b'd'])
+        .await
+        .unwrap();
+    for (stream, payload) in [(&mut live, b'd'), (&mut peer, b'c')] {
+        expect_bytes(
+            stream,
+            &[
+                0, 12, 0, 0, 2, 1, 2, 0, 53, 1, 192, 0, 2, 1, 0, 2, payload, 2,
+            ],
+        )
+        .await;
+        stream.shutdown().await.unwrap();
+    }
+    queued.await;
+    assert_eq!(graceful.drain(None).await, ShutdownOutcome::Drained);
+    assert!(active.is_closed() && replacing.is_closed());
+    assert!(start.elapsed().is_zero());
+}
+
+#[tokio::test(start_paused = true)]
 async fn replacement_keeps_routes_and_only_the_current_stream_can_detach() {
     use futures_util::FutureExt;
 
     let (owner, cancel) = Context::root();
-    let server = XudpServer::new(&owner);
+    let server = XudpServer::new(&Graceful::new(&owner));
     let (tx, mut flows) = mpsc::unbounded_channel();
     let handler = Arc::new(Probe(tx));
     let mut first = connect(&server, &handler);
@@ -422,8 +482,9 @@ async fn replacement_keeps_routes_and_only_the_current_stream_can_detach() {
 #[tokio::test]
 async fn zero_id_and_distinct_authentication_scopes_never_share_routes() {
     let (owner, cancel) = Context::root();
-    let one = XudpServer::new(&owner);
-    let two = XudpServer::new(&owner);
+    let graceful = Graceful::new(&owner);
+    let one = XudpServer::new(&graceful);
+    let two = XudpServer::new(&graceful);
     let (tx, mut flows) = mpsc::unbounded_channel();
     let handler = Arc::new(Probe(tx));
     let mut first = connect(&one, &handler);

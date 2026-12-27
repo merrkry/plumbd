@@ -351,7 +351,7 @@ mod tests {
         }
 
         let (ctx, _work) = Context::root();
-        let (admission, drain) = Context::root();
+        let graceful = plumbd_core::Graceful::new(&ctx);
         let (tx, mut accepted) = mpsc::unbounded_channel();
         let server = Arc::new(Prepared::new(VlessServerConfig {
             id: "test".into(),
@@ -363,11 +363,11 @@ mod tests {
                 mode: XhttpMode::Auto,
             }),
         })?)
-        .attach(&ctx);
+        .attach(&graceful);
         let conn = Connection {
             server,
-            ctx: ctx.clone(),
-            admission,
+            ctx: graceful.work().clone(),
+            admission: graceful.admission().clone(),
             peer: None,
             handler: Arc::new(Accepted(tx)),
         };
@@ -412,7 +412,7 @@ mod tests {
         download.read_exact(&mut response).await?;
         assert_eq!(response, [0, 0]);
 
-        drain.cancel();
+        graceful.begin_drain();
         for (method, path) in [
             (Method::GET, "new"),
             (Method::POST, ""),
