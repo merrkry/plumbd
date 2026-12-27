@@ -57,7 +57,7 @@ enum CancelState {
     Active {
         next_key: u64,
         callbacks: AHashMap<u64, CancelCallback>,
-        children: AHashMap<u64, Weak<ContextNode>>,
+        children: AHashMap<usize, Weak<ContextNode>>,
         timer_abort: Option<AbortHandle>,
     },
     Cancelled(CancelCause),
@@ -75,13 +75,13 @@ impl CancelState {
 }
 
 struct ContextNode {
-    parent: Option<(Arc<ContextNode>, u64)>,
+    parent: Option<Arc<ContextNode>>,
     extra_trackers: Box<[Arc<ContextNode>]>,
     cancelled: AtomicBool,
     state: Mutex<CancelState>,
-    cancel_notify: Notify,
+    cancel_notify: OnceLock<Box<Notify>>,
     active_work: AtomicUsize,
-    idle_notify: Notify,
+    idle_notify: OnceLock<Box<Notify>>,
     idle_callbacks: OnceLock<Box<Mutex<IdleCallbacks>>>,
 }
 
@@ -124,7 +124,7 @@ impl Drop for Cancelling {
 
 impl ContextNode {
     fn new(
-        parent: Option<(Arc<Self>, u64)>,
+        parent: Option<Arc<Self>>,
         extra_trackers: Box<[Arc<Self>]>,
         cancelled: Option<CancelCause>,
     ) -> Arc<Self> {
@@ -138,9 +138,9 @@ impl ContextNode {
             extra_trackers,
             cancelled: AtomicBool::new(is_cancelled),
             state: Mutex::new(state),
-            cancel_notify: Notify::new(),
+            cancel_notify: OnceLock::new(),
             active_work: AtomicUsize::new(0),
-            idle_notify: Notify::new(),
+            idle_notify: OnceLock::new(),
             idle_callbacks: OnceLock::new(),
         })
     }
@@ -150,36 +150,30 @@ impl ContextNode {
     }
 
     fn new_child(parent: &Arc<Self>, extra_trackers: Box<[Arc<Self>]>) -> Arc<Self> {
-        if let Some(cause) = Self::chain_cause(parent) {
-            return Self::new(Some((parent.clone(), 0)), extra_trackers, Some(cause));
+        let child = Self::new(Some(parent.clone()), extra_trackers, None);
+        let mut state = parent.state.lock();
+        if let CancelState::Active { children, .. } = &mut *state {
+            let old = children.insert(child.key(), Arc::downgrade(&child));
+            debug_assert!(old.is_none());
+        } else {
+            drop(state);
+            child.finish_propagation();
         }
+        child
+    }
 
-        let mut parent_state = parent.state.lock();
-        match &mut *parent_state {
-            CancelState::Cancelled(cause) => Self::new(
-                Some((parent.clone(), 0)),
-                extra_trackers,
-                Some(cause.clone()),
-            ),
-            CancelState::Active {
-                next_key, children, ..
-            } => {
-                let key = *next_key;
-                *next_key = next_key.wrapping_add(1).max(1);
-                let child = Self::new(Some((parent.clone(), key)), extra_trackers, None);
-                children.insert(key, Arc::downgrade(&child));
-                child
-            }
-        }
+    // The Arc allocation cannot be reused until Drop removes this entry.
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
     }
 
     fn new_cancelled_child(parent: &Arc<Self>, fallback_cause: CancelCause) -> Arc<Self> {
         let cause = Self::chain_cause(parent).unwrap_or(fallback_cause);
-        Self::new(Some((parent.clone(), 0)), Box::new([]), Some(cause))
+        Self::new(Some(parent.clone()), Box::new([]), Some(cause))
     }
 
     fn ancestors(&self) -> impl Iterator<Item = &Self> {
-        std::iter::successors(Some(self), |node| node.parent.as_ref().map(|(p, _)| &**p))
+        std::iter::successors(Some(self), |node| node.parent.as_deref())
     }
 
     fn is_chain_cancelled(&self) -> bool {
@@ -188,9 +182,7 @@ impl ContextNode {
     }
 
     fn parent_chain_cause(&self) -> Option<CancelCause> {
-        self.parent
-            .as_ref()
-            .and_then(|(parent, _)| parent.chain_cause())
+        self.parent.as_deref().and_then(Self::chain_cause)
     }
 
     fn chain_cause(&self) -> Option<CancelCause> {
@@ -225,7 +217,9 @@ impl ContextNode {
     }
 
     fn is_idle(&self) -> bool {
-        self.active_work.load(Ordering::SeqCst) == 0
+        // Publish the idle signal to the decrement that follows this RMW.
+        // If that decrement ran first, we observe its count here instead.
+        self.active_work.fetch_add(0, Ordering::SeqCst) == 0
             && self.idle_callbacks.get().is_none_or(|callbacks| {
                 let callbacks = callbacks.lock();
                 !callbacks.running && callbacks.pending.is_empty()
@@ -259,14 +253,16 @@ impl ContextNode {
                 queue.running = false;
             }
         }
-        self.idle_notify.notify_waiters();
+        if let Some(notify) = self.idle_notify.get() {
+            notify.notify_waiters();
+        }
     }
 
     // Visit each branch before the ancestors it shares with the parent.
     // A child only stores the caller's additional branch, never an inherited
     // copy. Releasing in this order joins cleanup on both sides of a call.
     fn tracked(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
-        std::iter::successors(Some(self), |node| node.parent.as_ref().map(|(p, _)| p))
+        std::iter::successors(Some(self), |node| node.parent.as_ref())
             .flat_map(|node| std::iter::once(node).chain(&node.extra_trackers))
     }
 
@@ -305,7 +301,9 @@ impl ContextNode {
             if let Some(abort) = timer_abort {
                 abort.abort();
             }
-            node.cancel_notify.notify_waiters();
+            if let Some(notify) = node.cancel_notify.get() {
+                notify.notify_waiters();
+            }
             stack.extend(children.into_values().filter_map(|child| child.upgrade()));
             if stack.is_empty() {
                 // A leaf cancellation needs no traversal buffers.
@@ -339,12 +337,10 @@ impl Drop for ContextNode {
         {
             abort.abort();
         }
-        if let Some((parent, key)) = self.parent.take()
-            && key != 0
-        {
+        if let Some(parent) = &self.parent {
             let mut state = parent.state.lock();
             if let CancelState::Active { children, .. } = &mut *state {
-                children.remove(&key);
+                children.remove(&self.key());
             }
         }
     }
@@ -614,16 +610,27 @@ impl Context {
     /// Create a child context whose cancellation follows `self` while its work
     /// and descendant work also count toward `caller.wait()`.
     fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
+        // A root caller contributes at most one owner, with no ancestry
+        // to merge or temporary list of identities to build.
+        if caller.node.parent.is_none() {
+            return if self.node.tracked().any(|n| Arc::ptr_eq(n, &caller.node)) {
+                self.child()
+            } else {
+                self.child_with_trackers(Box::new([caller.node.clone()]))
+            };
+        }
         // Keep identities together so each comparison avoids another walk up
         // the parent chain. Both contexts retain their nodes throughout.
         let own: Vec<_> = self.node.tracked().map(Arc::as_ptr).collect();
-        let additional = caller
-            .node
-            .tracked()
-            .filter(|node| !own.contains(&Arc::as_ptr(node)))
-            .cloned()
-            .collect();
-        self.child_with_trackers(additional)
+        let mut additional = Vec::with_capacity(caller.node.tracked().count());
+        additional.extend(
+            caller
+                .node
+                .tracked()
+                .filter(|node| !own.contains(&Arc::as_ptr(node)))
+                .cloned(),
+        );
+        self.child_with_trackers(additional.into_boxed_slice())
     }
 
     pub fn operation(&self) -> Result<Operation, CancelCause> {
@@ -705,8 +712,13 @@ impl Context {
 
     /// Observe the cancellation request. Use [`Self::wait`] to join cleanup.
     pub async fn cancelled(&self) -> CancelCause {
+        let notify = self.node.cancel_notify.get().unwrap_or_else(|| {
+            // Serialize the first subscription with cancellation publication.
+            let _state = self.node.state.lock();
+            self.node.cancel_notify.get_or_init(Default::default)
+        });
         loop {
-            let notified = self.node.cancel_notify.notified();
+            let notified = notify.notified();
             if let Some(cause) = self.cause() {
                 return cause;
             }
@@ -775,14 +787,10 @@ impl Context {
 
     /// Whether this context inherits cancellation from `ancestor`.
     pub fn is_descendant_of(&self, ancestor: &Self) -> bool {
-        let mut cursor = self.node.parent.as_ref();
-        while let Some((parent, _)) = cursor {
-            if Arc::ptr_eq(parent, &ancestor.node) {
-                return true;
-            }
-            cursor = parent.parent.as_ref();
-        }
-        false
+        self.node
+            .ancestors()
+            .skip(1)
+            .any(|node| std::ptr::eq(node, ancestor.node.as_ref()))
     }
 
     /// Run cleanup once tracked work reaches zero, including on threads
@@ -801,9 +809,10 @@ impl Context {
     /// Wait for tracked work and its cleanup, including hooks taken during
     /// cancellation. Stop admission first if no more work should be started.
     pub async fn wait(&self) {
+        let notify = self.node.idle_notify.get_or_init(Default::default);
         loop {
             self.node.finish_propagation();
-            let notified = self.node.idle_notify.notified();
+            let notified = notify.notified();
             if self.node.is_idle() {
                 return;
             }
