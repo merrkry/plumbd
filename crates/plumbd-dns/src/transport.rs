@@ -1206,7 +1206,7 @@ impl DoqTransport {
         let watch_conn = connection.clone();
         let watch_ep = endpoint.clone();
         let watch_ctx = conn_ctx.clone();
-        let _ = conn_ctx.spawn_unaborted(async move {
+        let _ = conn_ctx.spawn_cooperative(async move {
             tokio::select! {
                 biased;
                 _ = watch_ctx.cancelled() => {

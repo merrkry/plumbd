@@ -304,7 +304,7 @@ pub mod listener {
         let work = graceful.work();
         let work_c = work.clone();
         let permits = Arc::new(Semaphore::new(MAX_UDP_CONCURRENCY));
-        work.spawn_unaborted(async move {
+        work.spawn_cooperative(async move {
             let mut buf = vec![0u8; usize::from(u16::MAX)];
             loop {
                 let recv = tokio::select! {

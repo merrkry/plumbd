@@ -879,7 +879,7 @@ pub mod server {
                         let dest_for_reply = destination.clone();
                         let done_tx = done_tx.clone();
                         let admission = admission.clone();
-                        let _ = flow_ctx.spawn_unaborted(async move {
+                        let _ = flow_ctx.spawn_cooperative(async move {
                             let _claim = claim;
                             let _cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
                             let watch = async {

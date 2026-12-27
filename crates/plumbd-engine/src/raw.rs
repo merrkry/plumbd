@@ -51,7 +51,7 @@ pub(crate) fn serve_udp(
 
     graceful
         .work()
-        .spawn_unaborted(async move {
+        .spawn_cooperative(async move {
             let mut peers = ExpiringTable::<SocketAddr, UdpPeerEntry>::new();
             let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
             let mut events = Vec::with_capacity(MAX_UDP_EVENTS);

@@ -284,7 +284,7 @@ pub fn serve_udp(
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
     work.clone()
-        .spawn_unaborted(async move {
+        .spawn_cooperative(async move {
             let mut generations = Vec::<std::sync::Weak<UdpService>>::new();
             let mut associations = ExpiringTable::<AssocKey, UdpAssociation>::new();
             let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);

@@ -871,7 +871,9 @@ impl UdpFlow {
                     }));
                 self.guards.driver_cancel =
                     Some(driver_cancel.cancel_on_drop(crate::CancelCause::Cancelled));
-                let _ = driver_ctx.spawn_on(&runtime, drive_packet_io(io, driver_tx, driver_rx));
+                if let Ok(task) = driver_ctx.task(drive_packet_io(io, driver_tx, driver_rx)) {
+                    runtime.spawn(task);
+                }
             }
         }
         match &mut self.inner {

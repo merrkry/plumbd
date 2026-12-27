@@ -5,9 +5,7 @@ use crate::{
     worker::{self, Shared},
 };
 use bytes::Bytes;
-use plumbd_core::{
-    CancelCause, Context as CoreContext, TcpCongestionControl, WorkGuard, pool, queue,
-};
+use plumbd_core::{CancelCause, Context as CoreContext, TcpCongestionControl, pool, queue};
 use plumbd_netstack::wire::TCP_HEADER_LEN;
 use std::{
     future::poll_fn,
@@ -424,12 +422,6 @@ impl Drop for WorkerRuntimes {
     }
 }
 
-// JoinSet aborts asynchronously on drop. Keep the task and guard in one
-// argument so the device drops first even if the task is never polled.
-async fn tracked<F: Future>((task, _guard): (F, WorkGuard)) -> F::Output {
-    task.await
-}
-
 pub fn validate_runtime_params(
     mtu: usize,
     udp_idle_timeout: Duration,
@@ -516,7 +508,7 @@ where
             // runtimes so TX wakeups never re-poll `dispatch`'s select loop.
             // Dropping the set aborts TX if dispatch fails or is cancelled.
             let mut tx = JoinSet::new();
-            tx.spawn(tracked((transmit(id, write, packets, encoder), tx_guard)));
+            tx.spawn(tx_guard.bind(transmit(id, write, packets, encoder)));
             let sent = async {
                 tx.join_next()
                     .await
@@ -527,7 +519,7 @@ where
             Ok(())
         }
         .in_current_span();
-        runtimes.spawn(&mut workers, id, dedicated, tracked((work, worker_guard)))?;
+        runtimes.spawn(&mut workers, id, dedicated, worker_guard.bind(work))?;
     }
 
     let drained = local_context.ingress.drained.clone();

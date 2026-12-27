@@ -218,7 +218,7 @@ mod tests {
         let (released_tx, released_rx) = tokio::sync::oneshot::channel();
         graceful
             .work()
-            .spawn_unaborted(async move {
+            .spawn_cooperative(async move {
                 stalled.cancelled().await;
                 let _ = released_tx.send(());
             })

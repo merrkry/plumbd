@@ -209,7 +209,7 @@ impl IpStackBuilder {
         let stopped = handle.downgrade();
         graceful
             .work()
-            .spawn_unaborted(async move {
+            .spawn_cooperative(async move {
                 let _drain = (engine_drain, stack_drain);
                 if let Err(error) = run.await {
                     tracing::warn!(%error, "IP stack stopped with error");
@@ -291,10 +291,9 @@ impl InboundHandler for Intercept {
         };
         let handler = self.0.clone();
         let ctx = ctx.clone();
-        Box::pin(async move {
-            let _work = work;
+        Box::pin(work.bind(async move {
             handler.handle_tcp_session(&ctx, request).await;
-        })
+        }))
     }
 
     fn handle_udp(
@@ -309,12 +308,11 @@ impl InboundHandler for Intercept {
         };
         let handler = self.0.clone();
         let ctx = ctx.clone();
-        Box::pin(async move {
-            let _work = work;
+        Box::pin(work.bind(async move {
             tokio::select! {
                 _ = handler.graceful.admission().cancelled() => {},
                 () = handler.handle_udp_flow_session(&ctx, source, destination, flow) => {},
             }
-        })
+        }))
     }
 }

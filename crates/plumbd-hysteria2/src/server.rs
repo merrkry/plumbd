@@ -168,7 +168,7 @@ pub fn serve(
     let limiter = HandshakeLimiter::default();
 
     work.clone()
-        .spawn_unaborted(async move {
+        .spawn_cooperative(async move {
             loop {
                 let incoming = tokio::select! {
                     biased;

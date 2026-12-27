@@ -243,7 +243,7 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
 ) -> Result<(), CancelCause> {
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
-    graceful.work().spawn_unaborted(async move {
+    graceful.work().spawn_cooperative(async move {
         loop {
             let accepted = tokio::select! {
                 biased;

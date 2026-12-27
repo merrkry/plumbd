@@ -10,7 +10,9 @@ pub use scoped_io::ScopedIo;
 pub use shutdown::{Drain, Graceful, ShutdownController, ShutdownOutcome, ShutdownRequest};
 
 use ahash::AHashMap;
+use futures_util::FutureExt;
 use parking_lot::Mutex;
+use pin_project_lite::pin_project;
 use std::{
     fmt,
     future::Future,
@@ -25,7 +27,7 @@ use std::{
 };
 use tokio::{
     sync::Notify,
-    task::{AbortHandle, JoinHandle},
+    task::{AbortHandle, JoinError, JoinHandle},
     time::Instant,
 };
 use tracing::Instrument;
@@ -417,6 +419,60 @@ pub struct WorkGuard {
     node: Arc<ContextNode>,
 }
 
+impl WorkGuard {
+    /// Keep a future counted through its destruction, including when a task
+    /// set aborts it before the first poll.
+    pub fn bind<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        // Release both fields on completion even if the caller retains a Pin.
+        Tracked {
+            future,
+            _guard: self,
+        }
+        .fuse()
+    }
+}
+
+// Keep one copy of the inner future at each layer. Moving large handshake
+// futures between nested async states can exhaust the spawning thread's stack.
+pin_project! {
+    struct Tracked<F> {
+        #[pin]
+        future: F,
+        _guard: WorkGuard,
+    }
+}
+
+impl<F: Future> Future for Tracked<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        self.project().future.poll(cx)
+    }
+}
+
+pin_project! {
+    struct Cancellable<'a, F, C> {
+        ctx: &'a Context,
+        #[pin]
+        work: F,
+        #[pin]
+        cancelled: C,
+    }
+}
+
+impl<F: Future, C: Future<Output = CancelCause>> Future for Cancellable<'_, F, C> {
+    type Output = Result<F::Output, CancelCause>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        this.ctx.check()?;
+        if let Poll::Ready(value) = this.work.poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        this.cancelled.poll(cx).map(Err)
+    }
+}
+
 impl Drop for WorkGuard {
     fn drop(&mut self) {
         for node in self.node.tracked() {
@@ -459,24 +515,6 @@ impl Operation {
 
     pub fn cancel_handle(&self) -> CancelHandle {
         self.owner.cancel_handle()
-    }
-}
-
-/// Ensures the spawned future always drops strictly BEFORE its [`WorkGuard`]
-/// releases completion accounting, even if the task is aborted before its first poll.
-struct TrackedFuture<F> {
-    future: F,
-    _guard: WorkGuard,
-}
-
-impl<F: Future> Future for TrackedFuture<F> {
-    type Output = F::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // SAFETY: `future` is structurally pinned: `TrackedFuture` never moves
-        // `future` after pinning and implements no custom `Drop`, so Rust drops
-        // `future` strictly before `_guard` in declaration order.
-        unsafe { self.map_unchecked_mut(|this| &mut this.future) }.poll(cx)
     }
 }
 
@@ -707,17 +745,16 @@ impl Context {
 
     /// Check cancellation before every poll. Only a pending operation needs
     /// a subscription, which rechecks for cancellation during the first poll.
-    pub async fn run<T>(&self, work: impl Future<Output = T>) -> Result<T, CancelCause> {
-        let mut work = std::pin::pin!(work);
-        let mut cancelled = std::pin::pin!(self.cancelled());
-        std::future::poll_fn(|cx| {
-            self.check()?;
-            if let Poll::Ready(value) = work.as_mut().poll(cx) {
-                return Poll::Ready(Ok(value));
-            }
-            cancelled.as_mut().poll(cx).map(Err)
-        })
-        .await
+    pub fn run<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = Result<T, CancelCause>> {
+        Cancellable {
+            ctx: self,
+            work,
+            cancelled: self.cancelled(),
+        }
+        .fuse()
     }
 
     /// A local deadline returns `Ok(None)` and leaves the context usable.
@@ -745,6 +782,8 @@ impl Context {
             .await
     }
 
+    /// Spawn tracked work which is dropped when cancellation wins the race.
+    /// Use [`Self::spawn_cooperative`] for tasks that must finish async cleanup.
     pub fn spawn<F>(
         &self,
         work: F,
@@ -753,51 +792,50 @@ impl Context {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let guard = self.track()?;
-        let ctx = self.clone();
-        let tracked = TrackedFuture {
-            future: async move { ctx.run(work).await }.in_current_span(),
-            _guard: guard,
-        };
-        Ok(tokio::spawn(tracked))
+        Ok(tokio::spawn(self.task(work)?))
     }
 
-    pub fn spawn_on<F>(
+    /// Prepare a cancellable task for a specific runtime or task set.
+    pub fn task<F: Future>(
         &self,
-        handle: &tokio::runtime::Handle,
         work: F,
-    ) -> Result<JoinHandle<Result<F::Output, CancelCause>>, CancelCause>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let guard = self.track()?;
+    ) -> Result<impl Future<Output = Result<F::Output, CancelCause>> + use<F>, CancelCause> {
         let ctx = self.clone();
-        let tracked = TrackedFuture {
-            future: async move { ctx.run(work).await }.in_current_span(),
-            _guard: guard,
-        };
-        Ok(handle.spawn(tracked))
+        Ok(self
+            .track()?
+            .bind(async move { ctx.run(work).await }.in_current_span()))
     }
 
-    pub fn spawn_unaborted<F>(&self, work: F) -> Result<JoinHandle<F::Output>, CancelCause>
+    /// Count a task that observes cancellation itself and may continue polling
+    /// after cancellation. A task that never exits will prevent [`Self::wait`].
+    pub fn spawn_cooperative<F>(&self, work: F) -> Result<JoinHandle<F::Output>, CancelCause>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        Ok(tokio::spawn(self.track()?.bind(work.in_current_span())))
+    }
+
+    /// Blocking work cannot be interrupted. A detached result is dropped
+    /// before releasing the guard, so joining the context also joins cleanup.
+    pub fn spawn_blocking<T, F>(
+        &self,
+        work: F,
+    ) -> Result<impl Future<Output = Result<T, JoinError>> + use<T, F>, CancelCause>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let guard = self.track()?;
-        let tracked = TrackedFuture {
-            future: work.in_current_span(),
-            _guard: guard,
-        };
-        Ok(tokio::spawn(tracked))
+        let span = tracing::Span::current();
+        let task = tokio::task::spawn_blocking(move || (span.in_scope(work), guard));
+        Ok(async move { task.await.map(|(value, _guard)| value) })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::FutureExt;
 
     #[tokio::test]
     async fn parent_cancellation_propagates_cause_and_fires_after_cancel() {
@@ -1107,7 +1145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawned_future_drops_before_work_guard_when_aborted_before_poll() {
+    async fn unpolled_and_pending_tasks_drop_their_future_before_reporting_idle() {
         struct DropOrderProbe {
             ctx: Context,
             saw_active: Arc<AtomicBool>,
@@ -1120,22 +1158,64 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let (root, cancel) = Context::root();
         let saw_active = Arc::new(AtomicBool::new(false));
         let probe = DropOrderProbe {
             ctx: root.clone(),
             saw_active: saw_active.clone(),
         };
         let handle = root
-            .spawn_unaborted(async move {
+            .spawn_cooperative(async move {
                 let _probe = probe;
                 std::future::pending::<()>().await;
             })
             .unwrap();
         handle.abort();
-        let _ = handle.await;
-        root.wait().await;
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(root.wait().now_or_never().is_some());
         assert!(saw_active.load(Ordering::SeqCst));
+
+        saw_active.store(false, Ordering::SeqCst);
+        let probe = DropOrderProbe {
+            ctx: root.clone(),
+            saw_active: saw_active.clone(),
+        };
+        let mut task = std::pin::pin!(
+            root.task(async move {
+                let _probe = probe;
+                std::future::pending::<()>().await;
+            })
+            .unwrap()
+        );
+        assert!(task.as_mut().now_or_never().is_none());
+        cancel.cancel_with(CancelCause::Aborted);
+        assert_eq!(task.await, Err(CancelCause::Aborted));
+        assert!(saw_active.load(Ordering::SeqCst));
+        assert!(root.wait().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn abandoning_blocking_work_keeps_its_captures_counted() {
+        let (ctx, cancel) = Context::root();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let task = ctx
+            .spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.blocking_recv().unwrap();
+            })
+            .unwrap();
+        running.await.unwrap();
+        cancel.cancel();
+        drop(task);
+        let joined = ctx.wait().now_or_never();
+        release.send(()).unwrap();
+        assert!(joined.is_none());
+        ctx.wait().await;
+        assert!(matches!(
+            ctx.spawn_blocking(|| ()),
+            Err(CancelCause::Cancelled)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
