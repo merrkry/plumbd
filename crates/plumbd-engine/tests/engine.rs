@@ -1231,6 +1231,27 @@ impl Resolver for LocalResolver {
 }
 
 #[tokio::test]
+async fn abort_releases_the_dependencies_of_unopened_connections() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine
+        .create_outbound(OutboundSpec::Resolve {
+            resolver: engine.create_resolver(Arc::new(LocalResolver)).unwrap(),
+            carrier: engine.system().outbound().unwrap(),
+        })
+        .unwrap();
+    let ctx = Context::background();
+    let target = Endpoint::domain("echo.test", 443);
+    let tcp = outbound.dial_tcp(&ctx, &target).await.unwrap();
+    let udp = outbound.dial_udp(&ctx, &target).await.unwrap();
+    assert_eq!(tcp.state(), ConnState::Lazy);
+    assert_eq!(udp.state(), ConnState::Lazy);
+    outbound.abort().await;
+    assert_eq!(engine.resource_count(), 0);
+    assert_eq!(tcp.state(), ConnState::Closed);
+    assert_eq!(udp.state(), ConnState::Closed);
+}
+
+#[tokio::test]
 async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
     let (echo, task) = spawn_tcp_echo(b"").await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));

@@ -117,12 +117,43 @@ impl ConnLease {
     }
 }
 
-type Opener<T, P> = Box<
-    dyn FnOnce(Context, Context, P) -> BoxFuture<'static, Result<(T, Option<SocketAddr>)>> + Send,
->;
+type Open<T> = BoxFuture<'static, Result<(T, Option<SocketAddr>)>>;
+
+// Either establishment or revocation takes the captures. Keep the closure
+// in the same allocation as the slot and never run user code under its lock.
+trait Opener<T, P>: Send + Sync {
+    fn open(&self, dial: Context, owner: Context, params: P) -> Result<Open<T>>;
+    fn revoke(&self);
+}
+
+impl<T, P, F> Opener<T, P> for parking_lot::Mutex<Option<F>>
+where
+    F: FnOnce(Context, Context, P) -> Open<T> + Send,
+{
+    fn open(&self, dial: Context, owner: Context, params: P) -> Result<Open<T>> {
+        let open = self.lock().take();
+        let Some(open) = open else {
+            return Err(owner
+                .cause()
+                .map_or(CoreError::Closed, CoreError::Cancelled));
+        };
+        Ok(open(dial, owner, params))
+    }
+
+    fn revoke(&self) {
+        let open = self.lock().take();
+        drop(open);
+    }
+}
+
+struct Pending<T, P> {
+    opener: Arc<dyn Opener<T, P>>,
+    revoke: Option<CancelGuard>,
+    leases: Vec<ConnLease>,
+}
 
 enum ConnInner<T, P = ()> {
-    Lazy(Opener<T, P>, Option<Arc<metrics::Counters>>),
+    Lazy(Pending<T, P>, Option<Arc<metrics::Counters>>),
     Established(T),
     Closed,
 }
@@ -130,11 +161,10 @@ enum ConnInner<T, P = ()> {
 struct ConnCore<T, P = ()> {
     inner: ConnInner<T, P>,
     meta: ConnMeta,
-    pending_leases: Vec<ConnLease>,
     lease_ctxs: Vec<Context>,
 }
 
-impl<T, P> ConnCore<T, P> {
+impl<T: 'static, P: 'static> ConnCore<T, P> {
     fn lazy<F>(meta: ConnMeta, opener: F) -> Self
     where
         F: FnOnce(Context, Context, P) -> BoxFuture<'static, Result<(T, Option<SocketAddr>)>>
@@ -142,9 +172,15 @@ impl<T, P> ConnCore<T, P> {
             + 'static,
     {
         Self {
-            inner: ConnInner::Lazy(Box::new(opener), None),
+            inner: ConnInner::Lazy(
+                Pending {
+                    opener: Arc::new(parking_lot::Mutex::new(Some(opener))),
+                    revoke: None,
+                    leases: Vec::new(),
+                },
+                None,
+            ),
             meta,
-            pending_leases: Vec::new(),
             lease_ctxs: Vec::new(),
         }
     }
@@ -153,7 +189,6 @@ impl<T, P> ConnCore<T, P> {
         Self {
             inner: ConnInner::Established(transport),
             meta,
-            pending_leases: Vec::new(),
             lease_ctxs: Vec::new(),
         }
     }
@@ -181,21 +216,22 @@ impl<T, P> ConnCore<T, P> {
         attach: impl FnOnce(T, ConnLease) -> Result<T>,
     ) -> Self {
         self.lease_ctxs.insert(0, lease.ctx().clone());
-        match std::mem::replace(&mut self.inner, ConnInner::Closed) {
-            lazy @ ConnInner::Lazy(..) => {
-                self.inner = lazy;
-                if let Some(inner) = self.pending_leases.first_mut() {
+        self.inner = match self.inner {
+            ConnInner::Lazy(mut pending, counters) => {
+                if let Some(inner) = pending.leases.first_mut() {
                     inner.follow(&lease);
+                } else {
+                    let opener = pending.opener.clone();
+                    pending.revoke = Some(lease.ctx().after_cancel(move |_| opener.revoke()));
                 }
-                self.pending_leases.insert(0, lease);
+                pending.leases.insert(0, lease);
+                ConnInner::Lazy(pending, counters)
             }
             ConnInner::Established(transport) => {
-                if let Ok(wrapped) = attach(transport, lease) {
-                    self.inner = ConnInner::Established(wrapped);
-                }
+                attach(transport, lease).map_or(ConnInner::Closed, ConnInner::Established)
             }
-            ConnInner::Closed => {}
-        }
+            ConnInner::Closed => ConnInner::Closed,
+        };
         self
     }
 
@@ -209,7 +245,6 @@ impl<T, P> ConnCore<T, P> {
     ) -> Result<()> {
         if let Some(cause) = self.lease_ctxs.iter().find_map(Context::cause) {
             self.inner = ConnInner::Closed;
-            self.pending_leases.clear();
             return Err(CoreError::Cancelled(cause));
         }
         attempt_ctx.check()?;
@@ -230,11 +265,11 @@ impl<T, P> ConnCore<T, P> {
                 Ok(())
             }
             ConnInner::Closed => Err(CoreError::Closed),
-            ConnInner::Lazy(opener, counters) => {
+            ConnInner::Lazy(pending, counters) => {
                 // Revocation releases a lease even if the opener is still being
                 // torn down. Count that work through the drop of the opener.
                 let mut outer_work = Vec::new();
-                let mut pending_leases = std::mem::take(&mut self.pending_leases);
+                let mut pending_leases = pending.leases;
                 if pending_leases.is_empty() {
                     // Always give an unleased connection an owned child lease of
                     // `persistent_ctx` so opener workers cancel on failure, dropped
@@ -255,9 +290,9 @@ impl<T, P> ConnCore<T, P> {
 
                 let attempt = counters.as_deref().map(metrics::Counters::start);
                 let result = async {
-                    let (transport, remote_addr) = dial_ctx
-                        .run(opener(dial_ctx.clone(), conn_ctx, params))
-                        .await??;
+                    let opening = pending.opener.open(dial_ctx.clone(), conn_ctx, params)?;
+                    drop((pending.revoke, pending.opener));
+                    let (transport, remote_addr) = dial_ctx.run(opening).await??;
 
                     // Cancellation during the last poll still belongs to the
                     // attempt. Once handed off, only the lease owns the I/O.
