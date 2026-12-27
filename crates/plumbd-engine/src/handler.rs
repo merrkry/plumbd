@@ -96,7 +96,7 @@ impl HandlerBinding {
     pub(crate) fn acquire(
         &self,
         parent: &Context,
-    ) -> Result<(Arc<Handlers>, Option<crate::resources::Call>)> {
+    ) -> Result<(Arc<Handlers>, Option<plumbd_core::Operation>)> {
         match self {
             Self::Inline(handlers) => Ok((handlers.clone(), None)),
             Self::Registered(handler) => {

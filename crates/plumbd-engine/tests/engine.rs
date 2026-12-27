@@ -920,17 +920,19 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     assert_eq!(peer.read(&mut [0u8; 1]).await.unwrap(), 0);
     drop(io);
 
-    // 3. Cancelled dial caller fails or never establishes even under a fresh context.
+    // 3. A cancelled caller cannot acquire a connection.
     let sys_live = engine.system().outbound().unwrap();
     let (cancelled_caller, cancel_handle) = Context::root();
     cancel_handle.cancel();
-    let (fresh_ctx, _fc) = Context::root();
     let dial_res = sys_live
         .dial_tcp(&cancelled_caller, &Endpoint::Ip(addr))
         .await;
-    if let Ok(mut conn) = dial_res {
-        assert!(conn.establish(&fresh_ctx).await.is_err());
-    }
+    assert!(matches!(
+        dial_res,
+        Err(EngineError::Core(CoreError::Cancelled(
+            plumbd_core::CancelCause::Cancelled
+        )))
+    ));
 
     // 4. Selective abort of chained `Resolve -> System` UDP revokes packets without aborting System.
     let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();

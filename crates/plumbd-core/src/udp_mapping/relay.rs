@@ -153,9 +153,9 @@ impl UdpMappings<Relay> {
         };
         UdpConn::lazy_routed(meta, move |dial, conn, origin| {
             Box::pin(async move {
-                let (ctx, cancel) = conn.child();
-                let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                let work = ctx.track()?;
+                let flow = conn.operation()?;
+                let ctx = flow.ctx();
+                let cancel = flow.cancel_handle();
                 let (tx, mut rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let incoming = if let (Some(origin), Some(addr)) = (origin, remote_addr) {
                     let scope = origin.scope.clone();
@@ -197,7 +197,7 @@ impl UdpMappings<Relay> {
                     incoming
                 };
                 Ok((
-                    UdpFlow::new(tx, incoming).push_lifetime(&ctx, work, guard, None),
+                    UdpFlow::new(tx, incoming).with_lease(flow.into_lease()),
                     remote_addr,
                 ))
             })

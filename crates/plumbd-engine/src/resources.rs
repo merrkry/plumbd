@@ -2,8 +2,8 @@ use crate::{DialCounters, DialScope, EngineError, EnginePhase, Result};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, CancelCause, CancelGuard, CancelHandle, CancelOnDrop, ConnLease, ConnectionPool,
-    Context, CoreError, Graceful, ShutdownOutcome, WorkGuard,
+    AnyDialer, CancelCause, CancelGuard, CancelHandle, ConnLease, ConnectionPool, Context,
+    Graceful, Operation, ShutdownOutcome, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
 #[cfg(any(
@@ -369,8 +369,23 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
         self.owner.value.upgrade().ok_or(EngineError::Closed)
     }
 
-    pub(crate) fn call(&self, parent: &Context) -> Result<(Arc<T>, Call)> {
-        let call = Call::new(self.graceful(), parent)?;
+    fn operation(&self, caller: Option<&Context>) -> Result<Operation> {
+        let work = self.graceful().work();
+        match caller {
+            Some(ctx) => work.operation_for(ctx),
+            None => work.operation(),
+        }
+        .map_err(|cause| {
+            if self.graceful().is_admitting() {
+                cause.into()
+            } else {
+                EngineError::Closed
+            }
+        })
+    }
+
+    pub(crate) fn call(&self, parent: &Context) -> Result<(Arc<T>, Operation)> {
+        let call = self.operation(Some(parent))?;
         Ok((self.admit(Some(parent))?, call))
     }
 }
@@ -403,61 +418,23 @@ impl<T> Handle<SocketId, T> {
     }
 }
 
-pub(crate) struct Call {
-    pub(crate) ctx: Context,
-    _link: CancelGuard,
-    _cancel: CancelOnDrop,
-    _work: WorkGuard,
-}
-
-impl Call {
-    pub(crate) fn new(graceful: &Graceful, parent: &Context) -> Result<Self> {
-        let (ctx, cancel) = graceful.work().child_also_tracked_by(parent);
-        let work = ctx.track().map_err(|_| EngineError::Closed)?;
-        Ok(Self {
-            ctx,
-            _link: parent.link_cancel(cancel.clone()),
-            _cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
-            _work: work,
-        })
-    }
-
-    pub(crate) fn into_lease(self) -> ConnLease {
-        ConnLease::from_parts(self.ctx, self._cancel, self._work, Some(self._link))
-    }
-}
-
-enum Caller {
-    Operation { link: CancelGuard, _work: WorkGuard },
-    Carrier(CancelGuard),
-}
-
 pub(crate) struct AcquiredOutbound {
     pub(crate) id: OutboundId,
     pub(crate) dialer: Arc<dyn AnyDialer>,
-    pub(crate) ctx: Context,
-    cancel: CancelOnDrop,
-    caller: Caller,
-    work: WorkGuard,
+    pub(crate) operation: Operation,
+    attempt: Option<(CancelGuard, WorkGuard)>,
 }
 
 impl AcquiredOutbound {
     pub(crate) fn into_lease(self) -> Result<ConnLease> {
-        let owner = match self.caller {
-            Caller::Carrier(link) => Some(link),
-            Caller::Operation { link, .. } => {
-                // If cancellation already took the hook, it can still revoke this
-                // context. Never hand a raced connection to a relay or pool.
-                link.unregister().map_err(CoreError::Cancelled)?;
-                None
-            }
-        };
-        Ok(ConnLease::from_parts(
-            self.ctx,
-            self.cancel,
-            self.work,
-            owner,
-        ))
+        if let Some((link, _work)) = self.attempt {
+            // Keep the caller counted until the operation has been cancelled
+            // or ownership has transferred to the connection.
+            let operation = self.operation;
+            link.unregister()?;
+            return Ok(operation.into_lease());
+        }
+        Ok(self.operation.into_lease())
     }
 }
 
@@ -497,34 +474,20 @@ impl Outbound {
         caller_ctx: &Context,
         scope: DialScope,
     ) -> Result<AcquiredOutbound> {
-        let resource = self.graceful().work();
-        let (ctx, cancel, caller) = match scope {
+        let (operation, attempt) = match scope {
             DialScope::Operation => {
-                let work = caller_ctx.track().map_err(CoreError::Cancelled)?;
-                let (ctx, cancel) = resource.child();
-                let link = caller_ctx.link_cancel(cancel.clone());
-                (ctx, cancel, Caller::Operation { link, _work: work })
+                let work = caller_ctx.track()?;
+                let operation = self.operation(None)?;
+                let link = caller_ctx.link_cancel(operation.cancel_handle());
+                (operation, Some((link, work)))
             }
-            DialScope::Carrier => {
-                let (ctx, cancel) = resource.child_also_tracked_by(caller_ctx);
-                let link = caller_ctx.link_cancel(cancel.clone());
-                (ctx, cancel, Caller::Carrier(link))
-            }
+            DialScope::Carrier => (self.operation(Some(caller_ctx))?, None),
         };
-        let work = ctx.track().map_err(|cause| {
-            if !self.graceful().is_admitting() {
-                EngineError::Closed
-            } else {
-                EngineError::Core(CoreError::Cancelled(cause))
-            }
-        })?;
         Ok(AcquiredOutbound {
             id: self.id(),
             dialer: self.admit(Some(caller_ctx))?,
-            ctx,
-            cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
-            work,
-            caller,
+            operation,
+            attempt,
         })
     }
 }

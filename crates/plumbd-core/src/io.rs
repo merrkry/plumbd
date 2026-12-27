@@ -1,11 +1,10 @@
 use crate::{
-    CancelGuard, Context, CoreError, Endpoint, Result, WorkGuard,
+    CancelGuard, ConnLease, Context, CoreError, Endpoint, Result,
     context::CancelOnDrop,
     pool::{Lease, Pool},
     queue,
 };
 use bytes::{Buf, Bytes, BytesMut};
-use parking_lot::Mutex;
 use std::{
     cell::RefCell,
     future::Future,
@@ -544,31 +543,17 @@ impl TrafficCounters {
     }
 }
 
-/// Lifetime binding for a [`UdpFlow`]. Revokes the underlying channel/packet I/O
-/// and releases its [`WorkGuard`] immediately when `ctx` cancels so an
-/// abort/timeout completes even while callers retain a closed handle or half.
-///
-/// Field order enforces teardown order on normal drop: unregister hooks first,
-/// cancel `ctx` via `_cancel_on_drop`, and drop `_work` strictly last.
-struct FlowLifetime {
-    ctx: Context,
-    _release_on_cancel: CancelGuard,
-    _caller_link: Option<CancelGuard>,
-    _cancel_on_drop: CancelOnDrop,
-    _work: Arc<Mutex<Option<WorkGuard>>>,
-}
-
 /// Shared lifetime and channel teardown guards kept alive by a [`UdpFlow`] and
 /// its split halves. Field order drops outer resource leases before closing
 /// materialized driver channels.
 #[derive(Default)]
 struct FlowGuards {
-    lifetimes: Vec<Arc<FlowLifetime>>,
+    leases: Vec<ConnLease>,
     close_guards: Vec<CancelGuard>,
     driver_cancel: Option<CancelOnDrop>,
 }
 
-/// Sending half of a [`UdpFlow`]. Keeps attached nested lifetimes alive until dropped.
+/// Sending half of a [`UdpFlow`]. Keeps attached nested leases alive until dropped.
 #[derive(Clone)]
 pub struct UdpFlowSender {
     tx: queue::Sender<Bytes>,
@@ -589,7 +574,7 @@ impl UdpFlowSender {
     }
 }
 
-/// Receiving half of a [`UdpFlow`]. Keeps attached nested lifetimes alive until dropped.
+/// Receiving half of a [`UdpFlow`]. Keeps attached nested leases alive until dropped.
 pub struct UdpFlowReceiver {
     rx: queue::Receiver<Bytes>,
     _guards: Arc<FlowGuards>,
@@ -694,7 +679,7 @@ pub trait UdpDirectHandoff: Send {
 
 struct LifetimePacketIo {
     io: BoxPacketIo,
-    _lifetimes: Vec<Arc<FlowLifetime>>,
+    _leases: Vec<ConnLease>,
 }
 
 impl PacketIo for LifetimePacketIo {
@@ -810,62 +795,42 @@ impl UdpFlow {
         (Self::new(a_tx, a_rx), Self::new(b_tx, b_rx))
     }
 
-    /// Push an outer resource lifetime onto this flow without displacing any
-    /// inner carrier lifetimes. On `flow_ctx` cancellation, the underlying
-    /// channel or `PacketIo` is revoked before releasing the tracked work guard,
-    /// even if callers retain split halves or direct handoff handles.
-    pub fn push_lifetime(
-        mut self,
-        flow_ctx: &Context,
-        work: WorkGuard,
-        cancel_on_drop: CancelOnDrop,
-        caller_link: Option<CancelGuard>,
-    ) -> Self {
-        let channel_handles = match &mut self.inner {
-            UdpFlowInner::Channel { tx, rx, .. } => Some((tx.close_handle(), rx.close_handle())),
-            UdpFlowInner::Direct { ctx, io, .. } => {
-                if !ctx.same_as(flow_ctx) {
-                    let prev = std::mem::replace(io, Box::new(ClosedPacketIo));
-                    match crate::ScopedPacketIo::new(flow_ctx, prev) {
-                        Ok(scoped) => *io = Box::new(scoped),
-                        Err(_) => {
-                            // Already cancelled: `prev` dropped above; leave `ClosedPacketIo`.
+    /// Revoke this flow and its owned carrier leases on outer cancellation,
+    /// even when the caller retains split halves or a direct handoff.
+    pub fn with_lease(mut self, lease: ConnLease) -> Self {
+        if let Some(inner) = self.guards.leases.first_mut() {
+            inner.follow(&lease);
+        } else {
+            let ctx = lease.ctx();
+            match &mut self.inner {
+                UdpFlowInner::Channel { tx, rx, .. } => {
+                    let tx = tx.close_handle();
+                    let rx = rx.close_handle();
+                    self.guards.close_guards.push(ctx.after_cancel(move |_| {
+                        tx.close();
+                        rx.close();
+                    }));
+                }
+                UdpFlowInner::Direct {
+                    ctx: transport, io, ..
+                } => {
+                    if !transport.same_as(ctx) && !transport.is_descendant_of(ctx) {
+                        let prev = std::mem::replace(io, Box::new(ClosedPacketIo));
+                        if let Ok(scoped) = crate::ScopedPacketIo::new(ctx, prev) {
+                            *io = Box::new(scoped);
                         }
                     }
                 }
-                None
             }
-        };
-        let work = Arc::new(Mutex::new(Some(work)));
-        let weak_work = Arc::downgrade(&work);
-        let release_on_cancel = flow_ctx.after_cancel(move |_| {
-            if let Some((tx_close, rx_close)) = &channel_handles {
-                tx_close.close();
-                rx_close.close();
-            }
-            if let Some(slot) = weak_work.upgrade() {
-                let guard = slot.lock().take();
-                drop(guard);
-            }
-        });
-        // Insert at front so outer lifetimes drop BEFORE inner carrier lifetimes.
-        self.guards.lifetimes.insert(
-            0,
-            Arc::new(FlowLifetime {
-                ctx: flow_ctx.clone(),
-                _release_on_cancel: release_on_cancel,
-                _caller_link: caller_link,
-                _cancel_on_drop: cancel_on_drop,
-                _work: work,
-            }),
-        );
+        }
+        self.guards.leases.insert(0, lease);
         self
     }
 
     /// Returns `true` once the underlying channel queues or governing contexts
     /// have closed.
     pub fn is_closed(&self) -> bool {
-        if self.guards.lifetimes.iter().any(|l| l.ctx.is_cancelled()) {
+        if self.guards.leases.iter().any(ConnLease::is_cancelled) {
             return true;
         }
         match &self.inner {
@@ -889,22 +854,14 @@ impl UdpFlow {
                 },
             );
             if let UdpFlowInner::Direct { ctx, io, runtime } = prev {
-                // Bind both newly created queues to `driver_ctx` (child of `ctx`)
-                // and every outer lifetime so abort/cancellation discards buffered
-                // packets immediately.
                 let (driver_ctx, driver_cancel) = ctx.child();
-                for lifetime in &self.guards.lifetimes {
-                    if lifetime.ctx.same_as(&ctx) {
-                        continue;
-                    }
-                    let tx_c = tx_close.clone();
-                    let rx_c = rx_close.clone();
+                if let Some(inner) = self.guards.leases.last()
+                    && !ctx.same_as(inner.ctx())
+                    && !ctx.is_descendant_of(inner.ctx())
+                {
                     self.guards
                         .close_guards
-                        .push(lifetime.ctx.after_cancel(move |_| {
-                            tx_c.close();
-                            rx_c.close();
-                        }));
+                        .push(inner.ctx().link_cancel(driver_cancel.clone()));
                 }
                 self.guards
                     .close_guards
@@ -1402,11 +1359,10 @@ pub async fn relay_udp_flow(
                 ..
             },
         ) => {
-            in_guards.lifetimes.extend(out_guards.lifetimes);
-            let mut governing_ctxs: Vec<Context> =
-                Vec::with_capacity(1 + in_guards.lifetimes.len());
+            in_guards.leases.extend(out_guards.leases);
+            let mut governing_ctxs: Vec<Context> = Vec::with_capacity(1 + in_guards.leases.len());
             governing_ctxs.push(transport_ctx);
-            governing_ctxs.extend(in_guards.lifetimes.iter().map(|l| l.ctx.clone()));
+            governing_ctxs.extend(in_guards.leases.iter().map(|l| l.ctx().clone()));
             if let Some(cause) = governing_ctxs.iter().find_map(Context::cause) {
                 return Err(CoreError::Cancelled(cause));
             }
@@ -1415,12 +1371,12 @@ pub async fn relay_udp_flow(
                 .iter()
                 .map(|c| c.link_cancel(handoff_cancel.clone()))
                 .collect();
-            let wrapped: BoxPacketIo = if in_guards.lifetimes.is_empty() {
+            let wrapped: BoxPacketIo = if in_guards.leases.is_empty() {
                 io
             } else {
                 Box::new(LifetimePacketIo {
                     io,
-                    _lifetimes: in_guards.lifetimes,
+                    _leases: in_guards.leases,
                 })
             };
             let counters = counters.clone();
@@ -1454,6 +1410,7 @@ pub async fn relay_udp_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream};
 
     #[tokio::test]
@@ -2008,14 +1965,14 @@ mod tests {
         let outbound = UdpFlow::from_packet_io(&transport_ctx, NoopIo).unwrap();
         let counters = TrafficCounters::new();
 
-        let task =
-            tokio::spawn(
-                async move { relay_udp_flow(&relay_ctx, inbound, outbound, &counters).await },
-            );
-        tokio::task::yield_now().await;
+        use futures_util::FutureExt;
+        let mut relay = std::pin::pin!(relay_udp_flow(&relay_ctx, inbound, outbound, &counters));
+        assert!(relay.as_mut().now_or_never().is_none());
         transport_cancel.cancel();
-        let err = task.await.unwrap().unwrap_err();
-        assert!(err.is_closed_or_cancelled());
+        assert!(matches!(
+            relay.await,
+            Err(CoreError::Cancelled(crate::CancelCause::Cancelled))
+        ));
         assert!(dropped.load(Ordering::SeqCst));
     }
 
@@ -2024,17 +1981,12 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::task::Waker;
 
-        // 1. FlowLifetime drop cancels child_ctx strictly before releasing owner work.
+        // 1. Lease drop cancels child_ctx strictly before releasing owner work.
         let (owner_ctx, _owner_cancel) = Context::root();
-        let (child_ctx, child_cancel) = owner_ctx.child();
-        let work = child_ctx.track().unwrap();
+        let lease = ConnLease::new(&owner_ctx).unwrap();
+        let child_ctx = lease.ctx().clone();
         let (_peer, flow) = UdpFlow::pair(queue::INITIAL_BYTES);
-        let flow = flow.push_lifetime(
-            &child_ctx,
-            work,
-            child_cancel.cancel_on_drop(crate::CancelCause::Cancelled),
-            None,
-        );
+        let flow = flow.with_lease(lease);
         let saw_active = Arc::new(AtomicBool::new(false));
         let flag = saw_active.clone();
         let check_owner = owner_ctx.clone();
@@ -2064,11 +2016,12 @@ mod tests {
                 if !self.sent {
                     self.sent = true;
                     out.push(Bytes::from_static(b"buffered"));
+                    Poll::Ready(Ok(1))
+                } else {
+                    // The driver polls for another batch only after forwarding the first.
                     if let Some(tx) = self.delivered.take() {
                         let _ = tx.send(());
                     }
-                    Poll::Ready(Ok(1))
-                } else {
                     Poll::Pending
                 }
             }
@@ -2082,8 +2035,7 @@ mod tests {
         }
         let (inner_ctx, _inner_cancel) = Context::root();
         let (outer_ctx, outer_cancel) = Context::root();
-        let (lease_ctx, lease_cancel) = outer_ctx.child();
-        let lease_work = lease_ctx.track().unwrap();
+        let lease = ConnLease::new(&outer_ctx).unwrap();
         let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
         let flow = UdpFlow::from_packet_io(
             &inner_ctx,
@@ -2093,19 +2045,13 @@ mod tests {
             },
         )
         .unwrap()
-        .push_lifetime(
-            &lease_ctx,
-            lease_work,
-            lease_cancel.cancel_on_drop(crate::CancelCause::Cancelled),
-            None,
-        );
+        .with_lease(lease);
         let (_tx, mut rx) = flow.split();
         delivered_rx.await.unwrap();
-        tokio::task::yield_now().await;
         outer_cancel.cancel();
-        tokio::time::timeout(std::time::Duration::from_millis(100), outer_ctx.wait())
-            .await
-            .unwrap();
+        outer_ctx.wait().await;
+        inner_ctx.wait().await;
+        assert!(!inner_ctx.is_cancelled());
         assert_eq!(rx.recv().await, None);
     }
 }

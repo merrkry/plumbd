@@ -26,11 +26,10 @@ pub use metrics::{DialCounters, DialMetrics};
 use crate::udp_mapping::UdpOrigin;
 use crate::{
     BoxFuture, BoxStream, CancelCause, CancelGuard, ChunkBuffer, Context, CoreError, Endpoint,
-    ProxyStream, Result, ScopedStream, TrafficCounters, UdpFlow, UdpFlowReceiver, UdpFlowSender,
-    WorkGuard, context::CancelOnDrop,
+    Operation, ProxyStream, Result, ScopedStream, TrafficCounters, UdpFlow, UdpFlowReceiver,
+    UdpFlowSender, context::OwnedContext,
 };
 use bytes::Bytes;
-use parking_lot::Mutex;
 use std::{
     io,
     net::SocketAddr,
@@ -75,104 +74,48 @@ pub struct ConnMeta {
     pub remote_addr: Option<SocketAddr>,
 }
 
-/// Resource lifetime and cancellation lease attached to a connection handle.
-///
-/// Field order enforces teardown order: unregister hooks first, cancel the
-/// child context before releasing the resource [`WorkGuard`]. While lazy,
-/// cancelling `ctx` releases the [`WorkGuard`] immediately so resource abort
-/// completes even if a caller retains the closed handle.
+/// A retained handle must not block abort. The context owns the work guard
+/// until revocation, and dropping the handle cancels the owned child.
+#[must_use]
 pub struct ConnLease {
-    ctx: Context,
-    _release_on_cancel: CancelGuard,
-    caller_link: Option<CancelGuard>,
-    cancel_on_drop: CancelOnDrop,
-    work: Arc<Mutex<Option<WorkGuard>>>,
+    owner: OwnedContext,
+    _release: CancelGuard,
+    outer: Option<CancelGuard>,
+}
+
+impl Operation {
+    /// Transfer the operation to a handle which may be held after cancellation.
+    pub fn into_lease(self) -> ConnLease {
+        let Self { owner, work } = self;
+        let release = owner.ctx.after_cancel(move |_| drop(work));
+        ConnLease {
+            owner,
+            _release: release,
+            outer: None,
+        }
+    }
 }
 
 impl ConnLease {
-    /// Acquire a child context and [`WorkGuard`] bound to `resource_work`.
-    pub fn new(resource_work: &Context) -> Result<Self> {
-        let (ctx, cancel) = resource_work.child();
-        let work = ctx.track()?;
-        Ok(Self::from_parts(
-            ctx,
-            cancel.cancel_on_drop(CancelCause::Cancelled),
-            work,
-            None,
-        ))
-    }
-
-    /// Construct a lease from pre-acquired resource tracking parts.
-    pub fn from_parts(
-        ctx: Context,
-        cancel_on_drop: CancelOnDrop,
-        work: WorkGuard,
-        caller_link: Option<CancelGuard>,
-    ) -> Self {
-        let work = Arc::new(Mutex::new(Some(work)));
-        let weak_work = Arc::downgrade(&work);
-        let release_on_cancel = ctx.after_cancel(move |_| {
-            if let Some(slot) = weak_work.upgrade() {
-                let guard = slot.lock().take();
-                drop(guard);
-            }
-        });
-        Self {
-            ctx,
-            _release_on_cancel: release_on_cancel,
-            caller_link,
-            cancel_on_drop,
-            work,
-        }
+    pub fn new(resource: &Context) -> Result<Self> {
+        Ok(resource.operation()?.into_lease())
     }
 
     pub fn ctx(&self) -> &Context {
-        &self.ctx
+        &self.owner.ctx
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.ctx.is_cancelled()
+        self.ctx().is_cancelled()
     }
 
-    fn into_tcp_guard(self) -> LeaseDropGuard {
-        let Self {
-            ctx: _,
-            _release_on_cancel,
-            caller_link,
-            cancel_on_drop,
-            work,
-        } = self;
-        drop(_release_on_cancel);
-        drop(work);
-        LeaseDropGuard {
-            _caller_link: caller_link,
-            _cancel_on_drop: cancel_on_drop,
+    // Only the child owned by this connection follows the outer lease. The
+    // carrier resource and unrelated users of the same transport stay alive.
+    pub(crate) fn follow(&mut self, outer: &Self) {
+        if self.outer.is_none() && !self.ctx().is_descendant_of(outer.ctx()) {
+            self.outer = Some(outer.ctx().link_cancel(self.owner.cancel_handle()));
         }
     }
-
-    fn into_udp_parts(self) -> Result<(Context, CancelOnDrop, WorkGuard, Option<CancelGuard>)> {
-        let Self {
-            ctx,
-            _release_on_cancel,
-            caller_link,
-            cancel_on_drop,
-            work,
-        } = self;
-        drop(_release_on_cancel);
-        let Some(guard) = work.lock().take() else {
-            return Err(CoreError::Cancelled(
-                ctx.cause().unwrap_or(CancelCause::Cancelled),
-            ));
-        };
-        Ok((ctx, cancel_on_drop, guard, caller_link))
-    }
-}
-
-/// Drop-only cancellation side of a TCP [`ConnLease`]; work accounting is owned
-/// by the paired [`ScopedStream`] so revocation releases work immediately.
-struct LeaseDropGuard {
-    _caller_link: Option<CancelGuard>,
-    _cancel_on_drop: CancelOnDrop,
 }
 
 type Opener<T, P> = Box<
@@ -238,10 +181,13 @@ impl<T, P> ConnCore<T, P> {
         lease: ConnLease,
         attach: impl FnOnce(T, ConnLease) -> Result<T>,
     ) -> Self {
-        self.lease_ctxs.insert(0, lease.ctx.clone());
+        self.lease_ctxs.insert(0, lease.ctx().clone());
         match std::mem::replace(&mut self.inner, ConnInner::Closed) {
             lazy @ ConnInner::Lazy(..) => {
                 self.inner = lazy;
+                if let Some(inner) = self.pending_leases.first_mut() {
+                    inner.follow(&lease);
+                }
                 self.pending_leases.insert(0, lease);
             }
             ConnInner::Established(transport) => {
@@ -302,20 +248,16 @@ impl<T, P> ConnCore<T, P> {
                     pending_leases.push(own_lease);
                 }
                 for lease in &pending_leases {
-                    in_flight_work.push(lease.ctx.track()?);
+                    in_flight_work.push(lease.ctx().track()?);
                 }
 
-                debug_assert!(!pending_leases.is_empty());
-                let conn_ctx = pending_leases
-                    .last()
-                    .map_or_else(|| persistent_ctx.clone(), |lease| lease.ctx.clone());
+                let Some(inner) = pending_leases.last() else {
+                    unreachable!()
+                };
+                let conn_ctx = inner.ctx().clone();
                 let (dial_ctx, dial_cancel) = conn_ctx.child();
                 let _dial_cancel_on_drop =
                     dial_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                let _lease_links: Vec<_> = pending_leases
-                    .iter()
-                    .map(|lease| lease.ctx.link_cancel(dial_cancel.clone()))
-                    .collect();
                 let _caller_link = attempt_ctx.link_cancel(dial_cancel);
 
                 let attempt = counters.as_deref().map(metrics::Counters::start);
@@ -364,13 +306,13 @@ impl<T, P> ConnCore<T, P> {
 /// Field order ensures `_guard` cancels the lease context before `stream` drops
 /// (triggering immediate `ScopedStream` revocation and `io`-before-`work` drop order).
 struct LeasedStream {
-    _guard: LeaseDropGuard,
+    _guard: OwnedContext,
     stream: ScopedStream<BoxStream>,
 }
 
 fn attach_tcp_lease(stream: BoxStream, lease: ConnLease) -> Result<BoxStream> {
-    let scoped = ScopedStream::new(&lease.ctx, stream)?;
-    let guard = lease.into_tcp_guard();
+    let scoped = ScopedStream::new(lease.ctx(), stream)?;
+    let guard = lease.owner;
     Ok(Box::pin(LeasedStream {
         _guard: guard,
         stream: scoped,
@@ -387,14 +329,12 @@ fn attach_tcp_leases(mut stream: BoxStream, leases: Vec<ConnLease>) -> Result<Bo
 }
 
 fn attach_udp_lease(flow: UdpFlow, lease: ConnLease) -> Result<UdpFlow> {
-    let (lease_ctx, cancel_on_drop, work, caller_link) = lease.into_udp_parts()?;
-    Ok(flow.push_lifetime(&lease_ctx, work, cancel_on_drop, caller_link))
+    lease.ctx().check()?;
+    Ok(flow.with_lease(lease))
 }
 
 fn attach_udp_leases(mut flow: UdpFlow, leases: Vec<ConnLease>) -> Result<UdpFlow> {
     debug_assert!(!leases.is_empty());
-    // Push from innermost to outermost so `push_lifetime`'s front insertion
-    // preserves outer-before-inner drop order.
     for lease in leases.into_iter().rev() {
         flow = attach_udp_lease(flow, lease)?;
     }
@@ -996,8 +936,43 @@ impl UdpIoReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn outer_abort_releases_the_inner_lease_of_a_retained_lazy_connection() {
+        let (carrier, _) = Context::root();
+        let (outer, cancel) = Context::root();
+        let conn = TcpConn::lazy(ConnMeta::default(), |_, _| unreachable!())
+            .with_lease(ConnLease::new(&carrier).unwrap())
+            .with_lease(ConnLease::new(&outer).unwrap());
+        assert!(carrier.wait().now_or_never().is_none());
+        cancel.cancel_with(CancelCause::Aborted);
+        assert_eq!(conn.state(), ConnState::Closed);
+        assert!(carrier.wait().now_or_never().is_some());
+        assert!(!carrier.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn outer_abort_releases_all_owned_udp_leases_while_split_halves_are_held() {
+        let (carrier, _) = Context::root();
+        let (outer, cancel) = Context::root();
+        let (mut peer, flow) = UdpFlow::pair(crate::queue::INITIAL_BYTES);
+        let inner = ConnLease::new(&carrier).unwrap();
+        let inner_ctx = inner.ctx().clone();
+        let conn = UdpConn::established(flow, ConnMeta::default())
+            .with_lease(inner)
+            .with_lease(ConnLease::new(&outer).unwrap());
+        let (tx, mut rx) = conn.into_datapath(&outer).await.unwrap().split();
+        peer.send(Bytes::from_static(b"buffered")).await.unwrap();
+        cancel.cancel_with(CancelCause::Aborted);
+        assert!(tx.is_closed());
+        assert_eq!(rx.recv().await, None);
+        assert_eq!(inner_ctx.cause(), Some(CancelCause::Aborted));
+        assert!(carrier.wait().now_or_never().is_some());
+        assert!(!carrier.is_cancelled());
+    }
 
     #[tokio::test]
     async fn interrupted_accept_cannot_emit_a_second_reply() {
@@ -1209,9 +1184,7 @@ mod tests {
         resource_cancel.cancel();
         assert!(cancelled.load(Ordering::SeqCst));
         assert!(transport_dropped.load(Ordering::SeqCst));
-        tokio::time::timeout(std::time::Duration::from_millis(100), resource_ctx.wait())
-            .await
-            .expect("resource work must release even while takeover future is unpolled");
+        assert!(resource_ctx.wait().now_or_never().is_some());
         assert!(matches!(
             fut.await,
             Err(crate::TcpRelayError::Cancelled(
@@ -1259,9 +1232,7 @@ mod tests {
             }
         );
         assert_eq!(lazy.state(), ConnState::Closed);
-        tokio::time::timeout(std::time::Duration::from_millis(100), resource_ctx.wait())
-            .await
-            .expect("dropping establish future must release pending leases");
+        assert!(resource_ctx.wait().now_or_never().is_some());
 
         // 2. Unleased opener workers cancel on failed establish and on datapath drop.
         let (owner_ctx, _owner_cancel) = Context::root();
@@ -1272,9 +1243,7 @@ mod tests {
             })
         });
         assert!(failing.establish(&owner_ctx).await.is_err());
-        tokio::time::timeout(std::time::Duration::from_millis(100), owner_ctx.wait())
-            .await
-            .expect("failed unleased establish must cancel opener worker");
+        owner_ctx.wait().await;
 
         let succeeding = TcpConn::lazy(ConnMeta::default(), move |_dial, conn_ctx| {
             Box::pin(async move {
@@ -1285,9 +1254,7 @@ mod tests {
         });
         let io = succeeding.into_io(&owner_ctx).await.unwrap();
         drop(io);
-        tokio::time::timeout(std::time::Duration::from_millis(100), owner_ctx.wait())
-            .await
-            .expect("dropping unleased datapath must cancel opener worker");
+        owner_ctx.wait().await;
 
         // 3. Closing an established UdpConn's peer flips state() to Closed and rejects reuse.
         let (udp_peer, flow) = UdpFlow::pair(crate::queue::INITIAL_BYTES);

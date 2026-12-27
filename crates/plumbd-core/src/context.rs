@@ -418,6 +418,43 @@ impl Drop for WorkGuard {
     }
 }
 
+pub(crate) struct OwnedContext {
+    pub(crate) ctx: Context,
+    _caller: Option<CancelGuard>,
+}
+
+impl OwnedContext {
+    pub(crate) fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            node: self.ctx.node.clone(),
+        }
+    }
+}
+
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        ContextNode::cancel_subtree(&self.ctx.node, CancelCause::Cancelled);
+    }
+}
+
+/// A child whose work lasts until the operation is dropped, even on abort.
+/// Dropping it cancels its descendants before releasing the work guard.
+#[must_use]
+pub struct Operation {
+    pub(crate) owner: OwnedContext,
+    pub(crate) work: WorkGuard,
+}
+
+impl Operation {
+    pub fn ctx(&self) -> &Context {
+        &self.owner.ctx
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.owner.cancel_handle()
+    }
+}
+
 /// Ensures the spawned future always drops strictly BEFORE its [`WorkGuard`]
 /// releases completion accounting, even if the task is aborted before its first poll.
 struct TrackedFuture<F> {
@@ -455,7 +492,7 @@ impl Context {
 
     /// Create a child context whose cancellation follows `self` while its work
     /// and descendant work also count toward `caller.wait()`.
-    pub fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
+    fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
         // Keep identities together so each comparison avoids another walk up
         // the parent chain. Both contexts retain their nodes throughout.
         let own: Vec<_> = self.node.tracked().map(Arc::as_ptr).collect();
@@ -468,6 +505,34 @@ impl Context {
         trackers.extend_from_slice(inherited);
         trackers.extend(additional.cloned());
         self.child_with_trackers(trackers.into_boxed_slice())
+    }
+
+    pub fn operation(&self) -> Result<Operation, CancelCause> {
+        let (ctx, _) = self.child();
+        let work = ctx.track()?;
+        Ok(Operation {
+            owner: OwnedContext { ctx, _caller: None },
+            work,
+        })
+    }
+
+    /// Keep a cross-resource call and its descendants accounted to both
+    /// participants. Either participant can cancel the call, never its peer.
+    pub fn operation_for(&self, caller: &Context) -> Result<Operation, CancelCause> {
+        if self.same_as(caller) || self.is_descendant_of(caller) {
+            return self.operation();
+        }
+        let (ctx, cancel) = self.child_also_tracked_by(caller);
+        let link = caller.link_cancel(cancel);
+        let work = ctx.track()?;
+        caller.check()?;
+        Ok(Operation {
+            owner: OwnedContext {
+                ctx,
+                _caller: Some(link),
+            },
+            work,
+        })
     }
 
     pub fn with_timeout(&self, duration: Duration) -> (Self, CancelHandle) {
@@ -833,6 +898,31 @@ mod tests {
         drop(guard);
         waiter.await;
         carrier.wait().await;
+    }
+
+    #[test]
+    fn both_owners_wait_for_an_interrupted_operation_but_not_a_revoked_lease() {
+        let (carrier, _) = Context::root();
+        let (caller, cancel) = Context::root();
+        let call = carrier.operation_for(&caller).unwrap();
+        let (child, _) = call.ctx().child();
+        let work = child.track().unwrap();
+        cancel.cancel_with(CancelCause::DeadlineExceeded);
+        assert_eq!(child.cause(), Some(CancelCause::DeadlineExceeded));
+        assert!(!carrier.is_cancelled());
+        drop(work);
+        assert!(carrier.wait().now_or_never().is_none());
+        assert!(caller.wait().now_or_never().is_none());
+        drop(call);
+        assert!(caller.wait().now_or_never().is_some());
+        assert!(carrier.wait().now_or_never().is_some());
+
+        let (caller, cancel) = Context::root();
+        let lease = carrier.operation_for(&caller).unwrap().into_lease();
+        cancel.cancel();
+        assert!(lease.is_cancelled());
+        assert!(caller.wait().now_or_never().is_some());
+        assert!(carrier.wait().now_or_never().is_some());
     }
 
     #[tokio::test]

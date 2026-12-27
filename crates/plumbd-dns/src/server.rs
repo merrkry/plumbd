@@ -426,11 +426,11 @@ mod tests {
             Box::pin(async move {
                 let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
-                let (flow_ctx, flow_cancel) = ctx.child();
-                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let flow = ctx.operation()?;
+                let flow_ctx = flow.ctx();
                 let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
                 let (to_app, mut from_app) = internal.split();
-                let cancel_task = flow_cancel.clone();
+                let cancel_task = flow.cancel_handle();
                 flow_ctx
                     .spawn(async move {
                         let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
@@ -457,9 +457,8 @@ mod tests {
                         tokio::select! { () = up => {} () = down => {} }
                     })
                     .map_err(CoreError::Cancelled)?;
-                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                 Ok(UdpConn::established(
-                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    app.with_lease(flow.into_lease()),
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()

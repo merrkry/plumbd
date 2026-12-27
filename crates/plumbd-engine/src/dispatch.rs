@@ -154,7 +154,7 @@ impl EngineInboundHandler {
         let (call, cancel) = session.ctx.child();
         let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
         let (handlers, resource) = self.handlers.acquire(&call)?;
-        let call = resource.as_ref().map_or(&call, |r| &r.ctx);
+        let call = resource.as_ref().map_or(&call, plumbd_core::Operation::ctx);
         let fut = invoke(
             &handlers,
             Session {
@@ -163,7 +163,7 @@ impl EngineInboundHandler {
                 incoming,
             },
         )?;
-        call.run(fut).await.map_err(CoreError::Cancelled)?
+        call.run(fut).await?
     }
 
     pub(crate) async fn handle_tcp_session(&self, parent: &Context, incoming: IncomingTcp) {
@@ -305,7 +305,7 @@ impl EngineInboundHandler {
                             session.counters.add_rx(len as u64, 1);
                         }
                     }
-                }).await.map_err(CoreError::Cancelled)?;
+                }).await?;
             }
         }
         Ok(())
@@ -324,7 +324,7 @@ impl crate::Engine {
         let call = self.internal_call(ctx)?;
         let handler = self.internal_handler(handlers.into());
         let mut session = handler.begin(
-            &call.ctx,
+            call.ctx(),
             incoming.source(),
             incoming.destination().clone(),
             TransportProtocol::Tcp,
@@ -345,7 +345,7 @@ impl crate::Engine {
     ) -> Result<Outcome<plumbd_core::UdpConn>> {
         let call = self.internal_call(ctx)?;
         let handler = self.internal_handler(handlers.into());
-        let mut session = handler.begin(&call.ctx, source, destination, TransportProtocol::Udp);
+        let mut session = handler.begin(call.ctx(), source, destination, TransportProtocol::Udp);
         let result = handler.route_udp(&session, flow).await;
         session.registration.finish(&result, SessionEnd::Returned);
         result

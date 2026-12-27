@@ -211,10 +211,7 @@ impl TcpSocket {
                     .upgrade()
                     .and_then(|slot| slot.lock().take())
                     .ok_or(CoreError::Closed)?;
-                let stream = dial
-                    .run(socket.connect(peer, platform.as_ref()))
-                    .await
-                    .map_err(CoreError::Cancelled)??;
+                let stream = dial.run(socket.connect(peer, platform.as_ref())).await??;
                 Ok((stream, Some(peer)))
             })
         })
@@ -261,8 +258,7 @@ impl TcpListener {
             .stack
             .as_ref()
             .map_or(&engine.root, Graceful::work);
-        input.stream =
-            Box::pin(ScopedStream::new(work, input.stream).map_err(CoreError::Cancelled)?);
+        input.stream = Box::pin(ScopedStream::new(work, input.stream)?);
         Ok(input)
     }
 }

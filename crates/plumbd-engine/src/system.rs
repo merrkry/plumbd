@@ -510,10 +510,7 @@ impl UdpDialer<SocketAddr> for SystemOutbound {
                             (socket, Some(routed))
                         } else {
                             let socket = bind_udp_socket(&platform, &hints, addr)?;
-                            dial_ctx
-                                .run(socket.connect(addr))
-                                .await
-                                .map_err(CoreError::Cancelled)??;
+                            dial_ctx.run(socket.connect(addr)).await??;
                             (Arc::new(socket), None)
                         };
                         let flow = UdpFlow::from_packet_io(
@@ -554,10 +551,7 @@ async fn dial_tcp_socket(
     platform.configure_socket(&raw, hints)?;
 
     let socket = TcpSocket::from_std_stream(raw.into());
-    let stream = ctx
-        .run(socket.connect(addr))
-        .await
-        .map_err(CoreError::Cancelled)??;
+    let stream = ctx.run(socket.connect(addr)).await??;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
