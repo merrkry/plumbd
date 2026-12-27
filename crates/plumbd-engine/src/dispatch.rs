@@ -149,18 +149,16 @@ impl EngineInboundHandler {
             Session<'a, C>,
         ) -> Result<BoxFuture<'a, Result<Outcome<O>>>>,
     {
-        let (call, _guard) = session.ctx.scoped_child();
-        let (handlers, resource) = self.handlers.acquire(&call)?;
-        let call = resource.as_ref().map_or(&call, plumbd_core::Operation::ctx);
+        let call = self.handlers.acquire(&session.ctx)?;
         let fut = invoke(
-            &handlers,
+            &call.value,
             Session {
-                ctx: call,
+                ctx: call.ctx(),
                 info: &session.info,
                 incoming,
             },
         )?;
-        call.run(fut).await?
+        call.ctx().run(fut).await?
     }
 
     pub(crate) async fn handle_tcp_session(&self, parent: &Context, incoming: IncomingTcp) {

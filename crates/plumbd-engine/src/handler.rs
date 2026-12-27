@@ -3,6 +3,7 @@
 
 use crate::{
     DnsTarget, EngineError, Outbound, Result, SessionInfo, SniffConfig, SniffInfo, Transports,
+    resources::Call,
 };
 use plumbd_core::{
     BoxFuture, ConnState, Context, CoreError, Endpoint, IncomingTcp, TcpConn, UdpConn, UdpFlow,
@@ -93,16 +94,13 @@ impl HandlerBinding {
         }
     }
 
-    pub(crate) fn acquire(
-        &self,
-        parent: &Context,
-    ) -> Result<(Arc<Handlers>, Option<plumbd_core::Operation>)> {
+    pub(crate) fn acquire(&self, parent: &Context) -> Result<Call<Handlers>> {
         match self {
-            Self::Inline(handlers) => Ok((handlers.clone(), None)),
-            Self::Registered(handler) => {
-                let (handlers, call) = handler.call(parent)?;
-                Ok((handlers, Some(call)))
-            }
+            Self::Inline(handlers) => Ok(Call {
+                value: handlers.clone(),
+                operation: parent.operation()?,
+            }),
+            Self::Registered(handler) => handler.call(parent),
         }
     }
 }

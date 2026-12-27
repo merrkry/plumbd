@@ -21,21 +21,27 @@ pub enum ResolveEvent {
 #[derive(Clone)]
 pub struct ResolveSender {
     tx: mpsc::Sender<ResolveEvent>,
+    scope: Option<Context>,
 }
 
 impl ResolveSender {
+    async fn send(&self, event: ResolveEvent) -> bool {
+        let send = self.tx.send(event);
+        match &self.scope {
+            Some(ctx) => matches!(ctx.run(send).await, Ok(Ok(()))),
+            None => send.await.is_ok(),
+        }
+    }
+
     pub async fn send_addresses(&self, ips: Vec<IpAddr>) -> bool {
         if ips.is_empty() {
-            return !self.tx.is_closed();
+            return !self.tx.is_closed() && !self.scope.as_ref().is_some_and(Context::is_cancelled);
         }
-        self.tx.send(ResolveEvent::Addresses(ips)).await.is_ok()
+        self.send(ResolveEvent::Addresses(ips)).await
     }
 
     pub async fn send_error(&self, message: impl Into<String>) -> bool {
-        self.tx
-            .send(ResolveEvent::Error(message.into()))
-            .await
-            .is_ok()
+        self.send(ResolveEvent::Error(message.into())).await
     }
 }
 
@@ -66,7 +72,7 @@ impl ResolveStream {
     pub fn channel(capacity: usize) -> (ResolveSender, Self) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         (
-            ResolveSender { tx },
+            ResolveSender { tx, scope: None },
             Self {
                 source: ResolveSource::Channel(rx),
                 lifetime: None,
@@ -75,17 +81,18 @@ impl ResolveStream {
         )
     }
 
-    /// Create a resolution channel paired with a child [`Context`] that cancels
-    /// automatically if the consumer drops this [`ResolveStream`] early.
+    /// Dropping the stream cancels its child context. Cancellation interrupts
+    /// both reads and writes, including a guest blocked on a full channel.
     pub fn scoped_channel(parent: &Context, capacity: usize) -> (Context, ResolveSender, Self) {
         let (ctx, guard) = parent.scoped_child();
-        let (tx, stream) = Self::channel(capacity);
-        (ctx, tx, stream.with_drop_guard(guard))
+        let (mut tx, stream) = Self::channel(capacity);
+        tx.scope = Some(ctx.clone());
+        let stream = stream.until_cancelled(&ctx).with_drop_guard(guard);
+        (ctx, tx, stream)
     }
 
     /// Attach a drop guard (such as a cancellation link or cancel-on-drop
-    /// handle) so dropping this stream tears down backing work in registration
-    /// order without displacing existing guards.
+    /// handle) without displacing existing guards.
     pub fn with_drop_guard<G: Send + 'static>(mut self, guard: G) -> Self {
         self._guards.push(Box::new(guard));
         self
@@ -96,7 +103,8 @@ impl ResolveStream {
     pub fn until_cancelled(mut self, ctx: &Context) -> Self {
         self.lifetime = Some(match self.lifetime.take() {
             None => ctx.clone(),
-            Some(inner) if inner.same_as(ctx) => inner,
+            Some(inner) if inner.same_as(ctx) || inner.is_descendant_of(ctx) => inner,
+            Some(inner) if ctx.is_descendant_of(&inner) => ctx.clone(),
             Some(inner) => {
                 let (combined, cancel) = inner.child();
                 let link = ctx.link_cancel(cancel);
@@ -138,15 +146,8 @@ impl ResolveStream {
         }
     }
 
-    async fn next_for(&mut self, ctx: &Context) -> Result<Option<ResolveEvent>> {
-        // Only a channel can suspend and needs to register a cancellation waiter.
-        if matches!(self.source, ResolveSource::Channel(_)) {
-            return Ok(ctx.run(self.next()).await?);
-        }
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
-        Ok(self.next().await)
+    pub fn with_lease(self, lease: crate::ConnLease) -> Self {
+        self.until_cancelled(lease.ctx()).with_drop_guard(lease)
     }
 
     /// Collect all addresses until the stream finishes, deduplicating while
@@ -154,7 +155,7 @@ impl ResolveStream {
     pub async fn collect_ips(mut self, ctx: &Context) -> Result<Vec<IpAddr>> {
         let mut ips = Vec::new();
         let mut first_error = None;
-        while let Some(event) = self.next_for(ctx).await? {
+        while let Some(event) = ctx.run(self.next()).await? {
             match event {
                 ResolveEvent::Addresses(batch) => {
                     for ip in batch {
@@ -212,6 +213,24 @@ impl<R: Resolver + ?Sized> Resolver for &R {
 mod tests {
     use super::*;
     use crate::CancelCause;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn scoped_resolution_stops_both_ends_even_when_the_other_half_is_retained() {
+        let (owner, cancel) = Context::root();
+        let (_, writer, mut full) = ResolveStream::scoped_channel(&owner, 1);
+        let (_, _writer, mut empty) = ResolveStream::scoped_channel(&owner, 1);
+        assert!(writer.send_error("queued").await);
+        let mut send = std::pin::pin!(writer.send_error("blocked"));
+        let mut read = std::pin::pin!(empty.next());
+        assert!(send.as_mut().now_or_never().is_none());
+        assert!(read.as_mut().now_or_never().is_none());
+        cancel.cancel();
+        assert_eq!(send.now_or_never(), Some(false));
+        assert_eq!(read.now_or_never(), Some(None));
+        assert_eq!(full.next().await, None);
+        assert!(!writer.send_addresses(Vec::new()).await);
+    }
 
     #[tokio::test]
     async fn ready_results_observe_owner_and_collector_cancellation() {

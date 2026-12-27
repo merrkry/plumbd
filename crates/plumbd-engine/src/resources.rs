@@ -384,9 +384,30 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
         })
     }
 
-    pub(crate) fn call(&self, parent: &Context) -> Result<(Arc<T>, Operation)> {
-        let call = self.operation(Some(parent))?;
-        Ok((self.admit(Some(parent))?, call))
+    pub(crate) fn call(&self, parent: &Context) -> Result<Call<T>> {
+        let operation = self.operation(Some(parent))?;
+        Ok(Call {
+            value: self.admit(Some(parent))?,
+            operation,
+        })
+    }
+}
+
+// Releasing the operation can synchronously retire the registry entry.
+// Drop the call's strong reference first, including on early return or abort.
+pub(crate) struct Call<T: ?Sized> {
+    pub(crate) value: Arc<T>,
+    pub(crate) operation: Operation,
+}
+
+impl<T: ?Sized> Call<T> {
+    pub(crate) fn ctx(&self) -> &Context {
+        self.operation.ctx()
+    }
+
+    pub(crate) fn into_lease(self) -> ConnLease {
+        drop(self.value);
+        self.operation.into_lease()
     }
 }
 
@@ -419,9 +440,7 @@ impl<T> Handle<SocketId, T> {
 }
 
 pub(crate) struct AcquiredOutbound {
-    pub(crate) id: OutboundId,
-    pub(crate) dialer: Arc<dyn AnyDialer>,
-    pub(crate) operation: Operation,
+    pub(crate) call: Call<dyn AnyDialer>,
     attempt: Option<(CancelGuard, WorkGuard)>,
 }
 
@@ -430,11 +449,11 @@ impl AcquiredOutbound {
         if let Some((link, _work)) = self.attempt {
             // Keep the caller counted until the operation has been cancelled
             // or ownership has transferred to the connection.
-            let operation = self.operation;
+            let call = self.call;
             link.unregister()?;
-            return Ok(operation.into_lease());
+            return Ok(call.into_lease());
         }
-        Ok(self.operation.into_lease())
+        Ok(self.call.into_lease())
     }
 }
 
@@ -484,9 +503,10 @@ impl Outbound {
             DialScope::Carrier => (self.operation(Some(caller_ctx))?, None),
         };
         Ok(AcquiredOutbound {
-            id: self.id(),
-            dialer: self.admit(Some(caller_ctx))?,
-            operation,
+            call: Call {
+                value: self.admit(Some(caller_ctx))?,
+                operation,
+            },
             attempt,
         })
     }
@@ -960,5 +980,57 @@ impl Registry {
         self.drain_tier(ResourceTier::Network).await;
         self.root.wait().await;
         self.drain_tier(ResourceTier::Service).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::{DefaultPlatformHost, ResolveStream, Resolver};
+    use std::{
+        sync::mpsc,
+        task::{Context as TaskContext, Waker},
+    };
+
+    #[tokio::test]
+    async fn resolver_drain_joins_the_last_reference_owned_by_a_cancelled_call() {
+        struct PendingResolver {
+            work: Mutex<Option<Context>>,
+            dropped: mpsc::Sender<bool>,
+        }
+        impl Resolver for PendingResolver {
+            fn resolve(&self, _: &Context, _: &str) -> ResolveStream {
+                let (tx, stream) = ResolveStream::channel(1);
+                stream.with_drop_guard(tx)
+            }
+        }
+        impl Drop for PendingResolver {
+            fn drop(&mut self) {
+                let owner = self.work.get_mut().take().unwrap();
+                let mut cx = TaskContext::from_waker(Waker::noop());
+                self.dropped
+                    .send(std::pin::pin!(owner.wait()).poll(&mut cx).is_pending())
+                    .unwrap();
+            }
+        }
+
+        let engine = crate::Engine::new(Arc::new(DefaultPlatformHost));
+        let (dropped, observed) = mpsc::channel();
+        let value = Arc::new(PendingResolver {
+            work: Mutex::default(),
+            dropped,
+        });
+        let resolver = engine.create_resolver(value.clone()).unwrap();
+        *value.work.lock() = Some(resolver.graceful().work().clone());
+        drop(value);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let caller = Context::background();
+        let mut request = Box::pin(resolver.resolve_ips(&caller, "pending.test"));
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let mut shutdown = std::pin::pin!(resolver.drain(None));
+        assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+        drop(request);
+        assert_eq!(shutdown.await, ShutdownOutcome::Drained);
+        assert!(observed.try_recv().unwrap());
     }
 }

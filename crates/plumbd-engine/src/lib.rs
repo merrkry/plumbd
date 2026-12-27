@@ -415,18 +415,18 @@ impl plumbd_dns::DnsHandler for DnsTarget {
             let closed = |_| DnsError::Core(CoreError::Closed);
             match self {
                 Self::Forward(client) => {
-                    let (client, call) = client.call(ctx).map_err(closed)?;
+                    let call = client.call(ctx).map_err(closed)?;
                     let reply = call
                         .ctx()
-                        .run(client.exchange_message(call.ctx(), query))
+                        .run(call.value.exchange_message(call.ctx(), query))
                         .await
                         .map_err(CoreError::Cancelled)??;
                     Ok(plumbd_dns::DnsHandlerResult::Reply(reply))
                 }
                 Self::Handler(handler) => {
-                    let (handler, call) = handler.call(ctx).map_err(closed)?;
+                    let call = handler.call(ctx).map_err(closed)?;
                     call.ctx()
-                        .run(handler.handle(call.ctx(), query))
+                        .run(call.value.handle(call.ctx(), query))
                         .await
                         .map_err(CoreError::Cancelled)?
                 }
@@ -536,11 +536,11 @@ impl AnyDialer for BoundOutbound {
 impl Resolver for DnsClientHandle {
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         match self.call(ctx) {
-            Ok((client, call)) => client
+            Ok(call) => call
+                .value
                 .resolver()
                 .resolve(call.ctx(), host)
-                .until_cancelled(call.ctx())
-                .with_drop_guard(call.into_lease()),
+                .with_lease(call.into_lease()),
             Err(err) => ResolveStream::from_error(err.to_string()),
         }
     }
@@ -549,10 +549,10 @@ impl Resolver for DnsClientHandle {
 impl Resolver for ResolverHandle {
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         match self.call(ctx) {
-            Ok((resolver, call)) => resolver
+            Ok(call) => call
+                .value
                 .resolve(call.ctx(), host)
-                .until_cancelled(call.ctx())
-                .with_drop_guard(call.into_lease()),
+                .with_lease(call.into_lease()),
             Err(err) => ResolveStream::from_error(err.to_string()),
         }
     }
@@ -560,8 +560,9 @@ impl Resolver for ResolverHandle {
 
 impl ResolverHandle {
     pub async fn resolve_ips(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
-        let (resolver, call) = self.call(ctx)?;
-        let ips = resolver
+        let call = self.call(ctx)?;
+        let ips = call
+            .value
             .resolve(call.ctx(), host)
             .collect_ips(call.ctx())
             .await?;
@@ -575,9 +576,9 @@ impl DnsClientHandle {
         ctx: &Context,
         query: plumbd_dns::Message,
     ) -> Result<plumbd_dns::Message> {
-        let (client, call) = self.call(ctx)?;
+        let call = self.call(ctx)?;
         call.ctx()
-            .run(client.exchange_message(call.ctx(), query))
+            .run(call.value.exchange_message(call.ctx(), query))
             .await?
             .map_err(map_dns_error)
     }
@@ -628,14 +629,13 @@ impl Outbound {
         scope: DialScope,
     ) -> Result<TcpConn> {
         let acquired = self.acquire(ctx, scope)?;
-        let ctx = acquired.operation.ctx();
+        let ctx = acquired.call.ctx();
         let conn = ctx
-            .run(acquired.dialer.dial_tcp(ctx, destination))
+            .run(acquired.call.value.dial_tcp(ctx, destination))
             .await??;
-        let id = acquired.id;
         let conn = conn
             .with_lease(acquired.into_lease()?)
-            .with_resource_id(id.get())
+            .with_resource_id(self.id().get())
             .with_target(destination.clone());
         Ok(self.track_dial(conn, DialCounters::track_tcp))
     }
@@ -647,14 +647,13 @@ impl Outbound {
         scope: DialScope,
     ) -> Result<UdpConn> {
         let acquired = self.acquire(ctx, scope)?;
-        let ctx = acquired.operation.ctx();
+        let ctx = acquired.call.ctx();
         let conn = ctx
-            .run(acquired.dialer.dial_udp(ctx, destination))
+            .run(acquired.call.value.dial_udp(ctx, destination))
             .await??;
-        let id = acquired.id;
         let conn = conn
             .with_lease(acquired.into_lease()?)
-            .with_resource_id(id.get())
+            .with_resource_id(self.id().get())
             .with_target(destination.clone());
         Ok(self.track_dial(conn, DialCounters::track_udp))
     }
