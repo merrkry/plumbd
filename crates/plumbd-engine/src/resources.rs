@@ -440,8 +440,8 @@ pub(crate) struct AcquiredOutbound {
     pub(crate) id: OutboundId,
     pub(crate) dialer: Arc<dyn AnyDialer>,
     pub(crate) ctx: Context,
-    caller: Caller,
     cancel: CancelOnDrop,
+    caller: Caller,
     work: WorkGuard,
 }
 
@@ -452,12 +452,7 @@ impl AcquiredOutbound {
             Caller::Operation { link, .. } => {
                 // If cancellation already took the hook, it can still revoke this
                 // context. Never hand a raced connection to a relay or pool.
-                if !link.unregister() {
-                    return Err(CoreError::Cancelled(
-                        self.ctx.cause().unwrap_or(CancelCause::Cancelled),
-                    )
-                    .into());
-                }
+                link.unregister().map_err(CoreError::Cancelled)?;
                 None
             }
         };

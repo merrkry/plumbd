@@ -43,7 +43,12 @@ pub enum CancelCause {
     Aborted,
 }
 
-type IdleCallback = Box<dyn FnOnce() + Send>;
+#[derive(Default)]
+struct IdleCallbacks {
+    pending: Vec<Box<dyn FnOnce() + Send>>,
+    running: bool,
+}
+
 type CancelCallback = Box<dyn FnOnce(CancelCause) + Send>;
 
 enum CancelState {
@@ -75,7 +80,7 @@ struct ContextNode {
     cancel_notify: Notify,
     active_work: AtomicUsize,
     idle_notify: Notify,
-    idle_callbacks: OnceLock<Box<Mutex<Vec<IdleCallback>>>>,
+    idle_callbacks: OnceLock<Box<Mutex<IdleCallbacks>>>,
 }
 
 impl ContextNode {
@@ -138,40 +143,45 @@ impl ContextNode {
         )
     }
 
+    fn ancestors(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |node| node.parent.as_ref().map(|(p, _)| &**p))
+    }
+
     fn is_chain_cancelled(&self) -> bool {
-        if self.cancelled.load(Ordering::Acquire) {
-            return true;
-        }
-        let mut cursor = self.parent.as_ref().map(|(p, _)| p);
-        while let Some(node) = cursor {
-            if node.cancelled.load(Ordering::Acquire) {
-                return true;
-            }
-            cursor = node.parent.as_ref().map(|(p, _)| p);
-        }
-        false
+        self.ancestors()
+            .any(|node| node.cancelled.load(Ordering::SeqCst))
     }
 
     fn parent_chain_cause(&self) -> Option<CancelCause> {
-        let mut cursor = self.parent.as_ref().map(|(p, _)| p);
-        while let Some(node) = cursor {
-            if node.cancelled.load(Ordering::Acquire)
-                && let CancelState::Cancelled(cause) = &*node.state.lock()
-            {
-                return Some(cause.clone());
-            }
-            cursor = node.parent.as_ref().map(|(p, _)| p);
-        }
-        None
+        self.parent
+            .as_ref()
+            .and_then(|(parent, _)| parent.chain_cause())
     }
 
     fn chain_cause(&self) -> Option<CancelCause> {
-        if self.cancelled.load(Ordering::Acquire)
-            && let CancelState::Cancelled(cause) = &*self.state.lock()
-        {
-            return Some(cause.clone());
+        let cancelled = self
+            .ancestors()
+            .find(|node| node.cancelled.load(Ordering::SeqCst))?;
+        let state = cancelled.state.lock();
+        let CancelState::Cancelled(cause) = &*state else {
+            unreachable!("cancellation is published after recording the cause")
+        };
+        Some(cause.clone())
+    }
+
+    fn start_work(self: &Arc<Self>) -> WorkGuard {
+        for node in self.tracked() {
+            node.active_work.fetch_add(1, Ordering::SeqCst);
         }
-        self.parent_chain_cause()
+        WorkGuard { node: self.clone() }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.active_work.load(Ordering::SeqCst) == 0
+            && self.idle_callbacks.get().is_none_or(|callbacks| {
+                let callbacks = callbacks.lock();
+                !callbacks.running && callbacks.pending.is_empty()
+            })
     }
 
     fn finish_work(&self) {
@@ -180,15 +190,27 @@ impl ContextNode {
         if prev != 1 {
             return;
         }
-        self.idle_notify.notify_waiters();
+
         if let Some(callbacks) = self.idle_callbacks.get() {
-            let pending = std::mem::take(&mut *callbacks.lock());
-            for callback in pending {
-                if catch_unwind(AssertUnwindSafe(callback)).is_err() {
-                    tracing::error!("idle callback panicked");
+            let mut queue = callbacks.lock();
+            if queue.running {
+                return;
+            }
+            // Cleanup may itself register more cleanup or release another guard.
+            while !queue.pending.is_empty() && self.active_work.load(Ordering::SeqCst) == 0 {
+                queue.running = true;
+                let pending = std::mem::take(&mut queue.pending);
+                drop(queue);
+                for callback in pending {
+                    if catch_unwind(AssertUnwindSafe(callback)).is_err() {
+                        tracing::error!("idle callback panicked");
+                    }
                 }
+                queue = callbacks.lock();
+                queue.running = false;
             }
         }
+        self.idle_notify.notify_waiters();
     }
 
     // Inherited trackers are unique and exclude the parent chain.
@@ -198,56 +220,55 @@ impl ContextNode {
     }
 
     fn cancel_subtree(root: &Arc<Self>, cause: CancelCause) {
-        let mut stack = vec![root.clone()];
-        let mut pending_callbacks: Vec<CancelCallback> = Vec::new();
-
-        while let Some(node) = stack.pop() {
-            let taken = {
-                let mut state = node.state.lock();
-                match &mut *state {
-                    CancelState::Cancelled(_) => None,
-                    CancelState::Active { .. } => {
-                        let prev =
-                            std::mem::replace(&mut *state, CancelState::Cancelled(cause.clone()));
-                        node.cancelled.store(true, Ordering::Release);
-                        match prev {
-                            CancelState::Active {
-                                callbacks,
-                                children,
-                                timer_abort,
-                                ..
-                            } => Some((callbacks, children, timer_abort)),
-                            CancelState::Cancelled(_) => None,
-                        }
-                    }
-                }
-            };
-
-            let Some((callbacks, children, timer_abort)) = taken else {
+        if root.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        let cause = root.parent_chain_cause().unwrap_or(cause);
+        let mut stack = Vec::new();
+        let mut pending = Vec::new();
+        let mut current = Some(root.clone());
+        while let Some(node) = current.take().or_else(|| stack.pop()) {
+            let mut state = node.state.lock();
+            if matches!(*state, CancelState::Cancelled(_)) {
                 continue;
+            }
+            let CancelState::Active {
+                callbacks,
+                children,
+                timer_abort,
+                ..
+            } = std::mem::replace(&mut *state, CancelState::Cancelled(cause.clone()))
+            else {
+                unreachable!()
             };
+            // Count propagation at the root and hook execution at each owner
+            // before publishing cancellation. A hook can release the last lease.
+            let propagating = Arc::ptr_eq(&node, root) && !children.is_empty();
+            if propagating || !callbacks.is_empty() {
+                pending.push((callbacks, node.start_work()));
+            }
+            node.cancelled.store(true, Ordering::SeqCst);
+            drop(state);
 
             if let Some(abort) = timer_abort {
                 abort.abort();
             }
             node.cancel_notify.notify_waiters();
-            pending_callbacks.extend(callbacks.into_values());
-            for weak in children.into_values() {
-                if let Some(child) = weak.upgrade() {
-                    stack.push(child);
-                }
-            }
+            stack.extend(children.into_values().filter_map(|child| child.upgrade()));
         }
 
-        // Isolate callback panics: every registered cleanup hook must still run,
-        // and one faulty hook must never unwind into an unrelated caller (such as
-        // a shared ingress loop evicting a single session).
-        for callback in pending_callbacks {
-            let cause_arg = cause.clone();
-            if catch_unwind(AssertUnwindSafe(move || callback(cause_arg))).is_err() {
-                tracing::error!(%cause, "after_cancel callback panicked");
+        for (callbacks, _work) in pending.into_iter().rev() {
+            for callback in callbacks.into_values() {
+                run_cancel_hook(callback, cause.clone());
             }
         }
+    }
+}
+
+fn run_cancel_hook(callback: impl FnOnce(CancelCause), cause: CancelCause) {
+    // One faulty hook must never unwind into an unrelated caller or skip cleanup.
+    if catch_unwind(AssertUnwindSafe(move || callback(cause))).is_err() {
+        tracing::error!("after_cancel callback panicked");
     }
 }
 
@@ -342,29 +363,38 @@ impl Drop for CancelOnDrop {
 /// Registration guard returned by [`Context::after_cancel`].
 #[must_use]
 pub struct CancelGuard {
-    registration: Option<(Arc<ContextNode>, u64)>,
+    registration: Option<Registration>,
+}
+
+enum Registration {
+    Active(Arc<ContextNode>, u64),
+    Fired(CancelCause),
 }
 
 impl CancelGuard {
-    pub fn unregister(mut self) -> bool {
+    /// Detach before cancellation takes the hook. Otherwise return the cause
+    /// even if the hook has not yet forwarded it to its target.
+    pub fn unregister(mut self) -> Result<(), CancelCause> {
         self.remove()
     }
 
-    fn remove(&mut self) -> bool {
-        let Some((node, key)) = self.registration.take() else {
-            return false;
+    fn remove(&mut self) -> Result<(), CancelCause> {
+        let (node, key) = match self.registration.take() {
+            Some(Registration::Active(node, key)) => (node, key),
+            Some(Registration::Fired(cause)) => return Err(cause),
+            None => return Ok(()),
         };
         let removed = {
             let mut state = node.state.lock();
-            if let CancelState::Active { callbacks, .. } = &mut *state {
-                callbacks.remove(&key)
-            } else {
-                None
+            match &mut *state {
+                CancelState::Cancelled(cause) => return Err(cause.clone()),
+                CancelState::Active { callbacks, .. } => callbacks.remove(&key),
             }
         };
-        let was_present = removed.is_some();
+        debug_assert!(removed.is_some());
+        // Captures can call back into this same context on drop.
         drop(removed);
-        was_present
+        Ok(())
     }
 }
 
@@ -375,6 +405,7 @@ impl Drop for CancelGuard {
 }
 
 /// Keeps work accounted for in [`Context::wait`] until dropped.
+#[must_use = "dropping the guard releases the work immediately"]
 pub struct WorkGuard {
     node: Arc<ContextNode>,
 }
@@ -489,11 +520,10 @@ impl Context {
         self.node.chain_cause()
     }
 
+    /// Observe the cancellation request. Use [`Self::wait`] to join cleanup.
     pub async fn cancelled(&self) -> CancelCause {
         loop {
             let notified = self.node.cancel_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if let Some(cause) = self.cause() {
                 return cause;
             }
@@ -501,33 +531,34 @@ impl Context {
         }
     }
 
+    /// Register synchronous cleanup. Hooks run outside the context locks in
+    /// unspecified order. Registration after cancellation runs the hook inline.
     pub fn after_cancel(&self, f: impl FnOnce(CancelCause) + Send + 'static) -> CancelGuard {
-        let immediate = {
+        let cause = {
             let mut state = self.node.state.lock();
             match &mut *state {
-                CancelState::Cancelled(cause) => Some(cause.clone()),
+                CancelState::Cancelled(cause) => cause.clone(),
                 CancelState::Active {
                     next_key,
                     callbacks,
                     ..
                 } => {
-                    if let Some(cause) = self.node.parent_chain_cause() {
-                        Some(cause)
-                    } else {
+                    let Some(cause) = self.node.parent_chain_cause() else {
                         let key = *next_key;
                         *next_key = next_key.wrapping_add(1).max(1);
                         callbacks.insert(key, Box::new(f));
                         return CancelGuard {
-                            registration: Some((self.node.clone(), key)),
+                            registration: Some(Registration::Active(self.node.clone(), key)),
                         };
-                    }
+                    };
+                    cause
                 }
             }
         };
-        if let Some(cause) = immediate {
-            f(cause);
+        run_cancel_hook(f, cause.clone());
+        CancelGuard {
+            registration: Some(Registration::Fired(cause)),
         }
-        CancelGuard { registration: None }
     }
 
     /// Forward cancellation of this context to `target`, returning a guard that
@@ -543,17 +574,15 @@ impl Context {
     }
 
     pub fn track(&self) -> Result<WorkGuard, CancelCause> {
-        for node in self.node.tracked() {
-            node.active_work.fetch_add(1, Ordering::SeqCst);
-        }
-        let guard = WorkGuard {
-            node: self.node.clone(),
-        };
-        if let Some(cause) = self.cause() {
-            drop(guard);
-            return Err(cause);
-        }
+        // Count first, then check. Cancellation publishes its flag before
+        // checking for idle in the same SeqCst order, so both cannot miss.
+        let guard = self.node.start_work();
+        self.check()?;
         Ok(guard)
+    }
+
+    pub fn check(&self) -> Result<(), CancelCause> {
+        self.cause().map_or(Ok(()), Err)
     }
 
     pub fn same_as(&self, other: &Self) -> bool {
@@ -581,16 +610,17 @@ impl Context {
             .idle_callbacks
             .get_or_init(Default::default)
             .lock()
+            .pending
             .push(Box::new(cleanup));
         self.node.finish_work();
     }
 
+    /// Wait for tracked work and its cleanup, including hooks taken during
+    /// cancellation. Stop admission first if no more work should be started.
     pub async fn wait(&self) {
         loop {
             let notified = self.node.idle_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.node.active_work.load(Ordering::SeqCst) == 0 {
+            if self.node.is_idle() {
                 return;
             }
             notified.await;
@@ -675,6 +705,7 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     #[tokio::test]
     async fn parent_cancellation_propagates_cause_and_fires_after_cancel() {
@@ -700,10 +731,32 @@ mod tests {
         let guard = root.after_cancel(move |_| {
             let _keep = &cancel_on_drop;
         });
-        assert!(guard.unregister());
+        guard.unregister().unwrap();
         assert!(child.is_cancelled());
         assert!(!root.is_cancelled());
         cancel.cancel();
+    }
+
+    #[test]
+    fn lost_unregister_race_reports_the_cause_before_the_hook_returns() {
+        let (root, cancel) = Context::root();
+        let (started, wait) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let hook = root.after_cancel(move |_| {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+        });
+        let task = std::thread::spawn(move || cancel.cancel_with(CancelCause::DeadlineExceeded));
+        wait.recv().unwrap();
+        assert_eq!(hook.unregister(), Err(CancelCause::DeadlineExceeded));
+        assert!(root.wait().now_or_never().is_none());
+        release.send(()).unwrap();
+        task.join().unwrap();
+        assert_eq!(root.wait().now_or_never(), Some(()));
+        assert_eq!(
+            root.after_cancel(|_| {}).unregister(),
+            Err(CancelCause::DeadlineExceeded)
+        );
     }
 
     #[tokio::test]
@@ -721,6 +774,27 @@ mod tests {
         // Must not unwind into the caller, and child cleanup hooks still run.
         root_cancel.cancel();
         assert!(child_ran.load(Ordering::SeqCst));
+        let _late = child.after_cancel(|_| panic!("already cancelled"));
+    }
+
+    #[test]
+    fn wait_includes_cancellation_hooks_and_idle_cleanup_without_a_runtime() {
+        let (root, cancel) = Context::root();
+        let (child, _) = root.child();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = root.clone();
+        let on_idle = tx.clone();
+        let _hook = child.after_cancel(move |_| {
+            tx.send(observed.wait().now_or_never()).unwrap();
+            let waiter = observed.clone();
+            observed.after_idle(move || {
+                on_idle.send(waiter.wait().now_or_never()).unwrap();
+            });
+        });
+
+        cancel.cancel();
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None, None]);
+        assert_eq!(root.wait().now_or_never(), Some(()));
     }
 
     #[tokio::test]
@@ -751,17 +825,13 @@ mod tests {
         caller_cancel.cancel();
         assert!(!grandchild.is_cancelled());
 
-        let waiter = tokio::spawn({
-            let caller = caller.clone();
-            async move { caller.wait().await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
+        let mut waiter = std::pin::pin!(caller.wait());
+        assert!(waiter.as_mut().now_or_never().is_none());
 
         carrier_cancel.cancel();
         assert!(grandchild.is_cancelled());
         drop(guard);
-        waiter.await.unwrap();
+        waiter.await;
         carrier.wait().await;
     }
 
@@ -795,8 +865,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_prioritizes_cancellation_even_when_work_becomes_ready() {
-        use futures_util::FutureExt;
-
         let (ctx, cancel) = Context::root();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut running = std::pin::pin!(ctx.run(rx));

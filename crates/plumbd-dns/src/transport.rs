@@ -1200,7 +1200,7 @@ impl DoqTransport {
         )
         .await?;
 
-        dial_link.unregister();
+        dial_link.unregister().map_err(CoreError::Cancelled)?;
 
         // Close the QUIC connection promptly if the underlying carrier UdpFlow
         // closes or the owning DNS client cancels.
