@@ -430,6 +430,7 @@ impl Drop for SessionGuard {
             let end = self.end.unwrap_or_else(|| {
                 session
                     .cancel
+                    .ctx()
                     .cause()
                     .as_ref()
                     .map_or(SessionEnd::Cancelled, SessionEnd::from)

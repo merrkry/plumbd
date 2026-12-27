@@ -370,25 +370,19 @@ impl fmt::Debug for Context {
 
 /// Capability to cancel a [`Context`].
 #[derive(Clone)]
-pub struct CancelHandle {
-    node: Arc<ContextNode>,
-}
+pub struct CancelHandle(Context);
 
 impl CancelHandle {
+    pub fn ctx(&self) -> &Context {
+        &self.0
+    }
+
     pub fn cancel(&self) {
         self.cancel_with(CancelCause::Cancelled);
     }
 
     pub fn cancel_with(&self, cause: CancelCause) {
-        ContextNode::cancel_subtree(&self.node, cause);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.node.is_chain_cancelled()
-    }
-
-    pub fn cause(&self) -> Option<CancelCause> {
-        self.node.chain_cause()
+        ContextNode::cancel_subtree(&self.0.node, cause);
     }
 
     pub fn cancel_on_drop(self) -> CancelOnDrop {
@@ -553,9 +547,7 @@ pub(crate) struct OwnedContext {
 
 impl OwnedContext {
     pub(crate) fn cancel_handle(&self) -> CancelHandle {
-        CancelHandle {
-            node: self.ctx.node.clone(),
-        }
+        CancelHandle(self.ctx.clone())
     }
 }
 
@@ -597,17 +589,16 @@ impl Context {
     }
 
     pub fn root() -> (Self, CancelHandle) {
-        let ctx = Self::background();
-        let handle = CancelHandle {
-            node: ctx.node.clone(),
-        };
-        (ctx, handle)
+        Self::background().with_handle()
+    }
+
+    fn with_handle(self) -> (Self, CancelHandle) {
+        (self.clone(), CancelHandle(self))
     }
 
     fn child_with_trackers(&self, trackers: Box<[Arc<ContextNode>]>) -> (Self, CancelHandle) {
         let node = ContextNode::new_child(&self.node, trackers);
-        let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        Self { node }.with_handle()
     }
 
     pub fn child(&self) -> (Self, CancelHandle) {
@@ -673,8 +664,7 @@ impl Context {
     pub fn with_deadline(&self, deadline: Instant) -> (Self, CancelHandle) {
         if deadline <= Instant::now() {
             let node = ContextNode::new_cancelled_child(&self.node, CancelCause::DeadlineExceeded);
-            let handle = CancelHandle { node: node.clone() };
-            return (Self { node }, handle);
+            return Self { node }.with_handle();
         }
 
         let (child, handle) = self.child();

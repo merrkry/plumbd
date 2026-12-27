@@ -8,8 +8,7 @@ use std::sync::{Arc, Weak};
 
 pub struct Relay {
     tx: queue::Sender<(Endpoint, Bytes)>,
-    ctx: Context,
-    _cancel: CancelOnDrop,
+    lifetime: CancelOnDrop,
 }
 
 pub enum Uploads {
@@ -126,8 +125,7 @@ impl Relay {
         })?;
         Ok(Self {
             tx,
-            ctx,
-            _cancel: guard,
+            lifetime: guard,
         })
     }
 }
@@ -163,7 +161,7 @@ impl UdpMappings<Relay> {
                         .transport(|| Relay::start(mapping, &scope, client_id, &dial, open))
                         .await?;
                     let sender = relay.tx.clone();
-                    let lifetime = relay.ctx.clone();
+                    let lifetime = relay.lifetime.handle().ctx().clone();
                     let guard = cancel.cancel_on_drop();
                     ctx.spawn(async move {
                         let _guard = guard;

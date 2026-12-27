@@ -116,32 +116,28 @@ impl ShutdownController {
 pub struct Graceful(Arc<Scope>);
 
 struct Scope {
-    admission: Context,
-    admission_cancel: CancelHandle,
-    work: Context,
-    work_cancel: CancelHandle,
+    admission: CancelHandle,
+    work: CancelHandle,
     shutdown: ShutdownController,
 }
 
 impl Graceful {
     pub fn new(parent: &Context) -> Self {
-        let (work, work_cancel) = parent.child();
-        let (admission, admission_cancel) = work.child();
+        let (_, work) = parent.child();
+        let (_, admission) = work.ctx().child();
         Self(Arc::new(Scope {
             admission,
-            admission_cancel,
             work,
-            work_cancel,
             shutdown: ShutdownController::default(),
         }))
     }
 
     pub fn admission(&self) -> &Context {
-        &self.0.admission
+        self.0.admission.ctx()
     }
 
     pub fn work(&self) -> &Context {
-        &self.0.work
+        self.0.work.ctx()
     }
 
     /// A snapshot for observation. Use [`Self::try_admit`] to start new work.
@@ -160,11 +156,11 @@ impl Graceful {
 
     /// Stop new admission synchronously, including when the last owner drops.
     pub fn begin_drain(&self) {
-        self.0.admission_cancel.cancel_with(CancelCause::Draining);
+        self.0.admission.cancel_with(CancelCause::Draining);
     }
 
     async fn shutdown(&self, request: ShutdownRequest) -> ShutdownOutcome {
-        self.0.admission_cancel.cancel_with(match request {
+        self.0.admission.cancel_with(match request {
             ShutdownRequest::Drain(_) => CancelCause::Draining,
             ShutdownRequest::Abort => CancelCause::Aborted,
         });
@@ -173,7 +169,7 @@ impl Graceful {
             .shutdown
             .run(request, move |drain| async move {
                 if let Err(cause) = drain.run(scope.work().wait()).await {
-                    scope.0.work_cancel.cancel_with(cause);
+                    scope.0.work.cancel_with(cause);
                     scope.work().wait().await;
                 }
                 if scope.work().is_cancelled() {

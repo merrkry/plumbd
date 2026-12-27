@@ -652,7 +652,7 @@ impl PolicyRuntime {
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(1);
         {
-            let terminating = abort.clone();
+            let terminating = abort_ctx.clone();
             store.epoch_deadline_callback(move |_| {
                 if terminating.is_cancelled() {
                     Ok(UpdateDeadline::Interrupt)

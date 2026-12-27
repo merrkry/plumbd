@@ -9,7 +9,7 @@ pub mod relay;
 pub use affinity::{UdpAffinity, UdpMapping};
 
 use crate::{
-    Activity, CancelGuard, CancelHandle, ConnectionPool, Context, CoreError, Endpoint, Result,
+    Activity, CancelGuard, CancelOnDrop, ConnectionPool, Context, CoreError, Endpoint, Result,
     TrafficCounters, TrafficSnapshot, UdpFlow, queue,
 };
 use ahash::AHashMap;
@@ -41,17 +41,15 @@ pub struct UdpScope {
     // opaque client identifier to this inbound without retaining old leases.
     client_ids: RandomState,
     affinities: affinity::Affinities,
-    ctx: Context,
-    cancel: CancelHandle,
+    scope: CancelOnDrop,
     live: LiveRoutes,
 }
 
 impl Default for UdpScope {
     fn default() -> Self {
-        let (ctx, cancel) = Context::root();
+        let (_, cancel) = Context::root();
         Self {
-            ctx,
-            cancel,
+            scope: cancel.cancel_on_drop(),
             client_ids: RandomState::new(),
             affinities: Default::default(),
             live: Arc::default(),
@@ -66,12 +64,6 @@ struct Key {
 }
 
 type Reply = Box<dyn Fn(SocketAddr, Bytes, &Arc<MappingTraffic>) + Send + Sync>;
-
-impl Drop for UdpScope {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
 
 /// Provided only when the inbound can report the actual source of a reply.
 pub struct UdpOrigin {
@@ -113,7 +105,7 @@ impl Drop for RouteClaim {
 
 impl UdpScope {
     pub fn close(&self) {
-        self.cancel.cancel();
+        self.scope.handle().cancel();
     }
 
     /// Reserve the original address before routing, including for rewritten
@@ -153,10 +145,11 @@ impl UdpScope {
         let key = (client, target);
         *self.live.lock().entry(key).or_default() += 1;
         let live = self.live.clone();
-        let lease = self.affinities.acquire(&self.ctx, client, target.is_ipv4());
+        let scope = self.scope.handle().ctx();
+        let lease = self.affinities.acquire(scope, client, target.is_ipv4());
         let origin = UdpOrigin {
             client_id: self.client_ids.hash_one((client, target.is_ipv4())),
-            scope: self.ctx.clone(),
+            scope: scope.clone(),
             lease: lease.clone(),
             outbound: None,
             reply: Box::new(move |source, payload, traffic| {
