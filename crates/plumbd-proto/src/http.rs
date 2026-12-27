@@ -402,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_connect_round_trip_auth_and_smuggling_rejection() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let creds = Credentials {
             username: "alice".into(),

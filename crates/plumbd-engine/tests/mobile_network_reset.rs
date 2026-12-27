@@ -125,7 +125,7 @@ async fn registering_only_the_resolver_resets_and_drains_its_dns_pool() {
     let (addr, accepts, queries, server) = spawn_counting_tcp_dns().await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let carrier = engine.system().outbound().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let client = DnsClient::new(
         DnsConfig::new(DnsUpstream::Tcp {
             server: Endpoint::Ip(addr),
@@ -239,7 +239,7 @@ async fn reset_pools_evicts_idle_and_in_use_sessions_across_dns_anytls_and_hy2()
         .unwrap();
 
     let resolver = engine.create_resolver(Arc::new(client)).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // 1. Warm DNS TCP pool + response cache (2 lookups -> 1 TCP accept, 1 A query).
     assert_eq!(
@@ -571,7 +571,7 @@ async fn reset_pools_clears_inflight_dials_and_recovers_dns_and_hy2_callers() {
         .unwrap();
 
     let resolver = engine.create_resolver(Arc::new(client)).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // Start pre-reset callers whose first dials stall inside `Connecting`.
     let dns_wait_entered = dns_entered.notified();

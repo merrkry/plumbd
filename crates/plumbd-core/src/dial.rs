@@ -382,7 +382,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let ip = Endpoint::Ip("127.0.0.1:80".parse().unwrap());
         let dialer: &dyn AnyDialer = &DomainOnly;
         assert!(matches!(

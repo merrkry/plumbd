@@ -23,7 +23,7 @@ async fn identifies_fragmented_streams_without_writing_to_the_client() {
         (b"SSH-2.0-OpenSSH_9.6 example\r\n", SniffProtocol::Ssh, None),
         (b"\x13BitTorrent protocol", SniffProtocol::BitTorrent, None),
     ] {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(1024);
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
         let config = SniffConfig::default();
@@ -46,7 +46,7 @@ async fn identifies_fragmented_streams_without_writing_to_the_client() {
 
 #[tokio::test]
 async fn cancelled_http2_sniff_replays_data_read_by_the_frame_decoder() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut client, server) = tokio::io::duplex(1024);
     let mut slot: Option<BoxStream> = Some(Box::pin(server));
     let config = SniffConfig::default();
@@ -86,7 +86,7 @@ async fn udp_classifies_one_datagram_and_preserves_its_boundary() {
         (&syn[..19], None),
         (&tracker[..12], None),
     ] {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
         sender.send(Bytes::from_static(packet)).await.unwrap();
         let info = udp(&ctx, &SniffConfig::default(), &mut receiver)
@@ -124,7 +124,7 @@ async fn respects_protocol_selection_and_rejects_similar_prefixes() {
             protocols: vec![enabled],
             ..SniffConfig::default()
         };
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(1024);
         client.write_all(input).await.unwrap();
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
@@ -145,7 +145,7 @@ async fn http2_at_eof_requires_a_complete_header_block() {
         (HTTP2, Some("www.example.com")),
         (&HTTP2[..HTTP2.len() - 1], None),
     ] {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(1024);
         client.write_all(input).await.unwrap();
         client.shutdown().await.unwrap();
@@ -160,7 +160,7 @@ async fn http2_at_eof_requires_a_complete_header_block() {
 async fn timeout_is_shared_across_reads_and_replays_the_entire_prefix() {
     use tokio::time::{Instant, advance};
 
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut client, server) = tokio::io::duplex(128);
     let mut slot: Option<BoxStream> = Some(Box::pin(server));
     let config = SniffConfig::default();
@@ -225,7 +225,7 @@ async fn http2_validates_request_headers_and_falls_back_to_host() {
     ] {
         let head = [0, 0, block.len() as u8, 1, flags, 0, 0, 0, stream];
         let input = [settings, &head, block].concat();
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(256);
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
         client.write_all(&input).await.unwrap();

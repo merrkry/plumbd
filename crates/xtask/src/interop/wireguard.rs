@@ -195,7 +195,7 @@ async fn exercise(wg: &Path) -> Result<()> {
     let stack = builder.start(routing)?;
     let outbound = stack.outbound()?;
     let mut events = engine.subscribe_events();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // Keep an active dial in each direction while the other side opens a
     // fresh session. Only traffic sent to the proxy should reach the handler.

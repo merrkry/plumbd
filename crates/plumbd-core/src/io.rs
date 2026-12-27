@@ -1414,7 +1414,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_tcp_flushes_buffered_streams_and_propagates_half_close() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, in_server) = tokio::io::duplex(256);
         let (out_client, mut target) = tokio::io::duplex(256);
         let counters = TrafficCounters::new();
@@ -1458,7 +1458,7 @@ mod tests {
         // relay deliver part of the body before the writer fills up.
         const CAPACITY: usize = 7000;
         for (prefix_len, body_len) in [(4, 40_000), (CAPACITY, 9000)] {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut client, inbound) = tokio::io::duplex(65536);
             let (outbound, mut target) = tokio::io::duplex(CAPACITY);
             let counters = TrafficCounters::new();
@@ -1525,7 +1525,7 @@ mod tests {
         }
         impl ProxyStream for ResetReader {}
 
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (idle_out, _idle_peer) = tokio::io::duplex(64);
         let counters = TrafficCounters::new();
         let err = relay_tcp_boxed(&ctx, Box::pin(ResetReader), Box::pin(idle_out), &counters)
@@ -1538,7 +1538,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_tcp_reports_the_writer_when_delivery_to_client_fails() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (client, inbound) = tokio::io::duplex(8);
         let (outbound, mut target) = tokio::io::duplex(8);
         target.write_all(b"reply").await.unwrap();
@@ -1636,7 +1636,7 @@ mod tests {
             }
         }
 
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
         let (reply_tx, _reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
         let saw_order = Arc::new(Mutex::new(Vec::new()));
@@ -1831,7 +1831,7 @@ mod tests {
             }
         }
 
-        let (relay_ctx, _relay_cancel) = Context::root();
+        let relay_ctx = Context::background();
         let (transport_ctx, transport_cancel) = Context::root();
         let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (reply_tx, _reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
@@ -1889,7 +1889,7 @@ mod tests {
 
     #[test]
     fn from_packet_io_outside_runtime_returns_error() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let err = UdpFlow::from_packet_io(&ctx, NoopIo).err().unwrap();
         assert!(matches!(err, CoreError::Io(_)));
     }
@@ -1910,7 +1910,7 @@ mod tests {
         }
 
         let (relay_ctx, relay_cancel) = Context::root();
-        let (transport_ctx, _transport_cancel) = Context::root();
+        let transport_ctx = Context::background();
         relay_cancel.cancel();
 
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1952,7 +1952,7 @@ mod tests {
             }
         }
 
-        let (relay_ctx, _relay_cancel) = Context::root();
+        let relay_ctx = Context::background();
         let (transport_ctx, transport_cancel) = Context::root();
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (reply_tx, _reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
@@ -1979,7 +1979,7 @@ mod tests {
         use std::task::Waker;
 
         // 1. Lease drop cancels child_ctx strictly before releasing owner work.
-        let (owner_ctx, _owner_cancel) = Context::root();
+        let owner_ctx = Context::background();
         let lease = ConnLease::new(&owner_ctx).unwrap();
         let child_ctx = lease.ctx().clone();
         let (_peer, flow) = UdpFlow::pair(queue::INITIAL_BYTES);
@@ -2030,7 +2030,7 @@ mod tests {
                 Poll::Ready(Ok(packets.len()))
             }
         }
-        let (inner_ctx, _inner_cancel) = Context::root();
+        let inner_ctx = Context::background();
         let (outer_ctx, outer_cancel) = Context::root();
         let lease = ConnLease::new(&outer_ctx).unwrap();
         let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();

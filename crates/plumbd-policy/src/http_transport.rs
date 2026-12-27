@@ -430,7 +430,7 @@ mod tests {
             outbound: engine.system().outbound().unwrap(),
             trust: HttpTrust::new(Some(ca.as_bytes())).unwrap(),
         };
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let request = || {
             Request::post(format!("https://{authority}/post?q=1"))
                 .header(http::header::HOST, &authority)

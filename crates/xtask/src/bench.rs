@@ -1372,7 +1372,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let (ctx, _cancel) = plumbd_core::Context::root();
+        let ctx = plumbd_core::Context::background();
         let outbound = engine.system().outbound().unwrap();
         let route = async |count| {
             for _ in 0..count {

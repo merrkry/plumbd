@@ -1157,7 +1157,7 @@ mod tests {
 
         #[tokio::test]
         async fn cancelled_open_leaves_first_syn_and_idle_accounting_intact() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let idle = Arc::new(AtomicU32::new(0));
             let count = idle.clone();
             let (mut session, mut peer) = connect_duplex(&ctx, move || {
@@ -1199,7 +1199,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn synack_watchdog_fires_on_silent_server() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut sess, _silent_server) = connect_duplex(&ctx, || {}).await;
 
             let mut stream = sess
@@ -1223,7 +1223,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn blocked_heartbeat_response_does_not_suspend_the_synack_watchdog() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut session, mut peer) = connect_duplex(&ctx, || {}).await;
             let mut stream = session
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
@@ -1253,7 +1253,7 @@ mod tests {
 
         #[tokio::test]
         async fn notify_mid_frame_does_not_desync_reader() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut sess, mut server_io) = connect_duplex(&ctx, || {}).await;
 
             let mut s1 = sess
@@ -1336,7 +1336,7 @@ mod tests {
 
         #[tokio::test]
         async fn drop_triggered_fin_follows_settings_and_queued_push() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut sess, mut server_io) = connect_duplex(&ctx, || {}).await;
 
             // Open stream 1, queue payload, and drop immediately so the drop-triggered
@@ -1421,7 +1421,7 @@ mod tests {
 
         #[tokio::test]
         async fn stream_wake_can_reenter_the_session() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut session, mut peer) = connect_duplex(&ctx, || {}).await;
             let mut stream = session
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
@@ -1449,7 +1449,7 @@ mod tests {
 
         #[tokio::test]
         async fn remote_fin_wakes_a_writer_waiting_for_queue_capacity() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut session, mut peer) = connect_duplex(&ctx, || {}).await;
             let mut stream = session
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
@@ -1480,7 +1480,7 @@ mod tests {
 
         #[tokio::test]
         async fn rejected_synack_closes_both_directions_without_a_peer_fin() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut session, mut peer) = connect_duplex(&ctx, || {}).await;
             let mut stream = session
                 .open(&Endpoint::Ip("127.0.0.1:80".parse().unwrap()))
@@ -1507,7 +1507,7 @@ mod tests {
 
         #[tokio::test]
         async fn remote_fin_does_not_fire_idle_until_handle_drops() {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let idle_count = Arc::new(AtomicU32::new(0));
             let idle_counter = idle_count.clone();
             let (mut sess, mut server_io) = connect_duplex(&ctx, move || {
@@ -1558,7 +1558,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn concurrent_drop_and_synack_fires_idle_once() {
             for _ in 0..200 {
-                let (ctx, _cancel) = Context::root();
+                let ctx = Context::background();
                 let idle_count = Arc::new(AtomicU32::new(0));
                 let idle_counter = idle_count.clone();
                 let idle_notify = Arc::new(Notify::new());
@@ -1635,7 +1635,7 @@ mod tests {
 
         #[tokio::test]
         async fn idle_server_drain_interrupts_blocked_control_traffic() {
-            let (root, _cancel) = Context::root();
+            let root = Context::background();
             let (admission, drain) = root.child();
             let (mut client, server) = tokio::io::duplex(4096);
             let (tx, mut accepted) = mpsc::unbounded_channel();
@@ -1667,7 +1667,7 @@ mod tests {
 
         #[tokio::test]
         async fn drain_while_synack_is_blocked_preserves_only_the_admitted_stream() {
-            let (root, _cancel) = Context::root();
+            let root = Context::background();
             let (admission, drain) = root.child();
             let (mut client, server) = tokio::io::duplex(4096);
             let (tx, mut accepted) = mpsc::unbounded_channel();
@@ -1732,7 +1732,7 @@ mod tests {
 
         #[tokio::test]
         async fn dropping_server_session_aborts_only_its_own_work() {
-            let (root, _cancel) = Context::root();
+            let root = Context::background();
             let (mut client, server) = tokio::io::duplex(4096);
             let (tx, mut accepted) = mpsc::unbounded_channel();
             let ctx = root.clone();

@@ -1016,7 +1016,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_children_and_abandoned_deadlines_are_reclaimed_immediately() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         for _ in 0..64 {
             let (_child, _handle) = root.child();
         }
@@ -1054,7 +1054,7 @@ mod tests {
 
     #[test]
     fn both_owners_wait_for_an_interrupted_operation_but_not_a_revoked_lease() {
-        let (carrier, _) = Context::root();
+        let carrier = Context::background();
         let (caller, cancel) = Context::root();
         let call = carrier.operation_for(&caller).unwrap();
         let (child, _) = call.ctx().child();
@@ -1079,10 +1079,10 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_trackers_count_each_ancestor_once() {
-        let (root, _) = Context::root();
+        let root = Context::background();
         let (left, left_cancel) = root.child();
         let (right, _) = root.child();
-        let (other, _) = Context::root();
+        let other = Context::background();
         let (owner, _) = right.child_also_tracked_by(&other);
         let (caller, _) = left.child_also_tracked_by(&owner);
         let (nested, _) = owner.child_also_tracked_by(&caller);
@@ -1129,9 +1129,9 @@ mod tests {
 
     #[test]
     fn cancelling_a_subtree_joins_hooks_on_each_inherited_and_new_owner() {
-        let (root, _) = Context::root();
-        let (caller, _) = Context::root();
-        let (peer, _) = Context::root();
+        let root = Context::background();
+        let caller = Context::background();
+        let peer = Context::background();
         let (a, stop) = root.child_also_tracked_by(&caller);
         let (b, _) = a.child_also_tracked_by(&peer);
         let (leaf, _) = b.child();
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn ready_work_needs_no_runtime_even_at_its_deadline() {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let result = ctx.run_timeout(Duration::ZERO, std::future::ready(1));
         assert_eq!(result.now_or_never(), Some(Ok(Some(1))));
     }
@@ -1413,7 +1413,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn past_deadline_cancels_synchronously_and_future_timeout_fires() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (past, _h) = root.with_deadline(Instant::now() - Duration::from_secs(1));
         assert_eq!(past.cause(), Some(CancelCause::DeadlineExceeded));
 

@@ -62,7 +62,7 @@ pub(super) async fn delay(listener: TcpListener, upstream: SocketAddr) -> io::Re
 
 pub(super) async fn tcp(outbound: &Outbound, direction: Traffic) -> Result<f64> {
     let listener = TcpListener::bind(LOCAL).await?;
-    let ctx = Context::root().0;
+    let ctx = Context::background();
     let stream = outbound
         .dial_tcp(&ctx, &Endpoint::Ip(listener.local_addr()?))
         .await?
@@ -114,7 +114,7 @@ pub(super) async fn udp_flow() -> Result<f64> {
 }
 
 pub(super) async fn udp(outbound: &Outbound, addr: SocketAddr, window: usize) -> Result<f64> {
-    let ctx = Context::root().0;
+    let ctx = Context::background();
     let (tx, mut rx) = outbound
         .dial_udp(&ctx, &Endpoint::Ip(addr))
         .await?

@@ -55,7 +55,7 @@ struct Running {
 
 impl Running {
     fn start(stack: IpStack) -> Self {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let scope = Graceful::new(&root);
         let router = stack.router();
 
@@ -83,7 +83,7 @@ impl Running {
 #[tokio::test]
 async fn abandoning_startup_cancels_work_started_by_an_interface() {
     for fail_start in [true, false] {
-        let (parent, _cancel) = Context::root();
+        let parent = Context::background();
         let (tx, started) = tokio::sync::oneshot::channel();
         let first = IpInterface::open("first", 1280, move |_, work| {
             let task = work.spawn(std::future::pending::<()>()).unwrap();
@@ -133,7 +133,7 @@ async fn dropping_the_stack_keeps_queue_io_tracked_until_release() {
     }
 
     for (start_tx, dedicated) in [(false, false), (true, false), (true, true)] {
-        let (work, _cancel) = Context::root();
+        let work = Context::background();
         let (input, reader) = memory::channel(1);
         let writer = Arc::new(Notify::new());
         let queue = (reader, Writer(writer.clone()));
@@ -401,7 +401,7 @@ async fn recv_tcp(rx: &mut memory::Receiver) -> (FlowKey, ParsedTcp) {
 #[tokio::test]
 async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
     for ipv6 in [false, true] {
-        let (root, _root_cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let handler = EchoHandler::new();
         let (in_txs, mut out_rx, queues) = memory_queues(2);
@@ -567,7 +567,7 @@ async fn active_close(drain: bool) {
         }
     }
 
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (in_txs, mut out_rx, queues) = memory_queues(1);
     let runner = tokio::spawn(run(
@@ -676,7 +676,7 @@ async fn active_close(drain: bool) {
 #[tokio::test]
 async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
     for ipv6 in [false, true] {
-        let (root, _root_cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let handler = EchoHandler::new();
         let (in_txs, mut out_rx, queues) = memory_queues(2);
@@ -789,7 +789,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
 
 #[tokio::test]
 async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retransmit() {
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let handler = EchoHandler::new();
     let (in_txs, mut out_rx, queues) = memory_queues(2);
@@ -913,7 +913,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         }
     }
 
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (in_txs, mut out_rx, queues) = memory_queues(1);
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1035,7 +1035,7 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
         }
     }
 
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (in_txs, mut out_rx, queues) = memory_queues(1);
     let runner = tokio::spawn(run(

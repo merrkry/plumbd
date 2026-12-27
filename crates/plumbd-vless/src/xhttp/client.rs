@@ -399,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn pool_abort_interrupts_settings_and_queued_checkouts() {
         let (owner, abort) = Context::root();
-        let (caller, _) = Context::root();
+        let caller = Context::background();
         let http = client(&owner, XhttpMode::StreamOne);
         let (io, mut peer) = tokio::io::duplex(CAPACITY);
         let mut first = pin!(http.open(&caller, async |_| Ok(box_stream(io))));
@@ -426,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn pool_abort_revokes_a_retained_tunnel_and_stops_its_uploader() {
         let (owner, abort) = Context::root();
-        let (caller, _) = Context::root();
+        let caller = Context::background();
         let http = client(&owner, XhttpMode::PacketUp);
         let (io, _peer) = peer_with_settings().await;
         let mut stream = http
@@ -449,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_opens_share_a_dial_and_recover_if_its_caller_leaves() {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::StreamOne);
         let mut first = Box::pin(http.open(&ctx, async |_| std::future::pending().await));
         assert!(first.as_mut().now_or_never().is_none());
@@ -466,7 +466,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn full_and_expired_connections_finish_active_tunnels_then_close() {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::StreamOne);
         let (tx, mut dials) = mpsc::unbounded_channel();
         let dial = async |owner: &Context| {
@@ -503,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_during_handshake_keeps_the_old_dial_out_of_the_new_pool() {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::StreamOne);
         let (old, _peer) = peer_with_settings().await;
         let mut old_owner = None;
@@ -533,7 +533,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn peer_close_releases_an_idle_carrier_before_expiry() {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::StreamOne);
         let (io, peer) = peer_with_settings().await;
         let started = Instant::now();
@@ -547,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn split_upload_rejects_a_peer_with_room_for_only_the_download() {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::StreamUp);
         let (io, mut peer) = tokio::io::duplex(CAPACITY);
         // Initial SETTINGS_MAX_CONCURRENT_STREAMS = 1.
@@ -562,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_tunnels_respect_the_peer_stream_limit() {
         use hyper::{server::conn::http2::Builder, service::service_fn};
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::StreamOne);
         let (tx, dials) = mpsc::unbounded_channel();
         let dial = async |owner: &Context| {
@@ -595,7 +595,7 @@ mod tests {
     #[tokio::test]
     async fn rejected_post_wakes_its_pending_get_without_closing_other_tunnels() {
         use hyper::{server::conn::http2::Builder, service::service_fn};
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let http = client(&ctx, XhttpMode::PacketUp);
         let (io, peer) = tokio::io::duplex(CAPACITY);
         let (tx, mut downloads) = mpsc::unbounded_channel();

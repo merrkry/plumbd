@@ -118,7 +118,7 @@ async fn exchange(engine: &Engine, a: UdpSocket, b: UdpSocket) {
         .unwrap()
         .prepare_connect(listener.local_addr())
         .unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (established, accepted) = tokio::join!(conn.establish(&ctx), listener.accept());
     established.unwrap();
     let mut incoming = accepted.unwrap();

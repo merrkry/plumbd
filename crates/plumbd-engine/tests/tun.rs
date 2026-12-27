@@ -159,7 +159,7 @@ async fn attached_interface_only_dials_while_its_stack_is_running() {
         .unwrap()
         .into_inbound()
         .unwrap();
-    let (ctx, _cancel) = plumbd_core::Context::root();
+    let ctx = plumbd_core::Context::background();
     let target: SocketAddr = "192.0.2.2:53".parse().unwrap();
     let mut config = stack.routing().unwrap();
     config.replace_rules([Rule::originated(), Rule::all().lookup(TableId::LOCAL)]);
@@ -234,7 +234,7 @@ async fn draining_a_listener_keeps_stack_outbounds_available() {
     assert!(!listener.is_admitting());
     assert!(routed.is_admitting());
     assert!(direct.is_admitting());
-    let (ctx, _cancel) = plumbd_core::Context::root();
+    let ctx = plumbd_core::Context::background();
     let target: SocketAddr = "192.0.2.2:53".parse().unwrap();
     let mut flow = routed
         .dial_udp(&ctx, &Endpoint::Ip(target))
@@ -259,7 +259,7 @@ async fn engine_drain_allows_an_admitted_connection_to_use_the_stack() {
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
     let (stack, _, mut peer) = local_stack(&engine);
     let out = stack.outbound().unwrap();
-    let (ctx, _cancel) = plumbd_core::Context::root();
+    let ctx = plumbd_core::Context::background();
     let target = Endpoint::Ip("192.0.2.2:53".parse().unwrap());
     let conn = out.dial_udp(&ctx, &target).await.unwrap();
     let draining = tokio::spawn({
@@ -300,7 +300,7 @@ async fn engine_drain_keeps_the_stack_running_for_a_prepared_socket() {
 
     // Delivery of the peer's refusal proves the prepared socket could still
     // use the network after admission closed.
-    let (ctx, _cancel) = plumbd_core::Context::root();
+    let ctx = plumbd_core::Context::background();
     let mut open = std::pin::pin!(conn.establish(&ctx));
     let packet = tokio::select! {
         packet = packets.recv() => packet.unwrap(),
@@ -369,7 +369,7 @@ async fn partial_bind_failure_releases_only_the_new_reservation() {
 async fn stack_abort_revokes_prepared_connections_and_serving_inputs() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (stack, link, _peer) = local_stack(&engine);
-    let (ctx, _cancel) = plumbd_core::Context::root();
+    let ctx = plumbd_core::Context::background();
     let out = stack.outbound().unwrap();
     let target = Endpoint::Ip("192.0.2.2:80".parse().unwrap());
     let mut conn = out.dial_udp(&ctx, &target).await.unwrap();

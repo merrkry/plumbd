@@ -28,7 +28,7 @@ use tokio::{
 };
 
 fn stop_context() -> Context {
-    Context::root().0.with_timeout(Duration::from_secs(5)).0
+    Context::background().with_timeout(Duration::from_secs(5)).0
 }
 
 fn test_policy_wasm() -> Vec<u8> {
@@ -106,7 +106,7 @@ async fn start_policy_with(
     let component = precompiled_component().await;
     shared_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             platform,
             PolicySource::Precompiled(component),
             config,
@@ -149,7 +149,7 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
 
     let instance = runtime
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Bytes(test_policy_wasm()),
             PolicyInstanceConfig {
@@ -476,7 +476,7 @@ async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() 
     );
     let instance = shared_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Precompiled(precompiled),
             PolicyInstanceConfig {
@@ -637,7 +637,7 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
 
     let instance = runtime
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Precompiled(component),
             PolicyInstanceConfig {
@@ -651,7 +651,11 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
     drop(runtime);
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        instance.stop(Context::root().0.with_timeout(Duration::from_millis(100)).0),
+        instance.stop(
+            Context::background()
+                .with_timeout(Duration::from_millis(100))
+                .0,
+        ),
     )
     .await
     .unwrap()
@@ -875,7 +879,7 @@ async fn fake_ip_routes_intercepted_tcp_and_udp_across_restarts() {
         let platform = tun_pair();
         let instance = runtime
             .start(
-                Context::root().0,
+                Context::background(),
                 platform,
                 PolicySource::Precompiled(component.clone()),
                 PolicyInstanceConfig {
@@ -930,7 +934,7 @@ async fn stack_guest(platform: Arc<dyn plumbd_core::PlatformHost>, name: &str, v
     let component = precompiled_component().await;
     let instance = no_direct_network_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             platform,
             PolicySource::Precompiled(component),
             PolicyInstanceConfig {
@@ -1708,7 +1712,7 @@ async fn direct_network_permissions_are_independent_of_outbounds() {
         }
         let instance = runtime
             .start(
-                Context::root().0,
+                Context::background(),
                 Arc::new(DefaultPlatformHost),
                 PolicySource::Precompiled(component.clone()),
                 PolicyInstanceConfig {
@@ -2210,7 +2214,7 @@ async fn wasi_policy_discovers_supported_protocols_and_relays_traffic() {
     let component = precompiled_component().await;
     let instance = no_direct_network_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Precompiled(component),
             PolicyInstanceConfig {

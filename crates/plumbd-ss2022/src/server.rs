@@ -599,7 +599,7 @@ mod tests {
             CipherMethod::Aes256Gcm,
             CipherMethod::ChaCha20Poly1305,
         ] {
-            let (root, _cancel) = Context::root();
+            let root = Context::background();
             let graceful = Graceful::new(&root);
             let psk = random_key_b64(method);
             let addr = listen(ServerConfig::single_user(method, psk.clone()), &graceful).await;
@@ -663,7 +663,7 @@ mod tests {
         let bob_upsk = random_key_b64(method);
         let wrong_upsk = random_key_b64(method);
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let addr = listen(
             ServerConfig {

@@ -224,7 +224,7 @@ async fn control_and_https_key_fetch_share_the_injected_network() {
     run.await.unwrap().unwrap();
     ctx.wait().await;
     assert!(bound.upgrade().is_none());
-    let (fresh, _) = Context::root();
+    let fresh = Context::background();
     assert!(
         tailnet
             .resolve(&fresh, "peer")
@@ -269,7 +269,7 @@ async fn draining_during_a_control_dial_releases_the_underlay() {
     .unwrap()
     .into_parts();
     let stack = IpStack::new(vec![interface]).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let scope = plumbd_core::Graceful::new(&ctx);
     let run = tokio::spawn(
         stack

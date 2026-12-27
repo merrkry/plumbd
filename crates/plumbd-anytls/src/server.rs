@@ -244,7 +244,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancelling_a_blocked_pool_reuse_releases_the_session() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let owner = Graceful::new(&root);
         let client = echo_client(&root, owner.work());
         let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
@@ -277,7 +277,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn last_connector_drop_preserves_the_lazy_connection_and_stops_cleanup() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let owner = Graceful::new(&root);
         let client = echo_client(&root, owner.work());
         let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
@@ -296,7 +296,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn owner_abort_closes_active_stream_and_rejects_new_work() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (owner, abort) = root.child();
         let client = echo_client(&root, &owner);
         let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
@@ -325,7 +325,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lazy_connection_cannot_reuse_an_idle_session_after_owner_abort() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (owner, abort) = root.child();
         let client = echo_client(&root, &owner);
         let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
@@ -345,7 +345,7 @@ mod tests {
     async fn anytls_v2_tcp_uot_padding_update_pool_reuse_and_drain() {
         use plumbd_proto::uot::{SingUotV2, UotExt, UotServer};
         let (cert_pem, key_pem) = test_cert_pair();
-        let (root, _root_cancel) = Context::root();
+        let root = Context::background();
         let srv_graceful = Graceful::new(&root);
 
         let custom_scheme =
@@ -470,7 +470,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (cert_pem, key_pem) = test_cert_pair();
         let srv_graceful = Graceful::new(&root);
         let (received_tx, received_rx) = tokio::sync::oneshot::channel();

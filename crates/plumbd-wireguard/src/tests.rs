@@ -89,7 +89,7 @@ async fn an_idle_interface_answers_a_handshake_without_ip_output() {
         .into_parts();
     let stack = plumbd_ip::IpStack::new(vec![interface]).unwrap();
     let (admission, drain) = plumbd_core::Context::root();
-    let (work, _cancel) = plumbd_core::Context::root();
+    let work = plumbd_core::Context::background();
     let run = tokio::spawn(stack.start(admission, work).unwrap());
     assert_eq!(
         control.peers().await.unwrap()[0].endpoint,
@@ -211,7 +211,7 @@ async fn drain_waits_for_a_blocked_send_and_continues_after_a_peer_error() {
     stack.router().apply(&routes).unwrap();
     let tx = stack.sockets().bind_udp(inner(1)).unwrap();
     let (admission, drain) = plumbd_core::Context::root();
-    let (work, _cancel) = plumbd_core::Context::root();
+    let work = plumbd_core::Context::background();
     let mut run = tokio::spawn(stack.start(admission, work).unwrap());
     for dst in peers.clone() {
         tx.send_to(b"ping", inner(dst)).await.unwrap();

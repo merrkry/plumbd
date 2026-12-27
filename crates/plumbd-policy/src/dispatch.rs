@@ -929,7 +929,7 @@ mod tests {
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
         let stats = Arc::<Counters>::default();
         let (handlers, requests) = channel(types::Transports::Tcp, stats.clone());
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (_peer, io) = tokio::io::duplex(1);
         let mut input = IncomingTcp::accepted(
             None,
@@ -967,7 +967,7 @@ mod tests {
     async fn abandoning_a_request_releases_the_borrow_and_keeps_the_handler_live() {
         let engine = Engine::new(Arc::new(DefaultPlatformHost));
         let (handlers, Requests(mut requests)) = channel(types::Transports::Tcp, Arc::default());
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (_peer, io) = tokio::io::duplex(1);
         let source = "192.0.2.1:4321".parse().unwrap();
         let target = Endpoint::Ip("192.0.2.2:1080".parse().unwrap());
@@ -1061,7 +1061,7 @@ mod tests {
         let mut response = vec![0; success.len()];
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, success);
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let peer = system.dial_tcp(&ctx, &Endpoint::Ip(origin)).await.unwrap();
         route
             .request

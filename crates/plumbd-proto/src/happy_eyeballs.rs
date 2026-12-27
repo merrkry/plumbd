@@ -796,7 +796,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (v6_started_tx, v6_started_rx) = oneshot::channel();
         let v6_cancelled = Arc::new(AtomicBool::new(false));
         let resolver = StreamingResolver {
@@ -858,7 +858,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let start = tokio::time::Instant::now();
         let dialer = ResolveDialer::tcp_only(StaticResolver, FailV6Dialer);
         let target = DomainEndpoint::new("app.example", 443);
@@ -907,7 +907,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = DomainEndpoint::new("loopback.test", listener.local_addr().unwrap().port());
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let dialer = ResolveDialer::tcp_only(StaticResolver, ScopedIpDialer);
         // Composed dialer erases to `&dyn AnyDialer` without requiring `ScopedIpDialer: AnyDialer`.
         let erased: &dyn AnyDialer = &dialer;
@@ -973,7 +973,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         // AAAA arriving 5ms after A wins the first attempt within the 50ms resolution delay.
         let dialer = ResolveDialer::tcp_only(Ipv4ThenIpv6, InstantDialer);
         let mut conn = dialer
@@ -1035,7 +1035,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let dialer = ResolveDialer::udp_only(V4FirstResolver, InstantUdp(Default::default()));
         let mut conn = dialer
             .dial_udp(&root, &DomainEndpoint::new("dual.test", 5353))
@@ -1133,7 +1133,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let dialer = ResolveDialer::tcp_only(
             RaceResolver,
             WorkerSpawningDialer {

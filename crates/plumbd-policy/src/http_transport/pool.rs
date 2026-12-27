@@ -270,7 +270,7 @@ mod tests {
             trust: Default::default(),
         };
         let pool = &target.trust.pool;
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let uri = Uri::from_static("http://127.0.0.1:1/");
         let (client, _peer) = tokio::io::duplex(8192);
         let (sender, driver) = http1::handshake(TokioIo::new(client.boxed())).await?;
@@ -311,7 +311,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn http2_idle_timeout_starts_after_the_last_exchange() -> Result<(), Error> {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (client, _peer) = tokio::io::duplex(8192);
         let (checkout, requests) = mpsc::channel(1);
         let first = share(&ctx, client.boxed(), Some(requests), std::future::pending()).await?;

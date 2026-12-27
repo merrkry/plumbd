@@ -455,7 +455,7 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
     let bound = outbound.dialer().unwrap();
 
     // Start a pending dial, then abort the outbound; abort must not stall or deadlock on Drop.
-    let (dial_ctx, _dial_cancel) = Context::root();
+    let dial_ctx = Context::background();
     let dial_task = tokio::spawn({
         let bound = bound.clone();
         async move {
@@ -470,7 +470,7 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
     assert!(dial_task.await.unwrap().is_err());
 
     // Subsequent dials through the previously obtained dialer fail immediately.
-    let (ctx2, _c2) = Context::root();
+    let ctx2 = Context::background();
     assert!(
         bound
             .dial_tcp(&ctx2, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
@@ -544,7 +544,7 @@ async fn carrier_udp_composition_no_leak_and_abort_with_held_rx() {
 
     // Composed UDP flow works across carrier + dependent without cancelling inner lifetime.
     let dep_bound = dependent.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let conn = dep_bound
         .dial_udp(&ctx, &Endpoint::Ip(udp_echo_addr))
         .await
@@ -630,7 +630,7 @@ async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier(
         .unwrap();
 
     let dep_dialer = dep.dialer().unwrap();
-    let (dial_ctx, _c) = Context::root();
+    let dial_ctx = Context::background();
     let dial_task = tokio::spawn(async move {
         dep_dialer
             .dial_tcp(&dial_ctx, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
@@ -712,7 +712,7 @@ async fn engine_drop_does_not_deadlock_while_holding_phase_borrow() {
     drop(guard);
     assert!(phases.changed().await.is_err());
 
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let err = outbound
         .dial_tcp(&ctx, &Endpoint::Ip("127.0.0.1:1".parse().unwrap()))
         .await
@@ -789,7 +789,7 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let sys_out = engine.system().outbound().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // 1. Lazy TCP handle: stays Lazy until explicit `establish`, populates remote_addr,
     // and supports Tier-3 `into_io`.
@@ -901,7 +901,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     sys_lazy.abort().await;
     assert_eq!(lazy_conn.state(), ConnState::Closed);
     drop(lazy_conn);
-    let (caller, _c) = Context::root();
+    let caller = Context::background();
 
     // 2. The established I/O handle stays alive through abort.
     let sys_io = engine.system().outbound().unwrap();
@@ -975,7 +975,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
 
     // 5. Dropping a ResolveStream releases the caller and resolver. The DNS
     // client still owns the unanswered query until its drain is aborted.
-    let (resolve_caller, _rc) = Context::root();
+    let resolve_caller = Context::background();
     let stream = resolver.resolve(&resolve_caller, "pending.test");
     let mut dns_buf = [0u8; 512];
     let (dns_len, _) =
@@ -1235,7 +1235,7 @@ impl Resolver for LocalResolver {
 async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
     let (echo, task) = spawn_tcp_echo(b"").await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
     let carrier = engine.system().outbound().unwrap();
     let outbound = engine
@@ -1286,7 +1286,7 @@ async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
 async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
     let (echo, task) = spawn_tcp_echo(b"").await;
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let carrier = engine.system().outbound().unwrap();
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
     let outbound = engine
@@ -1338,7 +1338,7 @@ async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
 async fn abort_revokes_a_resolver_stream_even_if_the_sender_stays_open() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let mut stream = resolver.resolve(&ctx, "echo.test");
     assert!(matches!(
         stream.next().await,
@@ -1397,7 +1397,7 @@ async fn engine_drain_releases_idle_carrier_leases_in_custom_pools() {
         .attach(plumbd_engine::IpInterface::new("link", 1500, vec![device]))
         .unwrap();
     let stack = builder.start(Default::default()).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let mut pools = Vec::new();
     for carrier in [
         engine.system().outbound().unwrap(),
@@ -1523,7 +1523,7 @@ async fn bound_sockets_request_protection_only_on_first_outbound_use() {
     let receiver = system.bind_udp(local).unwrap();
     assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 0);
 
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     conn.establish(&ctx).await.unwrap();
     let _accepted = listener.accept().await.unwrap();
     assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 1);

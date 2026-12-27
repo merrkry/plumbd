@@ -525,7 +525,7 @@ mod tests {
                 panic!("poll failed");
             }
         }
-        let (ctx3, _c3) = Context::root();
+        let ctx3 = Context::background();
         let saw_active = Arc::new(AtomicBool::new(false));
         let mut panicking = ScopedIo::new(
             &ctx3,

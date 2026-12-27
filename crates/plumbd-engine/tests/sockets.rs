@@ -19,7 +19,7 @@ fn stack(engine: &Engine, queue: memory::Interface, local: SocketAddr) -> IpStac
 }
 
 async fn tcp_exchange(client: TcpSocket, server: TcpSocket) {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let source = client.local_addr();
     let destination = server.local_addr();
     // The destination isn't listening yet. Opening early would be refused.
@@ -111,7 +111,7 @@ async fn prepared_connect_uses_the_route_at_establishment() {
     let mut routing = stack.routing().unwrap();
     routing.replace_rules([Rule::originated()]);
     stack.apply(routing).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let result = tokio::select! {
         result = conn.establish(&ctx) => result,
         _ = wire.0.recv() => panic!("sent a SYN after the route was removed"),

@@ -136,7 +136,7 @@ async fn udp_flushes_a_final_reply_and_expires_a_handler_waiting_for_input() {
 
 #[tokio::test]
 async fn paired_interfaces_reassemble_both_ways_and_report_peer_shutdown() {
-    let (root, _cancel) = Context::root();
+    let root = Context::background();
     let local = Graceful::new(&root);
     let remote = Graceful::new(&root);
     let context = |scope: &Graceful, handler: Arc<dyn InboundHandler>| EchoConfig {
@@ -197,7 +197,7 @@ struct Live {
 }
 
 async fn replay(actions: &[Action], ipv6: bool, direct: bool, idle: Duration) {
-    let (root, _cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (inputs, mut output, queues) = memory_queues(2);
     let (opened, mut sessions) = mpsc::unbounded_channel();

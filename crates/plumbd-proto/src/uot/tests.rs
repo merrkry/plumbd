@@ -137,7 +137,7 @@ async fn connected_drains_a_partial_write_and_queued_replies_with_a_retained_sen
 
 #[tokio::test]
 async fn sing_private_preserves_tcp_and_uses_connected_frames() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx).with_uot(SingUotV2);
     let target = DomainEndpoint::new("dns.test", 53);
@@ -165,7 +165,7 @@ async fn sing_private_preserves_tcp_and_uses_connected_frames() {
 
 #[tokio::test]
 async fn sing_shared_distinguishes_preamble_and_packet_addresses() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx).with_uot(SingUotV2);
     let scope = UdpScope::default();
@@ -205,7 +205,7 @@ async fn sing_shared_distinguishes_preamble_and_packet_addresses() {
 
 #[tokio::test]
 async fn xudp_first_sender_sets_default_and_end_retires_all_routes() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx).with_uot(Xudp);
     let scope = UdpScope::default();
@@ -297,7 +297,7 @@ impl InboundHandler for Echo {
 
 #[tokio::test]
 async fn xray_single_xudp_new_then_addressless_keep() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut peer, stream) = duplex(1024);
     let request = IncomingTcp::accepted(
         Some("127.0.0.1:123".parse().unwrap()),
@@ -335,7 +335,7 @@ async fn xray_single_xudp_new_then_addressless_keep() {
 
 #[tokio::test]
 async fn global_id_survives_redial_after_the_last_route_closes() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx.clone()).with_uot(Xudp);
     let other = Carrier(tx).with_uot(Xudp);
@@ -437,7 +437,7 @@ fn connect(server: &XudpServer, handler: &Arc<Probe>) -> DuplexStream {
     let server = server.clone();
     let handler = handler.clone();
     tokio::spawn(async move {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         server.serve(&ctx, None, Box::pin(stream), handler).await;
     });
     peer
@@ -464,7 +464,7 @@ async fn new_packet(peer: &mut DuplexStream, id: u64, payload: u8, count: u8) {
 
 #[tokio::test(start_paused = true)]
 async fn drain_skips_retention_and_finishes_live_and_queued_streams() {
-    let (owner, _) = Context::root();
+    let owner = Context::background();
     let graceful = Graceful::new(&owner);
     let server = XudpServer::new(&graceful);
     let (tx, mut flows) = mpsc::unbounded_channel();

@@ -453,7 +453,7 @@ mod tests {
         let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
         let conn =
             Ss2022Connector::new(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier).unwrap();
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let oversized = DomainEndpoint::new("a".repeat(256), 443);
         assert!(matches!(
             conn.dial_tcp(&root, &oversized).await,

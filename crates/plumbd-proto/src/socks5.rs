@@ -950,7 +950,7 @@ mod tests {
             }
         }
 
-        let (root, _) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let (tx, mut packets) = tokio::sync::mpsc::unbounded_channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1032,7 +1032,7 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_tcp_and_udp_associate_with_auth_and_drain() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let creds = Credentials {
             username: "bob".into(),
@@ -1097,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn dual_stack_socks5_reports_canonical_ipv4_to_ipv4_clients() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let Ok(socket) = tokio::net::TcpSocket::new_v6() else {
             return;

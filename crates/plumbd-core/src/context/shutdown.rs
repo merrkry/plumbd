@@ -249,7 +249,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn graceful_drain_waits_or_falls_back_to_abort() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
 
         let graceful = Graceful::new(&root);
         let guard = graceful.try_admit().unwrap();
@@ -301,7 +301,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn abandoned_waiters_can_tighten_but_never_extend_a_drain() {
-        let (root, _) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let work = graceful.try_admit().unwrap();
         let start = Instant::now();

@@ -555,7 +555,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_drain_answers_every_frame_read_before_the_pipeline_filled() {
-        let root = Context::root().0;
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let counters = plumbd_core::TrafficCounters::new();
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
@@ -609,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_wire_labels_cannot_bypass_hostname_validation() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: false,
@@ -646,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_with_tc_tcp_fallback_and_muxed_tcp_and_resolve_ips() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: true,
@@ -823,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn dot_doh_and_doq_transports_resolve_end_to_end() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (cert_pem, key_pem) = test_cert_pair();
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: false,

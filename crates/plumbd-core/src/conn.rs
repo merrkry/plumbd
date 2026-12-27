@@ -885,7 +885,7 @@ mod tests {
 
     #[tokio::test]
     async fn outer_abort_releases_the_inner_lease_of_a_retained_lazy_connection() {
-        let (carrier, _) = Context::root();
+        let carrier = Context::background();
         let (outer, cancel) = Context::root();
         let conn = TcpConn::lazy(ConnMeta::default(), |_, _| unreachable!())
             .with_lease(ConnLease::new(&carrier).unwrap())
@@ -899,7 +899,7 @@ mod tests {
 
     #[tokio::test]
     async fn outer_abort_releases_all_owned_udp_leases_while_split_halves_are_held() {
-        let (carrier, _) = Context::root();
+        let carrier = Context::background();
         let (outer, cancel) = Context::root();
         let (mut peer, flow) = UdpFlow::pair(crate::queue::INITIAL_BYTES);
         let inner = ConnLease::new(&carrier).unwrap();
@@ -919,7 +919,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_accept_cannot_emit_a_second_reply() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let addr = "127.0.0.1:8000".parse().unwrap();
         let (mut client, stream) = tokio::io::duplex(1);
         let mut request = IncomingTcp::pending(
@@ -951,7 +951,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_conn_stays_lazy_until_explicit_establish_and_supports_io() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let opened = Arc::new(AtomicBool::new(false));
         let opened_flag = opened.clone();
         let (mut peer, server) = tokio::io::duplex(256);
@@ -993,7 +993,7 @@ mod tests {
 
     #[tokio::test]
     async fn attempt_owns_an_in_flight_opener_only_until_handoff() {
-        let (owner, _) = Context::root();
+        let owner = Context::background();
         let (attempt, stop) = Context::root();
         let mut conn = TcpConn::lazy(ConnMeta::default(), |_, _| Box::pin(std::future::pending()));
         {
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_conn_preserves_lazy_state_and_standard_io() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (mut peer, flow) = UdpFlow::pair(crate::queue::INITIAL_BYTES);
         let remote: SocketAddr = "198.51.100.2:53".parse().unwrap();
 
@@ -1203,7 +1203,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn dropped_establish_unleased_workers_and_closed_udp_enforce_lifetime() {
         // 1. Dropping an in-flight `establish` future releases pending lease work immediately.
-        let (resource_ctx, _resource_cancel) = Context::root();
+        let resource_ctx = Context::background();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let lazy = TcpConn::lazy(ConnMeta::default(), move |_dial, _conn| {
             Box::pin(async move {
@@ -1241,7 +1241,7 @@ mod tests {
         assert!(resource_ctx.wait().now_or_never().is_some());
 
         // 2. Unleased opener workers cancel on failed establish and on datapath drop.
-        let (owner_ctx, _owner_cancel) = Context::root();
+        let owner_ctx = Context::background();
         let mut failing = TcpConn::lazy(ConnMeta::default(), move |_dial, conn_ctx| {
             Box::pin(async move {
                 let _ = conn_ctx.spawn(async { std::future::pending::<()>().await });

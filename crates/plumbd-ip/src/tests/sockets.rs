@@ -375,7 +375,7 @@ async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
     let flow = test_flow(false, 53, 0);
     let ((mut wire, input), queue) = memory::pair(8);
     let (sockets, running) = run(stack(flow.destination, vec![queue]));
-    let (ctx, _) = Context::root();
+    let ctx = Context::background();
     let mut socket = sockets
         .dialer(running.router.interfaces().next().unwrap())
         .unwrap()
@@ -596,7 +596,7 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
         left.connect(from).await.err().unwrap().kind(),
         ErrorKind::AddrNotAvailable
     );
-    let (ctx, _) = Context::root();
+    let ctx = Context::background();
     let mut outbound = sockets
         .dialer(right_id)
         .unwrap()
@@ -650,7 +650,7 @@ async fn udp_routes_each_destination_and_keeps_source_across_replacement() {
         routing.replace_table(crate::TableId::MAIN, routes);
         running.router.apply(&routing).unwrap();
         let udp = sockets.bind_udp(flow.destination).unwrap();
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let open = async |dialer: crate::IpDialer| {
             dialer
                 .dial_udp(&ctx, &flow.source)

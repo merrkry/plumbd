@@ -147,7 +147,7 @@ async fn exchange_batch(
 async fn exchange(workers: usize) -> Result<f64> {
     let net = Network::bind(ResponseCode::NoError)?;
     net.serve()?;
-    let ctx = Context::root().0;
+    let ctx = Context::background();
     let request = query(0)?;
     let warmup = net.client.exchange_dns(&ctx, request.clone()).await?;
     check(&warmup, 0, &request.queries[0]);
@@ -165,7 +165,7 @@ async fn exchange(workers: usize) -> Result<f64> {
             let request = request.clone();
             let ready = ready.clone();
             tasks.spawn(async move {
-                let caller = Context::root().0;
+                let caller = Context::background();
                 ready.wait().await;
                 exchange_batch(&client, &caller, request).await
             });
@@ -185,7 +185,7 @@ async fn exchange(workers: usize) -> Result<f64> {
 async fn resolver(host: &str) -> Result<f64> {
     let net = Network::bind(ResponseCode::NoError)?;
     net.serve()?;
-    let ctx = Context::root().0;
+    let ctx = Context::background();
     let lookup = async || -> Result {
         let got = net.client.resolve(&ctx, host).collect_ips(&ctx).await?;
         assert_eq!(got.len(), 2);
@@ -272,7 +272,7 @@ async fn burst() -> Result<f64> {
         let (entered, ready) = oneshot::channel();
         pending.push(ready);
         workers.spawn(async move {
-            let ctx = Context::root().0;
+            let ctx = Context::background();
             let mut exchange = pin!(client.exchange_dns(&ctx, q.clone()));
             // The cache lookup runs synchronously before the first I/O wait.
             poll_fn(|cx| {
@@ -304,7 +304,7 @@ async fn burst() -> Result<f64> {
 async fn repeated_servfail() -> Result<f64> {
     let net = Network::bind(ResponseCode::ServFail)?;
     net.serve()?;
-    let ctx = Context::root().0;
+    let ctx = Context::background();
     // Wait for each reply before retrying so in-flight sharing cannot help.
     for id in 0..64 {
         let request = query(id)?;

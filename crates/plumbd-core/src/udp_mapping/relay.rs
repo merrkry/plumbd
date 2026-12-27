@@ -224,7 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_closes_all_protocol_sessions_including_live_routes() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let scope = UdpScope::default();
         let pool = Arc::new(UdpMappings::<Relay>::default());
         let target = Endpoint::Ip("192.0.2.1:8000".parse().unwrap());
@@ -258,7 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_peer_is_isolated_but_protocol_eof_retires_all_routes() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let scope = UdpScope::default();
         let pool = Arc::new(UdpMappings::<Relay>::default());
         let a = Endpoint::Ip("192.0.2.1:8000".parse().unwrap());

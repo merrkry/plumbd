@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn with_drop_guard_preserves_scoped_channel_guard() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (stream_ctx, _tx, stream) = ResolveStream::scoped_channel(&root, 2);
         let (extra_ctx, extra_guard) = root.scoped_child();
         let stream = stream.with_drop_guard(extra_guard);

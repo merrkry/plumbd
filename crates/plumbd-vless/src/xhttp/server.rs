@@ -431,7 +431,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_upload_keeps_exclusive_use_of_its_session()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (ctx, _) = Context::root();
+        let ctx = Context::background();
         let graceful = Graceful::new(&ctx);
         let (conn, mut accepted) = connection(&graceful)?;
         let (client, server) = tokio::io::duplex(CAPACITY);
@@ -475,7 +475,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn drain_keeps_packet_uploads_until_the_tunnel_finishes()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (ctx, _work) = Context::root();
+        let ctx = Context::background();
         let graceful = Graceful::new(&ctx);
         let (conn, mut accepted) = connection(&graceful)?;
         let (client, server) = tokio::io::duplex(CAPACITY);
@@ -590,7 +590,7 @@ mod tests {
                 .ok_or_else(|| io::Error::other("quota"))?;
             Ok::<_, io::Error>(Upload::Packet(seq, Bytes::from_static(data), permit))
         };
-        let (admission, _cancel) = Context::root();
+        let admission = Context::background();
         let post = sessions.uploader(&admission, "id", Some(1));
         tokio::pin!(post);
         assert!(futures_util::FutureExt::now_or_never(&mut post).is_none());

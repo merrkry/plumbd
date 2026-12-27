@@ -275,7 +275,7 @@ mod tests {
         protocol: SniffProtocol,
         domain: &str,
     ) {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(4096);
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
         let cfg = SniffConfig::default();
@@ -303,7 +303,7 @@ mod tests {
     }
 
     async fn sniff_available(input: &[u8]) -> Option<SniffInfo> {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(input.len());
         client.write_all(input).await.unwrap();
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
@@ -345,7 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_sniffs_tls_sni_and_replays_client_hello() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (client_io, server_io) = tokio::io::duplex(16384);
         let cfg = Arc::new(proto_tls::client_config(None, vec![]).unwrap());
         let connector = tokio_rustls::TlsConnector::from(cfg);
@@ -435,7 +435,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn udp_sniffs_a_large_quic_client_hello_and_replays_in_arrival_order() {
         for version in [rustls::quic::Version::V1, rustls::quic::Version::V2] {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
             let cfg = proto_tls::client_config_tls13(None, vec![b"h3".to_vec()]).unwrap();
             // An unknown transport parameter spanning multiple Initial packets.
@@ -604,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_and_udp_sniff_handle_overflowing_timeout_without_panicking() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let cfg = SniffConfig {
             timeout: Duration::MAX,
             ..SniffConfig::default()
@@ -634,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_sniff_futures_mid_flight_restores_partial_tcp_and_udp_payloads() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let cfg = SniffConfig {
             timeout: Duration::from_secs(10),
             ..SniffConfig::default()

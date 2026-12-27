@@ -176,7 +176,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         .unwrap();
 
     let dialers = cli_ss.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // TCP through SS2022 -> SOCKS5 -> SS2022 server -> echo.
     let mut tcp = dialers
@@ -291,7 +291,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         .unwrap();
 
     let dialers = cli_anytls.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // Send HTTP request so server lossless sniffer extracts Host before routing.
     let http_req = b"GET / HTTP/1.1\r\nHost: sniffed.anytls.test\r\n\r\n";
@@ -421,7 +421,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         .unwrap();
 
     let dialers = cli_hy2.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // TCP through Hysteria 2 over SOCKS5 carrier.
     let mut tcp = dialers
@@ -532,7 +532,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         })
         .unwrap();
 
-    let (caller, _cancel) = Context::root();
+    let caller = Context::background();
     let mut conn1 = cli_hy2
         .dial_tcp(&caller, &Endpoint::Ip(tcp_echo))
         .await
@@ -658,7 +658,7 @@ async fn xhttp_shares_carriers_within_one_outbound_and_retires_them_on_reset_and
             })
             .unwrap()
     };
-    let (ctx, _) = Context::root();
+    let ctx = Context::background();
     let proxy = outbound();
     let other = outbound();
     let dial =

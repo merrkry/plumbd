@@ -1023,7 +1023,7 @@ mod tests {
             PeerWhileBusy,
         }
         for close in [Close::Drain, Close::PeerWhileIdle, Close::PeerWhileBusy] {
-            let root = Context::root().0;
+            let root = Context::background();
             let (ctx_tx, ctx_rx) = oneshot::channel();
             let transport = Arc::new(DoqTransport {
                 server: DomainEndpoint::new("dns.test", server_addr.port()).into(),

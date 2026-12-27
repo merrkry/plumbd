@@ -76,7 +76,7 @@ impl Guest {
         let session = self
             .runtime
             .start(
-                Context::root().0,
+                Context::background(),
                 Arc::new(DefaultPlatformHost),
                 PolicySource::Precompiled(self.component.clone()),
                 config,
@@ -154,7 +154,7 @@ async fn fake_ip(guest: &Guest, include_shutdown: bool) -> Result<f64> {
     let answers = issue(&socket, &ids).await?;
     let replies = start.elapsed();
     assert_eq!(
-        session.stop(Context::root().0).await?,
+        session.stop(Context::background()).await?,
         ShutdownOutcome::Drained
     );
     let drained = start.elapsed();
