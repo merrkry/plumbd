@@ -203,20 +203,17 @@ where
         ctx: &'a Context,
         target: &'a DomainEndpoint,
     ) -> BoxFuture<'a, Result<TcpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(std::future::ready(Err(CoreError::Cancelled(cause))));
-        }
-        let inner = self.inner.clone();
-        let host = target.host.clone();
-        let port = target.port;
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone().into()),
-            remote_addr: None,
-        };
-        Box::pin(std::future::ready(Ok(TcpConn::lazy(
-            meta,
-            move |dial_ctx, conn_ctx| {
+        Box::pin(async move {
+            ctx.check()?;
+            let inner = self.inner.clone();
+            let host = target.host.clone();
+            let port = target.port;
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(target.clone().into()),
+                remote_addr: None,
+            };
+            Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
                 Box::pin(async move {
                     let conn =
                         dial_tcp_streaming_happy_eyeballs(&dial_ctx, &conn_ctx, inner, host, port)
@@ -225,8 +222,8 @@ where
                     let stream = conn.into_datapath(&conn_ctx).await?;
                     Ok((stream, remote))
                 })
-            },
-        ))))
+            }))
+        })
     }
 }
 
@@ -241,20 +238,17 @@ where
         ctx: &'a Context,
         target: &'a DomainEndpoint,
     ) -> BoxFuture<'a, Result<UdpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(std::future::ready(Err(CoreError::Cancelled(cause))));
-        }
-        let inner = self.inner.clone();
-        let host = target.host.clone();
-        let port = target.port;
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone().into()),
-            remote_addr: None,
-        };
-        Box::pin(std::future::ready(Ok(UdpConn::lazy(
-            meta,
-            move |dial_ctx, conn_ctx| {
+        Box::pin(async move {
+            ctx.check()?;
+            let inner = self.inner.clone();
+            let host = target.host.clone();
+            let port = target.port;
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(target.clone().into()),
+                remote_addr: None,
+            };
+            Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
                 Box::pin(async move {
                     let ips = if let Ok(ip) = host.parse::<IpAddr>() {
                         vec![ip]
@@ -295,8 +289,8 @@ where
                         ))
                     }))
                 })
-            },
-        ))))
+            }))
+        })
     }
 }
 

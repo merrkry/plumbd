@@ -8,8 +8,8 @@ use crate::{
 };
 use bytes::Bytes;
 use plumbd_core::{
-    AnyDialer, BoxStream, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint, NoTransport,
-    TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
+    AnyDialer, BoxStream, ConnMeta, CoreError, DomainEndpoint, Endpoint, NoTransport, TcpConn,
+    TcpDialer, Transport, UdpConn, UdpDialer,
     udp_mapping::{UdpMappings, relay::Relay},
 };
 use plumbd_proto::{socks5_addr, with_handshake_timeout};
@@ -185,10 +185,7 @@ where
     T: TcpDialer<S> + 'static,
     U: Send + Sync + 'static,
 {
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -232,10 +229,7 @@ where
     T: Send + Sync + 'static,
     U: UdpDialer<S> + 'static,
 {
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -365,7 +359,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::BoxFuture;
+    use plumbd_core::{BoxFuture, Context};
     use std::net::SocketAddr;
 
     #[cfg(feature = "inbound")]

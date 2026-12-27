@@ -202,10 +202,8 @@ where
         })
     }
 
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause().or_else(|| self.inner.owner_ctx.cause()) {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
+        self.inner.owner_ctx.check()?;
         let inner = self.inner.clone();
         let remote_addr = target.as_ip();
         let meta = ConnMeta {

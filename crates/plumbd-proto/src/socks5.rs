@@ -314,10 +314,7 @@ where
     T: TcpDialer<S> + 'static,
     U: Send + Sync + 'static,
 {
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -415,10 +412,7 @@ where
     T: TcpDialer<S> + 'static,
     U: sealed::Socks5UdpCarrier,
 {
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -1093,6 +1087,23 @@ mod tests {
         graceful
             .drain(Some(std::time::Duration::from_secs(2)))
             .await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_poll_rejects_both_lazy_dials() {
+        let server: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+        let client = Socks5Connector::new(server, None, DirectCarrier, DirectCarrier);
+        let domain = DomainEndpoint::new("example.net", 443);
+        let (ctx, cancel) = Context::root();
+        let tcp = client.dial_tcp(&ctx, &domain);
+        let udp = client.dial_udp(&ctx, &server);
+        cancel.cancel_with(plumbd_core::CancelCause::Aborted);
+        for error in [tcp.await.err(), udp.await.err()] {
+            assert!(matches!(
+                error,
+                Some(CoreError::Cancelled(plumbd_core::CancelCause::Aborted))
+            ));
+        }
     }
 
     #[tokio::test]

@@ -234,9 +234,7 @@ impl EngineInboundHandler {
                 )
                 .await;
                 // DNS serving also returns normally when the session is cancelled.
-                if let Some(cause) = ctx.cause() {
-                    return Err(CoreError::Cancelled(cause).into());
-                }
+                ctx.check()?;
             }
         }
         Ok(())

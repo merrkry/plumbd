@@ -1,7 +1,7 @@
 use crate::{XhttpConfig, encryption, user_id, wire, xhttp};
 use plumbd_core::{
-    AnyDialer, BoxStream, ConnMeta, ConnectionPool, Context, CoreError, DomainEndpoint, Endpoint,
-    TcpConn, TcpDialer, box_stream,
+    AnyDialer, BoxStream, ConnMeta, ConnectionPool, Context, DomainEndpoint, Endpoint, TcpConn,
+    TcpDialer, box_stream,
 };
 use plumbd_proto::{HANDSHAKE_TIMEOUT, ProtoError, Result, tls, with_handshake_timeout};
 use std::{fmt, net::SocketAddr, sync::Arc};
@@ -89,10 +89,7 @@ impl<D: TcpDialer<Endpoint> + 'static> VlessConnector<D> {
         })))
     }
 
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         let client = self.0.clone();
         let remote_addr = target.as_ip();
         let meta = ConnMeta {

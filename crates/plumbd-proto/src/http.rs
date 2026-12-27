@@ -6,7 +6,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{Bytes, BytesMut};
 #[cfg(feature = "http-outbound")]
-use plumbd_core::{AnyDialer, ConnMeta, Context, CoreError, DomainEndpoint, TcpConn, TcpDialer};
+use plumbd_core::{AnyDialer, ConnMeta, CoreError, DomainEndpoint, TcpConn, TcpDialer};
 use plumbd_core::{BoxStream, Endpoint, prefix_stream};
 #[cfg(feature = "http-outbound")]
 use std::net::SocketAddr;
@@ -53,10 +53,7 @@ where
         }
     }
 
-    fn dial_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         authority::validate(&target).map_err(CoreError::from)?;
         let target_auth = authority::format(&target);
 
@@ -361,7 +358,7 @@ mod tests {
     use super::*;
     use crate::test_support::DirectCarrier;
     use plumbd_core::server::StreamServer;
-    use plumbd_core::{BoxFuture, Graceful, InboundHandler, TcpDialer, UdpFlow};
+    use plumbd_core::{BoxFuture, Context, Graceful, InboundHandler, TcpDialer, UdpFlow};
     use std::net::SocketAddr;
     use tokio::net::TcpStream;
 

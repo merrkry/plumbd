@@ -383,8 +383,7 @@ where
         })
     }
 
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        ctx.check()?;
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         let admitted = ConnLease::new(self.inner.pool.owner())?;
         let req_wire = encode_tcp_request(&target).map_err(CoreError::from)?;
         let inner = self.inner.clone();
@@ -436,8 +435,7 @@ where
         .with_lease(admitted))
     }
 
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        ctx.check()?;
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
         let admitted = ConnLease::new(self.inner.pool.owner())?;
         let inner = self.inner.clone();
         Ok(self

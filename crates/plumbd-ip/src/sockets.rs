@@ -411,9 +411,7 @@ impl TcpDialer<SocketAddr> for IpDialer {
     ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
         let dialer = self.clone();
         Box::pin(async move {
-            if let Some(cause) = ctx.cause() {
-                return Err(CoreError::Cancelled(cause));
-            }
+            ctx.check()?;
             Ok(TcpConn::lazy(meta(addr), move |dial, _| {
                 Box::pin(async move {
                     let stream = dial
@@ -435,9 +433,7 @@ impl UdpDialer<SocketAddr> for IpDialer {
     ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
         let dialer = self.clone();
         Box::pin(async move {
-            if let Some(cause) = ctx.cause() {
-                return Err(CoreError::Cancelled(cause));
-            }
+            ctx.check()?;
             Ok(UdpConn::lazy(meta(addr), move |_, conn| {
                 Box::pin(async move {
                     let (_, local) = dialer.local(addr)?;

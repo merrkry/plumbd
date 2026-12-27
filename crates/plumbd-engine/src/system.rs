@@ -448,17 +448,15 @@ impl TcpDialer<SocketAddr> for SystemOutbound {
         ctx: &'a Context,
         &addr: &'a SocketAddr,
     ) -> BoxFuture<'a, Result<TcpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(async move { Err(CoreError::Cancelled(cause)) });
-        }
-        let platform = self.platform.clone();
-        let hints = self.hints.clone();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(Endpoint::Ip(addr)),
-            remote_addr: Some(addr),
-        };
         Box::pin(async move {
+            ctx.check()?;
+            let platform = self.platform.clone();
+            let hints = self.hints.clone();
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(Endpoint::Ip(addr)),
+                remote_addr: Some(addr),
+            };
             Ok(TcpConn::lazy(meta, move |dial_ctx, _conn_ctx| {
                 Box::pin(async move {
                     let stream = dial_tcp_socket(&platform, &hints, &dial_ctx, addr).await?;
@@ -475,18 +473,16 @@ impl UdpDialer<SocketAddr> for SystemOutbound {
         ctx: &'a Context,
         &addr: &'a SocketAddr,
     ) -> BoxFuture<'a, Result<UdpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(async move { Err(CoreError::Cancelled(cause)) });
-        }
-        let platform = self.platform.clone();
-        let hints = self.hints.clone();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(Endpoint::Ip(addr)),
-            remote_addr: Some(addr),
-        };
-        let mappings = self.mappings.clone();
         Box::pin(async move {
+            ctx.check()?;
+            let platform = self.platform.clone();
+            let hints = self.hints.clone();
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(Endpoint::Ip(addr)),
+                remote_addr: Some(addr),
+            };
+            let mappings = self.mappings.clone();
             Ok(UdpConn::lazy_routed(
                 meta,
                 move |dial_ctx, conn_ctx, origin| {

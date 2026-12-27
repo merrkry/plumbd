@@ -196,9 +196,7 @@ impl DnsClient {
     /// Exchange a parsed DNS query message with caching and timeout/cancellation bounds.
     pub async fn exchange_message(&self, ctx: &Context, request: Message) -> Result<Message> {
         validate_query(&request)?;
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause).into());
-        }
+        ctx.check().map_err(CoreError::Cancelled)?;
         let counters = self.counters();
         counters.queries.fetch_add(1, Relaxed);
         let cache = self.cache();

@@ -243,7 +243,8 @@ impl dyn AnyDialer {
 
 /// Implement [`TcpDialer`] (`tcp for ...`) or [`UdpDialer`] (`udp for ...`)
 /// for both `SocketAddr` and `DomainEndpoint` by forwarding to an
-/// endpoint-accepting helper method on a protocol connector.
+/// endpoint-accepting helper method on a protocol connector. Check cancellation
+/// when the dial is polled, then pass only the target to the lazy handle.
 #[macro_export]
 macro_rules! impl_endpoint_dialers {
     (
@@ -260,9 +261,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 &addr: &'a ::std::net::SocketAddr,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::TcpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$tcp_fn(ctx, $crate::Endpoint::Ip(addr)),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$tcp_fn($crate::Endpoint::Ip(addr))
+                })
             }
         }
 
@@ -275,9 +277,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 target: &'a $crate::DomainEndpoint,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::TcpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$tcp_fn(ctx, target.clone().into()),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$tcp_fn(target.clone().into())
+                })
             }
         }
     };
@@ -295,9 +298,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 &addr: &'a ::std::net::SocketAddr,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::UdpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$udp_fn(ctx, $crate::Endpoint::Ip(addr)),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$udp_fn($crate::Endpoint::Ip(addr))
+                })
             }
         }
 
@@ -310,9 +314,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 target: &'a $crate::DomainEndpoint,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::UdpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$udp_fn(ctx, target.clone().into()),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$udp_fn(target.clone().into())
+                })
             }
         }
     };
