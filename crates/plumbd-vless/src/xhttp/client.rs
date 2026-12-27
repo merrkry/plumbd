@@ -191,10 +191,15 @@ impl Client {
         ctx: &Context,
         dial: impl AsyncFnOnce(&Context) -> Result<BoxStream>,
     ) -> Result<BoxStream> {
-        let conn = self.acquire(dial).await?;
+        let tunnel = ctx
+            .operation_for(&self.owner)
+            .map_err(CoreError::Cancelled)?;
+        let ctx = tunnel.ctx().clone();
+        let conn = ctx
+            .run(self.acquire(dial))
+            .await
+            .map_err(CoreError::Cancelled)??;
         let mut sender = conn.sender.clone();
-        let (ctx, cancel) = ctx.child();
-        let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
         let (writer, up) = tokio::io::duplex(CAPACITY);
         let req = if self.mode == XhttpMode::StreamOne {
             request(&self.base, "", body(up), true, "POST")?
@@ -203,6 +208,7 @@ impl Client {
             let req = request(&self.base, &id, empty_body(), false, "GET")?;
             let tx = sender.clone();
             let client = self.clone();
+            let cancel = tunnel.cancel_handle();
             ctx.spawn(async move {
                 if upload(tx, client, id, up).await.is_err() {
                     cancel.cancel();
@@ -220,7 +226,7 @@ impl Client {
         .try_flatten();
         let down = Scoped {
             stream: Box::pin(down),
-            _guard: (guard, conn),
+            _guard: (tunnel, conn),
         };
         let io = tokio::io::join(StreamReader::new(down), writer);
         // A failed POST must also wake a pending GET on this tunnel.
@@ -390,6 +396,57 @@ mod tests {
         // Initial HTTP/2 SETTINGS without a stream limit.
         peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
         (io, peer)
+    }
+
+    #[tokio::test]
+    async fn pool_abort_interrupts_settings_and_queued_checkouts() {
+        let (owner, abort) = Context::root();
+        let (caller, _) = Context::root();
+        let http = client(&owner, XhttpMode::StreamOne);
+        let (io, mut peer) = tokio::io::duplex(CAPACITY);
+        let mut first = pin!(http.open(&caller, async |_| Ok(box_stream(io))));
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let mut waiting = pin!(http.open(&caller, async |_| panic!("redial after abort")));
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        abort.cancel_with(CancelCause::Aborted);
+        for result in [waiting.now_or_never(), first.now_or_never()] {
+            assert!(matches!(
+                result,
+                Some(Err(ProtoError::Core(CoreError::Cancelled(
+                    CancelCause::Aborted
+                ))))
+            ));
+        }
+        owner.wait().await;
+        assert!(!caller.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn pool_abort_revokes_a_retained_tunnel_and_stops_its_uploader() {
+        let (owner, abort) = Context::root();
+        let (caller, _) = Context::root();
+        let http = client(&owner, XhttpMode::PacketUp);
+        let (io, _peer) = peer_with_settings().await;
+        let mut stream = http
+            .open(&caller, async |_| Ok(box_stream(io)))
+            .await
+            .unwrap();
+        abort.cancel_with(CancelCause::Aborted);
+        owner.wait().await;
+        let error = stream.write_u8(42).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<CancelCause>()),
+            Some(&CancelCause::Aborted)
+        );
+        assert!(caller.wait().now_or_never().is_some());
+        assert!(!caller.is_cancelled());
     }
 
     #[tokio::test]

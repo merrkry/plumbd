@@ -29,6 +29,30 @@ enum Upload {
     Stream(Incoming, DuplexStream, HandshakePermit),
 }
 
+enum Session {
+    Waiting(mpsc::Sender<Upload>),
+    PacketUp(mpsc::Sender<Upload>),
+    StreamUp,
+}
+
+impl Session {
+    fn claim(&mut self, seq: Option<u64>) -> Option<mpsc::Sender<Upload>> {
+        match self {
+            Self::Waiting(sender) => {
+                let sender = sender.clone();
+                *self = if seq.is_some() {
+                    Self::PacketUp(sender.clone())
+                } else {
+                    Self::StreamUp
+                };
+                Some(sender)
+            }
+            Self::PacketUp(sender) if seq.is_some() => Some(sender.clone()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Sessions(Arc<Registry>);
 impl Default for Registry {
@@ -42,7 +66,7 @@ impl Default for Registry {
 }
 struct Registry {
     uploads: HandshakeLimiter,
-    entries: Mutex<HashMap<String, mpsc::Sender<Upload>>>,
+    entries: Mutex<HashMap<String, Session>>,
     changed: Notify,
 }
 
@@ -84,21 +108,29 @@ impl Sessions {
             return None;
         }
         let (tx, rx) = mpsc::channel(WINDOW);
-        entries.insert(id.to_owned(), tx);
+        entries.insert(id.to_owned(), Session::Waiting(tx));
         self.0.changed.notify_waiters();
         Some((Registration(self.clone(), id.to_owned()), rx))
     }
-    async fn uploader(&self, admission: &Context, id: &str) -> Option<mpsc::Sender<Upload>> {
+    async fn uploader(
+        &self,
+        admission: &Context,
+        id: &str,
+        seq: Option<u64>,
+    ) -> std::result::Result<mpsc::Sender<Upload>, StatusCode> {
         loop {
             let changed = self.0.changed.notified();
-            let sender = self.0.entries.lock().get(id).cloned();
-            if let Some(sender) = sender {
-                return Some(sender);
+            {
+                // Registration and drain can wake a waiting POST together.
+                let mut entries = self.0.entries.lock();
+                if let Some(session) = entries.get_mut(id) {
+                    return session.claim(seq).ok_or(StatusCode::CONFLICT);
+                }
+                if admission.is_cancelled() {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
             }
-            tokio::select! {
-                _ = admission.cancelled() => return None,
-                _ = changed => (),
-            }
+            let _ = admission.run(changed).await;
         }
     }
 }
@@ -108,7 +140,8 @@ async fn pump(mut rx: mpsc::Receiver<Upload>, mut dest: DuplexStream) -> io::Res
     let mut pending = BTreeMap::new();
     while let Some(item) = rx.recv().await {
         match item {
-            Upload::Stream(body, _response, _permit) if next == 0 && pending.is_empty() => {
+            Upload::Stream(body, _response, _permit) => {
+                debug_assert!(next == 0 && pending.is_empty());
                 tokio::io::copy(&mut reader(body), &mut dest).await?;
                 break;
             }
@@ -200,12 +233,17 @@ async fn handle(mut conn: Connection, req: Request<Incoming>) -> Response<Body> 
         else {
             return status(StatusCode::TOO_MANY_REQUESTS);
         };
-        let Some(sender) = conn.sessions().uploader(&conn.admission, &id).await else {
-            return status(StatusCode::SERVICE_UNAVAILABLE);
+        let sender = match conn.sessions().uploader(&conn.admission, &id, seq).await {
+            Ok(sender) => sender,
+            Err(code) => return status(code),
         };
         let (upload, res) = match seq {
             Some(n) => {
-                let Ok(data) = Limited::new(req.into_body(), MAX_POST).collect().await else {
+                let collected = tokio::select! {
+                    () = sender.closed() => return status(StatusCode::CONFLICT),
+                    data = Limited::new(req.into_body(), MAX_POST).collect() => data,
+                };
+                let Ok(data) = collected else {
                     return status(StatusCode::PAYLOAD_TOO_LARGE);
                 };
                 (
@@ -324,14 +362,14 @@ pub(crate) async fn serve(conn: Connection, io: BoxStream, h2: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plumbd_core::{Graceful, IncomingTcp};
     use tokio::io::AsyncReadExt;
 
-    #[tokio::test]
-    async fn drain_keeps_packet_uploads_until_the_tunnel_finishes()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn connection(
+        graceful: &Graceful,
+    ) -> Result<(Connection, mpsc::UnboundedReceiver<IncomingTcp>)> {
         use crate::server::{Prepared, VlessServerConfig};
-        use http_body_util::Full;
-        use plumbd_core::{BoxFuture, Endpoint, InboundHandler, IncomingTcp, UdpFlow};
+        use plumbd_core::{BoxFuture, Endpoint, InboundHandler, UdpFlow};
 
         struct Accepted(mpsc::UnboundedSender<IncomingTcp>);
         impl InboundHandler for Accepted {
@@ -350,9 +388,7 @@ mod tests {
             }
         }
 
-        let (ctx, _work) = Context::root();
-        let graceful = plumbd_core::Graceful::new(&ctx);
-        let (tx, mut accepted) = mpsc::unbounded_channel();
+        let (tx, accepted) = mpsc::unbounded_channel();
         let server = Arc::new(Prepared::new(VlessServerConfig {
             id: "test".into(),
             decryption: "none".into(),
@@ -363,7 +399,7 @@ mod tests {
                 mode: XhttpMode::Auto,
             }),
         })?)
-        .attach(&graceful);
+        .attach(graceful);
         let conn = Connection {
             server,
             ctx: graceful.work().clone(),
@@ -371,10 +407,84 @@ mod tests {
             peer: None,
             handler: Arc::new(Accepted(tx)),
         };
+        Ok((conn, accepted))
+    }
+
+    fn request(method: Method, path: &str, data: Vec<u8>) -> http::Result<Request<Body>> {
+        Request::builder()
+            .method(method)
+            .header("host", "proxy.test")
+            .uri(format!("https://proxy.test/{path}?x_padding={}", padding()))
+            .body(
+                http_body_util::Full::new(Bytes::from(data))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+    }
+
+    fn tcp_header() -> Result<Vec<u8>> {
+        let mut header = vec![0];
+        header.extend(crate::user_id("test")?);
+        header.extend([0, 1, 0, 80, 1, 127, 0, 0, 1]);
+        Ok(header)
+    }
+
+    #[tokio::test]
+    async fn a_stream_upload_keeps_exclusive_use_of_its_session()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (ctx, _) = Context::root();
+        let graceful = Graceful::new(&ctx);
+        let (conn, mut accepted) = connection(&graceful)?;
+        let (client, server) = tokio::io::duplex(CAPACITY);
+        let serving = tokio::spawn(serve(conn, box_stream(server), true));
+        let (mut http, driver) =
+            hyper::client::conn::http2::handshake(Executor(ctx.clone()), TokioIo::new(client))
+                .await?;
+        let driver = tokio::spawn(driver);
+        let get = http
+            .send_request(request(Method::GET, "id", vec![])?)
+            .await?;
+        assert_eq!(get.status(), StatusCode::OK);
+        let (mut write, read) = tokio::io::duplex(CAPACITY);
+        write.write_all(&tcp_header()?).await?;
+        let upload = http
+            .send_request(request(Method::POST, "id", vec![])?.map(|_| body(read)))
+            .await?;
+        assert_eq!(upload.status(), StatusCode::OK);
+        let mut tunnel = accepted
+            .recv()
+            .await
+            .ok_or("no tunnel")?
+            .into_datapath(&ctx)
+            .await?;
+        for path in ["id", "id/0"] {
+            let extra = http
+                .send_request(request(Method::POST, path, vec![])?)
+                .await?;
+            assert_eq!(extra.status(), StatusCode::CONFLICT);
+        }
+        write.write_u8(42).await?;
+        assert_eq!(tunnel.read_u8().await?, 42);
+        write.shutdown().await?;
+        drop(tunnel);
+        graceful.begin_drain();
+        serving.await?;
+        driver.await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_keeps_packet_uploads_until_the_tunnel_finishes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (ctx, _work) = Context::root();
+        let graceful = Graceful::new(&ctx);
+        let (conn, mut accepted) = connection(&graceful)?;
         let (client, server) = tokio::io::duplex(CAPACITY);
         // A CDN can reuse a different HTTP/1 connection for the next POST.
         let (origin, upload) = tokio::io::duplex(CAPACITY);
         let serving_upload = tokio::spawn(serve(conn.clone(), box_stream(upload), false));
+        let (mut stalled, upload) = tokio::io::duplex(CAPACITY);
+        let serving_stalled = tokio::spawn(serve(conn.clone(), box_stream(upload), false));
         let (mut h1, h1_driver) =
             hyper::client::conn::http1::handshake(TokioIo::new(origin)).await?;
         let h1_driver = tokio::spawn(h1_driver);
@@ -383,22 +493,12 @@ mod tests {
             hyper::client::conn::http2::handshake(Executor(ctx.clone()), TokioIo::new(client))
                 .await?;
         let driver = tokio::spawn(driver);
-        let request = |method: Method, path: &str, data: Vec<u8>| {
-            Request::builder()
-                .method(method)
-                .header("host", "proxy.test")
-                .uri(format!("https://proxy.test/{path}?x_padding={}", padding()))
-                .body(Full::new(Bytes::from(data)))
-        };
         let get = http
             .send_request(request(Method::GET, "session", vec![])?)
             .await?;
         assert_eq!(get.status(), StatusCode::OK);
-        let mut header = vec![0];
-        header.extend(crate::user_id("test")?);
-        header.extend([0, 1, 0, 80, 1, 127, 0, 0, 1]);
         let first = h1
-            .send_request(request(Method::POST, "session/0", header)?)
+            .send_request(request(Method::POST, "session/0", tcp_header()?)?)
             .await?;
         assert_eq!(first.status(), StatusCode::OK);
         let mut tunnel = accepted
@@ -421,6 +521,10 @@ mod tests {
             let rejected = http.send_request(request(method, path, vec![])?).await?;
             assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
+        let extra = http
+            .send_request(request(Method::POST, "session", vec![])?)
+            .await?;
+        assert_eq!(extra.status(), StatusCode::CONFLICT);
         let upload = http
             .send_request(request(Method::POST, "session/1", vec![42])?)
             .await?;
@@ -432,14 +536,48 @@ mod tests {
             .await?;
         assert_eq!(upload.status(), StatusCode::OK);
         assert_eq!(tunnel.read_u8().await?, 43);
+        // A 100 response confirms the server is waiting for the POST body.
+        let headers = format!(
+            "POST /session/3?x_padding={} HTTP/1.1\r\nHost: proxy.test\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n",
+            padding(),
+        );
+        stalled.write_all(headers.as_bytes()).await?;
+        const ACK: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut received = [0; ACK.len()];
+        stalled.read_exact(&mut received).await?;
+        assert_eq!(&received, ACK);
+        let start = tokio::time::Instant::now();
         drop(tunnel);
         assert_eq!(download.read(&mut [0]).await?, 0);
+        let mut response = String::new();
+        stalled.read_to_string(&mut response).await?;
+        assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        assert!(start.elapsed().is_zero());
+        serving_stalled.await?;
         // Keep the HTTP client open so only the drained server can finish it.
         serving.await?;
         driver.await??;
         serving_upload.await?;
         h1_driver.await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_posts_find_a_get_registered_just_before_drain() {
+        use futures_util::FutureExt;
+        let sessions = Sessions::default();
+        let (admission, drain) = Context::root();
+        let mut posts = Vec::new();
+        for seq in 0..WINDOW {
+            let mut post = Box::pin(sessions.uploader(&admission, "id", Some(seq as u64)));
+            assert!(post.as_mut().now_or_never().is_none());
+            posts.push(post);
+        }
+        let (_guard, _rx) = sessions.register(&admission, "id").unwrap();
+        drain.cancel();
+        for post in posts {
+            assert!(post.await.is_ok());
+        }
     }
 
     #[tokio::test]
@@ -454,14 +592,14 @@ mod tests {
             Ok::<_, io::Error>(Upload::Packet(seq, Bytes::from_static(data), permit))
         };
         let (admission, _cancel) = Context::root();
-        let post = sessions.uploader(&admission, "id");
+        let post = sessions.uploader(&admission, "id", Some(1));
         tokio::pin!(post);
         assert!(futures_util::FutureExt::now_or_never(&mut post).is_none());
         let (guard, rx) = sessions
             .register(&admission, "id")
             .ok_or_else(|| io::Error::other("registration"))?;
         assert!(sessions.register(&admission, "id").is_none());
-        let sender = post.await.ok_or_else(|| io::Error::other("no uploader"))?;
+        let sender = post.await.map_err(|_| io::Error::other("no uploader"))?;
         assert!(sender.send(packet(1, b"second")?).await.is_ok());
         assert!(sender.send(packet(0, b"first")?).await.is_ok());
         drop(sender);
