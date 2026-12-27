@@ -332,20 +332,16 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
 
     /// Stop new work and wait for accepted work, aborting on timeout.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.owner.control.close(timeout, false).await
+        self.graceful().drain(timeout).await
     }
 
     /// Revoke accepted work, including connections held by other callers.
     pub async fn abort(&self) {
-        self.owner.control.close(None, true).await;
+        self.graceful().abort().await;
     }
 
     pub(crate) fn graceful(&self) -> &Graceful {
         &self.owner.control.graceful
-    }
-
-    pub(crate) fn retire_when_idle(&self) {
-        self.owner.control.retire_when_idle();
     }
 
     pub(crate) fn get(&self) -> Result<Arc<T>> {
@@ -540,32 +536,6 @@ struct Control {
     graceful: Graceful,
 }
 
-impl Control {
-    fn retire_when_idle(&self) {
-        self.graceful.begin_drain();
-        let registry = self.registry.clone();
-        let id = self.id;
-        self.graceful.work().after_idle(move || {
-            if let Some(registry) = registry.upgrade() {
-                registry.retire(id);
-            }
-        });
-    }
-
-    fn retire(&self) {
-        if let Some(registry) = self.registry.upgrade() {
-            registry.retire(self.id);
-        }
-    }
-
-    async fn close(&self, timeout: Option<Duration>, abort: bool) -> ShutdownOutcome {
-        let control = self.clone();
-        self.graceful
-            .drain_with(timeout, abort, move |_| control.retire())
-            .await
-    }
-}
-
 // The registry holds the payload until accepted work finishes. Closing a
 // resource releases its captures even if policy keeps a handle to it.
 struct Owner<I, T: ?Sized> {
@@ -578,9 +548,7 @@ struct Owner<I, T: ?Sized> {
 
 impl<I, T: ?Sized> Drop for Owner<I, T> {
     fn drop(&mut self) {
-        if self.control.graceful.is_admitting() {
-            self.control.retire_when_idle();
-        }
+        self.control.graceful.begin_drain();
     }
 }
 
@@ -653,7 +621,7 @@ impl Lifecycle {
     }
 
     fn release(&mut self, entry: &mut Entry) {
-        // Cancellation can wake the last worker before admission callbacks run.
+        // Dropping the registry can release entries that are still active.
         self.draining(entry);
         self.publish(LifecycleChange::Released(entry.info));
     }
@@ -887,7 +855,14 @@ impl Registry {
     ) -> Result<Handle<I, T>> {
         let raw = control.id;
         let weak = Arc::downgrade(&value);
+        // Installing the link can close a child synchronously. Do it before
+        // taking the registry lock and checking admission for publication.
+        let stack_drain = stack.map(|stack| {
+            let child = control.graceful.clone();
+            stack.admission().after_cancel(move |_| child.begin_drain())
+        });
         let registry = Arc::downgrade(self);
+        let work = control.graceful.work().clone();
         let admission = control.graceful.admission().after_cancel(move |_| {
             if let Some(registry) = registry.upgrade() {
                 let mut state = registry.state.lock();
@@ -898,6 +873,11 @@ impl Registry {
                     lifecycle.draining(entry);
                 }
             }
+            work.after_idle(move || {
+                if let Some(registry) = registry.upgrade() {
+                    registry.retire(raw);
+                }
+            });
         });
         let info = ResourceInfo {
             id: raw.get(),
@@ -908,7 +888,7 @@ impl Registry {
         if !state.accepting {
             return Err(EngineError::Stopped);
         }
-        if !control.graceful.is_admitting() {
+        if !control.graceful.is_admitting() || stack.is_some_and(|s| !s.is_admitting()) {
             return Err(EngineError::Closed);
         }
         let previous = state.entries.insert(
@@ -925,18 +905,6 @@ impl Registry {
         debug_assert!(previous.is_none());
         state.lifecycle.publish(LifecycleChange::Admitted(info));
         drop(state);
-        // A stack can already be closing. The callback may retire this entry
-        // synchronously, so install it only after publishing and unlocking.
-        let stack_drain = stack.map(|stack| {
-            let child = control.clone();
-            stack
-                .admission()
-                .after_cancel(move |_| child.retire_when_idle())
-        });
-        if stack.is_some_and(|stack| !stack.is_admitting()) {
-            control.retire_when_idle();
-            return Err(EngineError::Closed);
-        }
         Ok(Handle {
             owner: Arc::new(Owner {
                 id: I::new(raw),
@@ -973,33 +941,38 @@ impl Registry {
         }
     }
 
-    fn controls(&self, tier: ResourceTier) -> Vec<Control> {
+    fn scopes(&self, tier: ResourceTier) -> Vec<Graceful> {
         self.state
             .lock()
             .entries
             .values()
             .filter(|e| e.info.tier == tier)
-            .map(|e| e.control.clone())
+            .map(|e| e.control.graceful.clone())
             .collect()
     }
 
     pub(crate) async fn drain_tier(&self, tier: ResourceTier) {
-        let mut tasks = JoinSet::new();
-        for control in self.controls(tier) {
-            if tier != ResourceTier::Network {
-                control.graceful.begin_drain();
+        let scopes = self.scopes(tier);
+        if tier == ResourceTier::Network {
+            // A tunnel uses an older stack as its UDP carrier. Start each
+            // network's drain as soon as its own consumers have finished.
+            let mut tasks = JoinSet::new();
+            for scope in scopes {
+                tasks.spawn(async move {
+                    scope.admission().wait().await;
+                    scope.begin_drain();
+                    scope.work().wait().await;
+                });
             }
-            tasks.spawn(async move {
-                if tier == ResourceTier::Network {
-                    // A tunnel starts after the network that supplies its UDP
-                    // socket. Wait for those consumers independently so stacks
-                    // with no dependents can finish in parallel.
-                    control.graceful.admission().wait().await;
-                }
-                control.close(None, false).await;
-            });
+            tasks.join_all().await;
+            return;
         }
-        tasks.join_all().await;
+        for scope in &scopes {
+            scope.begin_drain();
+        }
+        for scope in scopes {
+            scope.work().wait().await;
+        }
     }
 
     pub(crate) async fn drain_services(&self) {
@@ -1018,21 +991,11 @@ impl Registry {
         }
         // An admitted operation can still open a connection through a carrier.
         // Keep the packet workers alive until those operations release their leases.
-        for service in self.controls(ResourceTier::Service) {
-            service.graceful.work().wait().await;
+        for service in self.scopes(ResourceTier::Service) {
+            service.work().wait().await;
         }
         self.drain_tier(ResourceTier::Network).await;
         self.root.wait().await;
         self.drain_tier(ResourceTier::Service).await;
-    }
-
-    pub(crate) fn release_all_on_abort(&self) {
-        let mut state = self.state.lock();
-        let mut entries = std::mem::take(&mut state.entries);
-        for entry in entries.values_mut() {
-            state.lifecycle.release(entry);
-        }
-        drop(state);
-        drop(entries);
     }
 }

@@ -8,7 +8,7 @@ use crate::{
 use parking_lot::Mutex;
 use plumbd_core::{
     BoxFuture, Context, CoreError, Endpoint, Graceful, InboundHandler, IncomingTcp, TunConfig,
-    UdpFlow, WorkGuard,
+    UdpFlow,
 };
 use plumbd_ip::{Attachable, IpSockets, Router};
 use plumbd_tun::TunError;
@@ -214,7 +214,7 @@ impl IpStackBuilder {
                 if let Err(error) = run.await {
                     tracing::warn!(%error, "IP stack stopped with error");
                     if let Ok(stack) = stopped.upgrade() {
-                        stack.retire_when_idle();
+                        stack.graceful().begin_drain();
                     }
                 }
             })
@@ -250,8 +250,7 @@ impl IpStack {
     pub fn apply(&self, routing: Routing) -> Result<()> {
         let _work = self
             .graceful()
-            .work()
-            .track()
+            .try_admit()
             .map_err(|_| EngineError::Closed)?;
         let stack = self.get()?;
         for rule in routing.rules() {
@@ -285,16 +284,9 @@ impl IpStack {
 // local sockets, which can be shared by an outbound, a pool or a listener.
 struct Intercept(EngineInboundHandler);
 
-impl Intercept {
-    fn admit(&self) -> Option<WorkGuard> {
-        let work = self.0.graceful.work().track().ok()?;
-        self.0.graceful.is_admitting().then_some(work)
-    }
-}
-
 impl InboundHandler for Intercept {
     fn handle_tcp(&self, ctx: &Context, request: IncomingTcp) -> BoxFuture<'static, ()> {
-        let Some(work) = self.admit() else {
+        let Ok(work) = self.0.graceful.try_admit() else {
             return Box::pin(std::future::ready(()));
         };
         let handler = self.0.clone();
@@ -312,7 +304,7 @@ impl InboundHandler for Intercept {
         destination: Endpoint,
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()> {
-        let Some(work) = self.admit() else {
+        let Ok(work) = self.0.graceful.try_admit() else {
             return Box::pin(std::future::ready(()));
         };
         let handler = self.0.clone();

@@ -2,6 +2,14 @@ use ahash::AHashMap;
 use std::{collections::BTreeSet, hash::Hash};
 use tokio::time::Instant;
 
+/// Wait for a deadline, remaining pending when none is scheduled.
+pub async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Hash map with O(log N) touch and O(expired) eviction ordered by expiry time.
 pub struct ExpiringTable<K, V> {
     entries: AHashMap<K, (V, Instant, u64)>,

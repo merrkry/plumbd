@@ -7,7 +7,7 @@ mod scoped_io;
 mod shutdown;
 
 pub use scoped_io::{ScopedPacketIo, ScopedStream};
-pub use shutdown::{Graceful, ShutdownController, ShutdownOutcome};
+pub use shutdown::{Drain, Graceful, ShutdownController, ShutdownOutcome, ShutdownRequest};
 
 use ahash::AHashMap;
 use parking_lot::Mutex;

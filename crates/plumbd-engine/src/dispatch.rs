@@ -128,10 +128,7 @@ impl EngineInboundHandler {
 
     fn dns(&self, session: &Active, target: DnsTarget) -> Result<DnsSession> {
         let graceful = target.graceful();
-        let work = graceful.work().track().map_err(CoreError::Cancelled)?;
-        if !graceful.is_admitting() {
-            return Err(EngineError::Closed);
-        }
+        let work = graceful.try_admit().map_err(|_| EngineError::Closed)?;
         let (admission, cancel) = graceful.admission().child();
         Ok(DnsSession {
             admission,

@@ -483,7 +483,7 @@ impl Inbound {
     /// loops require the same protocol and QUIC socket framing on replacement.
     pub fn serve(&self, server: Server) -> Result<()> {
         let graceful = self.graceful();
-        let _work = graceful.work().track().map_err(|_| EngineError::Closed)?;
+        let _work = graceful.try_admit().map_err(|_| EngineError::Closed)?;
         let listener = self.get()?;
         if listener.transports != server.transports {
             return Err(incompatible());

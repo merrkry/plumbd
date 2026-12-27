@@ -414,9 +414,7 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
         assert_eq!(synack2.control, TcpControl::Syn);
         assert_eq!(synack2.ack_number, Some(TcpSeqNumber(reuse_seq + 1)));
 
-        graceful
-            .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-            .await;
+        graceful.abort().await;
         runner.await.unwrap().unwrap();
     }
 }
@@ -566,9 +564,7 @@ async fn active_close(drain: bool) {
     assert_eq!(synack2.control, TcpControl::Syn);
     assert_eq!(synack2.ack_number, Some(TcpSeqNumber(new_seq + 1)));
 
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 
@@ -623,9 +619,7 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
 
         // Graceful drain closes active connectionless UDP flows promptly without
         // waiting for the 60s idle timeout.
-        let outcome = graceful
-            .drain_with(Some(Duration::from_secs(2)), false, |_| {})
-            .await;
+        let outcome = graceful.drain(Some(Duration::from_secs(2))).await;
         assert_eq!(outcome, plumbd_core::ShutdownOutcome::Drained);
         runner.await.unwrap().unwrap();
         assert_eq!(handler.udp_active.load(Ordering::SeqCst), 0);
@@ -779,9 +773,7 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
         ))
         .await
         .unwrap();
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 
@@ -869,9 +861,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
     assert_eq!(cause, CancelCause::Cancelled);
     assert!(!graceful.work().is_cancelled());
 
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 
@@ -1004,9 +994,7 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
     }
     assert_eq!(&echoed[..16], b"PREFIX_AND_TAIL!");
 
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 

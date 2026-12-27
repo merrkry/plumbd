@@ -1,272 +1,217 @@
-use super::{CancelCause, CancelHandle, Context};
-use parking_lot::Mutex;
-use std::{sync::Arc, time::Duration};
+use super::{CancelCause, CancelHandle, Context, WorkGuard};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{sync::watch, time::Instant};
 
-/// Result of a graceful shutdown attempt.
+/// Result shared by all callers of a shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
     Drained,
     Aborted,
 }
 
-/// Single reusable state machine for joinable, deadline-tightening,
-/// abort-escalating teardown shared by [`Graceful`], resources, and the engine.
-pub struct ShutdownController {
-    state: Mutex<ShutdownState>,
+/// A deadline can be tightened by later callers. Abort takes precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownRequest {
+    Drain(Option<Instant>),
+    Abort,
 }
 
-enum ShutdownState {
-    Running,
-    InProgress {
-        done: watch::Receiver<Option<ShutdownOutcome>>,
-        deadline: watch::Sender<Option<Instant>>,
-        escalate: CancelHandle,
-    },
-    Finished(ShutdownOutcome),
-}
-
-impl Default for ShutdownController {
-    fn default() -> Self {
-        Self::new()
+impl ShutdownRequest {
+    pub fn drain(timeout: Option<Duration>) -> Self {
+        Self::Drain(timeout.and_then(|duration| Instant::now().checked_add(duration)))
     }
+
+    fn tighten(&mut self, request: Self) -> bool {
+        match (*self, request) {
+            (Self::Abort, _) | (_, Self::Drain(None)) => return false,
+            (Self::Drain(Some(old)), Self::Drain(Some(new))) if old <= new => return false,
+            _ => {}
+        }
+        *self = request;
+        true
+    }
+}
+
+/// The interruptible portion of a shutdown. Cleanup after this phase is
+/// independent of both the deadline and the caller that initiated shutdown.
+pub struct Drain(watch::Sender<ShutdownRequest>);
+
+impl Drain {
+    pub async fn run(self, work: impl Future<Output = ()>) -> Result<(), CancelCause> {
+        // The driver retains a sender, so dropping all callers never loses a deadline.
+        let mut requests = self.0.subscribe();
+        tokio::pin!(work);
+        loop {
+            let ShutdownRequest::Drain(deadline) = *requests.borrow_and_update() else {
+                return Err(CancelCause::Aborted);
+            };
+            tokio::select! {
+                biased;
+                _ = requests.changed() => continue,
+                () = &mut work => {
+                    // A concurrent abort may have arrived during the final poll.
+                    return if *requests.borrow() == ShutdownRequest::Abort {
+                        Err(CancelCause::Aborted)
+                    } else {
+                        Ok(())
+                    };
+                }
+                () = crate::util::sleep_until(deadline) => return Err(CancelCause::DeadlineExceeded),
+            }
+        }
+    }
+}
+
+struct Shutdown {
+    request: watch::Sender<ShutdownRequest>,
+    done: watch::Receiver<Option<ShutdownOutcome>>,
+}
+
+/// Run exactly one shutdown driver. Later requests join its result and can
+/// shorten the drain or force an abort, even if the first waiter has gone.
+#[derive(Default)]
+pub struct ShutdownController {
+    started: OnceLock<Shutdown>,
 }
 
 impl ShutdownController {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(ShutdownState::Running),
-        }
-    }
-
-    /// Start or join a caller-independent teardown.
-    /// - `drain_work`: runs the graceful drain phase until completion, deadline,
-    ///   or concurrent abort escalation.
-    /// - `abort_work`: runs forced abort + cleanup when `immediate_abort`,
-    ///   escalated by another caller, or when the drain deadline expires.
-    /// - `on_complete`: runs once right before publishing the final [`ShutdownOutcome`].
-    pub async fn run<DFut, AFut>(
+    pub async fn run<F>(
         &self,
-        timeout: Option<Duration>,
-        immediate_abort: bool,
-        drain_work: impl FnOnce() -> DFut + Send + 'static,
-        abort_work: impl FnOnce(CancelCause) -> AFut + Send + 'static,
-        on_complete: impl FnOnce(ShutdownOutcome) + Send + 'static,
+        request: ShutdownRequest,
+        start: impl FnOnce(Drain) -> F + Send + 'static,
     ) -> ShutdownOutcome
     where
-        DFut: Future<Output = ()> + Send + 'static,
-        AFut: Future<Output = ()> + Send + 'static,
+        F: Future<Output = ShutdownOutcome> + Send + 'static,
     {
-        let candidate_deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-
-        let (mut done_rx, escalate_now) = {
-            let mut state = self.state.lock();
-            match &*state {
-                ShutdownState::Finished(outcome) => return *outcome,
-                ShutdownState::InProgress {
-                    done,
-                    deadline,
-                    escalate,
-                } => {
-                    if immediate_abort {
-                        (done.clone(), Some(escalate.clone()))
-                    } else {
-                        if let Some(cand) = candidate_deadline {
-                            deadline.send_if_modified(|slot| {
-                                if slot.is_none_or(|cur| cand < cur) {
-                                    *slot = Some(cand);
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                        (done.clone(), None)
-                    }
-                }
-                ShutdownState::Running => {
-                    let (done_tx, done_rx) = watch::channel(None);
-                    let (deadline_tx, mut deadline_rx) = watch::channel(candidate_deadline);
-                    let (escalate_ctx, escalate_handle) = Context::root();
-                    if immediate_abort {
-                        escalate_handle.cancel_with(CancelCause::Aborted);
-                    }
-                    *state = ShutdownState::InProgress {
-                        done: done_rx.clone(),
-                        deadline: deadline_tx,
-                        escalate: escalate_handle,
-                    };
-
-                    tokio::spawn(async move {
-                        let abort_cause = if escalate_ctx.is_cancelled() {
-                            Some(CancelCause::Aborted)
-                        } else {
-                            let work = drain_work();
-                            tokio::pin!(work);
-
-                            let mut watch_open = true;
-                            loop {
-                                let current_deadline = *deadline_rx.borrow_and_update();
-                                let sleep_deadline = async {
-                                    match current_deadline {
-                                        Some(at) => tokio::time::sleep_until(at).await,
-                                        None => std::future::pending().await,
-                                    }
-                                };
-                                tokio::select! {
-                                    biased;
-                                    cause = escalate_ctx.cancelled() => break Some(cause),
-                                    () = &mut work => {
-                                        break escalate_ctx.cause();
-                                    }
-                                    () = sleep_deadline => break Some(CancelCause::DeadlineExceeded),
-                                    changed = deadline_rx.changed(), if watch_open => {
-                                        if changed.is_err() {
-                                            watch_open = false;
-                                        }
-                                    }
-                                }
-                            }
-                        };
-
-                        let outcome = if let Some(cause) = abort_cause {
-                            abort_work(cause).await;
-                            ShutdownOutcome::Aborted
-                        } else {
-                            ShutdownOutcome::Drained
-                        };
-
-                        on_complete(outcome);
-                        done_tx.send_replace(Some(outcome));
-                    });
-
-                    (done_rx, None)
-                }
-            }
+        let shutdown = self.started.get_or_init(|| {
+            let (request, _) = watch::channel(request);
+            let (finish, done) = watch::channel(None);
+            let drain = Drain(request.clone());
+            tokio::spawn(async move {
+                let outcome = start(drain).await;
+                finish.send_replace(Some(outcome));
+            });
+            Shutdown { request, done }
+        });
+        shutdown
+            .request
+            .send_if_modified(|current| current.tighten(request));
+        let mut done = shutdown.done.clone();
+        let Ok(outcome) = done.wait_for(Option::is_some).await else {
+            panic!("shutdown driver terminated before cleanup completed");
         };
-
-        if let Some(escalate) = escalate_now {
-            escalate.cancel_with(CancelCause::Aborted);
-        }
-
-        let _ = done_rx.wait_for(Option::is_some).await;
-        let outcome = done_rx.borrow().unwrap_or(ShutdownOutcome::Aborted);
-        let mut state = self.state.lock();
-        if matches!(*state, ShutdownState::InProgress { .. }) {
-            *state = ShutdownState::Finished(outcome);
-        }
+        let Some(outcome) = *outcome else {
+            unreachable!()
+        };
         outcome
     }
 }
 
-/// Two-phase lifecycle controller built on [`Context`] and [`ShutdownController`]:
-/// - `admission`: cancelled on either `drain` or `abort` (stops accepting new work).
-/// - `work`: cancelled only on `abort` or when a drain deadline expires.
+/// Drain closes admission and preserves accepted work. Abort also cancels
+/// accepted work. Both wait for completion of the work and its cleanup.
 #[derive(Clone)]
-pub struct Graceful {
+pub struct Graceful(Arc<Scope>);
+
+struct Scope {
     admission: Context,
     admission_cancel: CancelHandle,
     work: Context,
     work_cancel: CancelHandle,
-    shutdown: Arc<ShutdownController>,
+    shutdown: ShutdownController,
 }
 
 impl Graceful {
     pub fn new(parent: &Context) -> Self {
         let (work, work_cancel) = parent.child();
         let (admission, admission_cancel) = work.child();
-        Self {
+        Self(Arc::new(Scope {
             admission,
             admission_cancel,
             work,
             work_cancel,
-            shutdown: Arc::new(ShutdownController::new()),
-        }
+            shutdown: ShutdownController::default(),
+        }))
     }
 
     pub fn admission(&self) -> &Context {
-        &self.admission
+        &self.0.admission
     }
 
     pub fn work(&self) -> &Context {
-        &self.work
+        &self.0.work
     }
 
+    /// A snapshot for observation. Use [`Self::try_admit`] to start new work.
     pub fn is_admitting(&self) -> bool {
-        !self.admission.is_cancelled()
+        !self.admission().is_cancelled()
+    }
+
+    /// Account for an operation before checking the admission boundary. Either
+    /// drain sees the guard or this caller observes that admission has closed.
+    pub fn try_admit(&self) -> Result<WorkGuard, CancelCause> {
+        // Admission is a child of work, so one check covers both.
+        let work = self.work().node.start_work();
+        self.admission().check()?;
+        Ok(work)
     }
 
     /// Stop new admission synchronously, including when the last owner drops.
     pub fn begin_drain(&self) {
-        self.admission_cancel.cancel_with(CancelCause::Draining);
+        self.0.admission_cancel.cancel_with(CancelCause::Draining);
     }
 
-    /// Joinable, deadline-tightening, caller-independent drain that runs
-    /// `on_complete` once all work finishes and before returning the outcome.
-    pub async fn drain_with(
-        &self,
-        timeout: Option<Duration>,
-        immediate_abort: bool,
-        on_complete: impl FnOnce(ShutdownOutcome) + Send + 'static,
-    ) -> ShutdownOutcome {
-        let drain_adm = self.admission_cancel.clone();
-        let drain_work_ctx = self.work.clone();
-        let abort_adm = self.admission_cancel.clone();
-        let abort_work_cancel = self.work_cancel.clone();
-        let abort_work_ctx = self.work.clone();
-
-        let outcome = self
+    async fn shutdown(&self, request: ShutdownRequest) -> ShutdownOutcome {
+        self.0.admission_cancel.cancel_with(match request {
+            ShutdownRequest::Drain(_) => CancelCause::Draining,
+            ShutdownRequest::Abort => CancelCause::Aborted,
+        });
+        let scope = self.clone();
+        self.0
             .shutdown
-            .run(
-                timeout,
-                immediate_abort,
-                move || async move {
-                    drain_adm.cancel_with(CancelCause::Draining);
-                    drain_work_ctx.wait().await;
-                },
-                move |cause| async move {
-                    abort_adm.cancel_with(cause.clone());
-                    abort_work_cancel.cancel_with(cause);
-                    abort_work_ctx.wait().await;
-                },
-                on_complete,
-            )
-            .await;
-        if self.work.is_cancelled() {
-            ShutdownOutcome::Aborted
-        } else {
-            outcome
-        }
+            .run(request, move |drain| async move {
+                if let Err(cause) = drain.run(scope.work().wait()).await {
+                    scope.0.work_cancel.cancel_with(cause);
+                    scope.work().wait().await;
+                }
+                if scope.work().is_cancelled() {
+                    ShutdownOutcome::Aborted
+                } else {
+                    ShutdownOutcome::Drained
+                }
+            })
+            .await
     }
 
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.drain_with(timeout, false, |_| {}).await
+        self.shutdown(ShutdownRequest::drain(timeout)).await
     }
 
     pub async fn abort(&self) {
-        let _ = self.drain_with(None, true, |_| {}).await;
+        self.shutdown(ShutdownRequest::Abort).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     #[tokio::test(start_paused = true)]
     async fn graceful_drain_waits_or_falls_back_to_abort() {
         let (root, _cancel) = Context::root();
 
         let graceful = Graceful::new(&root);
-        let guard = graceful.work().track().unwrap();
-        let drain_task = tokio::spawn({
-            let graceful = graceful.clone();
-            async move { graceful.drain(Some(Duration::from_secs(10))).await }
-        });
-        tokio::task::yield_now().await;
+        let guard = graceful.try_admit().unwrap();
+        let mut drain = std::pin::pin!(graceful.drain(Some(Duration::from_secs(10))));
+        assert!(drain.as_mut().now_or_never().is_none());
         assert!(!graceful.is_admitting());
+        assert!(matches!(graceful.try_admit(), Err(CancelCause::Draining)));
         assert!(!graceful.work().is_cancelled());
         drop(guard);
-        assert_eq!(drain_task.await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(drain.await, ShutdownOutcome::Drained);
 
         let graceful = Graceful::new(&root);
         let stalled = graceful.work().clone();
@@ -283,9 +228,56 @@ mod tests {
         released_rx.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn parent_cancellation_does_not_rewrite_a_completed_drain() {
+        let (root, cancel) = Context::root();
+        let graceful = Graceful::new(&root);
+        assert_eq!(graceful.drain(None).await, ShutdownOutcome::Drained);
+        cancel.cancel();
+        assert_eq!(graceful.drain(None).await, ShutdownOutcome::Drained);
+    }
+
+    #[tokio::test]
+    async fn parent_cancellation_during_drain_publishes_one_abort_outcome() {
+        let (root, cancel) = Context::root();
+        let graceful = Graceful::new(&root);
+        let work = graceful.work().track().unwrap();
+        let mut drain = std::pin::pin!(graceful.drain(None));
+        assert!(drain.as_mut().now_or_never().is_none());
+        graceful.admission().cancelled().await;
+        cancel.cancel_with(CancelCause::Aborted);
+        drop(work);
+        assert_eq!(drain.await, ShutdownOutcome::Aborted);
+        assert_eq!(graceful.drain(None).await, ShutdownOutcome::Aborted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_waiters_can_tighten_but_never_extend_a_drain() {
+        let (root, _) = Context::root();
+        let graceful = Graceful::new(&root);
+        let work = graceful.try_admit().unwrap();
+        let start = Instant::now();
+        for seconds in [10, 2, 20] {
+            assert!(
+                graceful
+                    .drain(Some(Duration::from_secs(seconds)))
+                    .now_or_never()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            graceful.work().cancelled().await,
+            CancelCause::DeadlineExceeded
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert!(graceful.drain(None).now_or_never().is_none());
+        drop(work);
+        assert_eq!(graceful.drain(None).await, ShutdownOutcome::Aborted);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_controller_keeps_drain_deadline_after_drop() {
-        let controller = Arc::new(ShutdownController::new());
+        let controller = Arc::new(ShutdownController::default());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
         let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
@@ -294,17 +286,23 @@ mod tests {
         let task = tokio::spawn(async move {
             runner
                 .run(
-                    Some(Duration::from_secs(5)),
-                    false,
-                    move || async move {
-                        let _ = started_tx.send(());
-                        std::future::pending::<()>().await;
-                    },
-                    move |cause| async move {
-                        let _ = aborted_tx.send(cause);
-                    },
-                    move |outcome| {
+                    ShutdownRequest::drain(Some(Duration::from_secs(5))),
+                    move |drain| async move {
+                        let result = drain
+                            .run(async move {
+                                let _ = started_tx.send(());
+                                std::future::pending::<()>().await;
+                            })
+                            .await;
+                        let outcome = match result {
+                            Err(cause) => {
+                                let _ = aborted_tx.send(cause);
+                                ShutdownOutcome::Aborted
+                            }
+                            Ok(()) => ShutdownOutcome::Drained,
+                        };
                         let _ = completed_tx.send(outcome);
+                        outcome
                     },
                 )
                 .await

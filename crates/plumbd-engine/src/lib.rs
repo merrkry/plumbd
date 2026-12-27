@@ -77,8 +77,8 @@ pub use sessions::{
 use plumbd_anytls::AnyTlsConnector;
 use plumbd_core::{
     AnyDialer, BoxFuture, CancelCause, CancelHandle, Context, CoreError, DomainEndpoint, Endpoint,
-    Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome, TcpConn,
-    TcpDialer, TransportProtocol, UdpConn, UdpDialer,
+    Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome,
+    ShutdownRequest, TcpConn, TcpDialer, TransportProtocol, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsClient, DnsError};
 #[cfg(feature = "hysteria2-outbound")]
@@ -188,7 +188,7 @@ impl Engine {
             root_cancel,
             platform,
             phase,
-            shutdown: ShutdownController::new(),
+            shutdown: ShutdownController::default(),
             sessions: Arc::new(SessionRegistry::new()),
             dns: Default::default(),
         });
@@ -315,12 +315,12 @@ impl Engine {
     /// Drain entry points before services. An earlier timeout tightens an
     /// in-progress drain, escalating to abort when the deadline expires.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.inner.shutdown(timeout, false).await
+        self.inner.shutdown(ShutdownRequest::drain(timeout)).await
     }
 
     /// Immediately abort all resources and wait for every task to finish.
     pub async fn abort(&self) {
-        let _ = self.inner.shutdown(None, true).await;
+        let _ = self.inner.shutdown(ShutdownRequest::Abort).await;
     }
 }
 
@@ -807,44 +807,37 @@ impl EngineInner {
         });
     }
 
-    async fn shutdown(
-        self: &Arc<Self>,
-        timeout: Option<Duration>,
-        immediate_abort: bool,
-    ) -> ShutdownOutcome {
+    async fn shutdown(self: &Arc<Self>, request: ShutdownRequest) -> ShutdownOutcome {
         self.registry.stop_accepting();
-        self.advance_phase(if immediate_abort {
-            EnginePhase::Aborting
-        } else {
-            EnginePhase::Draining
+        self.advance_phase(match request {
+            ShutdownRequest::Drain(_) => EnginePhase::Draining,
+            ShutdownRequest::Abort => EnginePhase::Aborting,
         });
 
-        let drain_engine = self.clone();
-        let abort_engine = self.clone();
-        let complete_engine = self.clone();
-
+        let engine = self.clone();
         self.shutdown
-            .run(
-                timeout,
-                immediate_abort,
-                move || async move {
-                    drain_engine.drain_inputs().await;
-                    drain_engine.registry.drain_services().await;
-                },
-                move |cause| async move {
-                    if cause == CancelCause::DeadlineExceeded {
-                        let snapshot = abort_engine.registry.snapshot(*abort_engine.phase.borrow());
-                        snapshot.warn_pending_work();
+            .run(request, move |drain| async move {
+                let orderly = async {
+                    engine.drain_inputs().await;
+                    engine.registry.drain_services().await;
+                };
+                let outcome = match drain.run(orderly).await {
+                    Ok(()) => ShutdownOutcome::Drained,
+                    Err(cause) => {
+                        if cause == CancelCause::DeadlineExceeded {
+                            let snapshot = engine.registry.snapshot(*engine.phase.borrow());
+                            snapshot.warn_pending_work();
+                        }
+                        engine.advance_phase(EnginePhase::Aborting);
+                        engine.root_cancel.cancel_with(cause);
+                        engine.root.wait().await;
+                        debug_assert_eq!(engine.registry.resource_count(), 0);
+                        ShutdownOutcome::Aborted
                     }
-                    abort_engine.advance_phase(EnginePhase::Aborting);
-                    abort_engine.root_cancel.cancel_with(cause);
-                    abort_engine.root.wait().await;
-                    abort_engine.registry.release_all_on_abort();
-                },
-                move |_| {
-                    complete_engine.advance_phase(EnginePhase::Stopped);
-                },
-            )
+                };
+                engine.advance_phase(EnginePhase::Stopped);
+                outcome
+            })
             .await
     }
 }
