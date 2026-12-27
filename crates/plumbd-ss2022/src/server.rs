@@ -293,22 +293,15 @@ pub fn serve_udp(
             let mut incoming = batch::Incoming::new();
             let mut replies = batch::Replies::new();
 
+            let mut expiry = plumbd_core::util::DeadlineTimer::default();
             let cause = loop {
                 // Check shutdown first without prioritizing replies over input.
                 if work.is_cancelled() { break CancelCause::Aborted; }
                 if admission.is_cancelled() { break CancelCause::Draining; }
-                let next_expiry = associations.next_expiry();
-                let sleep_expiry = async {
-                    match next_expiry {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                };
-
                 tokio::select! {
                     _ = work.cancelled() => break CancelCause::Aborted,
                     _ = admission.cancelled() => break CancelCause::Draining,
-                    () = sleep_expiry => {
+                    () = expiry.wait(associations.next_expiry()) => {
                         for (_, assoc) in associations.evict_expired(Instant::now()) {
                             assoc.cancel(CancelCause::DeadlineExceeded);
                         }

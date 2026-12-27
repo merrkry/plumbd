@@ -200,6 +200,54 @@ mod tests {
     use futures_util::FutureExt;
 
     #[tokio::test(start_paused = true)]
+    async fn deadlines_survive_busy_io() {
+        async fn read_all() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            client.write_all(&[1; 8192]).await.unwrap();
+            for _ in 0..8192 {
+                assert_eq!(server.read_u8().await.unwrap(), 1);
+            }
+        }
+
+        let ctx = Context::background();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut operation = std::pin::pin!(ctx.run_until(Some(deadline), read_all()));
+        assert!(operation.as_mut().now_or_never().is_none());
+        let activity = crate::Activity::default();
+        let mut idle = std::pin::pin!(activity.until_idle(Duration::from_secs(1)));
+        let mut timer = crate::util::DeadlineTimer::default();
+        assert!(idle.as_mut().now_or_never().is_none());
+        assert!(timer.wait(Some(deadline)).now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::select! {
+            biased;
+            () = read_all() => panic!("busy I/O starved the reuse timer"),
+            () = timer.wait(Some(deadline)) => {}
+        }
+        tokio::select! {
+            biased;
+            () = read_all() => panic!("busy I/O starved idle expiry"),
+            () = idle => {}
+        }
+        let request = ShutdownRequest::Drain(Some(deadline));
+        let shutdown = ShutdownController::default();
+        let outcome = shutdown
+            .run(request, |drain| async move {
+                match drain.run(read_all()).await {
+                    Err(CancelCause::DeadlineExceeded) => ShutdownOutcome::Aborted,
+                    Ok(()) => ShutdownOutcome::Drained,
+                    Err(other) => panic!("unexpected cause: {other}"),
+                }
+            })
+            .await;
+        assert_eq!(
+            (operation.await, outcome),
+            (Ok(None), ShutdownOutcome::Aborted)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn graceful_drain_waits_or_falls_back_to_abort() {
         let (root, _cancel) = Context::root();
 

@@ -59,20 +59,13 @@ pub(crate) fn serve_udp(
             let mut generation = 0u64;
             let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
 
+            let mut expiry = plumbd_core::util::DeadlineTimer::default();
             let cause = loop {
-                let next_expiry = peers.next_expiry();
-                let sleep_expiry = async {
-                    match next_expiry {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                };
-
                 tokio::select! {
                     biased;
                     _ = udp_work.cancelled() => break CancelCause::Aborted,
                     _ = udp_admission.cancelled() => break CancelCause::Draining,
-                    () = sleep_expiry => {
+                    () = expiry.wait(peers.next_expiry()) => {
                         let expired = peers.evict_expired(Instant::now());
                         for (_, entry) in expired {
                             entry.cancel.cancel_with(CancelCause::DeadlineExceeded);

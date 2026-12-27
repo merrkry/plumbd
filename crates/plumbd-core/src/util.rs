@@ -1,12 +1,39 @@
 use ahash::AHashMap;
-use std::{collections::BTreeSet, hash::Hash};
-use tokio::time::Instant;
+use std::{collections::BTreeSet, hash::Hash, pin::Pin};
+use tokio::time::{Instant, Sleep};
 
 /// Wait for a deadline, remaining pending when none is scheduled.
 pub async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
+        // A ready-first select can spend its entire cooperative budget in
+        // the work branch on every poll. Always allow the timer to run.
+        Some(at) => tokio::task::unconstrained(tokio::time::sleep_until(at)).await,
         None => std::future::pending().await,
+    }
+}
+
+/// One reusable timer for a select loop. Losing a select keeps the timer
+/// registered. Waiting with no deadline disarms it without freeing the slot.
+#[derive(Default)]
+pub struct DeadlineTimer(Pin<Box<Option<Sleep>>>);
+
+impl DeadlineTimer {
+    pub async fn wait(&mut self, deadline: Option<Instant>) {
+        let mut slot = self.0.as_mut();
+        let Some(at) = deadline else {
+            slot.set(None);
+            return std::future::pending().await;
+        };
+        if slot.is_none() {
+            slot.set(Some(tokio::time::sleep_until(at)));
+        }
+        let Some(mut timer) = slot.as_pin_mut() else {
+            unreachable!()
+        };
+        if timer.deadline() != at {
+            timer.as_mut().reset(at);
+        }
+        tokio::task::unconstrained(timer).await;
     }
 }
 
@@ -125,7 +152,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn timer_follows_replaced_and_cleared_deadlines_across_selects() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut timer = DeadlineTimer::default();
+        assert!(timer.wait(Some(at(1))).now_or_never().is_none());
+        assert!(timer.wait(Some(at(4))).now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(timer.wait(Some(at(4))).now_or_never().is_none());
+        timer.wait(Some(at(3))).await;
+        assert_eq!(Instant::now(), at(3));
+        assert!(timer.wait(Some(at(4))).now_or_never().is_none());
+        assert!(timer.wait(None).now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(timer.wait(None).now_or_never().is_none());
+        timer.wait(Some(at(6))).await;
+        assert_eq!(Instant::now(), at(6));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn expiring_table_evicts_in_order_and_respects_touch() {

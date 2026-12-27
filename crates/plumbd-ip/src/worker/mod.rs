@@ -15,7 +15,7 @@ use crate::{
     transmit::Transmit,
 };
 use ahash::AHashMap as HashMap;
-use plumbd_core::{Context as CoreContext, pool::Pool, queue};
+use plumbd_core::{Context as CoreContext, pool::Pool, queue, util::DeadlineTimer};
 pub(crate) use statistics::Slot;
 use statistics::Statistics;
 pub use statistics::{IpStatistics, IpWorkerMetrics};
@@ -797,41 +797,6 @@ async fn yield_to_peer() {
     .await;
 }
 
-struct ArmedSleep {
-    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
-    armed: Option<Instant>,
-}
-
-impl ArmedSleep {
-    fn new() -> Self {
-        Self {
-            sleep: Box::pin(tokio::time::sleep_until(Instant::now())),
-            armed: None,
-        }
-    }
-
-    fn arm(&mut self, next: Option<Instant>) {
-        if next != self.armed {
-            self.armed = next;
-            if let Some(at) = next {
-                self.sleep.as_mut().reset(at);
-            }
-        }
-    }
-
-    fn is_armed(&self) -> bool {
-        self.armed.is_some()
-    }
-
-    fn disarm(&mut self) {
-        self.armed = None;
-    }
-
-    async fn wait(&mut self) {
-        self.sleep.as_mut().await;
-    }
-}
-
 pub(crate) async fn dispatch<R: PacketReceive>(
     id: usize,
     mut device: R,
@@ -886,8 +851,8 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     let output = worker.output.clone();
     let writable = output.reserve(0);
     let mut requested = None;
-    let mut expiry_sleep = ArmedSleep::new();
-    let mut tcp_sleep = ArmedSleep::new();
+    let mut expiry_sleep = DeadlineTimer::default();
+    let mut tcp_sleep = DeadlineTimer::default();
     let updates = changed(worker.routes.subscribe());
     let admission = worker.context.admission.clone();
     let stopping = admission.cancelled();
@@ -909,8 +874,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             tokio::task::yield_now().await;
             turns = 0;
         }
-        expiry_sleep.arm(decoder.deadline());
-        tcp_sleep.arm(worker.timers.first_key_value().map(|(&(at, _), _)| at));
+        let tcp_deadline = worker.timers.first_key_value().map(|(&(at, _), _)| at);
         let blocked = worker.blocked.min_bytes();
         if blocked != requested {
             writable.set(output.reserve(blocked.unwrap_or_default()));
@@ -952,8 +916,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 worker.begin_stopping();
                 continue;
             },
-            () = expiry_sleep.wait(), if expiry_sleep.is_armed() => {
-                expiry_sleep.disarm();
+            () = expiry_sleep.wait(decoder.deadline()) => {
                 decoder.expire(Instant::now());
                 continue;
             },
@@ -971,8 +934,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 continue;
             },
-            () = tcp_sleep.wait(), if tcp_sleep.is_armed() => {
-                tcp_sleep.disarm();
+            () = tcp_sleep.wait(tcp_deadline) => {
                 let now = Instant::now();
                 for _ in 0..32 {
                     let Some(entry) = worker.timers.first_entry() else {

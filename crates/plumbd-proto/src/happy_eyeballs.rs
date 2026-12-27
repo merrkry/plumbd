@@ -611,9 +611,7 @@ where
     let mut in_flight: FuturesUnordered<BoxFuture<'static, Result<TcpConn>>> =
         FuturesUnordered::new();
 
-    let timer = tokio::time::sleep(ATTEMPT_DELAY);
-    tokio::pin!(timer);
-    let mut armed: Option<tokio::time::Instant> = None;
+    let mut timer = plumbd_core::util::DeadlineTimer::default();
 
     let spawn_attempt =
         |ip: IpAddr, in_flight: &mut FuturesUnordered<BoxFuture<'static, Result<TcpConn>>>| {
@@ -644,13 +642,6 @@ where
             NextStep::Done => break Err(state.into_error(&host)),
             NextStep::Wait(deadline) => deadline,
         };
-        if let Some(at) = deadline
-            && armed != Some(at)
-        {
-            timer.as_mut().reset(at);
-            armed = Some(at);
-        }
-
         tokio::select! {
             biased;
             cause = dial_ctx.cancelled() => break Err(CoreError::Cancelled(cause)),
@@ -669,8 +660,7 @@ where
             event = resolve_stream.next(), if !state.resolve_done => {
                 state.on_resolve_event(event);
             }
-            () = &mut timer, if deadline.is_some() => {
-                armed = None;
+            () = timer.wait(deadline) => {
                 if let Some(ip) = state.on_timer(tokio::time::Instant::now(), in_flight.len()) {
                     spawn_attempt(ip, &mut in_flight);
                 }

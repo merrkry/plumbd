@@ -521,6 +521,7 @@ async fn serve_udp_datagrams(
     let (event_tx, mut event_rx) = mpsc::channel::<UdpServerEvent>(256);
     let mut next_gen: u64 = 0;
 
+    let mut expiry = plumbd_core::util::DeadlineTimer::default();
     let exit_cause = loop {
         if conn_ctx.is_cancelled() {
             break CancelCause::Aborted;
@@ -529,18 +530,10 @@ async fn serve_udp_datagrams(
             break CancelCause::Draining;
         }
 
-        let next_expiry = flows.next_expiry();
-        let sleep_expiry = async {
-            match next_expiry {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
-
         tokio::select! {
             _ = conn_ctx.cancelled() => break CancelCause::Aborted,
             _ = admission.cancelled() => break CancelCause::Draining,
-            () = sleep_expiry => {
+            () = expiry.wait(flows.next_expiry()) => {
                 for (_, f) in flows.evict_expired(Instant::now()) {
                     f.cancel.cancel_with(CancelCause::DeadlineExceeded);
                 }

@@ -976,12 +976,11 @@ async fn run_server_reader(
 ) {
     let recv_budget = Arc::new(Semaphore::new(RECEIVE_BUDGET_BYTES));
     let mut last_sid: u32 = 0;
-    let mut idle_deadline: Option<Instant> = Some(Instant::now() + SERVER_IDLE_TIMEOUT);
+    let mut idle_deadline = None;
+    let mut idle_sleep = plumbd_core::util::DeadlineTimer::default();
 
     let close_reason: Option<String> = loop {
         let state_notified = shared.state_notify.notified();
-        tokio::pin!(state_notified);
-        state_notified.as_mut().enable();
 
         if shared.tables.lock().streams.is_empty() {
             if idle_deadline.is_none() {
@@ -991,16 +990,10 @@ async fn run_server_reader(
             idle_deadline = None;
         }
 
-        let idle_sleep = async {
-            match idle_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
         let frame = tokio::select! {
             biased;
-            () = idle_sleep => break Some("AnyTLS server idle timeout".into()),
-            () = &mut state_notified => continue,
+            () = idle_sleep.wait(idle_deadline) => break Some("AnyTLS server idle timeout".into()),
+            () = state_notified => continue,
             res = frames.read_next() => match res {
                 Ok(Some(f)) => f,
                 Ok(None) => break Some("AnyTLS client closed connection".into()),
