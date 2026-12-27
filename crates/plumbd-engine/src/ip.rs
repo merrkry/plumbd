@@ -96,10 +96,7 @@ impl<I: Attachable> Attached<I> {
         let stack = self.owner.get().ok_or(EngineError::Closed)?.upgrade()?;
         let state = stack.get()?;
         let dialer = state.sockets.dialer(self.id).map_err(CoreError::Io)?;
-        state
-            .engine()?
-            .registry
-            .stack_outbound(stack.graceful(), dialer)
+        state.engine()?.registry.stack_outbound(&stack, dialer)
     }
 }
 
@@ -238,7 +235,7 @@ impl IpStack {
         stack
             .engine()?
             .registry
-            .stack_outbound(self.graceful(), stack.sockets.routed_dialer())
+            .stack_outbound(self, stack.sockets.routed_dialer())
     }
 
     /// Return an independent, editable snapshot of the explicit configuration.

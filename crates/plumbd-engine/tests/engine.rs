@@ -685,20 +685,19 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     let _client = TcpStream::connect(listen_addr).await.unwrap();
     entered_rx.await.unwrap();
 
-    // Start an unbounded drain first, then impose a 50ms deadline from a second caller.
-    let mut phases = engine.phase_subscribe();
-    let unbounded = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.drain(None).await }
-    });
-    phases
-        .wait_for(|p| *p == EnginePhase::Draining)
-        .await
-        .unwrap();
+    // The first poll closes entry points even before the shutdown task runs.
+    let mut unbounded = std::pin::pin!(engine.drain(None));
+    tokio::select! {
+        biased;
+        result = &mut unbounded => panic!("stalled route drained early: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(engine.phase(), EnginePhase::Draining);
+    assert!(!inbound.is_admitting());
 
-    let bounded_outcome = engine.drain(Some(Duration::from_millis(50))).await;
+    let bounded_outcome = engine.drain(Some(Duration::ZERO)).await;
     assert_eq!(bounded_outcome, ShutdownOutcome::Aborted);
-    assert_eq!(unbounded.await.unwrap(), ShutdownOutcome::Aborted);
+    assert_eq!(unbounded.await, ShutdownOutcome::Aborted);
 }
 
 #[tokio::test]

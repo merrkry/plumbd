@@ -10,12 +10,15 @@ mod ice;
 use bytes::Bytes;
 use common::{single_link_stack, spawn_tcp_echo, spawn_udp_echo};
 
-use plumbd_core::{DefaultPlatformHost, Endpoint, ShutdownOutcome};
+use plumbd_core::{
+    ConnState, Context, DefaultPlatformHost, Endpoint, IncomingTcp, ResolveStream, Resolver,
+    ShutdownOutcome, UdpFlow,
+};
 #[cfg(unix)]
 use plumbd_core::{PlatformHost, TunAddress, TunConfig};
 use plumbd_engine::{
-    Engine, EngineError, IpCidr, IpInterface, Relay, Route, RouteTable, Routing, Rule, Server,
-    SessionOrigin, TableId, Transports,
+    Engine, EngineError, Handlers, IpCidr, IpInterface, IpStack, Outbound, OutboundSpec, Outcome,
+    Relay, Route, RouteTable, Routing, Rule, Server, SessionOrigin, TableId, Transports,
 };
 use plumbd_ip::memory;
 use plumbd_netstack::{
@@ -262,6 +265,9 @@ async fn engine_drain_allows_an_admitted_connection_to_use_the_stack() {
     let ctx = plumbd_core::Context::background();
     let target = Endpoint::Ip("192.0.2.2:53".parse().unwrap());
     let conn = out.dial_udp(&ctx, &target).await.unwrap();
+    let owner = conn.lease_ctx().unwrap().clone();
+    let (other, _, mut other_peer) = local_stack(&engine);
+    let fallback = other.outbound().unwrap();
     let draining = tokio::spawn({
         let engine = engine.clone();
         async move { engine.drain(None).await }
@@ -277,8 +283,105 @@ async fn engine_drain_allows_an_admitted_connection_to_use_the_stack() {
         decode_ipv4_udp(&peer.0.recv().await.unwrap()).2,
         b"admitted"
     );
-    drop(flow);
+    // An admitted call can still select a network created after the call began.
+    let mut retry = fallback
+        .dial_udp(&owner, &target)
+        .await
+        .unwrap()
+        .into_datapath(&owner)
+        .await
+        .unwrap();
+    retry.send(Bytes::from_static(b"retry")).await.unwrap();
+    assert_eq!(
+        decode_ipv4_udp(&other_peer.0.recv().await.unwrap()).2,
+        b"retry"
+    );
+    drop((retry, flow));
     assert_eq!(draining.await.unwrap(), ShutdownOutcome::Drained);
+    assert_eq!(engine.resource_count(), 0);
+}
+
+fn resolving_stack(engine: &Engine) -> (IpStack, Outbound, memory::Interface) {
+    struct Peer;
+    impl Resolver for Peer {
+        fn resolve(&self, _: &Context, host: &str) -> ResolveStream {
+            assert_eq!(host, "peer.test");
+            ResolveStream::from_ips(vec![[192, 0, 2, 2].into()])
+        }
+    }
+
+    let (stack, _, peer) = local_stack(engine);
+    let outbound = engine
+        .create_outbound(OutboundSpec::Resolve {
+            resolver: engine.create_resolver(Arc::new(Peer)).unwrap(),
+            carrier: stack.outbound().unwrap(),
+        })
+        .unwrap();
+    (stack, outbound, peer)
+}
+
+#[tokio::test]
+async fn engine_drain_preserves_lazy_tcp_returned_by_a_handler() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (_stack, outbound, link) = resolving_stack(&engine);
+    let peer = Engine::new(Arc::new(DefaultPlatformHost));
+    let remote = ([192, 0, 2, 2], 443).into();
+    let (server, _) = single_link_stack(&peer, IpInterface::new("peer", 1500, vec![link]), remote);
+    let listener = server.bind_tcp(remote).unwrap().listen().unwrap();
+    let ctx = Context::background();
+    let (_client, stream) = tokio::io::duplex(128);
+    let mut incoming =
+        IncomingTcp::accepted(None, Endpoint::domain("peer.test", 443), Box::pin(stream));
+    let handler = engine
+        .create_handler(Handlers::Tcp(Arc::new(Relay::new(outbound.clone()))))
+        .unwrap();
+    let Outcome::Relay(conn) = engine
+        .handle_tcp(&ctx, handler, &mut incoming)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a relay");
+    };
+    let (outcome, ()) = tokio::join!(engine.drain(None), async {
+        outbound.pool_invalidated().await;
+        assert_eq!(conn.state(), ConnState::Lazy);
+        let mut stream = conn.into_datapath(&ctx).await.unwrap();
+        stream.write_all(b"tcp").await.unwrap();
+        let mut accepted = listener.accept().await.unwrap();
+        let mut buf = [0; 3];
+        accepted.stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"tcp");
+    });
+    assert_eq!(outcome, ShutdownOutcome::Drained);
+    assert_eq!(engine.resource_count(), 0);
+    peer.abort().await;
+}
+
+#[tokio::test]
+async fn engine_drain_preserves_lazy_udp_returned_by_a_handler() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let (_stack, outbound, mut peer) = resolving_stack(&engine);
+    let ctx = Context::background();
+    let (mut incoming, _other) = UdpFlow::pair(4096);
+    let relay = Relay::new(outbound.clone());
+    let target = Endpoint::domain("peer.test", 53);
+    let Outcome::Relay(conn) = engine
+        .handle_udp(&ctx, relay, None, target, &mut incoming)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a relay");
+    };
+    let (outcome, ()) = tokio::join!(engine.drain(None), async {
+        outbound.pool_invalidated().await;
+        assert_eq!(conn.state(), ConnState::Lazy);
+        let mut flow = conn.into_datapath(&ctx).await.unwrap();
+        flow.send(Bytes::from_static(b"udp")).await.unwrap();
+        let (_, target, payload) = decode_ipv4_udp(&peer.0.recv().await.unwrap());
+        assert_eq!(target, ([192, 0, 2, 2], 53).into());
+        assert_eq!(payload, b"udp");
+    });
+    assert_eq!(outcome, ShutdownOutcome::Drained);
     assert_eq!(engine.resource_count(), 0);
 }
 

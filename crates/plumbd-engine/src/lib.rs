@@ -187,15 +187,16 @@ impl Engine {
     pub fn new(platform: Arc<dyn PlatformHost>) -> Self {
         let (root, root_cancel) = Context::root();
         let (phase, _) = watch::channel(EnginePhase::Running);
+        let registry = Registry::new(root.clone());
         let inner = Arc::new(EngineInner {
-            registry: Registry::new(root.clone()),
+            sessions: Arc::new(SessionRegistry::new(registry.handler_work.clone())),
+            registry,
             internal: Graceful::new(&root),
             root,
             root_cancel,
             platform,
             phase,
             shutdown: ShutdownController::default(),
-            sessions: Arc::new(SessionRegistry::new()),
             dns: Default::default(),
         });
         Self { inner }
@@ -318,8 +319,8 @@ impl Engine {
         self.inner.registry.reset_pools();
     }
 
-    /// Drain entry points before services. An earlier timeout tightens an
-    /// in-progress drain, escalating to abort when the deadline expires.
+    /// Stop new entry point work on the first poll. Services stay available
+    /// to accepted requests. An earlier timeout tightens an in-progress drain.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
         self.inner.shutdown(ShutdownRequest::drain(timeout)).await
     }
@@ -789,14 +790,6 @@ impl EngineInner {
         self.registry.service(graceful, dialer, pool)
     }
 
-    async fn drain_inputs(&self) {
-        self.internal.begin_drain();
-        tokio::join!(
-            self.internal.work().wait(),
-            self.registry.drain_tier(ResourceTier::EntryPoint)
-        );
-    }
-
     fn advance_phase(&self, target: EnginePhase) {
         self.phase.send_if_modified(|current| {
             if target.rank() > current.rank() {
@@ -811,16 +804,25 @@ impl EngineInner {
 
     async fn shutdown(self: &Arc<Self>, request: ShutdownRequest) -> ShutdownOutcome {
         self.registry.stop_accepting();
-        self.advance_phase(match request {
-            ShutdownRequest::Drain(_) => EnginePhase::Draining,
-            ShutdownRequest::Abort => EnginePhase::Aborting,
-        });
+        let inputs = match request {
+            ShutdownRequest::Drain(_) => {
+                self.advance_phase(EnginePhase::Draining);
+                self.internal.begin_drain();
+                Some(self.registry.begin_drain(ResourceTier::EntryPoint))
+            }
+            ShutdownRequest::Abort => {
+                self.advance_phase(EnginePhase::Aborting);
+                None
+            }
+        };
 
         let engine = self.clone();
         self.shutdown
             .run(request, move |drain| async move {
                 let orderly = async {
-                    engine.drain_inputs().await;
+                    if let Some(inputs) = inputs {
+                        tokio::join!(engine.internal.work().wait(), inputs);
+                    }
                     engine.registry.drain_services().await;
                 };
                 let outcome = match drain.run(orderly).await {

@@ -2,6 +2,7 @@ use crate::{
     DnsTarget, EngineError, HandlerBinding, Handlers, Outcome, Result, SessionDecision, SessionEnd,
     SessionInfo, SessionOrigin,
     handler::Session,
+    resources::Call,
     sessions::{SessionGuard, SessionRegistry},
 };
 use plumbd_core::{
@@ -149,7 +150,13 @@ impl EngineInboundHandler {
             Session<'a, C>,
         ) -> Result<BoxFuture<'a, Result<Outcome<O>>>>,
     {
-        let call = self.handlers.acquire(&session.ctx)?;
+        let call = match &self.handlers {
+            HandlerBinding::Inline(handlers) => Call {
+                value: handlers.clone(),
+                operation: self.sessions.handler_work.operation_for(&session.ctx)?,
+            },
+            HandlerBinding::Registered(handler) => handler.call(&session.ctx)?,
+        };
         let fut = invoke(
             &call.value,
             Session {

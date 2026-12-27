@@ -486,10 +486,29 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     assert_eq!(&reply[..], &payload[..]);
     drop(udp);
 
-    assert_eq!(
-        cli_engine.drain(Some(Duration::from_secs(3))).await,
-        ShutdownOutcome::Drained
-    );
+    // The outer lazy handle has been admitted, but hasn't yet asked Hysteria 2
+    // for a carrier. Engine drain must still allow that nested call.
+    let outer = cli_engine
+        .create_outbound(OutboundSpec::Socks5 {
+            server: Endpoint::Ip(socks_addr),
+            credentials: None,
+            carrier: fresh.clone(),
+        })
+        .unwrap();
+    let target = Endpoint::Ip(tcp_echo);
+    let admitted = outer.dial_tcp(&ctx, &target).await.unwrap();
+    let stopped_pooling = fresh.pool_invalidated();
+    let (outcome, ()) = tokio::join!(cli_engine.drain(Some(Duration::from_secs(3))), async {
+        stopped_pooling.await;
+        assert!(matches!(
+            fresh.dial_tcp(&ctx, &target).await,
+            Err(plumbd_engine::EngineError::Closed)
+        ));
+        let mut stream = admitted.into_datapath(&ctx).await.unwrap();
+        stream.write_u8(91).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 91);
+    });
+    assert_eq!(outcome, ShutdownOutcome::Drained);
     assert_eq!(
         srv_engine.drain(Some(Duration::from_secs(3))).await,
         ShutdownOutcome::Drained
