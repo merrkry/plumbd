@@ -1292,6 +1292,28 @@ impl Resolver for LocalResolver {
 }
 
 #[tokio::test]
+async fn abort_revokes_work_on_the_first_poll_even_if_the_waiter_leaves() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine.system().outbound().unwrap();
+    let ctx = Context::background();
+    let target = Endpoint::Ip("127.0.0.1:9".parse().unwrap());
+    let retained = outbound.dial_tcp(&ctx, &target).await.unwrap();
+    assert_eq!(retained.state(), ConnState::Lazy);
+    tokio::select! {
+        biased;
+        () = engine.abort() => {}
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(retained.state(), ConnState::Closed);
+    assert!(matches!(
+        outbound.dial_tcp(&ctx, &target).await,
+        Err(EngineError::Closed)
+    ));
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Aborted);
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
 async fn abort_releases_the_dependencies_of_unopened_connections() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let outbound = engine

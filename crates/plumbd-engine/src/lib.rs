@@ -323,7 +323,7 @@ impl Engine {
         self.inner.shutdown(ShutdownRequest::drain(timeout)).await
     }
 
-    /// Immediately abort all resources and wait for every task to finish.
+    /// Revoke all resources on the first poll and wait for teardown to finish.
     pub async fn abort(&self) {
         let _ = self.inner.shutdown(ShutdownRequest::Abort).await;
     }
@@ -800,6 +800,11 @@ impl EngineInner {
         });
     }
 
+    fn begin_abort(&self, cause: CancelCause) {
+        self.advance_phase(EnginePhase::Aborting);
+        self.root.cancel_with(cause);
+    }
+
     async fn shutdown(self: &Arc<Self>, request: ShutdownRequest) -> ShutdownOutcome {
         self.registry.stop_accepting();
         let mut inputs = match request {
@@ -809,7 +814,7 @@ impl EngineInner {
                 Some(self.registry.begin_drain(ResourceTier::EntryPoint))
             }
             ShutdownRequest::Abort => {
-                self.advance_phase(EnginePhase::Aborting);
+                self.begin_abort(CancelCause::Aborted);
                 None
             }
         };
@@ -825,19 +830,21 @@ impl EngineInner {
                         }
                         engine.registry.drain_services().await;
                     };
-                    let outcome = match drain.run(orderly).await {
-                        Ok(()) => ShutdownOutcome::Drained,
-                        Err(cause) => {
-                            if cause == CancelCause::DeadlineExceeded {
-                                let snapshot = engine.registry.snapshot(*engine.phase.borrow());
-                                snapshot.warn_pending_work();
-                            }
-                            engine.advance_phase(EnginePhase::Aborting);
-                            engine.root.cancel_with(cause);
-                            engine.root.ctx().wait().await;
-                            debug_assert_eq!(engine.registry.resource_count(), 0);
-                            ShutdownOutcome::Aborted
+                    if let Err(cause) = drain.run(orderly).await {
+                        if cause == CancelCause::DeadlineExceeded {
+                            let snapshot = engine.registry.snapshot(*engine.phase.borrow());
+                            snapshot.warn_pending_work();
                         }
+                        engine.begin_abort(cause);
+                    }
+                    // A concurrent abort can finish the last operation before
+                    // this driver observes the request.
+                    let outcome = if engine.root.ctx().is_cancelled() {
+                        engine.root.ctx().wait().await;
+                        debug_assert_eq!(engine.registry.resource_count(), 0);
+                        ShutdownOutcome::Aborted
+                    } else {
+                        ShutdownOutcome::Drained
                     };
                     engine.advance_phase(EnginePhase::Stopped);
                     outcome

@@ -198,11 +198,9 @@ impl Graceful {
         self.0.admission.cancel_with(CancelCause::Draining);
     }
 
-    async fn shutdown(&self, request: ShutdownRequest) -> ShutdownOutcome {
-        self.0.admission.cancel_with(match request {
-            ShutdownRequest::Drain(_) => CancelCause::Draining,
-            ShutdownRequest::Abort => CancelCause::Aborted,
-        });
+    pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
+        let request = ShutdownRequest::drain(timeout);
+        self.begin_drain();
         self.0
             .shutdown
             .run(request, |drain| {
@@ -222,12 +220,10 @@ impl Graceful {
             .await
     }
 
-    pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.shutdown(ShutdownRequest::drain(timeout)).await
-    }
-
+    /// Revoke all work on the first poll. Only joining cleanup can suspend.
     pub async fn abort(&self) {
-        self.shutdown(ShutdownRequest::Abort).await;
+        self.0.work.cancel_with(CancelCause::Aborted);
+        self.work().wait().await;
     }
 }
 
@@ -310,6 +306,17 @@ mod tests {
         let outcome = graceful.drain(Some(Duration::from_secs(2))).await;
         assert_eq!(outcome, ShutdownOutcome::Aborted);
         released_rx.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_revokes_work_on_the_first_poll_even_if_the_waiter_leaves() {
+        let scope = Graceful::new(&Context::background());
+        let guard = scope.try_admit().unwrap();
+        assert!(scope.abort().now_or_never().is_none());
+        assert_eq!(scope.work().cause(), Some(CancelCause::Aborted));
+        assert!(matches!(scope.try_admit(), Err(CancelCause::Aborted)));
+        drop(guard);
+        assert_eq!(scope.drain(None).await, ShutdownOutcome::Aborted);
     }
 
     #[tokio::test]
