@@ -9,7 +9,7 @@ use crate::{
     worker::{Forwarded, IpStatistics, Slot},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use plumbd_core::{BoxFuture, Context, InboundHandler, TcpCongestionControl, queue};
+use plumbd_core::{BoxFuture, CancelCause, Context, InboundHandler, TcpCongestionControl, queue};
 use std::{
     io,
     num::NonZeroU64,
@@ -391,6 +391,7 @@ impl IpStack {
         work: Context,
     ) -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static> {
         let (work, cancel) = work.child();
+        let stop = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
         let mut tasks = FuturesUnordered::new();
         let drained = Arc::new(tokio::sync::Barrier::new(self.interfaces.len()));
         for (index, (interface, inputs)) in self.interfaces.into_iter().zip(self.inputs).enumerate()
@@ -416,11 +417,12 @@ impl IpStack {
         // Only receive workers retain senders, so transmitters drain on shutdown.
         drop(self.ports);
         Ok(async move {
+            let _stop = stop;
             let mut result = Ok(());
             while let Some(done) = tasks.next().await {
                 if done.is_err() && result.is_ok() {
                     result = done;
-                    cancel.cancel_with(plumbd_core::CancelCause::Aborted);
+                    cancel.cancel_with(CancelCause::Aborted);
                 }
             }
             result

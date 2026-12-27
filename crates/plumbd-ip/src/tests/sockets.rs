@@ -467,14 +467,16 @@ async fn udp_backpressure_recovers_and_shutdown_wakes_the_sender() {
         }
         let send = socket.send_to(&data, flow.source);
         tokio::pin!(send);
+        let (waker, woken) = wake_probe();
         assert!(
             send.as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .poll(&mut std::task::Context::from_waker(&waker))
                 .is_pending()
         );
         if abort {
             drop(stack);
-            assert!(send.await.is_err());
+            assert!(woken());
+            assert_eq!(send.await.unwrap_err().kind(), ErrorKind::NotConnected);
         } else {
             let (_, running) = run(stack);
             let consume = async {
@@ -541,10 +543,23 @@ async fn abort_wakes_an_active_open_and_an_idle_listener() {
     let open = tokio::spawn(async move { dialer.connect(flow.source).await });
     let (_, syn) = parse_tcp_frame(&wire.recv().await.unwrap());
     assert_eq!(syn.control, TcpControl::Syn);
+    let (waker, woken) = wake_probe();
+    let mut accept = std::pin::pin!(listener.accept());
+    assert!(
+        accept
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
     running.scope.abort().await;
     running.task.await.unwrap().unwrap();
     assert!(open.await.unwrap().is_err());
-    assert!(listener.accept().await.is_err());
+    assert!(woken());
+    assert!(
+        accept
+            .await
+            .is_err_and(|e| e.kind() == ErrorKind::NotConnected)
+    );
 }
 
 #[tokio::test]

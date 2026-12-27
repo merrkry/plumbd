@@ -32,6 +32,21 @@ use tokio::{
     time::Instant,
 };
 
+pub(crate) fn wake_probe() -> (std::task::Waker, impl Fn() -> bool) {
+    #[derive(Default)]
+    struct Flag(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let flag = Arc::new(Flag::default());
+    (flag.clone().into(), move || {
+        flag.0.swap(false, Ordering::Relaxed)
+    })
+}
+
 struct Running {
     router: crate::Router,
     scope: Graceful,
@@ -62,6 +77,96 @@ impl Running {
             plumbd_core::ShutdownOutcome::Drained
         );
         self.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn abandoning_startup_cancels_work_started_by_an_interface() {
+    for fail_start in [true, false] {
+        let (parent, _cancel) = Context::root();
+        let (tx, started) = tokio::sync::oneshot::channel();
+        let first = IpInterface::open("first", 1280, move |_, work| {
+            let task = work.spawn(std::future::pending::<()>()).unwrap();
+            tx.send((work.clone(), task)).unwrap();
+            Ok(memory::pair(1).0)
+        });
+        let mut interfaces = vec![first];
+        if fail_start {
+            interfaces.push(IpInterface::open("second", 1280, |_, _| {
+                Err::<memory::Interface, _>(std::io::ErrorKind::AddrInUse.into())
+            }));
+        }
+        let stack = IpStack::new(interfaces).unwrap();
+        let startup = stack.start(parent.clone(), parent.clone());
+        if fail_start {
+            assert!(startup.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse));
+        } else {
+            drop(startup.unwrap());
+        }
+        let (work, task) = started.await.unwrap();
+        assert!(work.is_cancelled(), "fail_start={fail_start}");
+        assert!(!parent.is_cancelled());
+        assert_eq!(task.await.unwrap(), Err(CancelCause::Cancelled));
+        parent.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_stack_keeps_queue_io_tracked_until_release() {
+    use std::{io, task::Poll};
+    use tokio::sync::{Notify, oneshot};
+
+    struct Writer(Arc<Notify>);
+    impl crate::PacketSend for Writer {
+        fn poll_send(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            unreachable!()
+        }
+
+        fn poll_flush(&mut self, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+            self.0.notify_one();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for (start_tx, dedicated) in [(false, false), (true, false), (true, true)] {
+        let (work, _cancel) = Context::root();
+        let (input, reader) = memory::channel(1);
+        let writer = Arc::new(Notify::new());
+        let queue = (reader, Writer(writer.clone()));
+        let link = if dedicated {
+            IpInterface::dedicated("link".into(), 1280, vec![move || Ok(queue)])
+        } else {
+            IpInterface::new("link", 1280, vec![queue])
+        };
+        let stack = IpStack::new(vec![link]).unwrap();
+        let mut run = Box::pin(stack.start(work.clone(), work.clone()).unwrap());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        if start_tx {
+            writer.notified().await;
+        }
+        let weak = Arc::downgrade(&writer);
+        drop(writer);
+        drop(run);
+
+        // JoinSet aborts its tasks on drop. Check at the instant work reaches
+        // zero, before the runtime can run any more pending destructors.
+        let (tx, idle) = oneshot::channel();
+        work.after_idle(move || {
+            let reader_gone = input
+                .try_send(Bytes::new())
+                .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
+            tx.send((reader_gone, weak.upgrade().is_none())).unwrap();
+        });
+        assert_eq!(
+            idle.await.unwrap(),
+            (true, true),
+            "start_tx={start_tx} dedicated={dedicated}"
+        );
     }
 }
 

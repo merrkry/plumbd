@@ -144,6 +144,14 @@ impl IpSockets {
         self.0.upgrade().ok_or_else(closed)
     }
 
+    fn unbind<T>(&self, remove: impl FnOnce(&mut Bindings) -> Option<T>) {
+        if let Ok(ports) = self.ports() {
+            let binding = ports.bindings.lock().as_mut().and_then(remove);
+            // Closing a queue can wake a task that needs the port table.
+            drop(binding);
+        }
+    }
+
     fn link(&self, ip: IpAddr) -> io::Result<usize> {
         self.ports()?
             .router
@@ -298,11 +306,8 @@ impl TcpSocket {
 
 impl Drop for TcpSocket {
     fn drop(&mut self) {
-        if let Ok(ports) = self.sockets.ports()
-            && let Some(bindings) = ports.bindings.lock().as_mut()
-        {
-            bindings.tcp.remove(&self.local);
-        }
+        self.sockets
+            .unbind(|bindings| bindings.tcp.remove(&self.local));
     }
 }
 
@@ -452,4 +457,41 @@ impl AnyDialer for IpDialer {
     fn as_ip_udp(&self) -> Option<&dyn UdpDialer<SocketAddr>> {
         Some(self)
     }
+}
+
+#[test]
+fn closing_sockets_releases_the_port_table_before_waking_waiters() {
+    struct Probe {
+        ports: Arc<Ports>,
+        unlocked: Mutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            // A synchronous waker can immediately attempt to bind another port.
+            self.unlocked
+                .lock()
+                .push(self.ports.bindings.try_lock().is_some());
+        }
+    }
+
+    let probe = Arc::new(Probe {
+        ports: Arc::new(Ports::new(Vec::new(), crate::Router::new(Arc::new([])))),
+        unlocked: Mutex::default(),
+    });
+    let sockets = IpSockets::new(&probe.ports);
+    let waker = std::task::Waker::from(probe.clone());
+    let mut cx = TaskContext::from_waker(&waker);
+    let local = "127.0.0.1:8080".parse().unwrap();
+    let mut listener = sockets.reserve_tcp(local).unwrap().listen().unwrap();
+    assert!(listener.poll_accept_stream(&mut cx).is_pending());
+    drop(listener);
+    let udp = sockets.udp(None, local, None).unwrap();
+    let mut buf = [0; 1];
+    assert!(
+        udp.poll_recv_from(&mut cx, &mut tokio::io::ReadBuf::new(&mut buf))
+            .is_pending()
+    );
+    drop(udp);
+    assert_eq!(*probe.unlocked.lock(), [true, true]);
 }

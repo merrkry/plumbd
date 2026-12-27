@@ -246,20 +246,18 @@ impl Worker {
             };
             let task_activity = activity.clone();
             let task_cancel = flow_cancel.clone();
-            let driver_cancel = flow_cancel.clone();
-            let handler_cancel = flow_cancel.clone();
-            let flow_ctx_watch = flow_ctx.clone();
-            let handler_fut = handler.handle_udp(
+            let cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+            let mut handler_fut = handler.handle_udp(
                 &flow_ctx,
                 Some(flow.source),
                 Endpoint::Ip(flow.destination),
                 inbound_flow,
             );
             if flow_ctx
-                .spawn_unaborted(async move {
+                .spawn(async move {
                     let _claim = claim;
                     let _completion = completion;
-                    let _cancel_on_drop = task_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    let _cancel_on_drop = cancel_on_drop;
                     let reply_activity = task_activity.clone();
                     let replies = async {
                         udp_replies(flow, reply_rx, output, reply_activity).await;
@@ -267,26 +265,16 @@ impl Worker {
                             std::future::pending::<()>().await;
                         }
                     };
-                    let driver = async {
-                        tokio::select! {
-                            biased;
-                            _ = flow_ctx_watch.cancelled() => {}
-                            _ = admission.cancelled() => {
-                                driver_cancel.cancel_with(CancelCause::Draining);
-                            }
-                            () = task_activity.until_idle(idle_timeout) => {
-                                driver_cancel.cancel_with(CancelCause::DeadlineExceeded);
-                            }
-                            () = replies => {
-                                driver_cancel.cancel_with(CancelCause::Cancelled);
-                            }
+                    // Set the cause before dropping the handler's direct handoff.
+                    tokio::select! {
+                        biased;
+                        _ = admission.cancelled() => task_cancel.cancel_with(CancelCause::Draining),
+                        () = task_activity.until_idle(idle_timeout) => {
+                            task_cancel.cancel_with(CancelCause::DeadlineExceeded);
                         }
-                    };
-                    let handler_task = async {
-                        handler_fut.await;
-                        handler_cancel.cancel_with(CancelCause::Cancelled);
-                    };
-                    tokio::join!(handler_task, driver);
+                        () = &mut handler_fut => {}
+                        () = replies => {}
+                    }
                 })
                 .is_err()
             {

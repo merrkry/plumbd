@@ -74,6 +74,51 @@ impl InboundHandler for Handler {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_expiry_releases_a_handler_waiting_for_another_datagram() {
+    struct Reader(mpsc::UnboundedSender<Context>);
+    impl InboundHandler for Reader {
+        fn handle_tcp(&self, _: &Context, _: plumbd_core::IncomingTcp) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+
+        fn handle_udp(
+            &self,
+            ctx: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            mut flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            let opened = self.0.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                assert_eq!(flow.recv().await.unwrap(), b"first"[..]);
+                opened.send(ctx).unwrap();
+                let _ = flow.recv().await;
+            })
+        }
+    }
+
+    let ((_, input), queue) = memory::pair(1);
+    let (opened, mut sessions) = mpsc::unbounded_channel();
+    let stack = IpStack::new(vec![IpInterface::new("memory", 1500, vec![queue])]).unwrap();
+    let handler: crate::Handler = Arc::new(Reader(opened));
+    stack
+        .router()
+        .apply(&Routing::intercept_all(handler))
+        .unwrap();
+    let running = Running::start(stack);
+    let flow = test_flow(false, 42000, 3478);
+    let frame = udp::Encoder::new(1500, 1)
+        .encode(flow.source, flow.destination, b"first")
+        .unwrap();
+    input.send(frame[0].clone()).await.unwrap();
+    let ctx = sessions.recv().await.unwrap();
+    assert_eq!(ctx.cancelled().await, CancelCause::DeadlineExceeded);
+    assert_eq!(ctx.active_work(), 0);
+    running.drain().await;
+}
+
 #[tokio::test]
 async fn paired_interfaces_reassemble_both_ways_and_report_peer_shutdown() {
     let (root, _cancel) = Context::root();

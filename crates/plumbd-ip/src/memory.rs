@@ -312,24 +312,12 @@ async fn partial_batch_preserves_fifo_and_drains_after_last_writer() {
 }
 
 #[test]
-fn closing_the_link_wakes_all_waiting_writers_and_the_last_reader() {
-    use std::{
-        sync::atomic::{AtomicBool, Ordering},
-        task::Wake,
-    };
-    #[derive(Default)]
-    struct Wakes(AtomicBool);
-    impl Wake for Wakes {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
-    let (mut tx, rx) = channel(1);
+fn capacity_and_shutdown_wake_waiting_writers_and_eof_wakes_the_reader() {
+    let (mut tx, mut rx) = channel(1);
     let other = tx.clone();
-    let [sender, writer, reader] = std::array::from_fn(|_| Arc::new(Wakes::default()));
-    let [send_waker, write_waker, read_waker] =
-        [&sender, &writer, &reader].map(|w| Waker::from(w.clone()));
+    let (send_waker, sender_woken) = crate::tests::wake_probe();
+    let (write_waker, writer_woken) = crate::tests::wake_probe();
+    let (read_waker, reader_woken) = crate::tests::wake_probe();
     let mut send_cx = Context::from_waker(&send_waker);
     let mut write_cx = Context::from_waker(&write_waker);
     let mut read_cx = Context::from_waker(&read_waker);
@@ -337,9 +325,17 @@ fn closing_the_link_wakes_all_waiting_writers_and_the_last_reader() {
     let mut send = std::pin::pin!(other.send(Bytes::new()));
     assert!(send.as_mut().poll(&mut send_cx).is_pending());
     assert!(tx.poll_send(&mut write_cx, b"full").is_pending());
+    assert!(matches!(rx.poll_packet(&mut read_cx), Poll::Ready(Some(_))));
+    assert!(sender_woken());
+    assert!(writer_woken());
+
+    // A competing sender can take the only slot before either waiter runs.
+    tx.clone().try_send(Bytes::new()).unwrap();
+    assert!(send.as_mut().poll(&mut send_cx).is_pending());
+    assert!(tx.poll_send(&mut write_cx, b"full").is_pending());
     drop(rx);
-    assert!(sender.0.load(Ordering::Relaxed));
-    assert!(writer.0.load(Ordering::Relaxed));
+    assert!(sender_woken());
+    assert!(writer_woken());
     assert!(
         matches!(send.as_mut().poll(&mut send_cx), Poll::Ready(Err(e)) if e.kind()==io::ErrorKind::BrokenPipe)
     );
@@ -353,6 +349,6 @@ fn closing_the_link_wakes_all_waiting_writers_and_the_last_reader() {
     drop(tx);
     assert!(rx.poll_packet(&mut read_cx).is_pending());
     drop(last);
-    assert!(reader.0.load(Ordering::Relaxed));
+    assert!(reader_woken());
     assert!(matches!(rx.poll_packet(&mut read_cx), Poll::Ready(None)));
 }
