@@ -27,7 +27,7 @@ pub use conn::{
 };
 pub use context::{
     CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, Graceful, Operation, ScopedIo,
-    ShutdownController, ShutdownOutcome, ShutdownRequest, WorkGuard,
+    ShutdownController, ShutdownOutcome, ShutdownRequest, ShutdownSignal, WorkGuard,
 };
 pub use dial::{AnyDialer, ConnectionPool, NoTransport, TcpDialer, Transport, UdpDialer};
 pub use endpoint::{DomainEndpoint, Endpoint, TransportProtocol, is_valid_hostname};

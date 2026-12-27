@@ -1,13 +1,14 @@
-//! Unified Go-style structured concurrency: hierarchical cancellation with
-//! cause, deadlines, `after_cancel` hooks (zero parked tasks), work tracking,
-//! cross-tree completion tracking, and unified `Graceful` / `ShutdownController`
-//! (joinable, deadline-tightening, abort-escalating `drain` vs `abort`).
+//! Hierarchical cancellation, cross-resource work tracking and shutdown.
+//! A local timeout bounds one operation. Service shutdown deadlines belong
+//! to the task performing the drain.
 
 mod scoped_io;
 mod shutdown;
 
 pub use scoped_io::ScopedIo;
-pub use shutdown::{Drain, Graceful, ShutdownController, ShutdownOutcome, ShutdownRequest};
+pub use shutdown::{
+    Graceful, ShutdownController, ShutdownOutcome, ShutdownRequest, ShutdownSignal,
+};
 
 use ahash::AHashMap;
 use futures_util::FutureExt;
@@ -27,7 +28,7 @@ use std::{
 };
 use tokio::{
     sync::Notify,
-    task::{AbortHandle, JoinError, JoinHandle},
+    task::{JoinError, JoinHandle},
     time::Instant,
 };
 use tracing::Instrument;
@@ -58,7 +59,6 @@ enum CancelState {
         next_key: u64,
         callbacks: AHashMap<u64, CancelCallback>,
         children: AHashMap<usize, Weak<ContextNode>>,
-        timer_abort: Option<AbortHandle>,
     },
     Cancelled(CancelCause),
 }
@@ -69,7 +69,6 @@ impl CancelState {
             next_key: 1,
             callbacks: AHashMap::new(),
             children: AHashMap::new(),
-            timer_abort: None,
         }
     }
 }
@@ -123,21 +122,12 @@ impl Drop for Cancelling {
 }
 
 impl ContextNode {
-    fn new(
-        parent: Option<Arc<Self>>,
-        extra_trackers: Box<[Arc<Self>]>,
-        cancelled: Option<CancelCause>,
-    ) -> Arc<Self> {
-        let is_cancelled = cancelled.is_some();
-        let state = match cancelled {
-            Some(cause) => CancelState::Cancelled(cause),
-            None => CancelState::active(),
-        };
+    fn new(parent: Option<Arc<Self>>, extra_trackers: Box<[Arc<Self>]>) -> Arc<Self> {
         Arc::new(Self {
             parent,
             extra_trackers,
-            cancelled: AtomicBool::new(is_cancelled),
-            state: Mutex::new(state),
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(CancelState::active()),
             cancel_notify: OnceLock::new(),
             active_work: AtomicUsize::new(0),
             idle_notify: OnceLock::new(),
@@ -146,11 +136,11 @@ impl ContextNode {
     }
 
     fn root() -> Arc<Self> {
-        Self::new(None, Box::new([]), None)
+        Self::new(None, Box::new([]))
     }
 
     fn new_child(parent: &Arc<Self>, extra_trackers: Box<[Arc<Self>]>) -> Arc<Self> {
-        let child = Self::new(Some(parent.clone()), extra_trackers, None);
+        let child = Self::new(Some(parent.clone()), extra_trackers);
         let mut state = parent.state.lock();
         if let CancelState::Active { children, .. } = &mut *state {
             let old = children.insert(child.key(), Arc::downgrade(&child));
@@ -165,11 +155,6 @@ impl ContextNode {
     // The Arc allocation cannot be reused until Drop removes this entry.
     fn key(&self) -> usize {
         std::ptr::from_ref(self).addr()
-    }
-
-    fn new_cancelled_child(parent: &Arc<Self>, fallback_cause: CancelCause) -> Arc<Self> {
-        let cause = Self::chain_cause(parent).unwrap_or(fallback_cause);
-        Self::new(Some(parent.clone()), Box::new([]), Some(cause))
     }
 
     fn ancestors(&self) -> impl Iterator<Item = &Self> {
@@ -284,7 +269,6 @@ impl ContextNode {
             let CancelState::Active {
                 callbacks,
                 children,
-                timer_abort,
                 ..
             } = std::mem::replace(&mut *state, CancelState::Cancelled(cause.clone()))
             else {
@@ -298,9 +282,6 @@ impl ContextNode {
             node.cancelled.store(true, Ordering::SeqCst);
             drop(state);
 
-            if let Some(abort) = timer_abort {
-                abort.abort();
-            }
             if let Some(notify) = node.cancel_notify.get() {
                 notify.notify_waiters();
             }
@@ -332,11 +313,6 @@ fn run_cancel_hook(callback: impl FnOnce(CancelCause), cause: CancelCause) {
 
 impl Drop for ContextNode {
     fn drop(&mut self) {
-        if let CancelState::Active { timer_abort, .. } = self.state.get_mut()
-            && let Some(abort) = timer_abort.take()
-        {
-            abort.abort();
-        }
         if let Some(parent) = &self.parent {
             let mut state = parent.state.lock();
             if let CancelState::Active { children, .. } = &mut *state {
@@ -661,47 +637,6 @@ impl Context {
         })
     }
 
-    pub fn with_timeout(&self, duration: Duration) -> (Self, CancelHandle) {
-        match Instant::now().checked_add(duration) {
-            Some(deadline) => self.with_deadline(deadline),
-            None => self.child(),
-        }
-    }
-
-    pub fn with_deadline(&self, deadline: Instant) -> (Self, CancelHandle) {
-        if deadline <= Instant::now() {
-            let node = ContextNode::new_cancelled_child(&self.node, CancelCause::DeadlineExceeded);
-            return Self { node }.with_handle();
-        }
-
-        let (child, handle) = self.child();
-        if child.is_cancelled() {
-            return (child, handle);
-        }
-
-        let weak = Arc::downgrade(&child.node);
-        let task = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            if let Some(node) = weak.upgrade() {
-                ContextNode::cancel_subtree(&node, CancelCause::DeadlineExceeded);
-            }
-        });
-        let abort_handle = task.abort_handle();
-        {
-            let mut state = child.node.state.lock();
-            match &mut *state {
-                CancelState::Active { timer_abort, .. } => {
-                    *timer_abort = Some(abort_handle);
-                }
-                CancelState::Cancelled(_) => {
-                    drop(state);
-                    abort_handle.abort();
-                }
-            }
-        }
-        (child, handle)
-    }
-
     pub fn is_cancelled(&self) -> bool {
         self.node.is_chain_cancelled()
     }
@@ -1013,15 +948,11 @@ mod tests {
         assert_eq!(root.wait().now_or_never(), Some(()));
     }
 
-    #[tokio::test]
-    async fn dropped_children_and_abandoned_deadlines_are_reclaimed_immediately() {
+    #[test]
+    fn dropped_children_are_reclaimed_immediately() {
         let root = Context::background();
         for _ in 0..64 {
             let (_child, _handle) = root.child();
-        }
-        {
-            let (timed, _handle) = root.with_timeout(Duration::from_secs(3600));
-            drop(timed);
         }
         let state = root.node.state.lock();
         match &*state {
@@ -1408,17 +1339,5 @@ mod tests {
             ctx.spawn_blocking(|| ()),
             Err(CancelCause::Cancelled)
         ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn past_deadline_cancels_synchronously_and_future_timeout_fires() {
-        let root = Context::background();
-        let (past, _h) = root.with_deadline(Instant::now() - Duration::from_secs(1));
-        assert_eq!(past.cause(), Some(CancelCause::DeadlineExceeded));
-
-        let (timed, _handle) = root.with_timeout(Duration::from_secs(5));
-        assert!(!timed.is_cancelled());
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(timed.cancelled().await, CancelCause::DeadlineExceeded);
     }
 }

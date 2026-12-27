@@ -188,10 +188,9 @@ async fn run(cli: Cli, policy: PathBuf) -> Result<(), String> {
         result = wait => result,
         () = signals.next() => {
             tracing::info!(target: "plumbd::service", event = "engine_stopping", "engine stopping");
-            let (deadline, _cancel) = Context::background().with_timeout(cli.shutdown_timeout);
             tokio::select! {
                 biased;
-                result = session.stop(deadline) => result,
+                result = session.stop(Some(cli.shutdown_timeout)) => result,
                 () = signals.next() => {
                     tracing::warn!(event = "engine_aborting", "received second shutdown signal");
                     session.abort().await

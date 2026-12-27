@@ -37,28 +37,50 @@ impl ShutdownRequest {
     }
 }
 
-/// The interruptible portion of a shutdown. Cleanup after this phase is
-/// independent of both the deadline and the caller that initiated shutdown.
-pub struct Drain(watch::Sender<ShutdownRequest>);
+/// A running service can observe shutdown before anyone requests it. Clones
+/// share the earliest deadline, including after the requesting task exits.
+#[derive(Clone, Default)]
+pub struct ShutdownSignal(watch::Sender<Option<ShutdownRequest>>);
 
-impl Drain {
-    pub async fn run(self, work: impl Future<Output = ()>) -> Result<(), CancelCause> {
-        // The driver retains a sender, so dropping all callers never loses a deadline.
+impl ShutdownSignal {
+    pub fn request(&self, request: ShutdownRequest) {
+        self.0.send_if_modified(|current| match current {
+            Some(active) => active.tighten(request),
+            None => {
+                *current = Some(request);
+                true
+            }
+        });
+    }
+
+    pub async fn requested(&self) {
+        let _ = self.0.subscribe().wait_for(Option::is_some).await;
+    }
+
+    pub fn is_abort_requested(&self) -> bool {
+        *self.0.borrow() == Some(ShutdownRequest::Abort)
+    }
+
+    /// Enforce the deadline in the task that owns the work. Run mandatory
+    /// cleanup outside this boundary so an abort cannot interrupt it.
+    pub async fn run<T>(&self, work: impl Future<Output = T>) -> Result<T, CancelCause> {
         let mut requests = self.0.subscribe();
         tokio::pin!(work);
         loop {
-            let ShutdownRequest::Drain(deadline) = *requests.borrow_and_update() else {
-                return Err(CancelCause::Aborted);
+            let deadline = match *requests.borrow_and_update() {
+                None => None,
+                Some(ShutdownRequest::Drain(deadline)) => deadline,
+                Some(ShutdownRequest::Abort) => return Err(CancelCause::Aborted),
             };
             tokio::select! {
                 biased;
-                _ = requests.changed() => continue,
-                () = &mut work => {
+                _ = tokio::task::unconstrained(requests.changed()) => continue,
+                result = &mut work => {
                     // A concurrent abort may have arrived during the final poll.
-                    return if *requests.borrow() == ShutdownRequest::Abort {
+                    return if self.is_abort_requested() {
                         Err(CancelCause::Aborted)
                     } else {
-                        Ok(())
+                        Ok(result)
                     };
                 }
                 () = crate::util::sleep_until(deadline) => return Err(CancelCause::DeadlineExceeded),
@@ -76,7 +98,7 @@ enum Status {
 
 #[derive(Clone)]
 struct Shutdown {
-    request: watch::Sender<ShutdownRequest>,
+    signal: ShutdownSignal,
     status: watch::Receiver<Status>,
 }
 
@@ -102,9 +124,9 @@ impl ShutdownController {
             }
             Some(driver) => return (driver.clone(), None),
         };
-        let (request, _) = watch::channel(initial);
+        let signal = ShutdownSignal(watch::Sender::new(Some(initial)));
         let (finish, status) = watch::channel(Status::Running);
-        let driver = Shutdown { request, status };
+        let driver = Shutdown { signal, status };
         *started = Some(driver.clone());
         (driver, Some(finish))
     }
@@ -112,7 +134,7 @@ impl ShutdownController {
     pub async fn run<F>(
         &self,
         request: ShutdownRequest,
-        mut start: impl FnMut(Drain) -> F,
+        mut start: impl FnMut(ShutdownSignal) -> F,
     ) -> ShutdownOutcome
     where
         F: Future<Output = ShutdownOutcome> + Send + 'static,
@@ -120,7 +142,7 @@ impl ShutdownController {
         loop {
             let (mut shutdown, launch) = self.join(request);
             if let Some(finish) = launch {
-                let driver = catch_unwind(AssertUnwindSafe(|| start(Drain(shutdown.request))))
+                let driver = catch_unwind(AssertUnwindSafe(|| start(shutdown.signal)))
                     .unwrap_or_else(|payload| {
                         finish.send_replace(Status::Panicked);
                         resume_unwind(payload)
@@ -130,9 +152,7 @@ impl ShutdownController {
                     finish.send_replace(result.map_or(Status::Panicked, Status::Finished));
                 });
             } else {
-                shutdown
-                    .request
-                    .send_if_modified(|current| current.tighten(request));
+                shutdown.signal.request(request);
             }
             if let Ok(result) = shutdown
                 .status
@@ -277,6 +297,39 @@ mod tests {
             (operation.await, outcome),
             (Ok(None), ShutdownOutcome::Aborted)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_service_keeps_its_deadline_across_shutdown_stages() {
+        let signal = ShutdownSignal::default();
+        let start = Instant::now();
+        let mut running = std::pin::pin!(signal.run(signal.requested()));
+        assert!(running.as_mut().now_or_never().is_none());
+
+        signal.request(ShutdownRequest::drain(None));
+        assert_eq!(running.await, Ok(()));
+        signal.request(ShutdownRequest::drain(Some(Duration::from_secs(5))));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        signal.request(ShutdownRequest::drain(None));
+        assert_eq!(
+            signal.run(std::future::pending::<()>()).await,
+            Err(CancelCause::DeadlineExceeded)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn abort_during_the_final_poll_wins_even_if_the_work_returns_a_value() {
+        let signal = ShutdownSignal::default();
+        let result = signal
+            .run(async {
+                signal.request(ShutdownRequest::Abort);
+                42
+            })
+            .await;
+        assert_eq!(result, Err(CancelCause::Aborted));
+        signal.request(ShutdownRequest::drain(None));
+        assert!(signal.is_abort_requested());
     }
 
     #[tokio::test(start_paused = true)]

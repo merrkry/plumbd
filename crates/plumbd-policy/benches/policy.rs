@@ -153,10 +153,7 @@ async fn fake_ip(guest: &Guest, include_shutdown: bool) -> Result<f64> {
     let start = Instant::now();
     let answers = issue(&socket, &ids).await?;
     let replies = start.elapsed();
-    assert_eq!(
-        session.stop(Context::background()).await?,
-        ShutdownOutcome::Drained
-    );
+    assert_eq!(session.stop(None).await?, ShutdownOutcome::Drained);
     let drained = start.elapsed();
     let distinct: HashSet<_> = warmup.values().chain(answers.values()).collect();
     assert_eq!(distinct.len(), queries.len());
