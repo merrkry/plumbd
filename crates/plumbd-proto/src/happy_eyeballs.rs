@@ -3,8 +3,8 @@
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use plumbd_core::{
-    AnyDialer, BoxFuture, CancelCause, ConnLease, ConnMeta, Context, CoreError, DomainEndpoint,
-    NoTransport, ResolveEvent, Resolver, Result, TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
+    AnyDialer, BoxFuture, ConnLease, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport,
+    ResolveEvent, Resolver, Result, TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
 };
 use std::{
     cmp::Reverse,
@@ -604,8 +604,7 @@ where
         return Ok(conn);
     }
 
-    let (race_ctx, race_cancel) = dial_ctx.child();
-    let _cancel_on_drop = race_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+    let (race_ctx, guard) = dial_ctx.scoped_child();
 
     let mut resolve_stream = inner.resolver.resolve(&race_ctx, &host);
     let mut state = HappyEyeballs::new();
@@ -679,7 +678,7 @@ where
         }
     };
 
-    race_cancel.cancel();
+    drop(guard);
     drop(in_flight);
     outcome
 }

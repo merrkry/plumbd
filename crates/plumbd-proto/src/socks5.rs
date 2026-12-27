@@ -15,7 +15,7 @@ use plumbd_core::{
 };
 use plumbd_core::{BoxStream, Endpoint};
 #[cfg(feature = "socks5-inbound")]
-use plumbd_core::{CancelCause, UdpFlow, queue};
+use plumbd_core::{UdpFlow, queue};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -856,7 +856,7 @@ pub mod server {
                             },
                         );
 
-                        let (flow_ctx, flow_cancel) = session_ctx.child();
+                        let (flow_ctx, guard) = session_ctx.scoped_child();
                         let mut inbound = UdpFlow::new(out_tx, in_rx);
                         let claim = if let Endpoint::Ip(target) = destination {
                             let alternate = alternate.clone();
@@ -878,7 +878,6 @@ pub mod server {
                         );
                         let sock = udp_sock.clone();
                         let done_tx = done_tx.clone();
-                        let guard = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                         let _ = flow_ctx.spawn(async move {
                             let _claim = claim;
                             let _guard = guard;

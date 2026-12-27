@@ -1,5 +1,5 @@
 use super::*;
-use plumbd_core::{ConnMeta, TcpConn};
+use plumbd_core::{CancelCause, ConnMeta, TcpConn};
 use plumbd_ip::{IpCidr, IpSockets, IpStack, Routing};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},

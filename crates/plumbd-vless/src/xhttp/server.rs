@@ -10,7 +10,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::Mutex;
-use plumbd_core::{BoxStream, CancelCause, box_stream};
+use plumbd_core::{BoxStream, box_stream};
 use plumbd_proto::{HANDSHAKE_TIMEOUT, HandshakeLimiter, HandshakePermit};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -269,8 +269,7 @@ async fn handle(mut conn: Connection, req: Request<Incoming>) -> Response<Body> 
     if conn.admission.is_cancelled() {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let (ctx, cancel) = conn.ctx.child();
-    let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+    let (ctx, guard) = conn.ctx.scoped_child();
     conn.ctx = ctx.clone();
     let (output, down) = tokio::io::duplex(CAPACITY);
     let stream = if *req.method() == Method::POST && tail.is_empty() && allows(XhttpMode::StreamOne)

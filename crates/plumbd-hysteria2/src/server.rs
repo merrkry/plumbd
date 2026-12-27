@@ -187,7 +187,7 @@ pub fn serve(
                     continue;
                 };
 
-                let (conn_ctx, conn_cancel) = work.child();
+                let (conn_ctx, guard) = work.scoped_child();
                 let task_ctx = conn_ctx.clone();
                 let admission = admission.clone();
                 let (server, handler) = select();
@@ -198,7 +198,7 @@ pub fn serve(
                 let _ = conn_ctx.spawn(async move {
                     let _endpoint = conn_endpoint;
                     let _permit = permit;
-                    let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    let _guard = guard;
                     let Ok(connection) =
                         with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
                             connecting
@@ -604,7 +604,7 @@ async fn serve_udp_datagrams(
                 }
                 while flows.len() >= MAX_SERVER_UDP_FLOWS {
                     if let Some((_, oldest)) = flows.evict_oldest() {
-                        oldest.cancel.cancel_with(CancelCause::Cancelled);
+                        oldest.cancel.cancel();
                     } else {
                         break;
                     }
@@ -612,7 +612,7 @@ async fn serve_udp_datagrams(
 
                 next_gen = next_gen.wrapping_add(1);
                 let gen_id = next_gen;
-                let (flow_ctx, flow_cancel) = conn_ctx.child();
+                let (flow_ctx, flow_cancel) = conn_ctx.scoped_child();
                 let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let (reply_tx, mut reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let _ = in_tx.try_send(payload);
@@ -621,7 +621,7 @@ async fn serve_udp_datagrams(
                     ServerUdpFlow {
                         generation: gen_id,
                         tx: in_tx,
-                        cancel: flow_cancel.clone(),
+                        cancel: flow_cancel.handle().clone(),
                     },
                     now + idle_timeout,
                 );
@@ -657,7 +657,7 @@ async fn serve_udp_datagrams(
                 let session_parent = flow_ctx.clone();
                 let _ = flow_ctx.spawn(async move {
                     let _claim = claim;
-                    let _cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    let _guard = flow_cancel;
                     handler
                         .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)
                         .await;
@@ -946,7 +946,7 @@ mod tests {
         impl KillableUdpCarrier {
             fn kill_all(&self) {
                 for handle in self.kills.lock().drain(..) {
-                    handle.cancel_with(CancelCause::Cancelled);
+                    handle.cancel();
                 }
             }
         }
@@ -1106,7 +1106,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), opened.notified())
             .await
             .unwrap();
-        dial_cancel.cancel_with(CancelCause::Cancelled);
+        dial_cancel.cancel();
         let res = waiter.await.unwrap();
         assert!(res.is_err());
 

@@ -3,8 +3,8 @@ use super::{DatagramCodec, PacketBatch, ready_packets};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use plumbd_core::{
-    BoxFuture, BoxStream, CancelCause, Context, Endpoint, InboundHandler, IncomingTcp, UdpFlow,
-    UdpFlowSender, queue,
+    BoxFuture, BoxStream, Context, Endpoint, InboundHandler, IncomingTcp, UdpFlow, UdpFlowSender,
+    queue,
     udp_mapping::{MappingTraffic, UdpScope},
 };
 use std::{net::SocketAddr, sync::Arc};
@@ -42,8 +42,7 @@ pub async fn serve_length_prefixed(
     target: Endpoint,
 ) {
     let codec = super::sing::SingCodec(Some(target.clone()));
-    let (ctx, cancel) = ctx.child();
-    let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+    let (ctx, _guard) = ctx.scoped_child();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (flow, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
     let (tx, mut rx) = drv.split();
@@ -88,11 +87,11 @@ pub(super) struct Routes {
 
 impl Routes {
     pub(super) fn new(owner: &Context) -> Self {
-        let (ctx, cancel) = owner.child();
+        let (ctx, cancel) = owner.scoped_child();
         let (replies, rx) = queue::channel(queue::INITIAL_BYTES, |r: &Reply| r.payload.len());
         Self {
             ctx,
-            _cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
+            _cancel: cancel,
             scope: UdpScope::default(),
             flows: ahash::AHashMap::new(),
             replies,

@@ -452,8 +452,7 @@ where
     Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
 {
     // Isolate local failures to this IP inbound's child context.
-    let (local_work, local_cancel) = context.work.child();
-    let _local_cancel_on_drop = local_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+    let (local_work, local_cancel) = context.work.scoped_child();
     let local_context = IpContext {
         work: local_work.clone(),
         ..context
@@ -581,7 +580,7 @@ where
     workers.abort_all();
     while workers.join_next().await.is_some() {}
     if result.is_err() || local_work.is_cancelled() {
-        local_cancel.cancel_with(CancelCause::Aborted);
+        local_cancel.handle().cancel_with(CancelCause::Aborted);
     }
     local_work.wait().await;
     drop(runtimes);

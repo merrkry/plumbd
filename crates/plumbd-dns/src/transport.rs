@@ -11,8 +11,7 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint,
-    context::CancelOnDrop,
+    AnyDialer, BoxStream, CancelHandle, Context, CoreError, Endpoint, context::CancelOnDrop,
 };
 use plumbd_proto::{
     quic::{carrier_remote_addr, connect_carrier},
@@ -321,8 +320,7 @@ async fn exchange_udp(
     wire: &[u8],
     deadline: Instant,
 ) -> ExchangeResult {
-    let (query_ctx, query_cancel) = ctx.child();
-    let _cancel_on_drop = query_cancel.cancel_on_drop(CancelCause::Cancelled);
+    let (query_ctx, _cancel_on_drop) = ctx.scoped_child();
     let mut sent = false;
     let result = run_with_deadline(&query_ctx, deadline, async {
         let mut flow = carrier
@@ -559,7 +557,7 @@ impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
     fn reset_pools(&self) {
         let detached = self.state.lock().reset();
         if let SingleFlightSlot::Connecting { dial_cancel, .. } = detached {
-            dial_cancel.cancel_with(CancelCause::Cancelled);
+            dial_cancel.cancel();
         }
         // Dropping `detached` outside the lock releases any idle `Ready` entry immediately.
     }
@@ -824,8 +822,8 @@ where
 
     let inflight_w = inflight.clone();
     let inflight_r = inflight.clone();
-    let (driver_ctx, driver_cancel) = owner_ctx.child();
-    let driver_keepalive = Arc::new(driver_cancel.cancel_on_drop(CancelCause::Cancelled));
+    let (driver_ctx, driver_cancel) = owner_ctx.scoped_child();
+    let driver_keepalive = Arc::new(driver_cancel);
     let driver_c = driver_ctx.clone();
     driver_ctx
         .spawn(async move {
@@ -1179,9 +1177,8 @@ impl DoqTransport {
         self: &Arc<Self>,
         dial_ctx: &Context,
     ) -> Result<(quinn::Endpoint, quinn::Connection, CancelOnDrop)> {
-        let (conn_ctx, conn_cancel) = self.pool.owner_ctx().child();
-        let conn_drop = conn_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-        let dial_link = dial_ctx.link_cancel(conn_cancel);
+        let (conn_ctx, conn_drop) = self.pool.owner_ctx().scoped_child();
+        let dial_link = dial_ctx.link_cancel(conn_drop.handle().clone());
 
         let conn = self.carrier.dial_udp(&conn_ctx, &self.server).await?;
         let flow = conn.into_datapath_with(dial_ctx, &conn_ctx).await?;

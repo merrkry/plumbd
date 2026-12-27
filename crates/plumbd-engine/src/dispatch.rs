@@ -5,9 +5,9 @@ use crate::{
     sessions::{SessionGuard, SessionRegistry},
 };
 use plumbd_core::{
-    BoxFuture, CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, CoreError, Endpoint,
-    Graceful, InboundHandler, IncomingTcp, TcpOperation, TcpSide, TrafficCounters,
-    TransportProtocol, UdpFlow, WorkGuard, relay_tcp_boxed, relay_udp_flow,
+    BoxFuture, CancelGuard, CancelOnDrop, Context, CoreError, Endpoint, Graceful, InboundHandler,
+    IncomingTcp, TcpOperation, TcpSide, TrafficCounters, TransportProtocol, UdpFlow, WorkGuard,
+    relay_tcp_boxed, relay_udp_flow,
 };
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, sync::Arc};
@@ -51,8 +51,7 @@ struct Active {
     counters: Arc<TrafficCounters>,
     ctx: Context,
     registration: SessionGuard,
-    cancel: CancelHandle,
-    _cancel: CancelOnDrop,
+    cancel: CancelOnDrop,
 }
 
 impl Active {
@@ -74,7 +73,7 @@ impl Active {
     }
 
     fn link_peer(&self, lease: Option<&Context>) -> Option<CancelGuard> {
-        lease.map(|peer| peer.link_cancel(self.cancel.clone()))
+        lease.map(|peer| peer.link_cancel(self.cancel.handle().clone()))
     }
 }
 
@@ -104,7 +103,7 @@ impl EngineInboundHandler {
         destination: Endpoint,
         protocol: TransportProtocol,
     ) -> Active {
-        let (ctx, cancel) = parent.child();
+        let (ctx, cancel) = parent.scoped_child();
         let info = SessionInfo {
             id: self.sessions.next_id(),
             origin: self.origin,
@@ -115,14 +114,13 @@ impl EngineInboundHandler {
         let counters = TrafficCounters::new();
         let registration = self
             .sessions
-            .register(&info, counters.clone(), cancel.clone());
+            .register(&info, counters.clone(), cancel.handle().clone());
         Active {
             info,
             counters,
             ctx,
             registration,
-            cancel: cancel.clone(),
-            _cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
+            cancel,
         }
     }
 
@@ -133,7 +131,7 @@ impl EngineInboundHandler {
         Ok(DnsSession {
             admission,
             _inbound: self.graceful.admission().link_cancel(cancel),
-            _link: graceful.work().link_cancel(session.cancel.clone()),
+            _link: graceful.work().link_cancel(session.cancel.handle().clone()),
             responder: Arc::new(Responder::new(Arc::new(target))),
             _work: work,
         })
@@ -151,8 +149,7 @@ impl EngineInboundHandler {
             Session<'a, C>,
         ) -> Result<BoxFuture<'a, Result<Outcome<O>>>>,
     {
-        let (call, cancel) = session.ctx.child();
-        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (call, _guard) = session.ctx.scoped_child();
         let (handlers, resource) = self.handlers.acquire(&call)?;
         let call = resource.as_ref().map_or(&call, plumbd_core::Operation::ctx);
         let fut = invoke(
@@ -297,8 +294,7 @@ impl EngineInboundHandler {
                             packet = flow.recv() => match packet { Some(packet) => packet, None => break },
                         };
                         session.counters.add_tx(query.len() as u64, 1);
-                        let (query_ctx, cancel) = ctx.child();
-                        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+                        let (query_ctx, _guard) = ctx.scoped_child();
                         if let Some(reply) = dns.responder.respond(&query_ctx, &query, false).await {
                             let len = reply.len();
                             if flow.send(reply.into()).await.is_err() { break; }

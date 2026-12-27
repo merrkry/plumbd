@@ -332,32 +332,33 @@ impl CancelHandle {
         self.node.chain_cause()
     }
 
-    pub fn cancel_on_drop(self, cause: CancelCause) -> CancelOnDrop {
-        CancelOnDrop {
-            handle: Some(self),
-            cause,
-        }
+    pub fn cancel_on_drop(self) -> CancelOnDrop {
+        CancelOnDrop(self)
     }
 }
 
-/// Cancels its [`CancelHandle`] when dropped unless disarmed.
+/// Cancels its context on drop, including when a task never starts.
 #[must_use]
-pub struct CancelOnDrop {
-    handle: Option<CancelHandle>,
-    cause: CancelCause,
-}
+pub struct CancelOnDrop(CancelHandle);
 
 impl CancelOnDrop {
-    pub fn disarm(mut self) {
-        self.handle = None;
+    pub fn handle(&self) -> &CancelHandle {
+        &self.0
+    }
+
+    /// Cancel after the future completes or is dropped.
+    pub fn bind<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        Guarded {
+            future,
+            _guard: self,
+        }
+        .fuse()
     }
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.cancel_with(self.cause.clone());
-        }
+        self.0.cancel();
     }
 }
 
@@ -424,7 +425,7 @@ impl WorkGuard {
     /// set aborts it before the first poll.
     pub fn bind<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
         // Release both fields on completion even if the caller retains a Pin.
-        Tracked {
+        Guarded {
             future,
             _guard: self,
         }
@@ -435,14 +436,14 @@ impl WorkGuard {
 // Keep one copy of the inner future at each layer. Moving large handshake
 // futures between nested async states can exhaust the spawning thread's stack.
 pin_project! {
-    struct Tracked<F> {
+    struct Guarded<F, G> {
         #[pin]
         future: F,
-        _guard: WorkGuard,
+        _guard: G,
     }
 }
 
-impl<F: Future> Future for Tracked<F> {
+impl<F: Future, G> Future for Guarded<F, G> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -519,10 +520,19 @@ impl Operation {
 }
 
 impl Context {
+    /// A fresh independent root without an external cancellation owner.
+    pub fn background() -> Self {
+        Self {
+            node: ContextNode::root(),
+        }
+    }
+
     pub fn root() -> (Self, CancelHandle) {
-        let node = ContextNode::root();
-        let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        let ctx = Self::background();
+        let handle = CancelHandle {
+            node: ctx.node.clone(),
+        };
+        (ctx, handle)
     }
 
     fn child_with_trackers(&self, trackers: Box<[Arc<ContextNode>]>) -> (Self, CancelHandle) {
@@ -533,6 +543,12 @@ impl Context {
 
     pub fn child(&self) -> (Self, CancelHandle) {
         self.child_with_trackers(self.node.extra_trackers.clone())
+    }
+
+    /// A child whose lifetime ends when the returned guard is dropped.
+    pub fn scoped_child(&self) -> (Self, CancelOnDrop) {
+        let (ctx, handle) = self.child();
+        (ctx, handle.cancel_on_drop())
     }
 
     /// Create a child context whose cancellation follows `self` while its work
@@ -856,8 +872,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_cancel_guard_unregisters_and_drops_captures_outside_lock() {
         let (root, cancel) = Context::root();
-        let (child, child_cancel) = root.child();
-        let cancel_on_drop = child_cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (child, cancel_on_drop) = root.scoped_child();
         let guard = root.after_cancel(move |_| {
             let _keep = &cancel_on_drop;
         });

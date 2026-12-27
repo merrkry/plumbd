@@ -171,7 +171,7 @@ fn encode_message(message: &Message, max_size: u16) -> Option<Vec<u8>> {
 pub mod listener {
     use super::*;
     use crate::{DnsError, Result, transport::write_dns_frame};
-    use plumbd_core::{CancelCause, CoreError, Graceful, is_transient_udp_recv_error};
+    use plumbd_core::{CoreError, Graceful, is_transient_udp_recv_error};
     use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -191,9 +191,7 @@ pub mod listener {
         responder: Arc<Responder>,
         counters: Option<Arc<plumbd_core::TrafficCounters>>,
     ) {
-        let (task_ctx, conn_cancel) = parent.child();
-        let write_fail_cancel = conn_cancel.clone();
-        let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (task_ctx, conn_cancel) = parent.scoped_child();
         let (mut reader, writer) = tokio::io::split(stream);
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let query_permits = Arc::new(Semaphore::new(MAX_TCP_PIPELINED_QUERIES));
@@ -240,20 +238,20 @@ pub mod listener {
 
             let responder = responder.clone();
             let writer = writer.clone();
-            let (q_ctx, q_cancel) = queries_ctx.child();
-            let fail_cancel = write_fail_cancel.clone();
+            let (q_ctx, guard) = queries_ctx.scoped_child();
+            let fail_cancel = conn_cancel.handle().clone();
             let counters = counters.clone();
             let _ = queries_ctx.spawn(async move {
                 let _q_permit = q_permit;
-                let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                let _guard = guard;
                 if let Some(reply) = responder.respond(&q_ctx, &query, true).await {
                     let Ok(reply_len) = u16::try_from(reply.len()) else {
-                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                        fail_cancel.cancel();
                         return;
                     };
                     let mut w = writer.lock().await;
                     if write_dns_frame(&mut *w, &reply).await.is_err() {
-                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                        fail_cancel.cancel();
                     } else if let Some(counters) = counters {
                         counters.add_rx_bytes(u64::from(reply_len) + 2);
                     }
@@ -326,11 +324,11 @@ pub mod listener {
                 let packet = buf[..n].to_vec();
                 let sock = sock.clone();
                 let responder = select().responder.clone();
-                let (q_ctx, q_cancel) = work_c.child();
+                let (q_ctx, guard) = work_c.scoped_child();
                 let task_ctx = q_ctx.clone();
                 let _ = q_ctx.spawn(async move {
                     let _permit = permit;
-                    let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    let _guard = guard;
                     if let Some(reply) = responder.respond(&task_ctx, &packet, false).await {
                         let _ = sock.send_to(&reply, peer).await;
                     }
@@ -355,8 +353,8 @@ mod tests {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use plumbd_core::ConnectionPool;
     use plumbd_core::{
-        AnyDialer, BoxStream, CancelCause, ConnMeta, CoreError, Endpoint, Graceful, Resolver,
-        TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
+        AnyDialer, BoxStream, ConnMeta, CoreError, Endpoint, Graceful, Resolver, TcpConn,
+        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
     };
     use plumbd_proto::{happy_eyeballs::order_addresses, tls};
     use std::{
@@ -430,10 +428,10 @@ mod tests {
                 let flow_ctx = flow.ctx();
                 let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
                 let (to_app, mut from_app) = internal.split();
-                let cancel_task = flow.cancel_handle();
+                let guard = flow.cancel_handle().cancel_on_drop();
                 flow_ctx
                     .spawn(async move {
-                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
+                        let _guard = guard;
                         let mut buf = vec![0u8; 65536];
                         let s1 = sock.clone();
                         let up = async move {

@@ -116,7 +116,7 @@ pub(crate) fn serve_udp(
                         let (engine, dest, idle_timeout) = select();
                         generation = generation.wrapping_add(1);
                         let gen_id = generation;
-                        let (peer_ctx, peer_cancel) = udp_work.child();
+                        let (peer_ctx, peer_cancel) = udp_work.scoped_child();
                         let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                         let (reply_tx, mut reply_rx) =
                             queue::channel(queue::INITIAL_BYTES, Bytes::len);
@@ -127,7 +127,7 @@ pub(crate) fn serve_udp(
                                 idle_timeout,
                                 generation: gen_id,
                                 tx: in_tx,
-                                cancel: peer_cancel.clone(),
+                                cancel: peer_cancel.handle().clone(),
                             },
                             now + idle_timeout,
                         );
@@ -154,8 +154,7 @@ pub(crate) fn serve_udp(
                         let finish_events = event_tx.clone();
                         let session_parent = peer_ctx.clone();
                         let _ = peer_ctx.spawn(async move {
-                            let _cancel_on_drop =
-                                peer_cancel.cancel_on_drop(CancelCause::Cancelled);
+                            let _guard = peer_cancel;
                             engine
                                 .handle_udp_flow_session(
                                     &session_parent,

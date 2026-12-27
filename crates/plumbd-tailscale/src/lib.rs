@@ -5,8 +5,8 @@
 use bytes::Bytes;
 use futures_util::task::AtomicWaker;
 use plumbd_core::{
-    BoxFuture, CancelCause, CancelGuard, Context, Endpoint, ResolveStream, Resolver, TcpDialer,
-    WorkGuard, server::DatagramSocket,
+    BoxFuture, CancelGuard, Context, Endpoint, ResolveStream, Resolver, TcpDialer, WorkGuard,
+    server::DatagramSocket,
 };
 use plumbd_ip::{Attachable, IpInterface, memory};
 use std::{
@@ -148,8 +148,7 @@ pub fn bind<S: AsRef<dyn DatagramSocket> + Send + Sync + 'static>(
     let stop = Stop(Arc::new(Publisher(tx)));
     let interface = IpInterface::driven(name, 1280, 256, move |admission, work, mut link| {
         let admission = admission.clone();
-        let (ctx, cancel) = work.child();
-        let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (ctx, guard) = work.scoped_child();
         let network = open(&ctx).and_then(|u| u.network(ctx));
         Ok(async move {
             let run = async {

@@ -258,17 +258,13 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
                     continue;
                 }
             };
-            let (ctx, cancel) = work.child();
-            let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+            let (ctx, guard) = work.scoped_child();
             let Ok(stream) = ScopedIo::new(&ctx, input.stream) else {
                 break;
             };
             input.stream = Box::pin(stream);
             let request = serve(ctx.clone(), admission.clone(), input);
-            let _ = ctx.spawn(async move {
-                let _guard = guard;
-                request.await;
-            });
+            let _ = ctx.spawn(guard.bind(request));
         }
     })?;
     Ok(())

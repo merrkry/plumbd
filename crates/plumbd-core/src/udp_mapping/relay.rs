@@ -2,10 +2,7 @@
 //! The protocol owns one driver (and one set of packet counters) per mapping.
 
 use super::{Mapping, MappingTraffic, UdpMappings};
-use crate::{
-    CancelCause, ConnMeta, Context, Endpoint, Result, UdpConn, UdpFlow, context::CancelOnDrop,
-    queue,
-};
+use crate::{CancelOnDrop, ConnMeta, Context, Endpoint, Result, UdpConn, UdpFlow, queue};
 use bytes::Bytes;
 use std::sync::{Arc, Weak};
 
@@ -102,9 +99,8 @@ impl Relay {
     {
         // Only the handshake belongs to the first dial. The driver survives
         // individual routes but must stop when the inbound scope closes.
-        let (ctx, cancel) = scope.child();
-        let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-        let link = dial.link_cancel(cancel.clone());
+        let (ctx, guard) = scope.scoped_child();
+        let link = dial.link_cancel(guard.handle().clone());
         let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |p: &(Endpoint, Bytes)| p.1.len());
         let weak = Arc::downgrade(mapping);
         let driver = open(
@@ -119,9 +115,10 @@ impl Relay {
             ),
         )
         .await?;
-        drop(link);
+        link.unregister()?;
+        let exit = guard.handle().clone().cancel_on_drop();
         ctx.spawn(async move {
-            let _exit = cancel.cancel_on_drop(CancelCause::Cancelled);
+            let _exit = exit;
             driver.await;
             if let Some(mapping) = weak.upgrade() {
                 mapping.close();
@@ -167,8 +164,9 @@ impl UdpMappings<Relay> {
                         .await?;
                     let sender = relay.tx.clone();
                     let lifetime = relay.ctx.clone();
+                    let guard = cancel.cancel_on_drop();
                     ctx.spawn(async move {
-                        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+                        let _guard = guard;
                         let _route = route;
                         let send = async {
                             while let Some(payload) = rx.recv().await {
@@ -189,11 +187,8 @@ impl UdpMappings<Relay> {
                         ReturnPath::Private(target, reply),
                     )
                     .await?;
-                    drop(link);
-                    ctx.spawn(async move {
-                        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-                        driver.await;
-                    })?;
+                    link.unregister()?;
+                    ctx.spawn(cancel.cancel_on_drop().bind(driver))?;
                     incoming
                 };
                 Ok((

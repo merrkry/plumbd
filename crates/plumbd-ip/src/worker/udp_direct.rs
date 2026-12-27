@@ -6,7 +6,7 @@ use crate::{
 };
 use bytes::Bytes;
 use plumbd_core::{
-    Activity, BoxFuture, BoxPacketIo, CancelCause, CancelHandle, TrafficCounters, UdpDirectHandoff,
+    Activity, BoxFuture, BoxPacketIo, CancelHandle, TrafficCounters, UdpDirectHandoff,
     is_transient_udp_recv_error, queue,
 };
 use std::{
@@ -61,7 +61,7 @@ impl UdpDirectHandoff for Handoff {
             activity: self.activity,
             done,
         })));
-        let cancel_on_drop = self.cancel.cancel_on_drop(CancelCause::Cancelled);
+        let cancel_on_drop = self.cancel.cancel_on_drop();
         Box::pin(async move {
             let _cancel_on_drop = cancel_on_drop;
             result.map_err(|_| io::Error::other("IP worker stopped"))?;

@@ -4,7 +4,7 @@
 //! (such as AAAA and A) can arrive incrementally for RFC 8305 lazy Happy
 //! Eyeballs and dynamic refresh without waiting for every query to finish.
 
-use crate::{CancelCause, ConnectionPool, Context, CoreError, Result};
+use crate::{ConnectionPool, Context, CoreError, Result};
 use std::{io, net::IpAddr, sync::Arc};
 use tokio::sync::mpsc;
 
@@ -78,13 +78,9 @@ impl ResolveStream {
     /// Create a resolution channel paired with a child [`Context`] that cancels
     /// automatically if the consumer drops this [`ResolveStream`] early.
     pub fn scoped_channel(parent: &Context, capacity: usize) -> (Context, ResolveSender, Self) {
-        let (ctx, cancel) = parent.child();
+        let (ctx, guard) = parent.scoped_child();
         let (tx, stream) = Self::channel(capacity);
-        (
-            ctx,
-            tx,
-            stream.with_drop_guard(cancel.cancel_on_drop(CancelCause::Cancelled)),
-        )
+        (ctx, tx, stream.with_drop_guard(guard))
     }
 
     /// Attach a drop guard (such as a cancellation link or cancel-on-drop
@@ -215,6 +211,7 @@ impl<R: Resolver + ?Sized> Resolver for &R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CancelCause;
 
     #[tokio::test]
     async fn ready_results_observe_owner_and_collector_cancellation() {
@@ -251,8 +248,8 @@ mod tests {
     fn with_drop_guard_preserves_scoped_channel_guard() {
         let (root, _cancel) = Context::root();
         let (stream_ctx, _tx, stream) = ResolveStream::scoped_channel(&root, 2);
-        let (extra_ctx, extra_cancel) = root.child();
-        let stream = stream.with_drop_guard(extra_cancel.cancel_on_drop(CancelCause::Cancelled));
+        let (extra_ctx, extra_guard) = root.scoped_child();
+        let stream = stream.with_drop_guard(extra_guard);
 
         assert!(!stream_ctx.is_cancelled());
         assert!(!extra_ctx.is_cancelled());

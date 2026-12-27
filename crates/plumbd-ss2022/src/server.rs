@@ -398,7 +398,7 @@ pub fn serve_udp(
 
                         next_gen = next_gen.wrapping_add(1);
                         let gen_id = next_gen;
-                        let (flow_ctx, flow_cancel) = work.child();
+                        let (flow_ctx, flow_cancel) = work.scoped_child();
                         let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                         let (reply_tx, mut reply_rx) =
                             queue::channel(queue::INITIAL_BYTES, Bytes::len);
@@ -409,7 +409,7 @@ pub fn serve_udp(
                             ActiveDestFlow {
                                 generation: gen_id,
                                 tx: in_tx,
-                                cancel: flow_cancel.clone(),
+                                cancel: flow_cancel.handle().clone(),
                             },
                         );
 
@@ -448,8 +448,7 @@ pub fn serve_udp(
                         let session_parent = flow_ctx.clone();
                         let _ = flow_ctx.spawn(async move {
                             let _claim = claim;
-                            let _cancel_on_drop =
-                                flow_cancel.cancel_on_drop(CancelCause::Cancelled);
+                            let _guard = flow_cancel;
                             handler
                                 .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)
                                 .await;

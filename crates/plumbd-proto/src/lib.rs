@@ -170,8 +170,8 @@ pub async fn with_handshake_timeout<T>(
 pub(crate) mod test_support {
     use bytes::Bytes;
     use plumbd_core::{
-        AnyDialer, BoxFuture, BoxStream, CancelCause, ConnMeta, Context, CoreError, TcpConn,
-        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
+        AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, TcpConn, TcpDialer, UdpConn,
+        UdpDialer, UdpFlow, queue,
     };
     use std::{net::SocketAddr, sync::Arc};
     use tokio::net::{TcpStream, UdpSocket};
@@ -210,10 +210,10 @@ pub(crate) mod test_support {
                 let flow_ctx = flow.ctx();
                 let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
                 let (to_app, mut from_app) = internal.split();
-                let cancel_task = flow.cancel_handle();
+                let guard = flow.cancel_handle().cancel_on_drop();
                 flow_ctx
                     .spawn(async move {
-                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
+                        let _guard = guard;
                         let mut buf = vec![0u8; 65536];
                         let s1 = sock.clone();
                         let up = async move {

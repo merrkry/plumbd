@@ -206,7 +206,7 @@ impl SessionShared {
             let _ = entry.tx.send(ev);
         }
         self.state_notify.notify_waiters();
-        self.session_cancel.cancel_with(CancelCause::Cancelled);
+        self.session_cancel.cancel();
     }
 
     fn on_local_stream_shutdown(&self, sid: u32) {

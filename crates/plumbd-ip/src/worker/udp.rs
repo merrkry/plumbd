@@ -245,8 +245,7 @@ impl Worker {
                 generation,
             };
             let task_activity = activity.clone();
-            let task_cancel = flow_cancel.clone();
-            let cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+            let cancel_on_drop = flow_cancel.clone().cancel_on_drop();
             let mut handler_fut = handler.handle_udp(
                 &flow_ctx,
                 Some(flow.source),
@@ -257,7 +256,7 @@ impl Worker {
                 .spawn(async move {
                     let _claim = claim;
                     let _completion = completion;
-                    let _cancel_on_drop = cancel_on_drop;
+                    let task_cancel = cancel_on_drop.handle();
                     let reply_activity = task_activity.clone();
                     let replies = async {
                         udp_replies(flow, reply_rx, output, reply_activity).await;

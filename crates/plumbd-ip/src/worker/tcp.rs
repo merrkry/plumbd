@@ -8,7 +8,7 @@ use crate::{
     transmit::Transmit,
 };
 use bytes::Bytes;
-use plumbd_core::{BoxFuture, CancelCause, Endpoint, WorkGuard, queue};
+use plumbd_core::{BoxFuture, Endpoint, WorkGuard, queue};
 use plumbd_netstack::wire::{IpRepr, TcpControl, TcpRepr};
 use std::io;
 use tokio::{sync::oneshot, time::Instant};
@@ -105,7 +105,7 @@ fn spawn_tcp_handler(
     flow: FlowKey,
     stream: tcp::Stream,
 ) -> Option<WorkGuard> {
-    let (session_ctx, session_cancel) = context.work.child();
+    let (session_ctx, guard) = context.work.scoped_child();
     let tracking = session_ctx.track().ok()?;
     let fut = handler.handle_tcp(
         &session_ctx,
@@ -115,15 +115,7 @@ fn spawn_tcp_handler(
             Box::pin(stream),
         ),
     );
-    if session_ctx
-        .spawn(async move {
-            let _cancel_on_drop = session_cancel.cancel_on_drop(CancelCause::Cancelled);
-            fut.await;
-        })
-        .is_err()
-    {
-        return None;
-    }
+    session_ctx.spawn(guard.bind(fut)).ok()?;
     Some(tracking)
 }
 

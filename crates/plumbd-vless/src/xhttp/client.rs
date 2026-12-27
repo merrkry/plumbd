@@ -6,9 +6,7 @@ use http_body_util::Full;
 use hyper::client::conn::http2;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use plumbd_core::{
-    BoxStream, CancelCause, CancelOnDrop, ConnectionPool, CoreError, ScopedIo, box_stream,
-};
+use plumbd_core::{BoxStream, CancelOnDrop, ConnectionPool, CoreError, ScopedIo, box_stream};
 use std::{mem, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
@@ -120,8 +118,7 @@ impl Client {
                 return Ok(conn);
             }
         };
-        let (ctx, cancel) = self.owner.child();
-        let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (ctx, guard) = self.owner.scoped_child();
         let io = dial(&ctx).await?;
         let progress = Arc::new(Notify::new());
         let executor = HandshakeExecutor(Executor(ctx.clone()), Arc::downgrade(&progress));
@@ -374,6 +371,7 @@ async fn upload(
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+    use plumbd_core::CancelCause;
     use std::pin::pin;
     use tokio::{
         io::AsyncWriteExt,

@@ -14,8 +14,8 @@ use crate::{
 use bytes::Bytes;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, BoxStream, CancelCause, CancelHandle, ConnMeta, Context, CoreError, DomainEndpoint,
-    Endpoint, ProxyStream, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    AnyDialer, BoxStream, CancelCause, CancelHandle, CancelOnDrop, ConnMeta, Context, CoreError,
+    DomainEndpoint, Endpoint, ProxyStream, TcpConn, TcpDialer, UdpConn, UdpDialer,
     udp_mapping::{
         UdpMappings,
         relay::{Relay, ReturnPath},
@@ -89,7 +89,7 @@ struct ActiveSession {
     udp_enabled: bool,
     /// Kept alive so `h3::client::SendRequest` does not send HTTP/3 `GOAWAY`.
     _h3_sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    session_cancel: CancelHandle,
+    session_cancel: CancelOnDrop,
     next_udp_session_id: AtomicU32,
     udp_sessions: Arc<Mutex<HashMap<u32, ReturnPath>>>,
     leases: AtomicUsize,
@@ -107,7 +107,7 @@ impl ActiveSession {
         self.retired.store(true, Ordering::Release);
         self.connection.close(0u32.into(), reason);
         self.endpoint.close(0u32.into(), reason);
-        self.session_cancel.cancel_with(CancelCause::Cancelled);
+        self.session_cancel.handle().cancel();
     }
 
     fn is_alive(&self) -> bool {
@@ -266,7 +266,7 @@ where
                 && s.generation == session.generation
             {
                 if let Some(old) = idle_timer.take() {
-                    old.cancel_with(CancelCause::Cancelled);
+                    old.cancel();
                 }
                 if let Some(timer) = self.spawn_idle_timer(session.generation) {
                     *idle_timer = Some(timer);
@@ -312,7 +312,7 @@ where
                 .take_ready_if(|s| s.generation == generation)
                 .map(|(session, idle_timer)| {
                     if let Some(t) = idle_timer {
-                        t.cancel_with(CancelCause::Cancelled);
+                        t.cancel();
                     }
                     session.retired.store(true, Ordering::Release);
                     session
@@ -348,7 +348,7 @@ where
                         idle_timer,
                     } if session.is_alive() => {
                         if let Some(t) = idle_timer.take() {
-                            t.cancel_with(CancelCause::Cancelled);
+                            t.cancel();
                         }
                         session.leases.fetch_add(1, Ordering::AcqRel);
                         (
@@ -367,7 +367,7 @@ where
                         } = std::mem::replace(&mut guard.slot, SessionSlot::Empty)
                         {
                             if let Some(t) = idle_timer {
-                                t.cancel_with(CancelCause::Cancelled);
+                                t.cancel();
                             }
                             Some(session)
                         } else {
@@ -614,7 +614,7 @@ where
                                     && s.is_alive()
                                 {
                                     if let Some(t) = idle_timer.take() {
-                                        t.cancel_with(CancelCause::Cancelled);
+                                        t.cancel();
                                     }
                                     session.leases.fetch_add(1, Ordering::AcqRel);
                                     true
@@ -651,7 +651,7 @@ where
         sess_cancel: CancelHandle,
     ) -> Result<Arc<ActiveSession>> {
         // Cancel `sess_ctx` on every error path so carrier flows and h3 drivers never leak.
-        let cancel_on_err = sess_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+        let session_cancel = sess_cancel.cancel_on_drop();
 
         // Bound the ENTIRE dial (carrier + QUIC + HTTP/3 setup + auth) by one HANDSHAKE_TIMEOUT.
         let dial_result = with_handshake_timeout(&sess_ctx, HANDSHAKE_TIMEOUT, async {
@@ -798,14 +798,13 @@ where
                 .map_err(CoreError::Cancelled)?;
         }
 
-        cancel_on_err.disarm();
         Ok(Arc::new(ActiveSession {
             generation,
             endpoint,
             connection,
             udp_enabled,
             _h3_sender: h3_sender,
-            session_cancel: sess_cancel,
+            session_cancel,
             next_udp_session_id: AtomicU32::new(0),
             udp_sessions,
             leases: AtomicUsize::new(0),
@@ -1109,7 +1108,7 @@ where
                     idle_timer,
                 } => {
                     if let Some(t) = idle_timer {
-                        t.cancel_with(CancelCause::Cancelled);
+                        t.cancel();
                     }
                     let close = if session.leases.load(Ordering::Acquire) == 0 {
                         session.retired.store(true, Ordering::Release);
@@ -1122,7 +1121,7 @@ where
             }
         };
         if let Some(cancel) = cancel_dial {
-            cancel.cancel_with(CancelCause::Cancelled);
+            cancel.cancel();
         }
         if let Some(s) = to_close {
             s.close(b"network reset");

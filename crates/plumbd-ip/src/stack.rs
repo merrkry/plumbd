@@ -390,8 +390,7 @@ impl IpStack {
         admission: Context,
         work: Context,
     ) -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static> {
-        let (work, cancel) = work.child();
-        let stop = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+        let (work, stop) = work.scoped_child();
         let mut tasks = FuturesUnordered::new();
         let drained = Arc::new(tokio::sync::Barrier::new(self.interfaces.len()));
         for (index, (interface, inputs)) in self.interfaces.into_iter().zip(self.inputs).enumerate()
@@ -417,12 +416,11 @@ impl IpStack {
         // Only receive workers retain senders, so transmitters drain on shutdown.
         drop(self.ports);
         Ok(async move {
-            let _stop = stop;
             let mut result = Ok(());
             while let Some(done) = tasks.next().await {
                 if done.is_err() && result.is_ok() {
                     result = done;
-                    cancel.cancel_with(CancelCause::Aborted);
+                    stop.handle().cancel_with(CancelCause::Aborted);
                 }
             }
             result

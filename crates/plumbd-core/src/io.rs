@@ -854,14 +854,14 @@ impl UdpFlow {
                 },
             );
             if let UdpFlowInner::Direct { ctx, io, runtime } = prev {
-                let (driver_ctx, driver_cancel) = ctx.child();
+                let (driver_ctx, driver_cancel) = ctx.scoped_child();
                 if let Some(inner) = self.guards.leases.last()
                     && !ctx.same_as(inner.ctx())
                     && !ctx.is_descendant_of(inner.ctx())
                 {
                     self.guards
                         .close_guards
-                        .push(inner.ctx().link_cancel(driver_cancel.clone()));
+                        .push(inner.ctx().link_cancel(driver_cancel.handle().clone()));
                 }
                 self.guards
                     .close_guards
@@ -869,8 +869,7 @@ impl UdpFlow {
                         tx_close.close();
                         rx_close.close();
                     }));
-                self.guards.driver_cancel =
-                    Some(driver_cancel.cancel_on_drop(crate::CancelCause::Cancelled));
+                self.guards.driver_cancel = Some(driver_cancel);
                 if let Ok(task) = driver_ctx.task(drive_packet_io(io, driver_tx, driver_rx)) {
                     runtime.spawn(task);
                 }
