@@ -250,9 +250,8 @@ where
         // Dial the underlying carrier stream under `owner_ctx` (bounded by caller `ctx`
         // during handshake) so the pooled TLS session outlives its first logical stream.
         let raw_tcp = with_handshake_timeout(ctx, HANDSHAKE_TIMEOUT, async {
-            let mut conn = self.carrier.dial_tcp(&self.owner_ctx, &self.server).await?;
-            conn.establish_with(ctx, &self.owner_ctx).await?;
-            Ok(conn.into_datapath(&self.owner_ctx).await?)
+            let conn = self.carrier.dial_tcp(&self.owner_ctx, &self.server).await?;
+            Ok(conn.into_datapath_with(ctx, &self.owner_ctx).await?)
         })
         .await?;
 

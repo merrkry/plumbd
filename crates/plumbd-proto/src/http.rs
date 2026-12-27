@@ -69,9 +69,10 @@ where
         };
         Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
             Box::pin(async move {
-                let mut carrier_conn = inner.carrier.dial_tcp(&conn_ctx, &inner.server).await?;
-                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
-                let mut stream = carrier_conn.into_datapath(&conn_ctx).await?;
+                let carrier_conn = inner.carrier.dial_tcp(&conn_ctx, &inner.server).await?;
+                let mut stream = carrier_conn
+                    .into_datapath_with(&dial_ctx, &conn_ctx)
+                    .await?;
                 let mut request =
                     format!("CONNECT {target_auth} HTTP/1.1\r\nHost: {target_auth}\r\n");
                 if let Some(creds) = &inner.credentials {

@@ -44,9 +44,8 @@ struct Client<D> {
 
 impl<D: TcpDialer<Endpoint>> Client<D> {
     async fn connect(&self, dial: &Context, owner: &Context) -> Result<BoxStream> {
-        let mut tcp = self.carrier.dial_tcp(owner, &self.server).await?;
-        tcp.establish_with(dial, owner).await?;
-        let io = tcp.into_datapath(owner).await?;
+        let tcp = self.carrier.dial_tcp(owner, &self.server).await?;
+        let io = tcp.into_datapath_with(dial, owner).await?;
         let tls = self.tls.connect(self.sni.clone(), io).await?;
         if self.xhttp.is_some() && tls.get_ref().1.alpn_protocol() != Some(b"h2") {
             return Err(ProtoError::Protocol("XHTTP requires HTTP/2 ALPN".into()));

@@ -385,9 +385,8 @@ async fn dial_tcp_stream(
     dial_ctx: &Context,
     server: &Endpoint,
 ) -> Result<BoxStream> {
-    let mut conn = carrier.dial_tcp(owner_ctx, server).await?;
-    conn.establish_with(dial_ctx, owner_ctx).await?;
-    Ok(conn.into_datapath(owner_ctx).await?)
+    let conn = carrier.dial_tcp(owner_ctx, server).await?;
+    Ok(conn.into_datapath_with(dial_ctx, owner_ctx).await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,9 +1183,8 @@ impl DoqTransport {
         let conn_drop = conn_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
         let dial_link = dial_ctx.link_cancel(conn_cancel);
 
-        let mut conn = self.carrier.dial_udp(&conn_ctx, &self.server).await?;
-        conn.establish_with(dial_ctx, &conn_ctx).await?;
-        let flow = conn.into_datapath(&conn_ctx).await?;
+        let conn = self.carrier.dial_udp(&conn_ctx, &self.server).await?;
+        let flow = conn.into_datapath_with(dial_ctx, &conn_ctx).await?;
 
         let remote_addr = carrier_remote_addr(&self.server);
         let (endpoint, connection, on_closed) = connect_carrier(
