@@ -1,6 +1,9 @@
 //! Transport inputs for protocol servers.
 
-use crate::{BoxFuture, BoxStream, CancelCause, Context, Graceful, InboundHandler, ScopedStream};
+use crate::{
+    BoxFuture, BoxStream, CancelCause, Context, Graceful, InboundHandler, ScopedIo, queue,
+};
+use bytes::Bytes;
 use std::{
     future::poll_fn,
     io,
@@ -11,6 +14,7 @@ use std::{
 use tokio::{
     io::ReadBuf,
     net::{TcpListener, UdpSocket},
+    sync::mpsc,
 };
 
 /// Reusable storage for one UDP datagram or GRO aggregate. Only slots in
@@ -181,6 +185,51 @@ impl dyn DatagramSocket {
     }
 }
 
+/// Run a UDP handler and send its replies before announcing completion to the
+/// ingress loop. A retained sending half must not keep the session alive.
+pub async fn dispatch_udp_events<E>(
+    handler: impl Future<Output = ()>,
+    mut replies: queue::Receiver<Bytes>,
+    events: mpsc::Sender<E>,
+    reply: impl Fn(Bytes) -> E,
+    finished: E,
+) {
+    tokio::pin!(handler);
+    let pending = loop {
+        let payload = tokio::select! {
+            biased;
+            () = &mut handler => break replies.into_pending(),
+            // A busy handler can spend the entire task budget. Exempt only
+            // this receive so the event send still yields to Tokio.
+            payload = tokio::task::unconstrained(replies.recv()) => payload,
+        };
+        let Some(payload) = payload else {
+            // Closing the sending half need not end the handler.
+            handler.await;
+            break Vec::new();
+        };
+        let send = events.send(reply(payload));
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            result = &mut send => if result.is_err() { return; },
+            () = &mut handler => {
+                let pending = replies.into_pending();
+                if send.await.is_err() {
+                    return;
+                }
+                break pending;
+            }
+        }
+    };
+    for payload in pending {
+        if events.send(reply(payload)).await.is_err() {
+            return;
+        }
+    }
+    let _ = events.send(finished).await;
+}
+
 /// A protocol that negotiates an additional UDP endpoint requests it only when needed.
 pub type BindDatagram =
     Box<dyn FnOnce(SocketAddr) -> BoxFuture<'static, io::Result<Arc<dyn DatagramSocket>>> + Send>;
@@ -243,7 +292,7 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
 ) -> Result<(), CancelCause> {
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
-    graceful.work().spawn_unaborted(async move {
+    graceful.work().spawn_cooperative(async move {
         loop {
             let accepted = tokio::select! {
                 biased;
@@ -258,17 +307,13 @@ pub fn accept_tcp<F: Future<Output = ()> + Send + 'static>(
                     continue;
                 }
             };
-            let (ctx, cancel) = work.child();
-            let guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-            let Ok(stream) = ScopedStream::new(&ctx, input.stream) else {
+            let (ctx, guard) = work.scoped_child();
+            let Ok(stream) = ScopedIo::new(&ctx, input.stream) else {
                 break;
             };
             input.stream = Box::pin(stream);
             let request = serve(ctx.clone(), admission.clone(), input);
-            let _ = ctx.spawn(async move {
-                let _guard = guard;
-                request.await;
-            });
+            let _ = ctx.spawn(guard.bind(request));
         }
     })?;
     Ok(())
@@ -296,5 +341,59 @@ pub trait StreamServer: Send + Sync + 'static {
             let handler = handler.clone();
             async move { server.serve(&ctx, &admission, input, handler).await }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn udp_replies_reach_the_ingress_while_uploads_stay_ready() {
+        let (input, mut uploads) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+        while input.try_send(Bytes::from_static(b"q")).is_ok() {}
+        drop(input);
+
+        let (tx, rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+        let (events, mut output) = mpsc::channel(1);
+        let handler = async {
+            tx.send(Bytes::from_static(b"reply")).await.unwrap();
+            while uploads.recv().await.is_some() {}
+            let reply = output.try_recv().expect("uploads starved a queued reply");
+            assert_eq!(reply, Some(Bytes::from_static(b"reply")));
+        };
+        dispatch_udp_events(handler, rx, events, Some, None).await;
+        assert_eq!(output.try_recv().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn udp_completion_follows_the_buffered_replies_without_waiting_for_retained_senders() {
+        for finish_while_blocked in [false, true] {
+            let (tx, rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+            let (events, mut output) = mpsc::channel(1);
+            let (finish, ready) = tokio::sync::oneshot::channel();
+            let handler = async {
+                tx.send(Bytes::from_static(b"first")).await.unwrap();
+                tx.send(Bytes::from_static(b"second")).await.unwrap();
+                ready.await.unwrap();
+                tx.send(Bytes::from_static(b"last")).await.unwrap();
+            };
+            let mut dispatch = std::pin::pin!(dispatch_udp_events(handler, rx, events, Some, None));
+            if finish_while_blocked {
+                assert!(dispatch.as_mut().now_or_never().is_none());
+                assert!(!output.is_empty());
+            }
+            finish.send(()).unwrap();
+            assert!(dispatch.as_mut().now_or_never().is_none());
+            assert!(tx.is_closed());
+            let receive = async {
+                for expected in [b"first".as_slice(), b"second", b"last"] {
+                    assert_eq!(output.recv().await.unwrap().unwrap(), expected);
+                }
+                assert_eq!(output.recv().await.unwrap(), None);
+            };
+            tokio::join!(dispatch, receive);
+        }
     }
 }

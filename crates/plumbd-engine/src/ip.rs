@@ -8,7 +8,7 @@ use crate::{
 use parking_lot::Mutex;
 use plumbd_core::{
     BoxFuture, Context, CoreError, Endpoint, Graceful, InboundHandler, IncomingTcp, TunConfig,
-    UdpFlow, WorkGuard,
+    UdpFlow,
 };
 use plumbd_ip::{Attachable, IpSockets, Router};
 use plumbd_tun::TunError;
@@ -96,10 +96,7 @@ impl<I: Attachable> Attached<I> {
         let stack = self.owner.get().ok_or(EngineError::Closed)?.upgrade()?;
         let state = stack.get()?;
         let dialer = state.sockets.dialer(self.id).map_err(CoreError::Io)?;
-        state
-            .engine()?
-            .registry
-            .stack_outbound(stack.graceful(), dialer)
+        state.engine()?.registry.stack_outbound(&stack, dialer)
     }
 }
 
@@ -209,12 +206,12 @@ impl IpStackBuilder {
         let stopped = handle.downgrade();
         graceful
             .work()
-            .spawn_unaborted(async move {
+            .spawn_cooperative(async move {
                 let _drain = (engine_drain, stack_drain);
                 if let Err(error) = run.await {
                     tracing::warn!(%error, "IP stack stopped with error");
                     if let Ok(stack) = stopped.upgrade() {
-                        stack.retire_when_idle();
+                        stack.graceful().begin_drain();
                     }
                 }
             })
@@ -238,7 +235,7 @@ impl IpStack {
         stack
             .engine()?
             .registry
-            .stack_outbound(self.graceful(), stack.sockets.routed_dialer())
+            .stack_outbound(self, stack.sockets.routed_dialer())
     }
 
     /// Return an independent, editable snapshot of the explicit configuration.
@@ -250,8 +247,7 @@ impl IpStack {
     pub fn apply(&self, routing: Routing) -> Result<()> {
         let _work = self
             .graceful()
-            .work()
-            .track()
+            .try_admit()
             .map_err(|_| EngineError::Closed)?;
         let stack = self.get()?;
         for rule in routing.rules() {
@@ -285,24 +281,16 @@ impl IpStack {
 // local sockets, which can be shared by an outbound, a pool or a listener.
 struct Intercept(EngineInboundHandler);
 
-impl Intercept {
-    fn admit(&self) -> Option<WorkGuard> {
-        let work = self.0.graceful.work().track().ok()?;
-        self.0.graceful.is_admitting().then_some(work)
-    }
-}
-
 impl InboundHandler for Intercept {
     fn handle_tcp(&self, ctx: &Context, request: IncomingTcp) -> BoxFuture<'static, ()> {
-        let Some(work) = self.admit() else {
+        let Ok(work) = self.0.graceful.try_admit() else {
             return Box::pin(std::future::ready(()));
         };
         let handler = self.0.clone();
         let ctx = ctx.clone();
-        Box::pin(async move {
-            let _work = work;
+        Box::pin(work.bind(async move {
             handler.handle_tcp_session(&ctx, request).await;
-        })
+        }))
     }
 
     fn handle_udp(
@@ -312,17 +300,16 @@ impl InboundHandler for Intercept {
         destination: Endpoint,
         flow: UdpFlow,
     ) -> BoxFuture<'static, ()> {
-        let Some(work) = self.admit() else {
+        let Ok(work) = self.0.graceful.try_admit() else {
             return Box::pin(std::future::ready(()));
         };
         let handler = self.0.clone();
         let ctx = ctx.clone();
-        Box::pin(async move {
-            let _work = work;
+        Box::pin(work.bind(async move {
             tokio::select! {
                 _ = handler.graceful.admission().cancelled() => {},
                 () = handler.handle_udp_flow_session(&ctx, source, destination, flow) => {},
             }
-        })
+        }))
     }
 }

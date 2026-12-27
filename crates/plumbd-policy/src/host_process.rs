@@ -202,9 +202,11 @@ fn spawn_inner(
             return Err(wit_process::ProcessError::Unsupported);
         }
 
-        if driver_ctx.is_cancelled() {
-            return Err(io_err("policy is shutting down"));
-        }
+        // Reserve the reaper before creating a process. Shutdown cannot
+        // reject the task after the OS has started the child.
+        let reaper = driver_ctx
+            .track()
+            .map_err(|_| io_err("policy is shutting down"))?;
 
         let mut cmd = tokio::process::Command::new(&options.program);
         cmd.args(&options.args);
@@ -241,30 +243,22 @@ fn spawn_inner(
         let (status_tx, status_rx) =
             oneshot::channel::<Result<wit_process::ExitStatus, wit_process::ProcessError>>();
 
-        // Use `spawn_unaborted` so the `wait_ctx.cancelled()` arm executes on
-        // policy shutdown, explicitly killing and reaping the child before
-        // `driver_ctx.wait()` returns.
-        let wait_ctx = driver_ctx.clone();
-        let spawned = driver_ctx.spawn_unaborted(async move {
+        tokio::spawn(reaper.bind(async move {
             let result = tokio::select! {
                 biased;
-                _ = wait_ctx.cancelled() => {
-                    let _ = child.kill().await;
+                _ = driver_ctx.cancelled() => {
+                    let _ = child.start_kill();
                     let _ = child.wait().await;
                     Err(io_err("policy shutting down"))
                 }
                 () = kill_wait.notified() => {
-                    let _ = child.kill().await;
+                    let _ = child.start_kill();
                     map_exit_status(child.wait().await)
                 }
                 waited = child.wait() => map_exit_status(waited),
             };
             let _ = status_tx.send(result);
-        });
-
-        if spawned.is_err() {
-            return Err(io_err("policy is shutting down"));
-        }
+        }));
 
         let registered = accessor.with(|mut store| {
             if let (Some(stdin_stream), Some(child_stdin)) = (stdin.take(), child_stdin) {

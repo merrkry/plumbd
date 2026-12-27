@@ -61,11 +61,8 @@ pub(super) struct UdpSocket {
 
 impl Drop for UdpSocket {
     fn drop(&mut self) {
-        if let Ok(ports) = self.sockets.ports()
-            && let Some(bindings) = ports.bindings.lock().as_mut()
-        {
-            bindings.udp.remove(&self.local);
-        }
+        self.sockets
+            .unbind(|bindings| bindings.udp.remove(&self.local));
     }
 }
 

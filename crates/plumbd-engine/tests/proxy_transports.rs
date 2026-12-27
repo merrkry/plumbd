@@ -176,7 +176,7 @@ async fn shadowsocks2022_eih_chained_over_socks5_tcp_and_udp_and_drain() {
         .unwrap();
 
     let dialers = cli_ss.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // TCP through SS2022 -> SOCKS5 -> SS2022 server -> echo.
     let mut tcp = dialers
@@ -291,7 +291,7 @@ async fn anytls_v2_tcp_uot_sniff_and_clean_drain() {
         .unwrap();
 
     let dialers = cli_anytls.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // Send HTTP request so server lossless sniffer extracts Host before routing.
     let http_req = b"GET / HTTP/1.1\r\nHost: sniffed.anytls.test\r\n\r\n";
@@ -421,7 +421,7 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
         .unwrap();
 
     let dialers = cli_hy2.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // TCP through Hysteria 2 over SOCKS5 carrier.
     let mut tcp = dialers
@@ -486,10 +486,29 @@ async fn hysteria2_salamander_chained_over_socks5_tcp_and_fragmented_udp_and_dra
     assert_eq!(&reply[..], &payload[..]);
     drop(udp);
 
-    assert_eq!(
-        cli_engine.drain(Some(Duration::from_secs(3))).await,
-        ShutdownOutcome::Drained
-    );
+    // The outer lazy handle has been admitted, but hasn't yet asked Hysteria 2
+    // for a carrier. Engine drain must still allow that nested call.
+    let outer = cli_engine
+        .create_outbound(OutboundSpec::Socks5 {
+            server: Endpoint::Ip(socks_addr),
+            credentials: None,
+            carrier: fresh.clone(),
+        })
+        .unwrap();
+    let target = Endpoint::Ip(tcp_echo);
+    let admitted = outer.dial_tcp(&ctx, &target).await.unwrap();
+    let stopped_pooling = fresh.pool_invalidated();
+    let (outcome, ()) = tokio::join!(cli_engine.drain(Some(Duration::from_secs(3))), async {
+        stopped_pooling.await;
+        assert!(matches!(
+            fresh.dial_tcp(&ctx, &target).await,
+            Err(plumbd_engine::EngineError::Closed)
+        ));
+        let mut stream = admitted.into_datapath(&ctx).await.unwrap();
+        stream.write_u8(91).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 91);
+    });
+    assert_eq!(outcome, ShutdownOutcome::Drained);
     assert_eq!(
         srv_engine.drain(Some(Duration::from_secs(3))).await,
         ShutdownOutcome::Drained
@@ -532,7 +551,7 @@ async fn admitted_hysteria2_conn_establishes_during_drain_and_retires_cleanly() 
         })
         .unwrap();
 
-    let (caller, _cancel) = Context::root();
+    let caller = Context::background();
     let mut conn1 = cli_hy2
         .dial_tcp(&caller, &Endpoint::Ip(tcp_echo))
         .await
@@ -658,7 +677,7 @@ async fn xhttp_shares_carriers_within_one_outbound_and_retires_them_on_reset_and
             })
             .unwrap()
     };
-    let (ctx, _) = Context::root();
+    let ctx = Context::background();
     let proxy = outbound();
     let other = outbound();
     let dial =

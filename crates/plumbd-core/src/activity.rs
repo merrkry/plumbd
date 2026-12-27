@@ -43,19 +43,15 @@ impl Activity {
     pub async fn until_idle(&self, idle: Duration) {
         loop {
             let last = Duration::from_nanos(self.0.last.load(Ordering::Relaxed));
-            let Some(deadline) = self
+            let deadline = self
                 .0
                 .epoch
                 .checked_add(last)
-                .and_then(|at| at.checked_add(idle))
-            else {
-                std::future::pending::<()>().await;
-                return;
-            };
-            if Instant::now() >= deadline {
+                .and_then(|at| at.checked_add(idle));
+            if deadline.is_some_and(|at| Instant::now() >= at) {
                 return;
             }
-            tokio::time::sleep_until(deadline).await;
+            crate::util::sleep_until(deadline).await;
         }
     }
 }

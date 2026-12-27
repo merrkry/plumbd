@@ -3,7 +3,7 @@ use crate::{EngineError, OutboundId, SessionInfo, SessionOrigin, resources::defi
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    CancelCause, CancelHandle, CoreError, Endpoint, TcpOperation, TcpRelayError, TcpSide,
+    CancelCause, CancelHandle, Context, CoreError, Endpoint, TcpOperation, TcpRelayError, TcpSide,
     TrafficCounters, TrafficSnapshot, TransportProtocol,
 };
 use std::{
@@ -211,6 +211,7 @@ fn shard_index(id: SessionId) -> usize {
 }
 
 pub(crate) struct SessionRegistry {
+    pub(crate) handler_work: Context,
     next: AtomicU64,
     skipped: Arc<AtomicU64>,
     shards: Arc<[SessionShard; SHARDS]>,
@@ -218,9 +219,10 @@ pub(crate) struct SessionRegistry {
 }
 
 impl SessionRegistry {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(handler_work: Context) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
+            handler_work,
             next: AtomicU64::new(0),
             skipped: Arc::default(),
             shards: Arc::new(std::array::from_fn(|_| SessionShard(Mutex::default()))),
@@ -428,6 +430,7 @@ impl Drop for SessionGuard {
             let end = self.end.unwrap_or_else(|| {
                 session
                     .cancel
+                    .ctx()
                     .cause()
                     .as_ref()
                     .map_or(SessionEnd::Cancelled, SessionEnd::from)
@@ -459,7 +462,7 @@ mod tests {
 
     #[test]
     fn totals_survive_absent_and_lagging_subscribers() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(Context::background());
         let (_ctx, cancel) = plumbd_core::Context::root();
         let run = || {
             let info = SessionInfo {
@@ -503,7 +506,7 @@ mod tests {
 
     #[test]
     fn next_id_skips_zero_without_repeating_one_on_wrap() {
-        let registry = SessionRegistry::new();
+        let registry = SessionRegistry::new(Context::background());
         registry.next.store(u64::MAX - 1, Ordering::Relaxed);
         assert_eq!(registry.next_id().get(), u64::MAX);
         assert_eq!(registry.next_id().get(), 1);
@@ -512,7 +515,7 @@ mod tests {
 
     #[test]
     fn list_captures_consistent_point_in_time_snapshot_across_shards() {
-        let registry = Arc::new(SessionRegistry::new());
+        let registry = Arc::new(SessionRegistry::new(Context::background()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer_reg = registry.clone();
         let writer_stop = stop.clone();

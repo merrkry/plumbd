@@ -10,7 +10,7 @@ use hickory_proto::{
     op::{Message, MessageType, OpCode, Query as Question},
     rr::{Name, RData, Record, RecordType, rdata::CNAME},
 };
-use plumbd_core::{BoxFuture, CancelCause, Context, CoreError};
+use plumbd_core::{BoxFuture, Context, CoreError};
 use plumbd_dns::{DnsHandler, DnsHandlerResult};
 use std::net::IpAddr;
 use tokio::sync::{mpsc, oneshot};
@@ -212,8 +212,7 @@ impl DnsHandler for GuestDns {
         query: Message,
     ) -> BoxFuture<'a, plumbd_dns::Result<DnsHandlerResult>> {
         Box::pin(async move {
-            let (ctx, cancel) = ctx.child();
-            let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+            let (ctx, _guard) = ctx.scoped_child();
             let (reply, rx) = oneshot::channel();
             self.0
                 .send(Call {

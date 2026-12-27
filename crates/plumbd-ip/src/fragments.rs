@@ -521,6 +521,7 @@ impl Routes {
     }
 
     pub async fn expire(&self) {
+        let mut timer = plumbd_core::util::DeadlineTimer::default();
         loop {
             let next = self
                 .shards
@@ -530,12 +531,7 @@ impl Routes {
                 .min();
             tokio::select! {
                 _ = self.changed.notified() => {},
-                _ = async {
-                    match next {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                () = timer.wait(next) => {
                     let now = Instant::now();
                     for index in 0..self.shards.len() {
                         self.lock(index).expire(now);

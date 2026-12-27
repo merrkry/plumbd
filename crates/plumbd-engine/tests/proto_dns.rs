@@ -357,7 +357,7 @@ async fn dns_client_serves_inbound_and_resolves_outbound_domains() {
         }
     }
 
-    let (root, _cancel) = Context::root();
+    let root = Context::background();
     let auth = Engine::new(Arc::new(DefaultPlatformHost));
     let handler = auth
         .create_dns_handler(Arc::new(TestAuthoritative))

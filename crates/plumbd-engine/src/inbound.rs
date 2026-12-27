@@ -5,7 +5,6 @@ use crate::{
     Inbound, InboundId, Protocol, Result, SessionOrigin, StreamInput, Transports,
     dispatch::EngineInboundHandler,
     raw,
-    resources::Call,
     socket::{BoundTcp, DatagramInput},
 };
 use parking_lot::{Mutex, RwLock};
@@ -17,7 +16,9 @@ use parking_lot::{Mutex, RwLock};
     feature = "vless-inbound"
 ))]
 use plumbd_core::server::StreamServer;
-use plumbd_core::{Context, CoreError, Endpoint, Graceful, IncomingTcp, server::accept_tcp};
+use plumbd_core::{
+    Context, CoreError, Endpoint, Graceful, IncomingTcp, Operation, server::accept_tcp,
+};
 use plumbd_dns::{Responder, server::listener};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -194,7 +195,7 @@ impl Server {
                     transports: Transports::Tcp,
                     attach: Arc::new(move |source| {
                         Ok(stream_service(
-                            Arc::new(prepared.attach(source.graceful.work())),
+                            Arc::new(prepared.attach(&source.graceful)),
                             prepare(source)?,
                         ))
                     }),
@@ -483,7 +484,7 @@ impl Inbound {
     /// loops require the same protocol and QUIC socket framing on replacement.
     pub fn serve(&self, server: Server) -> Result<()> {
         let graceful = self.graceful();
-        let _work = graceful.work().track().map_err(|_| EngineError::Closed)?;
+        let _work = graceful.try_admit().map_err(|_| EngineError::Closed)?;
         let listener = self.get()?;
         if listener.transports != server.transports {
             return Err(incompatible());
@@ -499,8 +500,8 @@ impl Inbound {
 }
 
 impl Engine {
-    pub(crate) fn internal_call(&self, ctx: &Context) -> Result<Call> {
-        let call = Call::new(&self.inner.internal, ctx)?;
+    pub(crate) fn internal_call(&self, ctx: &Context) -> Result<Operation> {
+        let call = self.inner.internal.work().operation_for(ctx)?;
         if self.phase() != EnginePhase::Running || !self.inner.internal.is_admitting() {
             return Err(EngineError::Stopped);
         }
@@ -525,10 +526,9 @@ impl Engine {
             graceful: self.inner.internal.clone(),
         };
         let service = (server.attach)(&source)?;
-        call.ctx
-            .run(service.stream(&call.ctx, source.graceful.admission(), input))
-            .await
-            .map_err(CoreError::Cancelled)?;
+        call.ctx()
+            .run(service.stream(call.ctx(), source.graceful.admission(), input))
+            .await?;
         Ok(())
     }
 }

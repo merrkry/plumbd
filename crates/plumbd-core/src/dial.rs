@@ -80,6 +80,7 @@ impl<Target, D: UdpDialer<Target> + ?Sized> UdpDialer<Target> for &D {
 pub trait ConnectionPool: Send + Sync {
     /// Release idle leases and stop pooling as active requests finish.
     /// Both resource and engine shutdown can signal this transition.
+    /// Already admitted operations may still need to dial through this pool.
     fn begin_drain(&self);
 
     /// Evict cached connections while allowing the pool to refill.
@@ -242,7 +243,8 @@ impl dyn AnyDialer {
 
 /// Implement [`TcpDialer`] (`tcp for ...`) or [`UdpDialer`] (`udp for ...`)
 /// for both `SocketAddr` and `DomainEndpoint` by forwarding to an
-/// endpoint-accepting helper method on a protocol connector.
+/// endpoint-accepting helper method on a protocol connector. Check cancellation
+/// when the dial is polled, then pass only the target to the lazy handle.
 #[macro_export]
 macro_rules! impl_endpoint_dialers {
     (
@@ -259,9 +261,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 &addr: &'a ::std::net::SocketAddr,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::TcpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$tcp_fn(ctx, $crate::Endpoint::Ip(addr)),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$tcp_fn($crate::Endpoint::Ip(addr))
+                })
             }
         }
 
@@ -274,9 +277,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 target: &'a $crate::DomainEndpoint,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::TcpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$tcp_fn(ctx, target.clone().into()),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$tcp_fn(target.clone().into())
+                })
             }
         }
     };
@@ -294,9 +298,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 &addr: &'a ::std::net::SocketAddr,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::UdpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$udp_fn(ctx, $crate::Endpoint::Ip(addr)),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$udp_fn($crate::Endpoint::Ip(addr))
+                })
             }
         }
 
@@ -309,9 +314,10 @@ macro_rules! impl_endpoint_dialers {
                 ctx: &'a $crate::Context,
                 target: &'a $crate::DomainEndpoint,
             ) -> $crate::BoxFuture<'a, $crate::Result<$crate::UdpConn>> {
-                ::std::boxed::Box::pin(::std::future::ready(
-                    self.$udp_fn(ctx, target.clone().into()),
-                ))
+                ::std::boxed::Box::pin(async move {
+                    ctx.check()?;
+                    self.$udp_fn(target.clone().into())
+                })
             }
         }
     };
@@ -381,7 +387,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let ip = Endpoint::Ip("127.0.0.1:80".parse().unwrap());
         let dialer: &dyn AnyDialer = &DomainOnly;
         assert!(matches!(

@@ -77,8 +77,8 @@ pub use sessions::{
 use plumbd_anytls::AnyTlsConnector;
 use plumbd_core::{
     AnyDialer, BoxFuture, CancelCause, CancelHandle, Context, CoreError, DomainEndpoint, Endpoint,
-    Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome, TcpConn,
-    TcpDialer, TransportProtocol, UdpConn, UdpDialer,
+    Graceful, PlatformHost, ResolveStream, Resolver, ShutdownController, ShutdownOutcome,
+    ShutdownRequest, TcpConn, TcpDialer, TransportProtocol, UdpConn, UdpDialer,
 };
 use plumbd_dns::{DnsClient, DnsError};
 #[cfg(feature = "hysteria2-outbound")]
@@ -118,6 +118,12 @@ pub enum EngineError {
     Core(#[from] CoreError),
     #[error(transparent)]
     TcpRelay(#[from] plumbd_core::TcpRelayError),
+}
+
+impl From<plumbd_core::CancelCause> for EngineError {
+    fn from(cause: plumbd_core::CancelCause) -> Self {
+        Self::Core(CoreError::Cancelled(cause))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,8 +172,7 @@ pub struct Engine {
 }
 
 pub(crate) struct EngineInner {
-    root: Context,
-    root_cancel: CancelHandle,
+    root: CancelHandle,
     platform: Arc<dyn PlatformHost>,
     phase: watch::Sender<EnginePhase>,
     shutdown: ShutdownController,
@@ -181,15 +186,15 @@ impl Engine {
     pub fn new(platform: Arc<dyn PlatformHost>) -> Self {
         let (root, root_cancel) = Context::root();
         let (phase, _) = watch::channel(EnginePhase::Running);
+        let registry = Registry::new(root.clone());
         let inner = Arc::new(EngineInner {
-            registry: Registry::new(root.clone()),
+            sessions: Arc::new(SessionRegistry::new(registry.handler_work())),
+            registry,
             internal: Graceful::new(&root),
-            root,
-            root_cancel,
+            root: root_cancel,
             platform,
             phase,
-            shutdown: ShutdownController::new(),
-            sessions: Arc::new(SessionRegistry::new()),
+            shutdown: ShutdownController::default(),
             dns: Default::default(),
         });
         Self { inner }
@@ -273,7 +278,7 @@ impl Engine {
 
     pub fn create_dns_client(&self, spec: DnsClientSpec) -> Result<DnsClientHandle> {
         let carrier = Arc::new(spec.carrier.bound(DialScope::Carrier)?);
-        let graceful = Graceful::new(&self.inner.root);
+        let graceful = Graceful::new(self.inner.root.ctx());
         let client = Arc::new(
             DnsClient::new(
                 spec.config,
@@ -292,7 +297,7 @@ impl Engine {
         let pool = resolver.connection_pool();
         self.inner
             .registry
-            .service(Graceful::new(&self.inner.root), resolver, pool)
+            .service(Graceful::new(self.inner.root.ctx()), resolver, pool)
     }
 
     pub fn create_handler(&self, handlers: Handlers) -> Result<Handler> {
@@ -312,22 +317,22 @@ impl Engine {
         self.inner.registry.reset_pools();
     }
 
-    /// Drain entry points before services. An earlier timeout tightens an
-    /// in-progress drain, escalating to abort when the deadline expires.
+    /// Stop new entry point work on the first poll. Services stay available
+    /// to accepted requests. An earlier timeout tightens an in-progress drain.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.inner.shutdown(timeout, false).await
+        self.inner.shutdown(ShutdownRequest::drain(timeout)).await
     }
 
-    /// Immediately abort all resources and wait for every task to finish.
+    /// Revoke all resources on the first poll and wait for teardown to finish.
     pub async fn abort(&self) {
-        let _ = self.inner.shutdown(None, true).await;
+        let _ = self.inner.shutdown(ShutdownRequest::Abort).await;
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.inner.registry.stop_accepting();
-        self.inner.root_cancel.cancel_with(CancelCause::Aborted);
+        self.inner.root.cancel_with(CancelCause::Aborted);
     }
 }
 
@@ -409,18 +414,18 @@ impl plumbd_dns::DnsHandler for DnsTarget {
             let closed = |_| DnsError::Core(CoreError::Closed);
             match self {
                 Self::Forward(client) => {
-                    let (client, call) = client.call(ctx).map_err(closed)?;
+                    let call = client.call(ctx).map_err(closed)?;
                     let reply = call
-                        .ctx
-                        .run(client.exchange_message(&call.ctx, query))
+                        .ctx()
+                        .run(call.value.exchange_message(call.ctx(), query))
                         .await
                         .map_err(CoreError::Cancelled)??;
                     Ok(plumbd_dns::DnsHandlerResult::Reply(reply))
                 }
                 Self::Handler(handler) => {
-                    let (handler, call) = handler.call(ctx).map_err(closed)?;
-                    call.ctx
-                        .run(handler.handle(&call.ctx, query))
+                    let call = handler.call(ctx).map_err(closed)?;
+                    call.ctx()
+                        .run(call.value.handle(call.ctx(), query))
                         .await
                         .map_err(CoreError::Cancelled)?
                 }
@@ -530,11 +535,11 @@ impl AnyDialer for BoundOutbound {
 impl Resolver for DnsClientHandle {
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         match self.call(ctx) {
-            Ok((client, call)) => client
+            Ok(call) => call
+                .value
                 .resolver()
-                .resolve(&call.ctx, host)
-                .until_cancelled(&call.ctx)
-                .with_drop_guard(call.into_lease()),
+                .resolve(call.ctx(), host)
+                .with_lease(call.into_lease()),
             Err(err) => ResolveStream::from_error(err.to_string()),
         }
     }
@@ -543,10 +548,10 @@ impl Resolver for DnsClientHandle {
 impl Resolver for ResolverHandle {
     fn resolve(&self, ctx: &Context, host: &str) -> ResolveStream {
         match self.call(ctx) {
-            Ok((resolver, call)) => resolver
-                .resolve(&call.ctx, host)
-                .until_cancelled(&call.ctx)
-                .with_drop_guard(call.into_lease()),
+            Ok(call) => call
+                .value
+                .resolve(call.ctx(), host)
+                .with_lease(call.into_lease()),
             Err(err) => ResolveStream::from_error(err.to_string()),
         }
     }
@@ -554,10 +559,11 @@ impl Resolver for ResolverHandle {
 
 impl ResolverHandle {
     pub async fn resolve_ips(&self, ctx: &Context, host: &str) -> Result<Vec<IpAddr>> {
-        let (resolver, call) = self.call(ctx)?;
-        let ips = resolver
-            .resolve(&call.ctx, host)
-            .collect_ips(&call.ctx)
+        let call = self.call(ctx)?;
+        let ips = call
+            .value
+            .resolve(call.ctx(), host)
+            .collect_ips(call.ctx())
             .await?;
         Ok(plumbd_proto::happy_eyeballs::order_addresses(ips))
     }
@@ -569,11 +575,10 @@ impl DnsClientHandle {
         ctx: &Context,
         query: plumbd_dns::Message,
     ) -> Result<plumbd_dns::Message> {
-        let (client, call) = self.call(ctx)?;
-        call.ctx
-            .run(client.exchange_message(&call.ctx, query))
-            .await
-            .map_err(CoreError::Cancelled)?
+        let call = self.call(ctx)?;
+        call.ctx()
+            .run(call.value.exchange_message(call.ctx(), query))
+            .await?
             .map_err(map_dns_error)
     }
 }
@@ -623,15 +628,13 @@ impl Outbound {
         scope: DialScope,
     ) -> Result<TcpConn> {
         let acquired = self.acquire(ctx, scope)?;
-        let conn = acquired
-            .ctx
-            .run(acquired.dialer.dial_tcp(&acquired.ctx, destination))
-            .await
-            .map_err(CoreError::Cancelled)??;
-        let id = acquired.id;
+        let ctx = acquired.call.ctx();
+        let conn = ctx
+            .run(acquired.call.value.dial_tcp(ctx, destination))
+            .await??;
         let conn = conn
             .with_lease(acquired.into_lease()?)
-            .with_resource_id(id.get())
+            .with_resource_id(self.id().get())
             .with_target(destination.clone());
         Ok(self.track_dial(conn, DialCounters::track_tcp))
     }
@@ -643,15 +646,13 @@ impl Outbound {
         scope: DialScope,
     ) -> Result<UdpConn> {
         let acquired = self.acquire(ctx, scope)?;
-        let conn = acquired
-            .ctx
-            .run(acquired.dialer.dial_udp(&acquired.ctx, destination))
-            .await
-            .map_err(CoreError::Cancelled)??;
-        let id = acquired.id;
+        let ctx = acquired.call.ctx();
+        let conn = ctx
+            .run(acquired.call.value.dial_udp(ctx, destination))
+            .await??;
         let conn = conn
             .with_lease(acquired.into_lease()?)
-            .with_resource_id(id.get())
+            .with_resource_id(self.id().get())
             .with_target(destination.clone());
         Ok(self.track_dial(conn, DialCounters::track_udp))
     }
@@ -672,7 +673,7 @@ impl Outbound {
 
 impl EngineInner {
     fn create_outbound(&self, spec: OutboundSpec) -> Result<Outbound> {
-        let graceful = Graceful::new(&self.root);
+        let graceful = Graceful::new(self.root.ctx());
         let dialer: Arc<dyn AnyDialer> = match spec {
             OutboundSpec::Resolve { resolver, carrier } => {
                 if !resolver.is_admitting() {
@@ -787,14 +788,6 @@ impl EngineInner {
         self.registry.service(graceful, dialer, pool)
     }
 
-    async fn drain_inputs(&self) {
-        self.internal.begin_drain();
-        tokio::join!(
-            self.internal.work().wait(),
-            self.registry.drain_tier(ResourceTier::EntryPoint)
-        );
-    }
-
     fn advance_phase(&self, target: EnginePhase) {
         self.phase.send_if_modified(|current| {
             if target.rank() > current.rank() {
@@ -807,44 +800,56 @@ impl EngineInner {
         });
     }
 
-    async fn shutdown(
-        self: &Arc<Self>,
-        timeout: Option<Duration>,
-        immediate_abort: bool,
-    ) -> ShutdownOutcome {
-        self.registry.stop_accepting();
-        self.advance_phase(if immediate_abort {
-            EnginePhase::Aborting
-        } else {
-            EnginePhase::Draining
-        });
+    fn begin_abort(&self, cause: CancelCause) {
+        self.advance_phase(EnginePhase::Aborting);
+        self.root.cancel_with(cause);
+    }
 
-        let drain_engine = self.clone();
-        let abort_engine = self.clone();
-        let complete_engine = self.clone();
+    async fn shutdown(self: &Arc<Self>, request: ShutdownRequest) -> ShutdownOutcome {
+        self.registry.stop_accepting();
+        let mut inputs = match request {
+            ShutdownRequest::Drain(_) => {
+                self.advance_phase(EnginePhase::Draining);
+                self.internal.begin_drain();
+                Some(self.registry.begin_drain(ResourceTier::EntryPoint))
+            }
+            ShutdownRequest::Abort => {
+                self.begin_abort(CancelCause::Aborted);
+                None
+            }
+        };
 
         self.shutdown
-            .run(
-                timeout,
-                immediate_abort,
-                move || async move {
-                    drain_engine.drain_inputs().await;
-                    drain_engine.registry.drain_services().await;
-                },
-                move |cause| async move {
-                    if cause == CancelCause::DeadlineExceeded {
-                        let snapshot = abort_engine.registry.snapshot(*abort_engine.phase.borrow());
-                        snapshot.warn_pending_work();
+            .run(request, |drain| {
+                let engine = self.clone();
+                let inputs = inputs.take();
+                async move {
+                    let orderly = async {
+                        if let Some(inputs) = inputs {
+                            tokio::join!(engine.internal.work().wait(), inputs);
+                        }
+                        engine.registry.drain_services().await;
+                    };
+                    if let Err(cause) = drain.run(orderly).await {
+                        if cause == CancelCause::DeadlineExceeded {
+                            let snapshot = engine.registry.snapshot(*engine.phase.borrow());
+                            snapshot.warn_pending_work();
+                        }
+                        engine.begin_abort(cause);
                     }
-                    abort_engine.advance_phase(EnginePhase::Aborting);
-                    abort_engine.root_cancel.cancel_with(cause);
-                    abort_engine.root.wait().await;
-                    abort_engine.registry.release_all_on_abort();
-                },
-                move |_| {
-                    complete_engine.advance_phase(EnginePhase::Stopped);
-                },
-            )
+                    // A concurrent abort can finish the last operation before
+                    // this driver observes the request.
+                    let outcome = if engine.root.ctx().is_cancelled() {
+                        engine.root.ctx().wait().await;
+                        debug_assert_eq!(engine.registry.resource_count(), 0);
+                        ShutdownOutcome::Aborted
+                    } else {
+                        ShutdownOutcome::Drained
+                    };
+                    engine.advance_phase(EnginePhase::Stopped);
+                    outcome
+                }
+            })
             .await
     }
 }

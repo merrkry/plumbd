@@ -15,7 +15,10 @@ mod wireguard;
 use crate::{bindings::PolicyBindings, http_transport::PlumbdHttpHooks};
 pub use dispatch::DispatchMetrics;
 use parking_lot::{Condvar, Mutex};
-use plumbd_core::{CancelCause, CancelHandle, Context, PlatformHost, ShutdownOutcome};
+use plumbd_core::{
+    CancelCause, CancelHandle, Context, PlatformHost, ShutdownOutcome, ShutdownRequest,
+    ShutdownSignal,
+};
 use plumbd_engine::{Engine, EnginePhase};
 use std::{
     future::Future,
@@ -535,8 +538,7 @@ fn pulley_target_name() -> &'static str {
 pub struct PolicySession {
     dispatch: Arc<dispatch::Counters>,
     engine: Arc<Engine>,
-    shutdown: CancelHandle,
-    abort: CancelHandle,
+    shutdown: ShutdownSignal,
     exit: watch::Receiver<Option<std::result::Result<ShutdownOutcome, String>>>,
 }
 
@@ -562,28 +564,22 @@ impl PolicySession {
         result.map_err(PolicyError::Execution)
     }
 
-    pub async fn stop(&self, ctx: Context) -> Result<ShutdownOutcome> {
-        self.shutdown.cancel_with(CancelCause::Draining);
-        match ctx.run(self.wait()).await {
-            Ok(result) => result,
-            Err(cause) => {
-                if cause == CancelCause::DeadlineExceeded {
-                    self.engine.lifecycle().warn_pending_work();
-                }
-                self.abort().await
-            }
-        }
+    /// Notify the guest on the first poll. The session enforces the earliest
+    /// requested deadline even when all stop waiters are dropped.
+    pub async fn stop(&self, timeout: Option<Duration>) -> Result<ShutdownOutcome> {
+        self.shutdown.request(ShutdownRequest::drain(timeout));
+        self.wait().await
     }
 
     pub async fn abort(&self) -> Result<ShutdownOutcome> {
-        self.abort.cancel_with(CancelCause::Aborted);
+        self.shutdown.request(ShutdownRequest::Abort);
         self.wait().await
     }
 }
 
 impl Drop for PolicySession {
     fn drop(&mut self) {
-        self.abort.cancel_with(CancelCause::Aborted);
+        self.shutdown.request(ShutdownRequest::Abort);
     }
 }
 
@@ -598,13 +594,14 @@ impl PolicyRuntime {
         instance: PolicyInstanceConfig,
     ) -> Result<PolicySession> {
         let runtime_for_compile = self.clone();
+        let cancelled = |_| PolicyError::Startup("startup cancelled during compilation".into());
+        let compile = startup_ctx
+            .spawn_blocking(move || runtime_for_compile.load_component(&source))
+            .map_err(cancelled)?;
         let component = startup_ctx
-            .run(async move {
-                tokio::task::spawn_blocking(move || runtime_for_compile.load_component(&source))
-                    .await
-            })
+            .run(compile)
             .await
-            .map_err(|_| PolicyError::Startup("startup cancelled during compilation".into()))?
+            .map_err(cancelled)?
             .map_err(|err| PolicyError::Startup(format!("compile task failed: {err}")))??;
 
         let wasi = self.build_wasi_ctx(&instance)?;
@@ -621,8 +618,7 @@ impl PolicyRuntime {
             .instances(instance.max_instances)
             .build();
 
-        let (shutdown_requested, shutdown) = Context::root();
-        let (abort_ctx, abort) = Context::root();
+        let shutdown = ShutdownSignal::default();
         let storage = match instance.storage {
             Some(path) => Some(host_storage::Storage::open(path, &startup_ctx).await?),
             None => None,
@@ -632,7 +628,7 @@ impl PolicyRuntime {
         let state = PolicyState {
             dispatch: dispatch.clone(),
             storage,
-            shutdown_requested,
+            shutdown: shutdown.clone(),
             wasi,
             http_ctx: WasiHttpCtx::new(),
             http_hooks: PlumbdHttpHooks {
@@ -651,9 +647,9 @@ impl PolicyRuntime {
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(1);
         {
-            let terminating = abort.clone();
+            let shutdown = shutdown.clone();
             store.epoch_deadline_callback(move |_| {
-                if terminating.is_cancelled() {
+                if shutdown.is_abort_requested() {
                     Ok(UpdateDeadline::Interrupt)
                 } else {
                     Ok(UpdateDeadline::YieldCustom(
@@ -686,13 +682,12 @@ impl PolicyRuntime {
         let session = PolicySession {
             dispatch,
             engine,
-            shutdown,
-            abort,
+            shutdown: shutdown.clone(),
             exit,
         };
         let ticker = self.epoch_ticker.clone();
         tokio::spawn(async move {
-            let outcome = {
+            let run = async {
                 let execution = EpochTrackedFuture {
                     ticker,
                     future: store.run_concurrent(async move |accessor| {
@@ -702,18 +697,20 @@ impl PolicyRuntime {
                 };
                 tokio::select! {
                     biased;
-                    _ = abort_ctx.cancelled() => Ok(ShutdownOutcome::Aborted),
                     // Accepted calls can still need guest callbacks during drain.
                     _ = phase.wait_for(|p| matches!(p, EnginePhase::Aborting | EnginePhase::Stopped)) => Ok(ShutdownOutcome::Aborted),
                     result = execution => match result {
                         Ok(Ok(Ok(()))) => Ok(ShutdownOutcome::Drained),
                         Ok(Ok(Err(e))) => Err(format!("{e:?}")),
-                        Ok(Err(_)) | Err(_) if abort_ctx.is_cancelled() => Ok(ShutdownOutcome::Aborted),
                         Ok(Err(e)) | Err(e) => Err(format!("guest trapped: {e:#}")),
                     }
                 }
             };
-            let graceful = (outcome == Ok(ShutdownOutcome::Drained)).then_some(&abort_ctx);
+            let outcome = shutdown.run(run).await.unwrap_or_else(|cause| {
+                warn_on_timeout(&store.data().engine, cause);
+                Ok(ShutdownOutcome::Aborted)
+            });
+            let graceful = (outcome == Ok(ShutdownOutcome::Drained)).then_some(&shutdown);
             let cleanup = cleanup(store, driver_cancel, graceful).await;
             finish.send_replace(Some(outcome.map(|_| cleanup)));
         });
@@ -730,10 +727,16 @@ impl PolicyRuntime {
     }
 }
 
+fn warn_on_timeout(engine: &Engine, cause: CancelCause) {
+    if cause == CancelCause::DeadlineExceeded {
+        engine.lifecycle().warn_pending_work();
+    }
+}
+
 async fn cleanup(
     store: Store<PolicyState>,
     driver_cancel: CancelHandle,
-    graceful: Option<&Context>,
+    graceful: Option<&ShutdownSignal>,
 ) -> ShutdownOutcome {
     // Drop the guest and its resource table before waiting for outstanding host work.
     let PolicyState {
@@ -746,7 +749,7 @@ async fn cleanup(
     let stop = async {
         // A guest returning in response to a native drain must not revoke
         // outstanding native leases. An explicit abort can still interrupt it.
-        let Some(abort) = graceful else {
+        let Some(shutdown) = graceful else {
             engine.abort().await;
             return ShutdownOutcome::Aborted;
         };
@@ -754,15 +757,17 @@ async fn cleanup(
             engine.abort().await;
             return ShutdownOutcome::Drained;
         }
-        match abort.run(engine.drain(None)).await {
+        match shutdown.run(engine.drain(None)).await {
             Ok(outcome) => outcome,
-            Err(_) => {
+            Err(cause) => {
+                warn_on_timeout(&engine, cause);
                 engine.abort().await;
                 ShutdownOutcome::Aborted
             }
         }
     };
-    let (outcome, (), ()) = tokio::join!(stop, driver_ctx.wait(), async {
+    let (outcome, ()) = tokio::join!(stop, async {
+        driver_ctx.wait().await;
         if let Some(storage) = storage {
             storage.close().await;
         }
@@ -773,7 +778,7 @@ async fn cleanup(
 pub(crate) struct PolicyState {
     dispatch: Arc<dispatch::Counters>,
     storage: Option<host_storage::Storage>,
-    shutdown_requested: Context,
+    shutdown: ShutdownSignal,
     pub(crate) wasi: WasiCtx,
     pub(crate) http_ctx: WasiHttpCtx,
     pub(crate) http_hooks: PlumbdHttpHooks,

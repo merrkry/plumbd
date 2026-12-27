@@ -27,9 +27,7 @@ use tokio::{
     sync::{Barrier, Mutex, mpsc, oneshot},
 };
 
-fn stop_context() -> Context {
-    Context::root().0.with_timeout(Duration::from_secs(5)).0
-}
+const STOP_TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
 fn test_policy_wasm() -> Vec<u8> {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
@@ -106,7 +104,7 @@ async fn start_policy_with(
     let component = precompiled_component().await;
     shared_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             platform,
             PolicySource::Precompiled(component),
             config,
@@ -149,7 +147,7 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
 
     let instance = runtime
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Bytes(test_policy_wasm()),
             PolicyInstanceConfig {
@@ -231,7 +229,7 @@ async fn wasi_policy_http_interception_tcp_connect_forwarding_and_events() {
     );
 
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     target_task.abort();
@@ -312,7 +310,7 @@ async fn wasi_policy_switches_outbound_only_after_upstream_reset() {
     .await
     .unwrap();
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     task.abort();
@@ -378,7 +376,7 @@ async fn wasi_policy_executes_concurrent_async_routes() {
     assert_eq!(r2, b"conc:two");
 
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     target_task.abort();
@@ -471,12 +469,12 @@ async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() 
 
     // Serial restart switching to a precompiled `.cwasm` component pointing at target 3.
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     let instance = shared_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Precompiled(precompiled),
             PolicyInstanceConfig {
@@ -501,7 +499,7 @@ async fn wasi_policy_outbound_replacement_and_serial_restart_with_precompiled() 
     assert_eq!(resp3, b"t3:third");
 
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     target1_task.abort();
@@ -531,7 +529,7 @@ async fn wasi_policy_subprocess_io_redirection_and_unsupported_fallback() {
         )
         .await;
         assert_eq!(
-            instance.stop(stop_context()).await.unwrap(),
+            instance.stop(STOP_TIMEOUT).await.unwrap(),
             ShutdownOutcome::Drained
         );
     }
@@ -580,7 +578,7 @@ async fn wasi_policy_graceful_stop_finishes_in_flight_route() {
     entered_rx.await.unwrap();
 
     // Begin graceful stop while the route decision is still in flight.
-    let stop_task = tokio::spawn(async move { instance.stop(stop_context()).await });
+    let stop_task = tokio::spawn(async move { instance.stop(STOP_TIMEOUT).await });
     assert_eq!(report_rx.recv().await.unwrap().0, "/shutdown");
 
     // Release the HTTP gate; the already-accepted session must complete routing
@@ -637,7 +635,7 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
 
     let instance = runtime
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Precompiled(component),
             PolicyInstanceConfig {
@@ -649,13 +647,17 @@ async fn wasi_policy_spinning_guest_is_cancelled_via_epoch_interruption() {
         .unwrap();
     // The session keeps the epoch ticker alive.
     drop(runtime);
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        instance.stop(Context::root().0.with_timeout(Duration::from_millis(100)).0),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::select! {
+        biased;
+        result = instance.stop(Some(Duration::from_millis(100))) => {
+            panic!("stop must wait for the guest to exit, got {result:?}");
+        }
+        () = std::future::ready(()) => {}
+    }
+    let result = tokio::time::timeout(Duration::from_secs(5), instance.wait())
+        .await
+        .expect("dropping the stop waiter must not remove the host deadline")
+        .unwrap();
     assert_eq!(result, ShutdownOutcome::Aborted);
 }
 
@@ -820,7 +822,7 @@ async fn guest_udp_affinity_coordinates_first_routes_and_survives_zero_sessions(
     assert_eq!(receive(&d).await, mapped);
     reply(&d, mapped, b"sticky").await;
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
 }
@@ -875,7 +877,7 @@ async fn fake_ip_routes_intercepted_tcp_and_udp_across_restarts() {
         let platform = tun_pair();
         let instance = runtime
             .start(
-                Context::root().0,
+                Context::background(),
                 platform,
                 PolicySource::Precompiled(component.clone()),
                 PolicyInstanceConfig {
@@ -930,7 +932,7 @@ async fn stack_guest(platform: Arc<dyn plumbd_core::PlatformHost>, name: &str, v
     let component = precompiled_component().await;
     let instance = no_direct_network_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             platform,
             PolicySource::Precompiled(component),
             PolicyInstanceConfig {
@@ -997,7 +999,7 @@ async fn wasi_policy_attaches_tun_to_ip_stack_and_maps_platform_and_config_error
     assert_eq!(&reply[16..20], &[198, 18, 0, 2]);
     assert_eq!(&reply[28..], b"wasm-tun:hello");
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     udp_echo_task.abort();
@@ -1243,7 +1245,7 @@ async fn wasi_policy_http_inbound_rule_sets_sniff_and_dns_resolver() {
     drop(client);
 
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     dns_task.abort();
@@ -1276,7 +1278,7 @@ async fn wasi_policy_shadowsocks2022_inbound_and_outbound_round_trip() {
     assert_eq!(echoed, b"SS2022:wasm-ss2022-ok");
 
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     target_task.abort();
@@ -1328,7 +1330,7 @@ async fn wasi_policy_route_burst_exceeding_queue_capacity_completes_all() {
     assert!(stats.batches * stats.largest_batch >= stats.delivered);
 
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     target_task.abort();
@@ -1381,10 +1383,7 @@ async fn concurrent_policies_have_independent_listeners_and_readonly_preopens() 
         assert_eq!(echoed, expected);
     }
 
-    let (stop_a, stop_b) = tokio::join!(
-        session_a.stop(stop_context()),
-        session_b.stop(stop_context())
-    );
+    let (stop_a, stop_b) = tokio::join!(session_a.stop(STOP_TIMEOUT), session_b.stop(STOP_TIMEOUT));
     assert_eq!(stop_a.unwrap(), ShutdownOutcome::Drained);
     assert_eq!(stop_b.unwrap(), ShutdownOutcome::Drained);
 
@@ -1401,7 +1400,7 @@ async fn nested_callbacks_during_setup_and_shutdown() {
             assert_eq!(reports.recv().await.unwrap().0, path);
         }
         let (first, second) =
-            tokio::join!(instance.stop(stop_context()), instance.stop(stop_context()));
+            tokio::join!(instance.stop(STOP_TIMEOUT), instance.stop(STOP_TIMEOUT));
         assert_eq!(first.unwrap(), ShutdownOutcome::Drained);
         assert_eq!(second.unwrap(), ShutdownOutcome::Drained);
         for path in ["/nested", "/shutdown"] {
@@ -1498,7 +1497,7 @@ async fn cancelled_routes_release_pending_imports_and_keep_transferred_connectio
         r = tokio::time::timeout(Duration::from_secs(10), probe) => r.unwrap(),
     }
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     server.abort();
@@ -1570,7 +1569,7 @@ async fn typed_lazy_guest_race_closes_losing_handshake_before_shutdown() {
         result=tokio::time::timeout(Duration::from_secs(15),probe)=>result.unwrap(),
     }
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
 }
@@ -1654,7 +1653,7 @@ async fn typed_guest_dns_interception_and_standalone_share_policy() {
         result=tokio::time::timeout(Duration::from_secs(15),probe)=>result.unwrap(),
     }
     assert_eq!(
-        instance.stop(stop_context()).await.unwrap(),
+        instance.stop(STOP_TIMEOUT).await.unwrap(),
         ShutdownOutcome::Drained
     );
     task.abort();
@@ -1708,7 +1707,7 @@ async fn direct_network_permissions_are_independent_of_outbounds() {
         }
         let instance = runtime
             .start(
-                Context::root().0,
+                Context::background(),
                 Arc::new(DefaultPlatformHost),
                 PolicySource::Precompiled(component.clone()),
                 PolicyInstanceConfig {
@@ -2210,7 +2209,7 @@ async fn wasi_policy_discovers_supported_protocols_and_relays_traffic() {
     let component = precompiled_component().await;
     let instance = no_direct_network_runtime()
         .start(
-            Context::root().0,
+            Context::background(),
             Arc::new(DefaultPlatformHost),
             PolicySource::Precompiled(component),
             PolicyInstanceConfig {
@@ -2235,32 +2234,39 @@ async fn wasi_policy_discovers_supported_protocols_and_relays_traffic() {
 
 #[tokio::test]
 async fn wasi_lifecycle_recovers_after_lag_and_observes_native_drain() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let session = start_policy(vec![(
-        "PLUMBD_LIFECYCLE".into(),
-        listener.local_addr().unwrap().to_string(),
-    )])
-    .await;
-    let probe = async {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        assert_eq!(stream.read_u8().await.unwrap(), 1);
-        // Keep native work outstanding until the guest closes its connection.
-        let lease = session
-            .engine()
-            .system()
-            .bind_tcp("127.0.0.1:0".parse().unwrap())
-            .unwrap()
-            .prepare_connect(listener.local_addr().unwrap())
+    for expected in [ShutdownOutcome::Drained, ShutdownOutcome::Aborted] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = start_policy(vec![(
+            "PLUMBD_LIFECYCLE".into(),
+            listener.local_addr().unwrap().to_string(),
+        )])
+        .await;
+        let probe = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 1);
+            // Keep native work outstanding until the guest closes its connection.
+            let lease = session
+                .engine()
+                .system()
+                .bind_tcp("127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .prepare_connect(listener.local_addr().unwrap())
+                .unwrap();
+            let (outcome, ()) = tokio::join!(session.engine().drain(None), async {
+                assert_eq!(stream.read_u8().await.unwrap(), 2);
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                if expected == ShutdownOutcome::Aborted {
+                    let stop = session.stop(Some(Duration::ZERO)).await.unwrap();
+                    assert_eq!(stop, expected);
+                    assert_eq!(lease.state(), plumbd_core::conn::ConnState::Closed);
+                }
+                drop(lease);
+            });
+            assert_eq!(outcome, expected);
+        };
+        tokio::time::timeout(Duration::from_secs(10), probe)
+            .await
             .unwrap();
-        let (outcome, ()) = tokio::join!(session.engine().drain(None), async {
-            assert_eq!(stream.read_u8().await.unwrap(), 2);
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
-            drop(lease);
-        });
-        assert_eq!(outcome, ShutdownOutcome::Drained);
-    };
-    tokio::time::timeout(Duration::from_secs(10), probe)
-        .await
-        .unwrap();
-    assert_eq!(session.wait().await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(session.wait().await.unwrap(), expected);
+    }
 }

@@ -2,17 +2,13 @@
 //! The protocol owns one driver (and one set of packet counters) per mapping.
 
 use super::{Mapping, MappingTraffic, UdpMappings};
-use crate::{
-    CancelCause, ConnMeta, Context, Endpoint, Result, UdpConn, UdpFlow, context::CancelOnDrop,
-    queue,
-};
+use crate::{CancelOnDrop, ConnMeta, Context, Endpoint, Result, UdpConn, UdpFlow, queue};
 use bytes::Bytes;
 use std::sync::{Arc, Weak};
 
 pub struct Relay {
     tx: queue::Sender<(Endpoint, Bytes)>,
-    ctx: Context,
-    _cancel: CancelOnDrop,
+    lifetime: CancelOnDrop,
 }
 
 pub enum Uploads {
@@ -102,9 +98,8 @@ impl Relay {
     {
         // Only the handshake belongs to the first dial. The driver survives
         // individual routes but must stop when the inbound scope closes.
-        let (ctx, cancel) = scope.child();
-        let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-        let link = dial.link_cancel(cancel.clone());
+        let (ctx, guard) = scope.scoped_child();
+        let link = dial.link_cancel(guard.handle().clone());
         let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |p: &(Endpoint, Bytes)| p.1.len());
         let weak = Arc::downgrade(mapping);
         let driver = open(
@@ -119,9 +114,10 @@ impl Relay {
             ),
         )
         .await?;
-        drop(link);
+        link.unregister()?;
+        let exit = guard.handle().clone().cancel_on_drop();
         ctx.spawn(async move {
-            let _exit = cancel.cancel_on_drop(CancelCause::Cancelled);
+            let _exit = exit;
             driver.await;
             if let Some(mapping) = weak.upgrade() {
                 mapping.close();
@@ -129,8 +125,7 @@ impl Relay {
         })?;
         Ok(Self {
             tx,
-            ctx,
-            _cancel: guard,
+            lifetime: guard,
         })
     }
 }
@@ -153,9 +148,9 @@ impl UdpMappings<Relay> {
         };
         UdpConn::lazy_routed(meta, move |dial, conn, origin| {
             Box::pin(async move {
-                let (ctx, cancel) = conn.child();
-                let guard = cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                let work = ctx.track()?;
+                let flow = conn.operation()?;
+                let ctx = flow.ctx();
+                let cancel = flow.cancel_handle();
                 let (tx, mut rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let incoming = if let (Some(origin), Some(addr)) = (origin, remote_addr) {
                     let scope = origin.scope.clone();
@@ -166,9 +161,10 @@ impl UdpMappings<Relay> {
                         .transport(|| Relay::start(mapping, &scope, client_id, &dial, open))
                         .await?;
                     let sender = relay.tx.clone();
-                    let lifetime = relay.ctx.clone();
+                    let lifetime = relay.lifetime.handle().ctx().clone();
+                    let guard = cancel.cancel_on_drop();
                     ctx.spawn(async move {
-                        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
+                        let _guard = guard;
                         let _route = route;
                         let send = async {
                             while let Some(payload) = rx.recv().await {
@@ -189,15 +185,12 @@ impl UdpMappings<Relay> {
                         ReturnPath::Private(target, reply),
                     )
                     .await?;
-                    drop(link);
-                    ctx.spawn(async move {
-                        let _guard = cancel.cancel_on_drop(CancelCause::Cancelled);
-                        driver.await;
-                    })?;
+                    link.unregister()?;
+                    ctx.spawn(cancel.cancel_on_drop().bind(driver))?;
                     incoming
                 };
                 Ok((
-                    UdpFlow::new(tx, incoming).push_lifetime(&ctx, work, guard, None),
+                    UdpFlow::new(tx, incoming).with_lease(flow.into_lease()),
                     remote_addr,
                 ))
             })
@@ -229,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_closes_all_protocol_sessions_including_live_routes() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let scope = UdpScope::default();
         let pool = Arc::new(UdpMappings::<Relay>::default());
         let target = Endpoint::Ip("192.0.2.1:8000".parse().unwrap());
@@ -263,7 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_peer_is_isolated_but_protocol_eof_retires_all_routes() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let scope = UdpScope::default();
         let pool = Arc::new(UdpMappings::<Relay>::default());
         let a = Endpoint::Ip("192.0.2.1:8000".parse().unwrap());

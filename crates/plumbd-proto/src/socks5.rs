@@ -15,7 +15,7 @@ use plumbd_core::{
 };
 use plumbd_core::{BoxStream, Endpoint};
 #[cfg(feature = "socks5-inbound")]
-use plumbd_core::{CancelCause, UdpFlow, queue};
+use plumbd_core::{UdpFlow, queue};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -314,10 +314,7 @@ where
     T: TcpDialer<S> + 'static,
     U: Send + Sync + 'static,
 {
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -329,9 +326,10 @@ where
         };
         Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
             Box::pin(async move {
-                let mut carrier_conn = inner.tcp_carrier.dial_tcp(&conn_ctx, &inner.server).await?;
-                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
-                let mut stream = carrier_conn.into_datapath(&conn_ctx).await?;
+                let carrier_conn = inner.tcp_carrier.dial_tcp(&conn_ctx, &inner.server).await?;
+                let mut stream = carrier_conn
+                    .into_datapath_with(&dial_ctx, &conn_ctx)
+                    .await?;
                 let _bound = socks5_handshake_command(
                     inner.credentials.as_ref(),
                     &dial_ctx,
@@ -414,10 +412,7 @@ where
     T: TcpDialer<S> + 'static,
     U: sealed::Socks5UdpCarrier,
 {
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -855,7 +850,7 @@ pub mod server {
                             },
                         );
 
-                        let (flow_ctx, flow_cancel) = session_ctx.child();
+                        let (flow_ctx, guard) = session_ctx.scoped_child();
                         let mut inbound = UdpFlow::new(out_tx, in_rx);
                         let claim = if let Endpoint::Ip(target) = destination {
                             let alternate = alternate.clone();
@@ -876,23 +871,27 @@ pub mod server {
                             inbound,
                         );
                         let sock = udp_sock.clone();
-                        let dest_for_reply = destination.clone();
                         let done_tx = done_tx.clone();
-                        let admission = admission.clone();
-                        let _ = flow_ctx.spawn_unaborted(async move {
+                        let _ = flow_ctx.spawn(async move {
                             let _claim = claim;
-                            let _cancel_on_drop = flow_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-                            let watch = async {
+                            let _guard = guard;
+                            let relay = async {
+                                let send = replies::send(sock.as_ref(), raw_from, &destination, &mut out_rx, &activity);
+                                tokio::pin!(send);
                                 tokio::select! {
                                     biased;
-                                    _ = admission.cancelled() => {}
-                                    () = activity.until_idle(idle_timeout) => {}
-                                    () = replies::send(sock.as_ref(), raw_from, &dest_for_reply, &mut out_rx, &activity) => {}
+                                    // A handler can leave its last replies in the queue.
+                                    () = handler_fut => send.await,
+                                    () = &mut send => {}
                                 }
-                                flow_cancel.cancel();
                             };
-                            tokio::join!(handler_fut, watch);
-                            let _ = done_tx.send((dest_for_reply, generation));
+                            tokio::select! {
+                                biased;
+                                () = done_tx.closed() => {}
+                                () = activity.until_idle(idle_timeout) => {}
+                                () = relay => {}
+                            }
+                            let _ = done_tx.send((destination, generation));
                         });
                     }
                 }
@@ -910,6 +909,72 @@ mod tests {
     use plumbd_core::server::StreamServer;
     use plumbd_core::{BoxFuture, Graceful, InboundHandler};
     use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn idle_udp_flow_releases_a_handler_waiting_on_the_packet_queue() {
+        struct Handler(tokio::sync::mpsc::UnboundedSender<Context>);
+
+        impl InboundHandler for Handler {
+            fn handle_tcp(
+                &self,
+                _: &Context,
+                _: plumbd_core::IncomingTcp,
+            ) -> BoxFuture<'static, ()> {
+                unreachable!()
+            }
+
+            fn handle_udp(
+                &self,
+                ctx: &Context,
+                _: Option<SocketAddr>,
+                _: Endpoint,
+                mut flow: UdpFlow,
+            ) -> BoxFuture<'static, ()> {
+                let packets = self.0.clone();
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    while let Some(packet) = flow.recv().await {
+                        packets.send(ctx.clone()).unwrap();
+                        if packet == b"last"[..] {
+                            flow.send(packet).await.unwrap();
+                            return;
+                        }
+                    }
+                })
+            }
+        }
+
+        let root = Context::background();
+        let graceful = Graceful::new(&root);
+        let (tx, mut packets) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap();
+        let idle = server::DEFAULT_UDP_IDLE_TIMEOUT;
+        Arc::new(server::Server::new(None, idle).unwrap())
+            .accept(listener, &graceful, Arc::new(Handler(tx)))
+            .unwrap();
+        let client = Socks5Connector::new(listen, None, DirectCarrier, DirectCarrier);
+        let mut flow = client
+            .dial_udp(&root, &DomainEndpoint::new("dns.example", 53))
+            .await
+            .unwrap()
+            .into_datapath(&root)
+            .await
+            .unwrap();
+        flow.send(Bytes::from_static(b"first")).await.unwrap();
+        let first = packets.recv().await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(idle).await;
+        first.cancelled().await;
+        tokio::time::resume();
+
+        // The same association can open a fresh flow to the same destination.
+        flow.send(Bytes::from_static(b"last")).await.unwrap();
+        let second = packets.recv().await.unwrap();
+        assert!(!first.same_as(&second));
+        assert_eq!(flow.recv().await.unwrap(), b"last"[..]);
+        graceful.drain(None).await;
+    }
 
     struct EchoHandler;
     impl InboundHandler for EchoHandler {
@@ -961,7 +1026,7 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_tcp_and_udp_associate_with_auth_and_drain() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let creds = Credentials {
             username: "bob".into(),
@@ -1025,8 +1090,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_before_poll_rejects_both_lazy_dials() {
+        let server: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+        let client = Socks5Connector::new(server, None, DirectCarrier, DirectCarrier);
+        let domain = DomainEndpoint::new("example.net", 443);
+        let (ctx, cancel) = Context::root();
+        let tcp = client.dial_tcp(&ctx, &domain);
+        let udp = client.dial_udp(&ctx, &server);
+        cancel.cancel_with(plumbd_core::CancelCause::Aborted);
+        for error in [tcp.await.err(), udp.await.err()] {
+            assert!(matches!(
+                error,
+                Some(CoreError::Cancelled(plumbd_core::CancelCause::Aborted))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn dual_stack_socks5_reports_canonical_ipv4_to_ipv4_clients() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let Ok(socket) = tokio::net::TcpSocket::new_v6() else {
             return;

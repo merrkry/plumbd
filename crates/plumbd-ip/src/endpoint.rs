@@ -452,8 +452,7 @@ where
     Q: FnOnce() -> io::Result<(R, W)> + Send + 'static,
 {
     // Isolate local failures to this IP inbound's child context.
-    let (local_work, local_cancel) = context.work.child();
-    let _local_cancel_on_drop = local_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+    let (local_work, local_cancel) = context.work.scoped_child();
     let local_context = IpContext {
         work: local_work.clone(),
         ..context
@@ -478,6 +477,9 @@ where
     for (id, (open, crate::stack::Inputs { inbox, packets })) in
         queues.into_iter().zip(inputs).enumerate()
     {
+        let (Ok(worker_guard), Ok(tx_guard)) = (local_work.track(), local_work.track()) else {
+            break;
+        };
         let output = local_context.ingress.output(id);
         let state = shared.clone();
         let worker_ctx = local_context.clone();
@@ -505,7 +507,7 @@ where
             // runtimes so TX wakeups never re-poll `dispatch`'s select loop.
             // Dropping the set aborts TX if dispatch fails or is cancelled.
             let mut tx = JoinSet::new();
-            tx.spawn(transmit(id, write, packets, encoder));
+            tx.spawn(tx_guard.bind(transmit(id, write, packets, encoder)));
             let sent = async {
                 tx.join_next()
                     .await
@@ -516,7 +518,7 @@ where
             Ok(())
         }
         .in_current_span();
-        runtimes.spawn(&mut workers, id, dedicated, work)?;
+        runtimes.spawn(&mut workers, id, dedicated, worker_guard.bind(work))?;
     }
 
     let drained = local_context.ingress.drained.clone();
@@ -578,7 +580,7 @@ where
     workers.abort_all();
     while workers.join_next().await.is_some() {}
     if result.is_err() || local_work.is_cancelled() {
-        local_cancel.cancel_with(CancelCause::Aborted);
+        local_cancel.handle().cancel_with(CancelCause::Aborted);
     }
     local_work.wait().await;
     drop(runtimes);

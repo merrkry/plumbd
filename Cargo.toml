@@ -69,6 +69,7 @@ memchr = "2.8.4"
 ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
 moka = { version = "0.12.16", default-features = false, features = ["sync"] }
 parking_lot = "0.13.0"
+pin-project-lite = "0.2.19"
 plumbd-address = { path = "crates/plumbd-address" }
 plumbd-anytls = { path = "crates/plumbd-anytls" }
 plumbd-core = { path = "crates/plumbd-core" }

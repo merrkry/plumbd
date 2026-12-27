@@ -6,17 +6,14 @@ use crate::{
 };
 use bytes::Bytes;
 use plumbd_core::{
-    Activity, BoxFuture, BoxPacketIo, CancelCause, CancelHandle, TrafficCounters, UdpDirectHandoff,
+    Activity, BoxFuture, BoxPacketIo, CancelHandle, TrafficCounters, UdpDirectHandoff,
     is_transient_udp_recv_error, queue,
 };
 use std::{
     collections::VecDeque,
     io,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, Wake, Waker},
 };
 use tokio::{
@@ -40,7 +37,6 @@ pub(super) struct Handoff {
     pub sender: mpsc::UnboundedSender<FlowEvent>,
     pub activity: Activity,
     pub cancel: CancelHandle,
-    pub handed_off: Arc<AtomicBool>,
 }
 
 impl UdpDirectHandoff for Handoff {
@@ -50,7 +46,6 @@ impl UdpDirectHandoff for Handoff {
         incoming: queue::Receiver<Bytes>,
         counters: Arc<TrafficCounters>,
     ) -> BoxFuture<'static, io::Result<()>> {
-        self.handed_off.store(true, Ordering::Release);
         let (done, completion) = oneshot::channel();
         let result = self.sender.send(FlowEvent::UdpTransfer(Box::new(Transfer {
             flow: self.flow,
@@ -61,7 +56,7 @@ impl UdpDirectHandoff for Handoff {
             activity: self.activity,
             done,
         })));
-        let cancel_on_drop = self.cancel.cancel_on_drop(CancelCause::Cancelled);
+        let cancel_on_drop = self.cancel.cancel_on_drop();
         Box::pin(async move {
             let _cancel_on_drop = cancel_on_drop;
             result.map_err(|_| io::Error::other("IP worker stopped"))?;
@@ -398,7 +393,7 @@ fn cost(packet: &Bytes) -> usize {
 mod tests {
     use super::*;
     use plumbd_core::PacketIo;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Partial(mpsc::UnboundedSender<u8>);
 

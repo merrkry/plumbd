@@ -1,29 +1,34 @@
-//! Unified Go-style structured concurrency: hierarchical cancellation with
-//! cause, deadlines, `after_cancel` hooks (zero parked tasks), work tracking,
-//! cross-tree completion tracking, and unified `Graceful` / `ShutdownController`
-//! (joinable, deadline-tightening, abort-escalating `drain` vs `abort`).
+//! Hierarchical cancellation, cross-resource work tracking and shutdown.
+//! A local timeout bounds one operation. Service shutdown deadlines belong
+//! to the task performing the drain.
+
+mod scoped_io;
+mod shutdown;
+
+pub use scoped_io::ScopedIo;
+pub use shutdown::{
+    Graceful, ShutdownController, ShutdownOutcome, ShutdownRequest, ShutdownSignal,
+};
 
 use ahash::AHashMap;
-use futures_util::task::AtomicWaker;
+use futures_util::FutureExt;
 use parking_lot::Mutex;
+use pin_project_lite::pin_project;
 use std::{
     fmt,
     future::Future,
-    io,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    ptr,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Notify, watch},
-    task::{AbortHandle, JoinHandle},
+    sync::Notify,
+    task::{JoinError, JoinHandle},
     time::Instant,
 };
 use tracing::Instrument;
@@ -41,15 +46,19 @@ pub enum CancelCause {
     Aborted,
 }
 
-type IdleCallback = Box<dyn FnOnce() + Send>;
+#[derive(Default)]
+struct IdleCallbacks {
+    pending: Vec<Box<dyn FnOnce() + Send>>,
+    running: bool,
+}
+
 type CancelCallback = Box<dyn FnOnce(CancelCause) + Send>;
 
 enum CancelState {
     Active {
         next_key: u64,
         callbacks: AHashMap<u64, CancelCallback>,
-        children: AHashMap<u64, Weak<ContextNode>>,
-        timer_abort: Option<AbortHandle>,
+        children: AHashMap<usize, Weak<ContextNode>>,
     },
     Cancelled(CancelCause),
 }
@@ -60,208 +69,254 @@ impl CancelState {
             next_key: 1,
             callbacks: AHashMap::new(),
             children: AHashMap::new(),
-            timer_abort: None,
         }
     }
 }
 
 struct ContextNode {
-    parent: Option<(Arc<ContextNode>, u64)>,
+    parent: Option<Arc<ContextNode>>,
     extra_trackers: Box<[Arc<ContextNode>]>,
     cancelled: AtomicBool,
     state: Mutex<CancelState>,
-    cancel_notify: Notify,
+    cancel_notify: OnceLock<Box<Notify>>,
     active_work: AtomicUsize,
-    idle_notify: Notify,
-    idle_callbacks: OnceLock<Box<Mutex<Vec<IdleCallback>>>>,
+    idle_notify: OnceLock<Box<Notify>>,
+    idle_callbacks: OnceLock<Box<Mutex<IdleCallbacks>>>,
+}
+
+// Cancellation visits parents first and releases them last. Each descendant
+// only needs to hold itself and the additional owners it introduced.
+struct Cancelling {
+    node: Arc<ContextNode>,
+    subtree_root: bool,
+}
+
+impl Cancelling {
+    fn new(node: &Arc<ContextNode>, root: &Arc<ContextNode>) -> Self {
+        let hold = Self {
+            node: node.clone(),
+            subtree_root: Arc::ptr_eq(node, root),
+        };
+        for tracker in hold.trackers() {
+            tracker.active_work.fetch_add(1, Ordering::SeqCst);
+        }
+        hold
+    }
+
+    fn trackers(&self) -> impl Iterator<Item = &Arc<ContextNode>> {
+        let count = if self.subtree_root {
+            usize::MAX
+        } else {
+            1 + self.node.extra_trackers.len()
+        };
+        self.node.tracked().take(count)
+    }
+}
+
+impl Drop for Cancelling {
+    fn drop(&mut self) {
+        for tracker in self.trackers() {
+            tracker.finish_work();
+        }
+    }
 }
 
 impl ContextNode {
-    fn new(
-        parent: Option<(Arc<Self>, u64)>,
-        extra_trackers: Box<[Arc<Self>]>,
-        cancelled: Option<CancelCause>,
-    ) -> Arc<Self> {
-        let is_cancelled = cancelled.is_some();
-        let state = match cancelled {
-            Some(cause) => CancelState::Cancelled(cause),
-            None => CancelState::active(),
-        };
+    fn new(parent: Option<Arc<Self>>, extra_trackers: Box<[Arc<Self>]>) -> Arc<Self> {
         Arc::new(Self {
             parent,
             extra_trackers,
-            cancelled: AtomicBool::new(is_cancelled),
-            state: Mutex::new(state),
-            cancel_notify: Notify::new(),
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(CancelState::active()),
+            cancel_notify: OnceLock::new(),
             active_work: AtomicUsize::new(0),
-            idle_notify: Notify::new(),
+            idle_notify: OnceLock::new(),
             idle_callbacks: OnceLock::new(),
         })
     }
 
     fn root() -> Arc<Self> {
-        Self::new(None, Box::new([]), None)
+        Self::new(None, Box::new([]))
     }
 
     fn new_child(parent: &Arc<Self>, extra_trackers: Box<[Arc<Self>]>) -> Arc<Self> {
-        if let Some(cause) = Self::chain_cause(parent) {
-            return Self::new(Some((parent.clone(), 0)), extra_trackers, Some(cause));
+        let child = Self::new(Some(parent.clone()), extra_trackers);
+        let mut state = parent.state.lock();
+        if let CancelState::Active { children, .. } = &mut *state {
+            let old = children.insert(child.key(), Arc::downgrade(&child));
+            debug_assert!(old.is_none());
+        } else {
+            drop(state);
+            child.finish_propagation();
         }
-
-        let mut parent_state = parent.state.lock();
-        match &mut *parent_state {
-            CancelState::Cancelled(cause) => Self::new(
-                Some((parent.clone(), 0)),
-                extra_trackers,
-                Some(cause.clone()),
-            ),
-            CancelState::Active {
-                next_key, children, ..
-            } => {
-                let key = *next_key;
-                *next_key = next_key.wrapping_add(1).max(1);
-                let child = Self::new(Some((parent.clone(), key)), extra_trackers, None);
-                children.insert(key, Arc::downgrade(&child));
-                child
-            }
-        }
+        child
     }
 
-    fn new_cancelled_child(parent: &Arc<Self>, fallback_cause: CancelCause) -> Arc<Self> {
-        let cause = Self::chain_cause(parent).unwrap_or(fallback_cause);
-        Self::new(
-            Some((parent.clone(), 0)),
-            parent.extra_trackers.clone(),
-            Some(cause),
-        )
+    // The Arc allocation cannot be reused until Drop removes this entry.
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn ancestors(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |node| node.parent.as_deref())
     }
 
     fn is_chain_cancelled(&self) -> bool {
-        if self.cancelled.load(Ordering::Acquire) {
-            return true;
-        }
-        let mut cursor = self.parent.as_ref().map(|(p, _)| p);
-        while let Some(node) = cursor {
-            if node.cancelled.load(Ordering::Acquire) {
-                return true;
-            }
-            cursor = node.parent.as_ref().map(|(p, _)| p);
-        }
-        false
+        self.ancestors()
+            .any(|node| node.cancelled.load(Ordering::SeqCst))
     }
 
     fn parent_chain_cause(&self) -> Option<CancelCause> {
-        let mut cursor = self.parent.as_ref().map(|(p, _)| p);
-        while let Some(node) = cursor {
-            if node.cancelled.load(Ordering::Acquire)
-                && let CancelState::Cancelled(cause) = &*node.state.lock()
-            {
-                return Some(cause.clone());
-            }
-            cursor = node.parent.as_ref().map(|(p, _)| p);
-        }
-        None
+        self.parent.as_deref().and_then(Self::chain_cause)
     }
 
     fn chain_cause(&self) -> Option<CancelCause> {
-        if self.cancelled.load(Ordering::Acquire)
-            && let CancelState::Cancelled(cause) = &*self.state.lock()
-        {
-            return Some(cause.clone());
+        if !self.is_chain_cancelled() {
+            return None;
         }
-        self.parent_chain_cause()
+        // A nearer node may be choosing its cause as an ancestor publishes
+        // cancellation. Synchronize with that choice before reporting either.
+        for node in self.ancestors() {
+            if let CancelState::Cancelled(cause) = &*node.state.lock() {
+                return Some(cause.clone());
+            }
+        }
+        unreachable!("cancellation is published after recording the cause")
     }
 
-    fn finish_work(&self) {
+    // Parents keep weak references. A wakeup during propagation can release
+    // the last guard before the parent reaches this node.
+    fn finish_propagation(self: &Arc<Self>) {
+        if !self.cancelled.load(Ordering::SeqCst)
+            && let Some(cause) = self.parent_chain_cause()
+        {
+            Self::cancel_subtree(self, cause);
+        }
+    }
+
+    fn start_work(self: &Arc<Self>) -> WorkGuard {
+        for node in self.tracked() {
+            node.active_work.fetch_add(1, Ordering::SeqCst);
+        }
+        WorkGuard { node: self.clone() }
+    }
+
+    fn is_idle(&self) -> bool {
+        // Publish the idle signal to the decrement that follows this RMW.
+        // If that decrement ran first, we observe its count here instead.
+        self.active_work.fetch_add(0, Ordering::SeqCst) == 0
+            && self.idle_callbacks.get().is_none_or(|callbacks| {
+                let callbacks = callbacks.lock();
+                !callbacks.running && callbacks.pending.is_empty()
+            })
+    }
+
+    fn finish_work(self: &Arc<Self>) {
         let prev = self.active_work.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0, "WorkGuard underflow");
         if prev != 1 {
             return;
         }
-        self.idle_notify.notify_waiters();
+
         if let Some(callbacks) = self.idle_callbacks.get() {
-            let pending = std::mem::take(&mut *callbacks.lock());
-            for callback in pending {
-                if catch_unwind(AssertUnwindSafe(callback)).is_err() {
-                    tracing::error!("idle callback panicked");
-                }
+            self.finish_propagation();
+            let mut queue = callbacks.lock();
+            if queue.running {
+                return;
             }
-        }
-    }
-
-    // Inherited trackers are unique and exclude the parent chain.
-    fn tracked(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
-        std::iter::successors(Some(self), |node| node.parent.as_ref().map(|(p, _)| p))
-            .chain(&self.extra_trackers)
-    }
-
-    fn cancel_subtree(root: &Arc<Self>, cause: CancelCause) {
-        let mut stack = vec![root.clone()];
-        let mut pending_callbacks: Vec<CancelCallback> = Vec::new();
-
-        while let Some(node) = stack.pop() {
-            let taken = {
-                let mut state = node.state.lock();
-                match &mut *state {
-                    CancelState::Cancelled(_) => None,
-                    CancelState::Active { .. } => {
-                        let prev =
-                            std::mem::replace(&mut *state, CancelState::Cancelled(cause.clone()));
-                        node.cancelled.store(true, Ordering::Release);
-                        match prev {
-                            CancelState::Active {
-                                callbacks,
-                                children,
-                                timer_abort,
-                                ..
-                            } => Some((callbacks, children, timer_abort)),
-                            CancelState::Cancelled(_) => None,
-                        }
+            // Cleanup may itself register more cleanup or release another guard.
+            while !queue.pending.is_empty() && self.active_work.load(Ordering::SeqCst) == 0 {
+                queue.running = true;
+                let pending = std::mem::take(&mut queue.pending);
+                drop(queue);
+                for callback in pending {
+                    if catch_unwind(AssertUnwindSafe(callback)).is_err() {
+                        tracing::error!("idle callback panicked");
                     }
                 }
-            };
-
-            let Some((callbacks, children, timer_abort)) = taken else {
-                continue;
-            };
-
-            if let Some(abort) = timer_abort {
-                abort.abort();
+                queue = callbacks.lock();
+                queue.running = false;
             }
-            node.cancel_notify.notify_waiters();
-            pending_callbacks.extend(callbacks.into_values());
-            for weak in children.into_values() {
-                if let Some(child) = weak.upgrade() {
-                    stack.push(child);
+        }
+        if let Some(notify) = self.idle_notify.get() {
+            notify.notify_waiters();
+        }
+    }
+
+    // Visit each branch before the ancestors it shares with the parent.
+    // A child only stores the caller's additional branch, never an inherited
+    // copy. Releasing in this order joins cleanup on both sides of a call.
+    fn tracked(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
+        std::iter::successors(Some(self), |node| node.parent.as_ref())
+            .flat_map(|node| std::iter::once(node).chain(&node.extra_trackers))
+    }
+
+    fn cancel_subtree(root: &Arc<Self>, mut cause: CancelCause) {
+        if root.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut stack = Vec::new();
+        let mut pending = Vec::new();
+        let mut current = Some(root.clone());
+        while let Some(node) = current.take().or_else(|| stack.pop()) {
+            let mut state = node.state.lock();
+            if matches!(*state, CancelState::Cancelled(_)) {
+                continue;
+            }
+            if Arc::ptr_eq(&node, root) {
+                cause = node.parent_chain_cause().unwrap_or(cause);
+            }
+            let CancelState::Active {
+                callbacks,
+                children,
+                ..
+            } = std::mem::replace(&mut *state, CancelState::Cancelled(cause.clone()))
+            else {
+                unreachable!()
+            };
+            // Publish the count first, since a hook can release the last lease.
+            let hold = (!children.is_empty()
+                || !callbacks.is_empty()
+                || node.idle_callbacks.get().is_some())
+            .then(|| Cancelling::new(&node, root));
+            node.cancelled.store(true, Ordering::SeqCst);
+            drop(state);
+
+            if let Some(notify) = node.cancel_notify.get() {
+                notify.notify_waiters();
+            }
+            stack.extend(children.into_values().filter_map(|child| child.upgrade()));
+            if stack.is_empty() {
+                // A leaf cancellation needs no traversal buffers.
+                for callback in callbacks.into_values() {
+                    run_cancel_hook(callback, cause.clone());
                 }
+            } else if let Some(hold) = hold {
+                pending.push((callbacks, hold));
             }
         }
 
-        // Isolate callback panics: every registered cleanup hook must still run,
-        // and one faulty hook must never unwind into an unrelated caller (such as
-        // a shared ingress loop evicting a single session).
-        for callback in pending_callbacks {
-            let cause_arg = cause.clone();
-            if catch_unwind(AssertUnwindSafe(move || callback(cause_arg))).is_err() {
-                tracing::error!(%cause, "after_cancel callback panicked");
+        for (callbacks, _work) in pending.into_iter().rev() {
+            for callback in callbacks.into_values() {
+                run_cancel_hook(callback, cause.clone());
             }
         }
     }
 }
 
+fn run_cancel_hook(callback: impl FnOnce(CancelCause), cause: CancelCause) {
+    // One faulty hook must never unwind into an unrelated caller or skip cleanup.
+    if catch_unwind(AssertUnwindSafe(move || callback(cause))).is_err() {
+        tracing::error!("after_cancel callback panicked");
+    }
+}
+
 impl Drop for ContextNode {
     fn drop(&mut self) {
-        if let CancelState::Active { timer_abort, .. } = self.state.get_mut()
-            && let Some(abort) = timer_abort.take()
-        {
-            abort.abort();
-        }
-        if let Some((parent, key)) = self.parent.take()
-            && key != 0
-        {
+        if let Some(parent) = &self.parent {
             let mut state = parent.state.lock();
             if let CancelState::Active { children, .. } = &mut *state {
-                children.remove(&key);
+                children.remove(&self.key());
             }
         }
     }
@@ -287,52 +342,57 @@ impl fmt::Debug for Context {
 
 /// Capability to cancel a [`Context`].
 #[derive(Clone)]
-pub struct CancelHandle {
-    node: Arc<ContextNode>,
-}
+pub struct CancelHandle(Context);
 
 impl CancelHandle {
+    pub fn ctx(&self) -> &Context {
+        &self.0
+    }
+
     pub fn cancel(&self) {
         self.cancel_with(CancelCause::Cancelled);
     }
 
     pub fn cancel_with(&self, cause: CancelCause) {
-        ContextNode::cancel_subtree(&self.node, cause);
+        ContextNode::cancel_subtree(&self.0.node, cause);
     }
 
-    pub fn is_cancelled(&self) -> bool {
-        self.node.is_chain_cancelled()
-    }
-
-    pub fn cause(&self) -> Option<CancelCause> {
-        self.node.chain_cause()
-    }
-
-    pub fn cancel_on_drop(self, cause: CancelCause) -> CancelOnDrop {
-        CancelOnDrop {
-            handle: Some(self),
-            cause,
-        }
+    pub fn cancel_on_drop(self) -> CancelOnDrop {
+        CancelOnDrop(Some(self))
     }
 }
 
-/// Cancels its [`CancelHandle`] when dropped unless disarmed.
+/// Cancels its context on drop, including when a task never starts.
 #[must_use]
-pub struct CancelOnDrop {
-    handle: Option<CancelHandle>,
-    cause: CancelCause,
-}
+pub struct CancelOnDrop(Option<CancelHandle>);
 
 impl CancelOnDrop {
-    pub fn disarm(mut self) {
-        self.handle = None;
+    pub fn handle(&self) -> &CancelHandle {
+        match &self.0 {
+            Some(handle) => handle,
+            None => unreachable!("disarm consumes the guard"),
+        }
+    }
+
+    /// Another owner has taken over cancellation of this context.
+    pub(crate) fn disarm(mut self) {
+        self.0.take();
+    }
+
+    /// Cancel after the future completes or is dropped.
+    pub fn bind<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        Guarded {
+            future,
+            _guard: self,
+        }
+        .fuse()
     }
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.cancel_with(self.cause.clone());
+        if let Some(handle) = &self.0 {
+            handle.cancel();
         }
     }
 }
@@ -340,29 +400,41 @@ impl Drop for CancelOnDrop {
 /// Registration guard returned by [`Context::after_cancel`].
 #[must_use]
 pub struct CancelGuard {
-    registration: Option<(Arc<ContextNode>, u64)>,
+    registration: Option<Registration>,
+}
+
+enum Registration {
+    Active(Arc<ContextNode>, u64),
+    Fired(CancelCause),
 }
 
 impl CancelGuard {
-    pub fn unregister(mut self) -> bool {
+    /// Detach before cancellation takes the hook. Otherwise return the cause
+    /// even if the hook has not yet forwarded it to its target.
+    pub fn unregister(mut self) -> Result<(), CancelCause> {
+        if let Some(Registration::Active(node, _)) = &self.registration {
+            node.finish_propagation();
+        }
         self.remove()
     }
 
-    fn remove(&mut self) -> bool {
-        let Some((node, key)) = self.registration.take() else {
-            return false;
+    fn remove(&mut self) -> Result<(), CancelCause> {
+        let (node, key) = match self.registration.take() {
+            Some(Registration::Active(node, key)) => (node, key),
+            Some(Registration::Fired(cause)) => return Err(cause),
+            None => return Ok(()),
         };
         let removed = {
             let mut state = node.state.lock();
-            if let CancelState::Active { callbacks, .. } = &mut *state {
-                callbacks.remove(&key)
-            } else {
-                None
+            match &mut *state {
+                CancelState::Cancelled(cause) => return Err(cause.clone()),
+                CancelState::Active { callbacks, .. } => callbacks.remove(&key),
             }
         };
-        let was_present = removed.is_some();
+        debug_assert!(removed.is_some());
+        // Captures can call back into this same context on drop.
         drop(removed);
-        was_present
+        Ok(())
     }
 }
 
@@ -373,8 +445,63 @@ impl Drop for CancelGuard {
 }
 
 /// Keeps work accounted for in [`Context::wait`] until dropped.
+#[must_use = "dropping the guard releases the work immediately"]
 pub struct WorkGuard {
     node: Arc<ContextNode>,
+}
+
+impl WorkGuard {
+    /// Keep a future counted through its destruction, including when a task
+    /// set aborts it before the first poll.
+    pub fn bind<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        // Release both fields on completion even if the caller retains a Pin.
+        Guarded {
+            future,
+            _guard: self,
+        }
+        .fuse()
+    }
+}
+
+// Keep one copy of the inner future at each layer. Moving large handshake
+// futures between nested async states can exhaust the spawning thread's stack.
+pin_project! {
+    struct Guarded<F, G> {
+        #[pin]
+        future: F,
+        _guard: G,
+    }
+}
+
+impl<F: Future, G> Future for Guarded<F, G> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        self.project().future.poll(cx)
+    }
+}
+
+pin_project! {
+    struct Cancellable<'a, F, C> {
+        ctx: &'a Context,
+        #[pin]
+        work: F,
+        #[pin]
+        cancelled: C,
+    }
+}
+
+impl<F: Future, C: Future<Output = CancelCause>> Future for Cancellable<'_, F, C> {
+    type Output = Result<F::Output, CancelCause>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        this.ctx.check()?;
+        if let Poll::Ready(value) = this.work.poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        this.cancelled.poll(cx).map(Err)
+    }
 }
 
 impl Drop for WorkGuard {
@@ -385,98 +512,129 @@ impl Drop for WorkGuard {
     }
 }
 
-/// Ensures the spawned future always drops strictly BEFORE its [`WorkGuard`]
-/// releases completion accounting, even if the task is aborted before its first poll.
-struct TrackedFuture<F> {
-    future: F,
-    _guard: WorkGuard,
+pub(crate) struct OwnedContext {
+    pub(crate) ctx: Context,
+    caller: Option<CancelGuard>,
 }
 
-impl<F: Future> Future for TrackedFuture<F> {
-    type Output = F::Output;
+impl OwnedContext {
+    pub(crate) fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle(self.ctx.clone())
+    }
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        // SAFETY: `future` is structurally pinned: `TrackedFuture` never moves
-        // `future` after pinning and implements no custom `Drop`, so Rust drops
-        // `future` strictly before `_guard` in declaration order.
-        unsafe { self.map_unchecked_mut(|this| &mut this.future) }.poll(cx)
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        let cause = self
+            .caller
+            .take()
+            .and_then(|link| link.unregister().err())
+            .unwrap_or(CancelCause::Cancelled);
+        ContextNode::cancel_subtree(&self.ctx.node, cause);
+    }
+}
+
+/// A child whose work lasts until the operation is dropped, even on abort.
+/// Dropping it cancels its descendants before releasing the work guard.
+#[must_use]
+pub struct Operation {
+    pub(crate) owner: OwnedContext,
+    pub(crate) work: WorkGuard,
+}
+
+impl Operation {
+    pub fn ctx(&self) -> &Context {
+        &self.owner.ctx
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.owner.cancel_handle()
     }
 }
 
 impl Context {
+    /// A fresh independent root without an external cancellation owner.
+    pub fn background() -> Self {
+        Self {
+            node: ContextNode::root(),
+        }
+    }
+
     pub fn root() -> (Self, CancelHandle) {
-        let node = ContextNode::root();
-        let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        Self::background().with_handle()
+    }
+
+    fn with_handle(self) -> (Self, CancelHandle) {
+        (self.clone(), CancelHandle(self))
     }
 
     fn child_with_trackers(&self, trackers: Box<[Arc<ContextNode>]>) -> (Self, CancelHandle) {
         let node = ContextNode::new_child(&self.node, trackers);
-        let handle = CancelHandle { node: node.clone() };
-        (Self { node }, handle)
+        Self { node }.with_handle()
     }
 
     pub fn child(&self) -> (Self, CancelHandle) {
-        self.child_with_trackers(self.node.extra_trackers.clone())
+        self.child_with_trackers(Box::new([]))
+    }
+
+    /// A child whose lifetime ends when the returned guard is dropped.
+    pub fn scoped_child(&self) -> (Self, CancelOnDrop) {
+        let (ctx, handle) = self.child();
+        (ctx, handle.cancel_on_drop())
     }
 
     /// Create a child context whose cancellation follows `self` while its work
     /// and descendant work also count toward `caller.wait()`.
-    pub fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
+    fn child_also_tracked_by(&self, caller: &Context) -> (Self, CancelHandle) {
+        // A root caller contributes at most one owner, with no ancestry
+        // to merge or temporary list of identities to build.
+        if caller.node.parent.is_none() {
+            return if self.node.tracked().any(|n| Arc::ptr_eq(n, &caller.node)) {
+                self.child()
+            } else {
+                self.child_with_trackers(Box::new([caller.node.clone()]))
+            };
+        }
         // Keep identities together so each comparison avoids another walk up
         // the parent chain. Both contexts retain their nodes throughout.
         let own: Vec<_> = self.node.tracked().map(Arc::as_ptr).collect();
-        let additional = caller
-            .node
-            .tracked()
-            .filter(|node| !own.contains(&Arc::as_ptr(node)));
-        let inherited = &self.node.extra_trackers;
-        let mut trackers = Vec::with_capacity(inherited.len() + caller.node.tracked().count());
-        trackers.extend_from_slice(inherited);
-        trackers.extend(additional.cloned());
-        self.child_with_trackers(trackers.into_boxed_slice())
+        let mut additional = Vec::with_capacity(caller.node.tracked().count());
+        additional.extend(
+            caller
+                .node
+                .tracked()
+                .filter(|node| !own.contains(&Arc::as_ptr(node)))
+                .cloned(),
+        );
+        self.child_with_trackers(additional.into_boxed_slice())
     }
 
-    pub fn with_timeout(&self, duration: Duration) -> (Self, CancelHandle) {
-        match Instant::now().checked_add(duration) {
-            Some(deadline) => self.with_deadline(deadline),
-            None => self.child(),
-        }
+    pub fn operation(&self) -> Result<Operation, CancelCause> {
+        let (ctx, _) = self.child();
+        let work = ctx.track()?;
+        Ok(Operation {
+            owner: OwnedContext { ctx, caller: None },
+            work,
+        })
     }
 
-    pub fn with_deadline(&self, deadline: Instant) -> (Self, CancelHandle) {
-        if deadline <= Instant::now() {
-            let node = ContextNode::new_cancelled_child(&self.node, CancelCause::DeadlineExceeded);
-            let handle = CancelHandle { node: node.clone() };
-            return (Self { node }, handle);
+    /// Keep a cross-resource call and its descendants accounted to both
+    /// participants. Either participant can cancel the call, never its peer.
+    pub fn operation_for(&self, caller: &Context) -> Result<Operation, CancelCause> {
+        if self.same_as(caller) || self.is_descendant_of(caller) {
+            return self.operation();
         }
-
-        let (child, handle) = self.child();
-        if child.is_cancelled() {
-            return (child, handle);
-        }
-
-        let weak = Arc::downgrade(&child.node);
-        let task = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            if let Some(node) = weak.upgrade() {
-                ContextNode::cancel_subtree(&node, CancelCause::DeadlineExceeded);
-            }
-        });
-        let abort_handle = task.abort_handle();
-        {
-            let mut state = child.node.state.lock();
-            match &mut *state {
-                CancelState::Active { timer_abort, .. } => {
-                    *timer_abort = Some(abort_handle);
-                }
-                CancelState::Cancelled(_) => {
-                    drop(state);
-                    abort_handle.abort();
-                }
-            }
-        }
-        (child, handle)
+        let (ctx, cancel) = self.child_also_tracked_by(caller);
+        let link = caller.link_cancel(cancel);
+        let work = ctx.track()?;
+        caller.check()?;
+        Ok(Operation {
+            owner: OwnedContext {
+                ctx,
+                caller: Some(link),
+            },
+            work,
+        })
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -487,11 +645,15 @@ impl Context {
         self.node.chain_cause()
     }
 
+    /// Observe the cancellation request. Use [`Self::wait`] to join cleanup.
     pub async fn cancelled(&self) -> CancelCause {
+        let notify = self.node.cancel_notify.get().unwrap_or_else(|| {
+            // Serialize the first subscription with cancellation publication.
+            let _state = self.node.state.lock();
+            self.node.cancel_notify.get_or_init(Default::default)
+        });
         loop {
-            let notified = self.node.cancel_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let notified = notify.notified();
             if let Some(cause) = self.cause() {
                 return cause;
             }
@@ -499,33 +661,35 @@ impl Context {
         }
     }
 
+    /// Register synchronous cleanup. Hooks run outside the context locks in
+    /// unspecified order. Registration after cancellation runs the hook inline.
     pub fn after_cancel(&self, f: impl FnOnce(CancelCause) + Send + 'static) -> CancelGuard {
-        let immediate = {
+        let cause = {
             let mut state = self.node.state.lock();
             match &mut *state {
-                CancelState::Cancelled(cause) => Some(cause.clone()),
+                CancelState::Cancelled(cause) => cause.clone(),
                 CancelState::Active {
                     next_key,
                     callbacks,
                     ..
                 } => {
-                    if let Some(cause) = self.node.parent_chain_cause() {
-                        Some(cause)
-                    } else {
+                    let Some(cause) = self.node.parent_chain_cause() else {
                         let key = *next_key;
                         *next_key = next_key.wrapping_add(1).max(1);
                         callbacks.insert(key, Box::new(f));
                         return CancelGuard {
-                            registration: Some((self.node.clone(), key)),
+                            registration: Some(Registration::Active(self.node.clone(), key)),
                         };
-                    }
+                    };
+                    cause
                 }
             }
         };
-        if let Some(cause) = immediate {
-            f(cause);
+        let _work = self.node.start_work();
+        run_cancel_hook(f, cause.clone());
+        CancelGuard {
+            registration: Some(Registration::Fired(cause)),
         }
-        CancelGuard { registration: None }
     }
 
     /// Forward cancellation of this context to `target`, returning a guard that
@@ -541,17 +705,15 @@ impl Context {
     }
 
     pub fn track(&self) -> Result<WorkGuard, CancelCause> {
-        for node in self.node.tracked() {
-            node.active_work.fetch_add(1, Ordering::SeqCst);
-        }
-        let guard = WorkGuard {
-            node: self.node.clone(),
-        };
-        if let Some(cause) = self.cause() {
-            drop(guard);
-            return Err(cause);
-        }
+        // Count first, then check. Cancellation publishes its flag before
+        // checking for idle in the same SeqCst order, so both cannot miss.
+        let guard = self.node.start_work();
+        self.check()?;
         Ok(guard)
+    }
+
+    pub fn check(&self) -> Result<(), CancelCause> {
+        self.cause().map_or(Ok(()), Err)
     }
 
     pub fn same_as(&self, other: &Self) -> bool {
@@ -560,67 +722,80 @@ impl Context {
 
     /// Whether this context inherits cancellation from `ancestor`.
     pub fn is_descendant_of(&self, ancestor: &Self) -> bool {
-        let mut cursor = self.node.parent.as_ref();
-        while let Some((parent, _)) = cursor {
-            if Arc::ptr_eq(parent, &ancestor.node) {
-                return true;
-            }
-            cursor = parent.parent.as_ref();
-        }
-        false
+        self.node
+            .ancestors()
+            .skip(1)
+            .any(|node| std::ptr::eq(node, ancestor.node.as_ref()))
     }
 
     /// Run cleanup once tracked work reaches zero, including on threads
     /// without an async runtime. The caller must first stop new admission.
     pub fn after_idle(&self, cleanup: impl FnOnce() + Send + 'static) {
         // Pin the count during registration so we cannot miss the last release.
-        self.node.active_work.fetch_add(1, Ordering::SeqCst);
+        let _registration = self.node.start_work();
         self.node
             .idle_callbacks
             .get_or_init(Default::default)
             .lock()
+            .pending
             .push(Box::new(cleanup));
-        self.node.finish_work();
     }
 
+    /// Wait for tracked work and its cleanup, including hooks taken during
+    /// cancellation. Stop admission first if no more work should be started.
     pub async fn wait(&self) {
+        let notify = self.node.idle_notify.get_or_init(Default::default);
         loop {
-            let notified = self.node.idle_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.node.active_work.load(Ordering::SeqCst) == 0 {
+            self.node.finish_propagation();
+            let notified = notify.notified();
+            if self.node.is_idle() {
                 return;
             }
             notified.await;
         }
     }
 
-    pub async fn run<T>(&self, work: impl Future<Output = T>) -> Result<T, CancelCause> {
-        let mut work = std::pin::pin!(work);
-        loop {
-            // notify_waiters covers Notified from creation, even before its first poll.
-            let notified = self.node.cancel_notify.notified();
-            if let Some(cause) = self.cause() {
-                return Err(cause);
-            }
+    /// Check cancellation before every poll. Only a pending operation needs
+    /// a subscription, which rechecks for cancellation during the first poll.
+    pub fn run<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = Result<T, CancelCause>> {
+        Cancellable {
+            ctx: self,
+            work,
+            cancelled: self.cancelled(),
+        }
+        .fuse()
+    }
 
-            // Only pending work needs a waiter. On later polls, give cancellation
-            // priority even when work is also ready.
-            let run = std::future::poll_fn(|cx| {
-                if self.node.cancelled.load(Ordering::Acquire) {
-                    Poll::Pending
-                } else {
-                    work.as_mut().poll(cx)
-                }
-            });
-            tokio::select! {
-                biased;
-                output = run => return Ok(output),
-                _ = notified => {}
-            }
+    /// A local deadline returns `Ok(None)` and leaves the context usable.
+    /// An owner cancellation, including its own deadline, returns its cause.
+    /// Already ready work wins a tie with the local timer.
+    pub async fn run_until<T>(
+        &self,
+        deadline: Option<Instant>,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, CancelCause> {
+        tokio::select! {
+            biased;
+            result = self.run(work) => result.map(Some),
+            () = crate::util::sleep_until(deadline) => Ok(None),
         }
     }
 
+    /// Bound a single operation without creating a child or spawning a timer task.
+    pub async fn run_timeout<T>(
+        &self,
+        timeout: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, CancelCause> {
+        self.run_until(Instant::now().checked_add(timeout), work)
+            .await
+    }
+
+    /// Spawn tracked work which is dropped when cancellation wins the race.
+    /// Use [`Self::spawn_cooperative`] for tasks that must finish async cleanup.
     pub fn spawn<F>(
         &self,
         work: F,
@@ -629,755 +804,50 @@ impl Context {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let guard = self.track()?;
-        let ctx = self.clone();
-        let tracked = TrackedFuture {
-            future: async move { ctx.run(work).await }.in_current_span(),
-            _guard: guard,
-        };
-        Ok(tokio::spawn(tracked))
+        Ok(tokio::spawn(self.task(work)?))
     }
 
-    pub fn spawn_on<F>(
+    /// Prepare a cancellable task for a specific runtime or task set.
+    pub fn task<F: Future>(
         &self,
-        handle: &tokio::runtime::Handle,
         work: F,
-    ) -> Result<JoinHandle<Result<F::Output, CancelCause>>, CancelCause>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let guard = self.track()?;
+    ) -> Result<impl Future<Output = Result<F::Output, CancelCause>> + use<F>, CancelCause> {
         let ctx = self.clone();
-        let tracked = TrackedFuture {
-            future: async move { ctx.run(work).await }.in_current_span(),
-            _guard: guard,
-        };
-        Ok(handle.spawn(tracked))
+        Ok(self
+            .track()?
+            .bind(async move { ctx.run(work).await }.in_current_span()))
     }
 
-    pub fn spawn_unaborted<F>(&self, work: F) -> Result<JoinHandle<F::Output>, CancelCause>
+    /// Count a task that observes cancellation itself and may continue polling
+    /// after cancellation. A task that never exits will prevent [`Self::wait`].
+    pub fn spawn_cooperative<F>(&self, work: F) -> Result<JoinHandle<F::Output>, CancelCause>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let guard = self.track()?;
-        let tracked = TrackedFuture {
-            future: work.in_current_span(),
-            _guard: guard,
-        };
-        Ok(tokio::spawn(tracked))
-    }
-}
-
-/// Result of a graceful shutdown attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShutdownOutcome {
-    Drained,
-    Aborted,
-}
-
-/// Single reusable state machine for joinable, deadline-tightening,
-/// abort-escalating teardown shared by [`Graceful`], resources, and the engine.
-pub struct ShutdownController {
-    state: Mutex<ShutdownState>,
-}
-
-enum ShutdownState {
-    Running,
-    InProgress {
-        done: watch::Receiver<Option<ShutdownOutcome>>,
-        deadline: watch::Sender<Option<Instant>>,
-        escalate: CancelHandle,
-    },
-    Finished(ShutdownOutcome),
-}
-
-impl Default for ShutdownController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ShutdownController {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(ShutdownState::Running),
-        }
+        Ok(tokio::spawn(self.track()?.bind(work.in_current_span())))
     }
 
-    /// Start or join a caller-independent teardown.
-    /// - `drain_work`: runs the graceful drain phase until completion, deadline,
-    ///   or concurrent abort escalation.
-    /// - `abort_work`: runs forced abort + cleanup when `immediate_abort`,
-    ///   escalated by another caller, or when the drain deadline expires.
-    /// - `on_complete`: runs once right before publishing the final [`ShutdownOutcome`].
-    pub async fn run<DFut, AFut>(
+    /// Blocking work cannot be interrupted. A detached result is dropped
+    /// before releasing the guard, so joining the context also joins cleanup.
+    pub fn spawn_blocking<T, F>(
         &self,
-        timeout: Option<Duration>,
-        immediate_abort: bool,
-        drain_work: impl FnOnce() -> DFut + Send + 'static,
-        abort_work: impl FnOnce(CancelCause) -> AFut + Send + 'static,
-        on_complete: impl FnOnce(ShutdownOutcome) + Send + 'static,
-    ) -> ShutdownOutcome
+        work: F,
+    ) -> Result<impl Future<Output = Result<T, JoinError>> + use<T, F>, CancelCause>
     where
-        DFut: Future<Output = ()> + Send + 'static,
-        AFut: Future<Output = ()> + Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
     {
-        let candidate_deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-
-        let (mut done_rx, escalate_now) = {
-            let mut state = self.state.lock();
-            match &*state {
-                ShutdownState::Finished(outcome) => return *outcome,
-                ShutdownState::InProgress {
-                    done,
-                    deadline,
-                    escalate,
-                } => {
-                    if immediate_abort {
-                        (done.clone(), Some(escalate.clone()))
-                    } else {
-                        if let Some(cand) = candidate_deadline {
-                            deadline.send_if_modified(|slot| {
-                                if slot.is_none_or(|cur| cand < cur) {
-                                    *slot = Some(cand);
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                        (done.clone(), None)
-                    }
-                }
-                ShutdownState::Running => {
-                    let (done_tx, done_rx) = watch::channel(None);
-                    let (deadline_tx, mut deadline_rx) = watch::channel(candidate_deadline);
-                    let (escalate_ctx, escalate_handle) = Context::root();
-                    if immediate_abort {
-                        escalate_handle.cancel_with(CancelCause::Aborted);
-                    }
-                    *state = ShutdownState::InProgress {
-                        done: done_rx.clone(),
-                        deadline: deadline_tx,
-                        escalate: escalate_handle,
-                    };
-
-                    tokio::spawn(async move {
-                        let abort_cause = if escalate_ctx.is_cancelled() {
-                            Some(CancelCause::Aborted)
-                        } else {
-                            let work = drain_work();
-                            tokio::pin!(work);
-
-                            let mut watch_open = true;
-                            loop {
-                                let current_deadline = *deadline_rx.borrow_and_update();
-                                let sleep_deadline = async {
-                                    match current_deadline {
-                                        Some(at) => tokio::time::sleep_until(at).await,
-                                        None => std::future::pending().await,
-                                    }
-                                };
-                                tokio::select! {
-                                    biased;
-                                    cause = escalate_ctx.cancelled() => break Some(cause),
-                                    () = &mut work => {
-                                        break escalate_ctx.cause();
-                                    }
-                                    () = sleep_deadline => break Some(CancelCause::DeadlineExceeded),
-                                    changed = deadline_rx.changed(), if watch_open => {
-                                        if changed.is_err() {
-                                            watch_open = false;
-                                        }
-                                    }
-                                }
-                            }
-                        };
-
-                        let outcome = if let Some(cause) = abort_cause {
-                            abort_work(cause).await;
-                            ShutdownOutcome::Aborted
-                        } else {
-                            ShutdownOutcome::Drained
-                        };
-
-                        on_complete(outcome);
-                        done_tx.send_replace(Some(outcome));
-                    });
-
-                    (done_rx, None)
-                }
-            }
-        };
-
-        if let Some(escalate) = escalate_now {
-            escalate.cancel_with(CancelCause::Aborted);
-        }
-
-        let _ = done_rx.wait_for(Option::is_some).await;
-        let outcome = done_rx.borrow().unwrap_or(ShutdownOutcome::Aborted);
-        let mut state = self.state.lock();
-        if matches!(*state, ShutdownState::InProgress { .. }) {
-            *state = ShutdownState::Finished(outcome);
-        }
-        outcome
-    }
-}
-
-/// Two-phase lifecycle controller built on [`Context`] and [`ShutdownController`]:
-/// - `admission`: cancelled on either `drain` or `abort` (stops accepting new work).
-/// - `work`: cancelled only on `abort` or when a drain deadline expires.
-#[derive(Clone)]
-pub struct Graceful {
-    admission: Context,
-    admission_cancel: CancelHandle,
-    work: Context,
-    work_cancel: CancelHandle,
-    shutdown: Arc<ShutdownController>,
-}
-
-impl Graceful {
-    pub fn new(parent: &Context) -> Self {
-        let (work, work_cancel) = parent.child();
-        let (admission, admission_cancel) = work.child();
-        Self {
-            admission,
-            admission_cancel,
-            work,
-            work_cancel,
-            shutdown: Arc::new(ShutdownController::new()),
-        }
-    }
-
-    pub fn admission(&self) -> &Context {
-        &self.admission
-    }
-
-    pub fn work(&self) -> &Context {
-        &self.work
-    }
-
-    pub fn is_admitting(&self) -> bool {
-        !self.admission.is_cancelled()
-    }
-
-    /// Stop new admission synchronously, including when the last owner drops.
-    pub fn begin_drain(&self) {
-        self.admission_cancel.cancel_with(CancelCause::Draining);
-    }
-
-    /// Joinable, deadline-tightening, caller-independent drain that runs
-    /// `on_complete` once all work finishes and before returning the outcome.
-    pub async fn drain_with(
-        &self,
-        timeout: Option<Duration>,
-        immediate_abort: bool,
-        on_complete: impl FnOnce(ShutdownOutcome) + Send + 'static,
-    ) -> ShutdownOutcome {
-        let drain_adm = self.admission_cancel.clone();
-        let drain_work_ctx = self.work.clone();
-        let abort_adm = self.admission_cancel.clone();
-        let abort_work_cancel = self.work_cancel.clone();
-        let abort_work_ctx = self.work.clone();
-
-        let outcome = self
-            .shutdown
-            .run(
-                timeout,
-                immediate_abort,
-                move || async move {
-                    drain_adm.cancel_with(CancelCause::Draining);
-                    drain_work_ctx.wait().await;
-                },
-                move |cause| async move {
-                    abort_adm.cancel_with(cause.clone());
-                    abort_work_cancel.cancel_with(cause);
-                    abort_work_ctx.wait().await;
-                },
-                on_complete,
-            )
-            .await;
-        if self.work.is_cancelled() {
-            ShutdownOutcome::Aborted
-        } else {
-            outcome
-        }
-    }
-
-    pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.drain_with(timeout, false, |_| {}).await
-    }
-
-    pub async fn abort(&self) {
-        let _ = self.drain_with(None, true, |_| {}).await;
-    }
-}
-
-struct SlotValue<T> {
-    io: T,
-    _work: WorkGuard,
-}
-
-/// Lock-free ownership slot pairing an I/O handle with its [`WorkGuard`] so
-/// hot-path polls acquire no mutex while `after_cancel` revokes even unpolled
-/// I/O immediately and preserves strict `io`-before-`work` drop order on unwind.
-struct SharedSlot<T: Send> {
-    value: AtomicPtr<SlotValue<T>>,
-    cause: OnceLock<CancelCause>,
-    reader: AtomicWaker,
-    writer: AtomicWaker,
-}
-
-impl<T: Send> SharedSlot<T> {
-    fn new(io: T, work: WorkGuard) -> Arc<Self> {
-        let boxed = Box::into_raw(Box::new(SlotValue { io, _work: work }));
-        Arc::new(Self {
-            value: AtomicPtr::new(boxed),
-            cause: OnceLock::new(),
-            reader: AtomicWaker::new(),
-            writer: AtomicWaker::new(),
-        })
-    }
-
-    fn closed_ptr() -> *mut SlotValue<T> {
-        const {
-            assert!(std::mem::align_of::<SlotValue<T>>() >= 2);
-        }
-        ptr::without_provenance_mut(1)
-    }
-
-    fn is_closed(&self) -> bool {
-        self.value.load(Ordering::Acquire) == Self::closed_ptr()
-    }
-
-    fn take(&self) -> Option<Box<SlotValue<T>>> {
-        let closed = Self::closed_ptr();
-        let mut current = self.value.load(Ordering::Acquire);
-        loop {
-            if current.is_null() || current == closed {
-                return None;
-            }
-            match self.value.compare_exchange_weak(
-                current,
-                ptr::null_mut(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                // SAFETY: CAS exclusively transfers the sole live Box owned by this slot.
-                Ok(ptr) => return Some(unsafe { Box::from_raw(ptr) }),
-                Err(next) => current = next,
-            }
-        }
-    }
-
-    fn put(&self, value: Box<SlotValue<T>>) {
-        let ptr = Box::into_raw(value);
-        if let Err(state) =
-            self.value
-                .compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed)
-        {
-            // SAFETY: CAS failed so `ptr` remains exclusively owned by this caller.
-            // Dropping `SlotValue` drops `io` strictly before `_work`.
-            drop(unsafe { Box::from_raw(ptr) });
-            debug_assert_eq!(state, Self::closed_ptr(), "occupied I/O slot");
-        }
-    }
-
-    fn close(&self, cause: Option<CancelCause>) {
-        struct WakeWaiters<'a, T: Send>(&'a SharedSlot<T>);
-        impl<T: Send> Drop for WakeWaiters<'_, T> {
-            fn drop(&mut self) {
-                self.0.reader.wake();
-                self.0.writer.wake();
-            }
-        }
-
-        if let Some(cause) = cause {
-            let _ = self.cause.set(cause);
-        }
-        let closed = Self::closed_ptr();
-        let prev = self.value.swap(closed, Ordering::AcqRel);
-        fence(Ordering::SeqCst);
-        let _wake = WakeWaiters(self);
-        if !prev.is_null() && prev != closed {
-            // SAFETY: `swap` transferred sole ownership of the live Box.
-            drop(unsafe { Box::from_raw(prev) });
-        }
-    }
-
-    fn with<R>(&self, op: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let value = self.take()?;
-        Some(self.run_checked_out(value, op))
-    }
-
-    fn run_checked_out<R>(&self, mut value: Box<SlotValue<T>>, op: impl FnOnce(&mut T) -> R) -> R {
-        let mut guard = UnwindClose::new(self);
-        let result = op(&mut value.io);
-        guard.disarm();
-        self.put(value);
-        result
-    }
-
-    fn poll_checked_out<R>(
-        &self,
-        waker_slot: WakerSlot,
-        cx: &mut TaskContext<'_>,
-        op: impl FnOnce(&mut T, &mut TaskContext<'_>) -> Poll<R>,
-        on_closed: impl FnOnce(Option<&CancelCause>) -> R,
-    ) -> Poll<R> {
-        let waker = match waker_slot {
-            WakerSlot::Read => &self.reader,
-            WakerSlot::Write => &self.writer,
-        };
-        let value = match self.take() {
-            Some(value) => value,
-            None => {
-                if self.is_closed() {
-                    return Poll::Ready(on_closed(self.cause.get()));
-                }
-                waker.register(cx.waker());
-                fence(Ordering::SeqCst);
-                match self.take() {
-                    Some(value) => value,
-                    None => {
-                        return if self.is_closed() {
-                            Poll::Ready(on_closed(self.cause.get()))
-                        } else {
-                            Poll::Pending
-                        };
-                    }
-                }
-            }
-        };
-
-        let poll = self.run_checked_out(value, |io| op(io, cx));
-        if poll.is_pending() {
-            waker.register(cx.waker());
-            fence(Ordering::SeqCst);
-            if self.is_closed() {
-                return Poll::Ready(on_closed(self.cause.get()));
-            }
-        }
-        poll
-    }
-}
-
-#[derive(Clone, Copy)]
-enum WakerSlot {
-    Read,
-    Write,
-}
-
-struct UnwindClose<'a, T: Send> {
-    slot: &'a SharedSlot<T>,
-    armed: bool,
-}
-
-impl<'a, T: Send> UnwindClose<'a, T> {
-    fn new(slot: &'a SharedSlot<T>) -> Self {
-        Self { slot, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl<T: Send> Drop for UnwindClose<'_, T> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.slot.close(None);
-        }
-    }
-}
-
-impl<T: Send> Drop for SharedSlot<T> {
-    fn drop(&mut self) {
-        self.close(None);
-    }
-}
-
-fn attach_slot_cancel<T: Send + 'static>(ctx: &Context, slot: &Arc<SharedSlot<T>>) -> CancelGuard {
-    let weak = Arc::downgrade(slot);
-    ctx.after_cancel(move |cause| {
-        if let Some(slot) = weak.upgrade() {
-            slot.close(Some(cause));
-        }
-    })
-}
-
-/// Wraps an `AsyncRead + AsyncWrite` stream with a [`Context`] using `after_cancel`:
-/// when the context cancels, the underlying stream is dropped immediately (even if
-/// never polled again) and any waiting reader/writer is woken, with zero mutexes
-/// on the hot path, zero parked background tasks, and strict `io`-before-`work`
-/// drop ordering even if an inner poll panics.
-pub struct ScopedStream<T: Send + 'static> {
-    ctx: Context,
-    slot: Arc<SharedSlot<T>>,
-    _cancel_guard: CancelGuard,
-}
-
-impl<T: Send + 'static> ScopedStream<T> {
-    pub fn new(ctx: &Context, io: T) -> Result<Self, CancelCause> {
-        let work = ctx.track()?;
-        let slot = SharedSlot::new(io, work);
-        let cancel_guard = attach_slot_cancel(ctx, &slot);
-        Ok(Self {
-            ctx: ctx.clone(),
-            slot,
-            _cancel_guard: cancel_guard,
-        })
-    }
-}
-
-impl<T: Send + 'static> Drop for ScopedStream<T> {
-    fn drop(&mut self) {
-        self.slot.close(None);
-    }
-}
-
-fn stream_closed_error(kind: io::ErrorKind, cause: Option<&CancelCause>) -> io::Error {
-    match cause {
-        Some(cause) => io::Error::new(kind, cause.clone()),
-        None => io::Error::new(kind, "stream closed"),
-    }
-}
-
-impl<T: AsyncRead + Unpin + Send + 'static> AsyncRead for ScopedStream<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Read,
-            cx,
-            |io, cx| Pin::new(io).poll_read(cx, buf),
-            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
-        )
-    }
-}
-
-impl<T: AsyncWrite + Unpin + Send + 'static> AsyncWrite for ScopedStream<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| Pin::new(io).poll_write(cx, buf),
-            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
-        )
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| Pin::new(io).poll_write_vectored(cx, bufs),
-            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
-        )
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.slot.with(|io| io.is_write_vectored()).unwrap_or(false)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| Pin::new(io).poll_flush(cx),
-            |_| Err(io::ErrorKind::BrokenPipe.into()),
-        )
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| Pin::new(io).poll_shutdown(cx),
-            |_| Err(io::ErrorKind::BrokenPipe.into()),
-        )
-    }
-}
-
-impl<T: crate::ProxyStream + 'static> crate::ProxyStream for ScopedStream<T> {
-    fn poll_direct(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<bool>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| Pin::new(io).poll_direct(cx),
-            |_| Ok(false),
-        )
-    }
-
-    fn take_over(
-        self: Pin<&mut Self>,
-        prefix: &mut bytes::Bytes,
-        peer: &mut Option<crate::BoxStream>,
-        counters: &Arc<crate::TrafficCounters>,
-    ) -> Option<crate::BoxFuture<'static, crate::TcpRelayResult>> {
-        struct ScopedTakeOver<T: Send + 'static> {
-            // Tuple field order drops `fut` strictly before `io`, and `SlotValue`
-            // drops `(fut, io)` strictly before `_work`, even on panic or unpolled abort.
-            slot: Arc<SharedSlot<(crate::BoxFuture<'static, crate::TcpRelayResult>, T)>>,
-            _cancel_guard: CancelGuard,
-        }
-
-        impl<T: Send + 'static> Drop for ScopedTakeOver<T> {
-            fn drop(&mut self) {
-                self.slot.close(None);
-            }
-        }
-
-        impl<T: Send + 'static> Future for ScopedTakeOver<T> {
-            type Output = crate::TcpRelayResult;
-
-            fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-                let poll = self.slot.poll_checked_out(
-                    WakerSlot::Read,
-                    cx,
-                    |(fut, _io), cx| fut.as_mut().poll(cx),
-                    |cause| {
-                        Err(crate::TcpRelayError::Cancelled(
-                            cause.cloned().unwrap_or(CancelCause::Cancelled),
-                        ))
-                    },
-                );
-                if poll.is_ready() {
-                    self.slot.close(None);
-                }
-                poll
-            }
-        }
-
-        let this = self.get_mut();
-        let mut value = this.slot.take()?;
-        let mut close_on_unwind = UnwindClose::new(&this.slot);
-        let fut = Pin::new(&mut value.io).take_over(prefix, peer, counters);
-        close_on_unwind.disarm();
-        let Some(fut) = fut else {
-            this.slot.put(value);
-            return None;
-        };
-        let SlotValue { io, _work: work } = *value;
-        let take_over_slot = SharedSlot::new((fut, io), work);
-        let cancel_guard = attach_slot_cancel(&this.ctx, &take_over_slot);
-        let scoped = ScopedTakeOver {
-            slot: take_over_slot,
-            _cancel_guard: cancel_guard,
-        };
-        this.slot.close(None);
-        Some(Box::pin(scoped))
-    }
-
-    fn poll_read_chunk(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buffer: &mut crate::ChunkBuffer,
-    ) -> Poll<io::Result<bytes::Bytes>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Read,
-            cx,
-            |io, cx| Pin::new(io).poll_read_chunk(cx, buffer),
-            |cause| Err(stream_closed_error(io::ErrorKind::ConnectionAborted, cause)),
-        )
-    }
-
-    fn poll_write_chunk(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &mut bytes::Bytes,
-    ) -> Poll<io::Result<usize>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| Pin::new(io).poll_write_chunk(cx, bytes),
-            |cause| Err(stream_closed_error(io::ErrorKind::BrokenPipe, cause)),
-        )
-    }
-
-    fn needs_consume_chunk(&self) -> bool {
-        self.slot
-            .with(|io| io.needs_consume_chunk())
-            .unwrap_or(false)
-    }
-
-    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
-        let _ = self.slot.with(|io| Pin::new(io).consume_chunk(bytes));
-    }
-
-    fn prefers_chunk_io(&self) -> bool {
-        self.slot.with(|io| io.prefers_chunk_io()).unwrap_or(false)
-    }
-}
-
-/// Wraps a [`crate::PacketIo`] handle with a [`Context`] using the same
-/// lock-free revocation slot as [`ScopedStream`].
-pub struct ScopedPacketIo<T: crate::PacketIo + 'static> {
-    slot: Arc<SharedSlot<T>>,
-    _cancel_guard: CancelGuard,
-}
-
-impl<T: crate::PacketIo + 'static> ScopedPacketIo<T> {
-    pub fn new(ctx: &Context, io: T) -> Result<Self, CancelCause> {
-        let work = ctx.track()?;
-        let slot = SharedSlot::new(io, work);
-        let cancel_guard = attach_slot_cancel(ctx, &slot);
-        Ok(Self {
-            slot,
-            _cancel_guard: cancel_guard,
-        })
-    }
-}
-
-impl<T: crate::PacketIo + 'static> Drop for ScopedPacketIo<T> {
-    fn drop(&mut self) {
-        self.slot.close(None);
-    }
-}
-
-impl<T: crate::PacketIo + 'static> crate::PacketIo for ScopedPacketIo<T> {
-    fn poll_recv(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        out: &mut Vec<bytes::Bytes>,
-    ) -> Poll<io::Result<usize>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Read,
-            cx,
-            |io, cx| io.poll_recv(cx, out),
-            |_| Ok(0),
-        )
-    }
-
-    fn poll_send(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        packets: &[bytes::Bytes],
-    ) -> Poll<io::Result<usize>> {
-        self.slot.poll_checked_out(
-            WakerSlot::Write,
-            cx,
-            |io, cx| io.poll_send(cx, packets),
-            |_| Err(io::ErrorKind::BrokenPipe.into()),
-        )
+        let guard = self.track()?;
+        let span = tracing::Span::current();
+        let task = tokio::task::spawn_blocking(move || (span.in_scope(work), guard));
+        Ok(async move { task.await.map(|(value, _guard)| value) })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn parent_cancellation_propagates_cause_and_fires_after_cancel() {
@@ -1398,15 +868,36 @@ mod tests {
     #[tokio::test]
     async fn dropped_cancel_guard_unregisters_and_drops_captures_outside_lock() {
         let (root, cancel) = Context::root();
-        let (child, child_cancel) = root.child();
-        let cancel_on_drop = child_cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (child, cancel_on_drop) = root.scoped_child();
         let guard = root.after_cancel(move |_| {
             let _keep = &cancel_on_drop;
         });
-        assert!(guard.unregister());
+        guard.unregister().unwrap();
         assert!(child.is_cancelled());
         assert!(!root.is_cancelled());
         cancel.cancel();
+    }
+
+    #[test]
+    fn lost_unregister_race_reports_the_cause_before_the_hook_returns() {
+        let (root, cancel) = Context::root();
+        let (started, wait) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let hook = root.after_cancel(move |_| {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+        });
+        let task = std::thread::spawn(move || cancel.cancel_with(CancelCause::DeadlineExceeded));
+        wait.recv().unwrap();
+        assert_eq!(hook.unregister(), Err(CancelCause::DeadlineExceeded));
+        assert!(root.wait().now_or_never().is_none());
+        release.send(()).unwrap();
+        task.join().unwrap();
+        assert_eq!(root.wait().now_or_never(), Some(()));
+        assert_eq!(
+            root.after_cancel(|_| {}).unregister(),
+            Err(CancelCause::DeadlineExceeded)
+        );
     }
 
     #[tokio::test]
@@ -1424,17 +915,44 @@ mod tests {
         // Must not unwind into the caller, and child cleanup hooks still run.
         root_cancel.cancel();
         assert!(child_ran.load(Ordering::SeqCst));
+        let _late = child.after_cancel(|_| panic!("already cancelled"));
     }
 
-    #[tokio::test]
-    async fn dropped_children_and_abandoned_deadlines_are_reclaimed_immediately() {
-        let (root, _cancel) = Context::root();
+    #[test]
+    fn wait_includes_cancellation_hooks_and_idle_cleanup_without_a_runtime() {
+        let (root, cancel) = Context::root();
+        let (child, _) = root.child();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = root.clone();
+        let on_idle = tx.clone();
+        let _hook = child.after_cancel(move |_| {
+            tx.send(observed.wait().now_or_never()).unwrap();
+            let waiter = observed.clone();
+            observed.after_idle(move || {
+                on_idle.send(waiter.wait().now_or_never()).unwrap();
+            });
+        });
+
+        cancel.cancel();
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None, None]);
+        assert_eq!(root.wait().now_or_never(), Some(()));
+
+        // Inline registrations also run on behalf of the whole subtree.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observed = root.clone();
+        let on_idle = tx.clone();
+        child.after_idle(move || on_idle.send(observed.wait().now_or_never()).unwrap());
+        let observed = root.clone();
+        let _late = child.after_cancel(move |_| tx.send(observed.wait().now_or_never()).unwrap());
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None, None]);
+        assert_eq!(root.wait().now_or_never(), Some(()));
+    }
+
+    #[test]
+    fn dropped_children_are_reclaimed_immediately() {
+        let root = Context::background();
         for _ in 0..64 {
             let (_child, _handle) = root.child();
-        }
-        {
-            let (timed, _handle) = root.with_timeout(Duration::from_secs(3600));
-            drop(timed);
         }
         let state = root.node.state.lock();
         match &*state {
@@ -1454,26 +972,47 @@ mod tests {
         caller_cancel.cancel();
         assert!(!grandchild.is_cancelled());
 
-        let waiter = tokio::spawn({
-            let caller = caller.clone();
-            async move { caller.wait().await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
+        let mut waiter = std::pin::pin!(caller.wait());
+        assert!(waiter.as_mut().now_or_never().is_none());
 
         carrier_cancel.cancel();
         assert!(grandchild.is_cancelled());
         drop(guard);
-        waiter.await.unwrap();
+        waiter.await;
         carrier.wait().await;
+    }
+
+    #[test]
+    fn both_owners_wait_for_an_interrupted_operation_but_not_a_revoked_lease() {
+        let carrier = Context::background();
+        let (caller, cancel) = Context::root();
+        let call = carrier.operation_for(&caller).unwrap();
+        let (child, _) = call.ctx().child();
+        let work = child.track().unwrap();
+        cancel.cancel_with(CancelCause::DeadlineExceeded);
+        assert_eq!(child.cause(), Some(CancelCause::DeadlineExceeded));
+        assert!(!carrier.is_cancelled());
+        drop(work);
+        assert!(carrier.wait().now_or_never().is_none());
+        assert!(caller.wait().now_or_never().is_none());
+        drop(call);
+        assert!(caller.wait().now_or_never().is_some());
+        assert!(carrier.wait().now_or_never().is_some());
+
+        let (caller, cancel) = Context::root();
+        let lease = carrier.operation_for(&caller).unwrap().into_lease();
+        cancel.cancel();
+        assert!(lease.is_cancelled());
+        assert!(caller.wait().now_or_never().is_some());
+        assert!(carrier.wait().now_or_never().is_some());
     }
 
     #[tokio::test]
     async fn overlapping_trackers_count_each_ancestor_once() {
-        let (root, _) = Context::root();
+        let root = Context::background();
         let (left, left_cancel) = root.child();
         let (right, _) = root.child();
-        let (other, _) = Context::root();
+        let other = Context::background();
         let (owner, _) = right.child_also_tracked_by(&other);
         let (caller, _) = left.child_also_tracked_by(&owner);
         let (nested, _) = owner.child_also_tracked_by(&caller);
@@ -1496,10 +1035,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_ancestors_join_cleanup_on_both_branches_of_a_call() {
+        let (root, cancel) = Context::root();
+        let (caller, _) = root.child();
+        let (carrier, _) = root.child();
+        let operation = carrier.operation_for(&caller).unwrap();
+        let (child, _) = operation.ctx().child();
+        let work = child.track().unwrap();
+        cancel.cancel_with(CancelCause::Aborted);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for owner in [operation.ctx(), &caller, &carrier] {
+            let parent = root.clone();
+            let tx = tx.clone();
+            owner.after_idle(move || tx.send(parent.wait().now_or_never()).unwrap());
+        }
+        drop(tx);
+        drop(operation);
+        drop(work);
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [None; 3]);
+        assert!(root.wait().now_or_never().is_some());
+    }
+
+    #[test]
+    fn cancelling_a_subtree_joins_hooks_on_each_inherited_and_new_owner() {
+        let root = Context::background();
+        let caller = Context::background();
+        let peer = Context::background();
+        let (a, stop) = root.child_also_tracked_by(&caller);
+        let (b, _) = a.child_also_tracked_by(&peer);
+        let (leaf, _) = b.child();
+        let owners = [root, caller, peer, a, b];
+        let waiting = owners.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _hook = leaf.after_cancel(move |_| {
+            tx.send(waiting.map(|owner| owner.wait().now_or_never()))
+                .unwrap();
+        });
+        stop.cancel();
+        assert_eq!(rx.recv().unwrap(), [None; 5]);
+        assert!(
+            owners
+                .iter()
+                .all(|owner| owner.wait().now_or_never().is_some())
+        );
+    }
+
     #[tokio::test]
     async fn run_prioritizes_cancellation_even_when_work_becomes_ready() {
-        use futures_util::FutureExt;
-
         let (ctx, cancel) = Context::root();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut running = std::pin::pin!(ctx.run(rx));
@@ -1510,6 +1093,148 @@ mod tests {
 
         let skipped = ctx.run::<()>(async { panic!("cancelled work ran") });
         assert_eq!(skipped.await, Err(CancelCause::Aborted));
+    }
+
+    #[test]
+    fn ready_work_needs_no_runtime_even_at_its_deadline() {
+        let ctx = Context::background();
+        let result = ctx.run_timeout(Duration::ZERO, std::future::ready(1));
+        assert_eq!(result.now_or_never(), Some(Ok(Some(1))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_expiry_and_owner_deadlines_are_distinct() {
+        let (root, cancel) = Context::root();
+        let pending = std::future::pending::<()>;
+        let start = Instant::now();
+        assert_eq!(
+            root.run_timeout(Duration::from_secs(3), pending()).await,
+            Ok(None)
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert!(!root.is_cancelled());
+        let mut operation = std::pin::pin!(root.run_timeout(Duration::MAX, pending()));
+        assert!(operation.as_mut().now_or_never().is_none());
+        cancel.cancel_with(CancelCause::DeadlineExceeded);
+        assert_eq!(operation.await, Err(CancelCause::DeadlineExceeded));
+        assert_eq!(
+            root.run_until(Some(start), std::future::ready(1)).await,
+            Err(CancelCause::DeadlineExceeded)
+        );
+    }
+
+    #[test]
+    fn parent_cancellation_joins_cleanup_even_if_only_the_last_guard_keeps_a_child_alive() {
+        use std::task::{Wake, Waker};
+
+        struct Release(Mutex<Option<WorkGuard>>);
+        impl Wake for Release {
+            fn wake(self: Arc<Self>) {
+                drop(self.0.lock().take());
+            }
+        }
+
+        let (root, cancel) = Context::root();
+        let scope = Graceful::new(&root.child().0);
+        let work = scope.try_admit().unwrap();
+        scope.begin_drain();
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.work().after_idle(move || tx.send(()).unwrap());
+        drop(scope);
+
+        let waker = Waker::from(Arc::new(Release(Mutex::new(Some(work)))));
+        let mut observe = std::pin::pin!(root.cancelled());
+        assert!(
+            observe
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+        );
+        cancel.cancel();
+        assert_eq!(root.wait().now_or_never(), Some(()));
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn an_operation_dropped_during_caller_abort_keeps_the_callers_cause() {
+        let (caller, abort) = Context::root();
+        let resource = Context::background();
+        let call = resource.operation_for(&caller).unwrap();
+        let observed = call.ctx().clone();
+        let lease = call.into_lease();
+        let _drop = caller.child().0.after_cancel(move |_| drop(lease));
+        abort.cancel_with(CancelCause::Aborted);
+        assert_eq!(observed.cause(), Some(CancelCause::Aborted));
+        assert_eq!(resource.wait().now_or_never(), Some(()));
+        assert!(!resource.is_cancelled());
+    }
+
+    #[test]
+    fn parent_wakeup_cannot_race_a_child_poll_or_skip_a_descendant_hook() {
+        use std::{
+            sync::Barrier,
+            task::{Wake, Waker},
+        };
+        struct Pause(Barrier);
+        impl Wake for Pause {
+            fn wake(self: Arc<Self>) {
+                self.0.wait();
+                self.0.wait();
+            }
+        }
+
+        let (root, cancel) = Context::root();
+        let (child, _) = root.child();
+        let (grandchild, _) = child.child();
+        let releasing = root.child().0;
+        let last_work = releasing.track().unwrap();
+        let (order, events) = std::sync::mpsc::channel();
+        let inline = order.clone();
+        let _release_hook = releasing.after_cancel(move |_| inline.send("cancel").unwrap());
+        releasing.after_idle(move || order.send("idle").unwrap());
+        let (dependent, stop) = Context::root();
+        let link = child.link_cancel(stop);
+        let (other, stop_other) = Context::root();
+        // Only the registration keeps this sibling alive during propagation.
+        let last_link = root.child().0.link_cancel(stop_other);
+        let work = child.track().unwrap();
+        let mut join = std::pin::pin!(child.wait());
+        assert!(join.as_mut().now_or_never().is_none());
+        let (hook_tx, hook_rx) = std::sync::mpsc::channel();
+        let _hook = grandchild.after_cancel(move |cause| hook_tx.send(cause).unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut run = std::pin::pin!(child.run(rx));
+        assert!(run.as_mut().now_or_never().is_none());
+        tx.send(()).unwrap();
+
+        let pause = Arc::new(Pause(Barrier::new(2)));
+        let waker = Waker::from(pause.clone());
+        let mut observe = std::pin::pin!(root.cancelled());
+        assert!(
+            observe
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+        );
+        let task = std::thread::spawn(move || cancel.cancel_with(CancelCause::Aborted));
+        pause.0.wait();
+        drop(last_work);
+        let result = run.as_mut().now_or_never();
+        let detached = link.unregister();
+        let last_detached = last_link.unregister();
+        drop(work);
+        let joined = join.as_mut().now_or_never().is_some();
+        let hook_ran = hook_rx.try_recv().ok();
+        pause.0.wait();
+        task.join().unwrap();
+        assert_eq!(events.into_iter().collect::<Vec<_>>(), ["cancel", "idle"]);
+        assert!(matches!(result, Some(Err(CancelCause::Aborted))));
+        assert!(!joined || hook_ran == Some(CancelCause::Aborted));
+        assert_eq!(detached, Err(CancelCause::Aborted));
+        assert_eq!(dependent.cause(), Some(CancelCause::Aborted));
+        assert_eq!(last_detached, Err(CancelCause::Aborted));
+        assert_eq!(other.cause(), Some(CancelCause::Aborted));
+        assert!(child.wait().now_or_never().is_some());
     }
 
     #[tokio::test]
@@ -1543,7 +1268,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawned_future_drops_before_work_guard_when_aborted_before_poll() {
+    async fn unpolled_and_pending_tasks_drop_their_future_before_reporting_idle() {
         struct DropOrderProbe {
             ctx: Context,
             saw_active: Arc<AtomicBool>,
@@ -1556,232 +1281,63 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let (root, cancel) = Context::root();
         let saw_active = Arc::new(AtomicBool::new(false));
         let probe = DropOrderProbe {
             ctx: root.clone(),
             saw_active: saw_active.clone(),
         };
         let handle = root
-            .spawn_unaborted(async move {
+            .spawn_cooperative(async move {
                 let _probe = probe;
                 std::future::pending::<()>().await;
             })
             .unwrap();
         handle.abort();
-        let _ = handle.await;
-        root.wait().await;
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(root.wait().now_or_never().is_some());
         assert!(saw_active.load(Ordering::SeqCst));
+
+        saw_active.store(false, Ordering::SeqCst);
+        let probe = DropOrderProbe {
+            ctx: root.clone(),
+            saw_active: saw_active.clone(),
+        };
+        let mut task = std::pin::pin!(
+            root.task(async move {
+                let _probe = probe;
+                std::future::pending::<()>().await;
+            })
+            .unwrap()
+        );
+        assert!(task.as_mut().now_or_never().is_none());
+        cancel.cancel_with(CancelCause::Aborted);
+        assert_eq!(task.await, Err(CancelCause::Aborted));
+        assert!(saw_active.load(Ordering::SeqCst));
+        assert!(root.wait().now_or_never().is_some());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn past_deadline_cancels_synchronously_and_future_timeout_fires() {
-        let (root, _cancel) = Context::root();
-        let (past, _h) = root.with_deadline(Instant::now() - Duration::from_secs(1));
-        assert_eq!(past.cause(), Some(CancelCause::DeadlineExceeded));
-
-        let (timed, _handle) = root.with_timeout(Duration::from_secs(5));
-        assert!(!timed.is_cancelled());
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(timed.cancelled().await, CancelCause::DeadlineExceeded);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn graceful_drain_waits_or_falls_back_to_abort() {
-        let (root, _cancel) = Context::root();
-
-        let graceful = Graceful::new(&root);
-        let guard = graceful.work().track().unwrap();
-        let drain_task = tokio::spawn({
-            let graceful = graceful.clone();
-            async move { graceful.drain(Some(Duration::from_secs(10))).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!graceful.is_admitting());
-        assert!(!graceful.work().is_cancelled());
-        drop(guard);
-        assert_eq!(drain_task.await.unwrap(), ShutdownOutcome::Drained);
-
-        let graceful = Graceful::new(&root);
-        let stalled = graceful.work().clone();
-        let (released_tx, released_rx) = tokio::sync::oneshot::channel();
-        graceful
-            .work()
-            .spawn_unaborted(async move {
-                stalled.cancelled().await;
-                let _ = released_tx.send(());
+    #[tokio::test]
+    async fn abandoning_blocking_work_keeps_its_captures_counted() {
+        let (ctx, cancel) = Context::root();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let task = ctx
+            .spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.blocking_recv().unwrap();
             })
             .unwrap();
-        let outcome = graceful.drain(Some(Duration::from_secs(2))).await;
-        assert_eq!(outcome, ShutdownOutcome::Aborted);
-        released_rx.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn scoped_stream_revokes_idle_io_allows_self_cancel_and_preserves_panic_drop_order() {
-        let (root, cancel) = Context::root();
-        let (client, mut peer) = tokio::io::duplex(64);
-        let mut scoped = ScopedStream::new(&root, client).unwrap();
-
-        peer.write_all(b"ok").await.unwrap();
-        let mut buf = [0u8; 2];
-        scoped.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"ok");
-
-        let read_task = tokio::spawn(async move {
-            let mut out = [0u8; 4];
-            scoped.read(&mut out).await
-        });
-        tokio::task::yield_now().await;
-
+        running.await.unwrap();
         cancel.cancel();
-        let err = read_task.await.unwrap().unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
-        root.wait().await;
-
-        struct SelfCancellingReader(Option<CancelHandle>);
-        impl AsyncRead for SelfCancellingReader {
-            fn poll_read(
-                mut self: Pin<&mut Self>,
-                _cx: &mut TaskContext<'_>,
-                _buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                if let Some(cancel) = self.0.take() {
-                    cancel.cancel();
-                }
-                Poll::Pending
-            }
-        }
-        let (ctx2, cancel2) = Context::root();
-        let mut self_cancel =
-            ScopedStream::new(&ctx2, SelfCancellingReader(Some(cancel2))).unwrap();
-        let mut out = [0u8; 4];
-        let err = self_cancel.read(&mut out).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
-        ctx2.wait().await;
-
-        struct PanickingReader {
-            ctx: Context,
-            saw_active_in_drop: Arc<AtomicBool>,
-        }
-        impl Drop for PanickingReader {
-            fn drop(&mut self) {
-                if self.ctx.node.active_work.load(Ordering::SeqCst) > 0 {
-                    self.saw_active_in_drop.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-        impl AsyncRead for PanickingReader {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _cx: &mut TaskContext<'_>,
-                _buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                panic!("poll failed");
-            }
-        }
-        let (ctx3, _c3) = Context::root();
-        let saw_active = Arc::new(AtomicBool::new(false));
-        let mut panicking = ScopedStream::new(
-            &ctx3,
-            PanickingReader {
-                ctx: ctx3.clone(),
-                saw_active_in_drop: saw_active.clone(),
-            },
-        )
-        .unwrap();
-        let joined = tokio::spawn(async move {
-            let mut out = [0u8; 4];
-            let _ = panicking.read(&mut out).await;
-        })
-        .await;
-        assert!(joined.is_err());
-        ctx3.wait().await;
-        assert!(saw_active.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn scoped_packet_io_revokes_unpolled_io_and_wakes_waiter_on_cancel() {
-        struct IdlePacketIo(Arc<AtomicBool>);
-        impl Drop for IdlePacketIo {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        impl crate::PacketIo for IdlePacketIo {
-            fn poll_recv(
-                &mut self,
-                _cx: &mut TaskContext<'_>,
-                _out: &mut Vec<bytes::Bytes>,
-            ) -> Poll<io::Result<usize>> {
-                Poll::Pending
-            }
-            fn poll_send(
-                &mut self,
-                _cx: &mut TaskContext<'_>,
-                _packets: &[bytes::Bytes],
-            ) -> Poll<io::Result<usize>> {
-                Poll::Pending
-            }
-        }
-
-        let (ctx, cancel) = Context::root();
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mut scoped = ScopedPacketIo::new(&ctx, IdlePacketIo(dropped.clone())).unwrap();
-        cancel.cancel();
+        drop(task);
+        let joined = ctx.wait().now_or_never();
+        release.send(()).unwrap();
+        assert!(joined.is_none());
         ctx.wait().await;
-        assert!(dropped.load(Ordering::Acquire));
-
-        let mut out = Vec::new();
-        assert_eq!(
-            std::future::poll_fn(|cx| crate::PacketIo::poll_recv(&mut scoped, cx, &mut out))
-                .await
-                .unwrap(),
-            0
-        );
-        let err = std::future::poll_fn(|cx| {
-            crate::PacketIo::poll_send(&mut scoped, cx, &[bytes::Bytes::from_static(b"x")])
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_controller_keeps_drain_deadline_after_drop() {
-        let controller = Arc::new(ShutdownController::new());
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
-        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-
-        let runner = controller.clone();
-        let task = tokio::spawn(async move {
-            runner
-                .run(
-                    Some(Duration::from_secs(5)),
-                    false,
-                    move || async move {
-                        let _ = started_tx.send(());
-                        std::future::pending::<()>().await;
-                    },
-                    move |cause| async move {
-                        let _ = aborted_tx.send(cause);
-                    },
-                    move |outcome| {
-                        let _ = completed_tx.send(outcome);
-                    },
-                )
-                .await
-        });
-
-        started_rx.await.unwrap();
-        // Drop the caller future and controller handle while teardown is still draining.
-        task.abort();
-        let _ = task.await;
-        drop(controller);
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(aborted_rx.await.unwrap(), CancelCause::DeadlineExceeded);
-        assert_eq!(completed_rx.await.unwrap(), ShutdownOutcome::Aborted);
+        assert!(matches!(
+            ctx.spawn_blocking(|| ()),
+            Err(CancelCause::Cancelled)
+        ));
     }
 }

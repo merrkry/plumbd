@@ -9,7 +9,7 @@ pub mod relay;
 pub use affinity::{UdpAffinity, UdpMapping};
 
 use crate::{
-    Activity, CancelGuard, CancelHandle, ConnectionPool, Context, CoreError, Endpoint, Result,
+    Activity, CancelGuard, CancelOnDrop, ConnectionPool, Context, CoreError, Endpoint, Result,
     TrafficCounters, TrafficSnapshot, UdpFlow, queue,
 };
 use ahash::AHashMap;
@@ -41,17 +41,15 @@ pub struct UdpScope {
     // opaque client identifier to this inbound without retaining old leases.
     client_ids: RandomState,
     affinities: affinity::Affinities,
-    ctx: Context,
-    cancel: CancelHandle,
+    scope: CancelOnDrop,
     live: LiveRoutes,
 }
 
 impl Default for UdpScope {
     fn default() -> Self {
-        let (ctx, cancel) = Context::root();
+        let (_, cancel) = Context::root();
         Self {
-            ctx,
-            cancel,
+            scope: cancel.cancel_on_drop(),
             client_ids: RandomState::new(),
             affinities: Default::default(),
             live: Arc::default(),
@@ -66,12 +64,6 @@ struct Key {
 }
 
 type Reply = Box<dyn Fn(SocketAddr, Bytes, &Arc<MappingTraffic>) + Send + Sync>;
-
-impl Drop for UdpScope {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
 
 /// Provided only when the inbound can report the actual source of a reply.
 pub struct UdpOrigin {
@@ -113,7 +105,7 @@ impl Drop for RouteClaim {
 
 impl UdpScope {
     pub fn close(&self) {
-        self.cancel.cancel();
+        self.scope.handle().cancel();
     }
 
     /// Reserve the original address before routing, including for rewritten
@@ -153,10 +145,11 @@ impl UdpScope {
         let key = (client, target);
         *self.live.lock().entry(key).or_default() += 1;
         let live = self.live.clone();
-        let lease = self.affinities.acquire(&self.ctx, client, target.is_ipv4());
+        let scope = self.scope.handle().ctx();
+        let lease = self.affinities.acquire(scope, client, target.is_ipv4());
         let origin = UdpOrigin {
             client_id: self.client_ids.hash_one((client, target.is_ipv4())),
-            scope: self.ctx.clone(),
+            scope: scope.clone(),
             lease: lease.clone(),
             outbound: None,
             reply: Box::new(move |source, payload, traffic| {
@@ -218,13 +211,15 @@ impl Replies {
         }
         let routes = self.peers.lock();
         let Some(peers) = routes.as_ref() else { return };
-        if let Some(tx) = peers.get(&source) {
+        // Sending or dropping the last sender can synchronously reenter the pool.
+        let route = peers.get(&source).cloned();
+        drop(routes);
+        if let Some(tx) = route {
             let len = payload.len();
             if tx.try_send(payload).is_ok() {
                 self.traffic.received(len);
             }
         } else {
-            drop(routes);
             (self.alternate)(source, payload, &self.traffic);
         }
     }
@@ -299,22 +294,22 @@ struct Entry<T> {
 impl<T> Entry<T> {
     /// Revoke peer delivery and affinity publication while still holding the
     /// pool lock so a superseded generation cannot publish over a replacement.
-    fn revoke(&self) {
+    fn revoke(&self) -> Option<Peers> {
         let mut peers = self.mapping.replies.peers.lock();
-        if peers.take().is_some()
-            && let Some(id) = self.mapping.key.outbound
-        {
+        let retired = peers.take()?;
+        if let Some(id) = self.mapping.key.outbound {
             self.mapping
                 .affinity
                 .retire(id, &self.mapping.replies.traffic);
         }
+        Some(retired)
     }
 }
 
 impl<T> Drop for Entry<T> {
     fn drop(&mut self) {
         // A transport reader may already have upgraded its weak reference.
-        self.revoke();
+        drop(self.revoke());
     }
 }
 
@@ -327,13 +322,14 @@ struct State<T> {
 }
 
 impl<T> State<T> {
-    fn remove(&mut self, key: Key) -> Option<Entry<T>> {
+    fn remove(&mut self, key: Key) -> Option<(Entry<T>, Option<Peers>)> {
         let entry = self.entries.remove(&key)?;
         if let Some(idle) = &entry.idle {
             self.idle.remove(&idle.generation);
         }
-        entry.revoke();
-        Some(entry)
+        let peers = entry.revoke();
+        debug_assert!(peers.is_some());
+        Some((entry, peers))
     }
 }
 
@@ -395,38 +391,42 @@ impl<T: Send + Sync + 'static> UdpMappings<T> {
         };
         let runtime = Handle::try_current().map_err(std::io::Error::other)?;
         let (tx, incoming) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-        let mapping = {
+        let (mapping, replaced) = {
             let mut state = self.state.lock();
-            let entry = state.entries.entry(key).or_insert_with(|| Entry {
-                _lease: origin.lease.clone(),
-                mapping: Arc::new(Mapping {
-                    affinity: origin.lease.view.clone(),
-                    pool: Arc::downgrade(self),
-                    key,
-                    scope_guard: OnceLock::new(),
-                    transport: OnceCell::new(),
-                    replies: Replies {
-                        peers: Mutex::new(Some(Peers::new())),
-                        alternate: origin.reply,
-                        ipv4: target.is_ipv4(),
-                        traffic: Arc::default(),
-                    },
+            let entry = match state.entries.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(Entry {
+                    _lease: origin.lease.clone(),
+                    mapping: Arc::new(Mapping {
+                        affinity: origin.lease.view.clone(),
+                        pool: Arc::downgrade(self),
+                        key,
+                        scope_guard: OnceLock::new(),
+                        transport: OnceCell::new(),
+                        replies: Replies {
+                            peers: Mutex::new(Some(Peers::new())),
+                            alternate: origin.reply,
+                            ipv4: target.is_ipv4(),
+                            traffic: Arc::default(),
+                        },
+                    }),
+                    idle: None,
                 }),
-                idle: None,
-            });
+            };
             let mapping = entry.mapping.clone();
             if let Some(idle) = entry.idle.take() {
                 state.idle.remove(&idle.generation);
             }
-            mapping
+            let replaced = mapping
                 .replies
                 .peers
                 .lock()
                 .as_mut()
                 .ok_or(CoreError::Closed)?
                 .insert(target, tx);
-            mapping
+            (mapping, replaced)
         };
+        drop(replaced);
         mapping.scope_guard.get_or_init(|| {
             let weak = Arc::downgrade(&mapping);
             origin.scope.after_cancel(move |_| {
@@ -457,6 +457,7 @@ impl<T: Send + Sync + 'static> Drop for Registration<T> {
             return;
         };
         let key = self.mapping.key;
+        let _removed;
         let mut state = pool.state.lock();
         let State {
             entries,
@@ -478,7 +479,7 @@ impl<T: Send + Sync + 'static> Drop for Registration<T> {
         {
             return;
         }
-        peers.remove(&self.target);
+        _removed = peers.remove(&self.target);
         if !peers.is_empty() {
             return;
         }
@@ -528,6 +529,51 @@ impl<T: Send + Sync + 'static> Drop for Registration<T> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn reply_wakers_can_reenter_the_mapping_on_send_replacement_and_close() {
+        use std::task::{Context as TaskContext, Wake, Waker};
+
+        struct CheckLocks(Weak<Mapping<()>>, mpsc::Sender<(bool, bool)>);
+        impl Wake for CheckLocks {
+            fn wake(self: Arc<Self>) {
+                let mapping = self.0.upgrade().unwrap();
+                let pool = mapping.pool.upgrade().unwrap();
+                let unlocked = (
+                    pool.state.try_lock().is_some(),
+                    mapping.replies.peers.try_lock().is_some(),
+                );
+                self.1.send(unlocked).unwrap();
+            }
+        }
+
+        let scope = UdpScope::default();
+        let target = "198.18.0.1:3478".parse().unwrap();
+        let client = "192.0.2.1:43000".parse().unwrap();
+        let pool = Arc::new(UdpMappings::<()>::default());
+        let open = || {
+            let (origin, _claim) = scope.bind(client, target, |_, _, _| unreachable!());
+            pool.register(origin, target).unwrap()
+        };
+        let (route, mut rx) = open();
+        let (tx, wakeups) = mpsc::channel();
+        let waker = Waker::from(Arc::new(CheckLocks(Arc::downgrade(&route.mapping), tx)));
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        route
+            .mapping
+            .replies
+            .deliver(target, Bytes::from_static(b"ok"));
+        assert_eq!(rx.try_recv().unwrap(), b"ok"[..]);
+
+        assert!(rx.poll_recv(&mut cx).is_pending());
+        let (_replacement, mut next) = open();
+        assert_eq!(rx.try_recv(), Err(queue::TryRecvError::Closed));
+        assert!(next.poll_recv(&mut cx).is_pending());
+        scope.close();
+        assert_eq!(next.try_recv(), Err(queue::TryRecvError::Closed));
+        assert_eq!(wakeups.try_iter().collect::<Vec<_>>(), [(true, true); 3]);
+    }
 
     #[tokio::test]
     async fn closed_affinity_hides_mappings_before_transport_cleanup() {

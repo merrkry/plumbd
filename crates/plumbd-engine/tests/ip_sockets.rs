@@ -23,8 +23,6 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
     let (ctx, cancel) = Context::root();
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let (a, b) = memory::pair(32);
-    // Keep the peer link open until its own cancellation is observed.
-    let _peer_link = b.1.clone();
     let prefix = |ip: IpAddr| IpCidr::new(ip.into(), if ip.is_ipv4() { 24 } else { 64 });
     let link = IpInterface::new("client", 1280, vec![a]);
     let mut routing = plumbd_ip::Routing::default();
@@ -141,7 +139,8 @@ async fn exercise(client: IpAddr, proxy: IpAddr) {
         assert_eq!(flow.recv().await.unwrap(), data);
     };
     tokio::join!(echo, datagrams, request);
-    engine.abort().await;
+    // Stop the peer before abort closes both directions of the link.
     cancel.cancel();
     client_task.await.unwrap().unwrap();
+    engine.abort().await;
 }

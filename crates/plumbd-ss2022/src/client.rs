@@ -8,8 +8,8 @@ use crate::{
 };
 use bytes::Bytes;
 use plumbd_core::{
-    AnyDialer, BoxStream, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint, NoTransport,
-    TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
+    AnyDialer, BoxStream, ConnMeta, CoreError, DomainEndpoint, Endpoint, NoTransport, TcpConn,
+    TcpDialer, Transport, UdpConn, UdpDialer,
     udp_mapping::{UdpMappings, relay::Relay},
 };
 use plumbd_proto::{socks5_addr, with_handshake_timeout};
@@ -185,10 +185,7 @@ where
     T: TcpDialer<S> + 'static,
     U: Send + Sync + 'static,
 {
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -200,13 +197,14 @@ where
         };
         Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
             Box::pin(async move {
-                let mut carrier_conn = inner
+                let carrier_conn = inner
                     .tcp_carrier
                     .0
                     .dial_tcp(&conn_ctx, &inner.server)
                     .await?;
-                carrier_conn.establish_with(&dial_ctx, &conn_ctx).await?;
-                let carrier_stream = carrier_conn.into_datapath(&conn_ctx).await?;
+                let carrier_stream = carrier_conn
+                    .into_datapath_with(&dial_ctx, &conn_ctx)
+                    .await?;
                 let ss_stream = with_handshake_timeout(
                     &dial_ctx,
                     HANDSHAKE_TIMEOUT,
@@ -231,10 +229,7 @@ where
     T: Send + Sync + 'static,
     U: UdpDialer<S> + 'static,
 {
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
         socks5_addr::encoded_len(&target)
             .map_err(|err| CoreError::InvalidTarget(err.to_string()))?;
         let inner = self.inner.clone();
@@ -364,7 +359,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plumbd_core::BoxFuture;
+    use plumbd_core::{BoxFuture, Context};
     use std::net::SocketAddr;
 
     #[cfg(feature = "inbound")]
@@ -452,7 +447,7 @@ mod tests {
         let psk = "AAAAAAAAAAAAAAAAAAAAAA==";
         let conn =
             Ss2022Connector::new(server, CipherMethod::Aes128Gcm, psk, TypedOnlyCarrier).unwrap();
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let oversized = DomainEndpoint::new("a".repeat(256), 443);
         assert!(matches!(
             conn.dial_tcp(&root, &oversized).await,

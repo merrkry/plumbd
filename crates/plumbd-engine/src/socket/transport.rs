@@ -18,7 +18,7 @@ impl UdpSocket {
     /// Activate only at stack startup. A pending interface still has an
     /// ordinary reservation that engine shutdown can reclaim.
     pub(crate) fn into_transport(self, owner: &plumbd_core::Context) -> Result<UdpTransport> {
-        if !owner.is_descendant_of(&self.socket.engine()?.root) {
+        if !owner.is_descendant_of(self.socket.engine()?.root.ctx()) {
             return Err(EngineError::InvalidConfig(
                 "UDP socket belongs to a different engine".into(),
             ));
@@ -104,7 +104,7 @@ impl crate::Engine {
             if !outbound
                 .graceful()
                 .work()
-                .is_descendant_of(&self.inner.root)
+                .is_descendant_of(self.inner.root.ctx())
             {
                 return Err(EngineError::InvalidConfig(
                     "Tailscale outbound belongs to a different engine".into(),
@@ -124,7 +124,7 @@ impl crate::Engine {
             if !resolver
                 .graceful()
                 .work()
-                .is_descendant_of(&self.inner.root)
+                .is_descendant_of(self.inner.root.ctx())
             {
                 return Err(EngineError::InvalidConfig(
                     "Tailscale resolver belongs to a different engine".into(),

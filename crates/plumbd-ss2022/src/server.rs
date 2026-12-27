@@ -12,7 +12,7 @@ use crate::{
 use ahash::AHashMap;
 use bytes::Bytes;
 use plumbd_core::{
-    CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
+    CancelCause, CancelOnDrop, Context, CoreError, Endpoint, ExpiringTable, Graceful,
     InboundHandler, UdpFlow, is_transient_udp_recv_error, queue,
     server::{DatagramSocket, StreamInput, StreamServer},
     udp_mapping::{MappingTraffic, UdpScope},
@@ -153,7 +153,7 @@ impl UdpAssociation {
 
     fn cancel(self, cause: CancelCause) {
         for (_, flow) in self.flows {
-            flow.cancel.cancel_with(cause.clone());
+            flow.cancel.handle().cancel_with(cause.clone());
         }
     }
 }
@@ -161,7 +161,7 @@ impl UdpAssociation {
 struct ActiveDestFlow {
     generation: u64,
     tx: queue::Sender<Bytes>,
-    cancel: CancelHandle,
+    cancel: CancelOnDrop,
 }
 
 enum UdpEvent {
@@ -284,7 +284,7 @@ pub fn serve_udp(
     let admission = graceful.admission().clone();
     let work = graceful.work().clone();
     work.clone()
-        .spawn_unaborted(async move {
+        .spawn_cooperative(async move {
             let mut generations = Vec::<std::sync::Weak<UdpService>>::new();
             let mut associations = ExpiringTable::<AssocKey, UdpAssociation>::new();
             let (event_tx, mut event_rx) = mpsc::channel::<UdpEvent>(256);
@@ -293,22 +293,15 @@ pub fn serve_udp(
             let mut incoming = batch::Incoming::new();
             let mut replies = batch::Replies::new();
 
+            let mut expiry = plumbd_core::util::DeadlineTimer::default();
             let cause = loop {
                 // Check shutdown first without prioritizing replies over input.
                 if work.is_cancelled() { break CancelCause::Aborted; }
                 if admission.is_cancelled() { break CancelCause::Draining; }
-                let next_expiry = associations.next_expiry();
-                let sleep_expiry = async {
-                    match next_expiry {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                };
-
                 tokio::select! {
                     _ = work.cancelled() => break CancelCause::Aborted,
                     _ = admission.cancelled() => break CancelCause::Draining,
-                    () = sleep_expiry => {
+                    () = expiry.wait(associations.next_expiry()) => {
                         for (_, assoc) in associations.evict_expired(Instant::now()) {
                             assoc.cancel(CancelCause::DeadlineExceeded);
                         }
@@ -398,9 +391,9 @@ pub fn serve_udp(
 
                         next_gen = next_gen.wrapping_add(1);
                         let gen_id = next_gen;
-                        let (flow_ctx, flow_cancel) = work.child();
+                        let (flow_ctx, flow_cancel) = work.scoped_child();
                         let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                        let (reply_tx, mut reply_rx) =
+                        let (reply_tx, reply_rx) =
                             queue::channel(queue::INITIAL_BYTES, Bytes::len);
                         let _ = in_tx.try_send(decoded.payload);
 
@@ -409,31 +402,11 @@ pub fn serve_udp(
                             ActiveDestFlow {
                                 generation: gen_id,
                                 tx: in_tx,
-                                cancel: flow_cancel.clone(),
+                                cancel: flow_cancel,
                             },
                         );
 
                         let server_session_id = assoc.server_session.id();
-                        let reply_events = event_tx.clone();
-                        let reply_src = dest.clone();
-                        let _ = flow_ctx.spawn(async move {
-                            while let Some(reply) = reply_rx.recv().await {
-                                if reply_events
-                                    .send(UdpEvent::Reply {
-                                        assoc_key,
-                                        server_session_id,
-                                        alternate: None,
-                                        source: reply_src.clone(),
-                                        payload: reply,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        });
-
                         // The authenticated association follows the client across address changes.
                         let events = event_tx.clone();
                         let (udp_flow, claim) = assoc.scope.bind_association(assoc_key.1,
@@ -444,22 +417,21 @@ pub fn serve_udp(
                                 });
                             });
                         let handler = assoc.service.handler.clone();
-                        let finish_events = event_tx.clone();
+                        let events = event_tx.clone();
                         let session_parent = flow_ctx.clone();
                         let _ = flow_ctx.spawn(async move {
                             let _claim = claim;
-                            let _cancel_on_drop =
-                                flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                            handler
-                                .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)
-                                .await;
-                            let _ = finish_events
-                                .send(UdpEvent::FlowFinished {
-                                    assoc_key,
-                                    destination: dest,
-                                    generation: gen_id,
-                                })
-                                .await;
+                            let source = dest.clone();
+                            plumbd_core::server::dispatch_udp_events(
+                                handler.handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow),
+                                reply_rx,
+                                events,
+                                |payload| UdpEvent::Reply {
+                                    assoc_key, server_session_id, alternate: None,
+                                    source: source.clone(), payload,
+                                },
+                                UdpEvent::FlowFinished { assoc_key, destination: dest, generation: gen_id },
+                            ).await;
                         });
                     }
                 }
@@ -478,7 +450,7 @@ mod tests {
     mod batches;
     mod tcp;
 
-    use plumbd_core::{BoxStream, ScopedStream};
+    use plumbd_core::{BoxStream, ScopedIo};
     use tokio::net::{TcpListener, UdpSocket};
 
     async fn listen(config: ServerConfig, graceful: &Graceful) -> SocketAddr {
@@ -517,7 +489,7 @@ mod tests {
             Box::pin(async move {
                 let s = tokio::net::TcpStream::connect(addr).await?;
                 Ok(TcpConn::established(
-                    Box::pin(ScopedStream::new(ctx, s)?) as BoxStream,
+                    Box::pin(ScopedIo::new(ctx, s)?) as BoxStream,
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()
@@ -606,7 +578,7 @@ mod tests {
                 while let Some(pkt) = flow.recv().await {
                     let mut out = format!("udp:{destination}:").into_bytes();
                     out.extend_from_slice(&pkt);
-                    if flow.send(Bytes::from(out)).await.is_err() {
+                    if flow.send(Bytes::from(out)).await.is_err() || pkt == b"third"[..] {
                         break;
                     }
                 }
@@ -627,7 +599,7 @@ mod tests {
             CipherMethod::Aes256Gcm,
             CipherMethod::ChaCha20Poly1305,
         ] {
-            let (root, _cancel) = Context::root();
+            let root = Context::background();
             let graceful = Graceful::new(&root);
             let psk = random_key_b64(method);
             let addr = listen(ServerConfig::single_user(method, psk.clone()), &graceful).await;
@@ -669,7 +641,10 @@ mod tests {
             for payload in [b"hello-udp".as_slice(), b"", b"third"] {
                 udp.send(Bytes::from_static(payload)).await.unwrap();
                 let expected = [b"udp:dns.example:53:".as_slice(), payload].concat();
-                assert_eq!(udp.recv().await.unwrap(), expected);
+                let response = tokio::time::timeout(Duration::from_secs(2), udp.recv())
+                    .await
+                    .expect("server lost a queued response before closing the flow");
+                assert_eq!(response.unwrap(), expected);
             }
             drop(udp);
 
@@ -688,7 +663,7 @@ mod tests {
         let bob_upsk = random_key_b64(method);
         let wrong_upsk = random_key_b64(method);
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let addr = listen(
             ServerConfig {

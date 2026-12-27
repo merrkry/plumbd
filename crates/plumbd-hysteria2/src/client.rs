@@ -11,11 +11,11 @@ use crate::{
         random_padding, read_tcp_response,
     },
 };
-use bytes::Bytes;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, BoxStream, CancelCause, CancelHandle, ConnMeta, Context, CoreError, DomainEndpoint,
-    Endpoint, ProxyStream, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    AnyDialer, BoxStream, ConnLease, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint,
+    ProxyStream, TcpConn, TcpDialer, UdpConn, UdpDialer,
+    shared_connection::{Lease, Pool},
     udp_mapping::{
         UdpMappings,
         relay::{Relay, ReturnPath},
@@ -33,7 +33,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -83,127 +83,30 @@ impl<S> Hysteria2ClientConfig<S> {
 }
 
 struct ActiveSession {
-    generation: u64,
-    endpoint: quinn::Endpoint,
     connection: quinn::Connection,
+    context: Context,
+    draining: watch::Receiver<bool>,
+    runtime: tokio::runtime::Handle,
     udp_enabled: bool,
-    /// Kept alive so `h3::client::SendRequest` does not send HTTP/3 `GOAWAY`.
-    _h3_sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    session_cancel: CancelHandle,
     next_udp_session_id: AtomicU32,
     udp_sessions: Arc<Mutex<HashMap<u32, ReturnPath>>>,
-    leases: AtomicUsize,
-    retired: AtomicBool,
-}
-
-impl Drop for ActiveSession {
-    fn drop(&mut self) {
-        self.close(b"dropped");
-    }
 }
 
 impl ActiveSession {
-    fn close(&self, reason: &[u8]) {
-        self.retired.store(true, Ordering::Release);
-        self.connection.close(0u32.into(), reason);
-        self.endpoint.close(0u32.into(), reason);
-        self.session_cancel.cancel_with(CancelCause::Cancelled);
-    }
-
     fn is_alive(&self) -> bool {
-        !self.retired.load(Ordering::Acquire) && self.connection.close_reason().is_none()
+        self.connection.close_reason().is_none()
     }
 }
 
-struct SessionLease<S: Send + Sync + 'static, D: Send + Sync + 'static> {
-    session: Arc<ActiveSession>,
-    connector: std::sync::Weak<ConnectorInner<S, D>>,
-}
+type SessionLease = Arc<Lease<ActiveSession, ProtoError>>;
 
-impl<S: Send + Sync + 'static, D: Send + Sync + 'static> Drop for SessionLease<S, D> {
-    fn drop(&mut self) {
-        let prev = self.session.leases.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0);
-        if prev == 1
-            && let Some(inner) = self.connector.upgrade()
-        {
-            inner.on_session_idle(&self.session);
-        }
+fn dial_error(err: &ProtoError) -> ProtoError {
+    match err {
+        ProtoError::AuthFailed => ProtoError::AuthFailed,
+        ProtoError::Timeout => ProtoError::Timeout,
+        ProtoError::Core(c) if c.is_closed_or_cancelled() => ProtoError::Core(CoreError::Closed),
+        other => ProtoError::Protocol(other.to_string()),
     }
-}
-
-#[derive(Clone)]
-enum DialError {
-    AuthFailed,
-    Timeout,
-    Closed,
-    Reset,
-    Protocol(String),
-}
-
-impl DialError {
-    fn from_proto(err: &ProtoError) -> Self {
-        match err {
-            ProtoError::AuthFailed => Self::AuthFailed,
-            ProtoError::Timeout => Self::Timeout,
-            ProtoError::Core(c) if c.is_closed_or_cancelled() => Self::Closed,
-            other => Self::Protocol(other.to_string()),
-        }
-    }
-
-    fn to_proto(&self) -> ProtoError {
-        match self {
-            Self::AuthFailed => ProtoError::AuthFailed,
-            Self::Timeout => ProtoError::Timeout,
-            Self::Closed | Self::Reset => ProtoError::Core(CoreError::Closed),
-            Self::Protocol(msg) => ProtoError::Protocol(msg.clone()),
-        }
-    }
-}
-
-enum DialState {
-    Pending,
-    Pooled(Arc<ActiveSession>),
-    /// Detached draining session that pre-reserved one lease per active waiter
-    /// so early completions cannot retire it before siblings claim.
-    Detached(Arc<ActiveSession>),
-    Failed(DialError),
-}
-
-enum SessionSlot {
-    Empty,
-    Connecting {
-        generation: u64,
-        rx: watch::Receiver<DialState>,
-        dial_cancel: CancelHandle,
-    },
-    Ready {
-        session: Arc<ActiveSession>,
-        idle_timer: Option<CancelHandle>,
-    },
-}
-
-impl SessionSlot {
-    fn take_ready_if(
-        &mut self,
-        pred: impl FnOnce(&ActiveSession) -> bool,
-    ) -> Option<(Arc<ActiveSession>, Option<CancelHandle>)> {
-        if matches!(self, Self::Ready { session, .. } if pred(session))
-            && let Self::Ready {
-                session,
-                idle_timer,
-            } = std::mem::replace(self, Self::Empty)
-        {
-            return Some((session, idle_timer));
-        }
-        None
-    }
-}
-
-struct StateInner {
-    next_gen: u64,
-    draining: bool,
-    slot: SessionSlot,
 }
 
 struct ConnectorInner<S, D> {
@@ -213,115 +116,10 @@ struct ConnectorInner<S, D> {
     password: String,
     obfs_password: Option<String>,
     quinn_cfg: quinn::ClientConfig,
-    idle_timeout: Duration,
     carrier: D,
-    owner_ctx: Context,
-    state: Mutex<StateInner>,
+    pool: Arc<Pool<ActiveSession, ProtoError>>,
     mappings: Arc<UdpMappings<Relay>>,
-}
-
-impl<S, D> ConnectorInner<S, D>
-where
-    S: Send + Sync + 'static,
-    D: Send + Sync + 'static,
-{
-    fn spawn_idle_timer(self: &Arc<Self>, generation: u64) -> Option<CancelHandle> {
-        let (timer_ctx, timer_cancel) = self.owner_ctx.child();
-        let inner = Arc::clone(self);
-        let timeout = self.idle_timeout;
-        let t_ctx = timer_ctx.clone();
-        timer_ctx
-            .spawn(async move {
-                if t_ctx.run(tokio::time::sleep(timeout)).await.is_ok() {
-                    inner.retire_if_idle(generation);
-                }
-            })
-            .ok()
-            .map(|_| timer_cancel)
-    }
-
-    fn on_session_idle(self: &Arc<Self>, session: &Arc<ActiveSession>) {
-        let mut to_close: Option<(Arc<ActiveSession>, &[u8])> = None;
-        {
-            let mut guard = self.state.lock();
-            if session.leases.load(Ordering::Acquire) != 0 {
-                return;
-            }
-            if guard.draining || !session.is_alive() {
-                if matches!(&guard.slot, SessionSlot::Ready { session: s, .. } if s.generation == session.generation)
-                {
-                    guard.slot = SessionSlot::Empty;
-                }
-                session.retired.store(true, Ordering::Release);
-                let reason = if guard.draining {
-                    b"draining".as_slice()
-                } else {
-                    b"closed".as_slice()
-                };
-                to_close = Some((session.clone(), reason));
-            } else if let SessionSlot::Ready {
-                session: s,
-                idle_timer,
-            } = &mut guard.slot
-                && s.generation == session.generation
-            {
-                if let Some(old) = idle_timer.take() {
-                    old.cancel_with(CancelCause::Cancelled);
-                }
-                if let Some(timer) = self.spawn_idle_timer(session.generation) {
-                    *idle_timer = Some(timer);
-                } else {
-                    guard.slot = SessionSlot::Empty;
-                    session.retired.store(true, Ordering::Release);
-                    to_close = Some((session.clone(), b"draining"));
-                }
-            } else {
-                // Detached session (e.g. evicted by `reset_pools`) finished its last lease.
-                session.retired.store(true, Ordering::Release);
-                to_close = Some((session.clone(), b"detached"));
-            }
-        }
-        if let Some((s, reason)) = to_close {
-            s.close(reason);
-        }
-    }
-
-    fn retire_if_idle(&self, generation: u64) {
-        let to_close = {
-            let mut guard = self.state.lock();
-            guard
-                .slot
-                .take_ready_if(|s| {
-                    s.generation == generation && s.leases.load(Ordering::Acquire) == 0
-                })
-                .map(|(session, _)| {
-                    session.retired.store(true, Ordering::Release);
-                    session
-                })
-        };
-        if let Some(s) = to_close {
-            s.close(b"idle");
-        }
-    }
-
-    fn evict(&self, generation: u64) {
-        let to_close = {
-            let mut guard = self.state.lock();
-            guard
-                .slot
-                .take_ready_if(|s| s.generation == generation)
-                .map(|(session, idle_timer)| {
-                    if let Some(t) = idle_timer {
-                        t.cancel_with(CancelCause::Cancelled);
-                    }
-                    session.retired.store(true, Ordering::Release);
-                    session
-                })
-        };
-        if let Some(s) = to_close {
-            s.close(b"evicted");
-        }
-    }
+    draining: watch::Sender<bool>,
 }
 
 impl<S, D> ConnectorInner<S, D>
@@ -329,460 +127,113 @@ where
     S: Send + Sync + 'static,
     D: UdpDialer<S> + 'static,
 {
-    async fn acquire(self: &Arc<Self>, ctx: &Context) -> Result<(SessionLease<S, D>, bool)> {
-        enum Action<S: Send + Sync + 'static, D: Send + Sync + 'static> {
-            Reuse(SessionLease<S, D>),
-            Wait(watch::Receiver<DialState>, bool),
-        }
-
-        const MAX_RESET_RETRIES: usize = 2;
-        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-        let mut reset_retries = 0usize;
-
-        loop {
-            let (action, stale_to_close) = {
-                let mut guard = self.state.lock();
-                match &mut guard.slot {
-                    SessionSlot::Ready {
-                        session,
-                        idle_timer,
-                    } if session.is_alive() => {
-                        if let Some(t) = idle_timer.take() {
-                            t.cancel_with(CancelCause::Cancelled);
-                        }
-                        session.leases.fetch_add(1, Ordering::AcqRel);
-                        (
-                            Action::Reuse(SessionLease {
-                                session: session.clone(),
-                                connector: Arc::downgrade(self),
-                            }),
-                            None,
-                        )
+    async fn acquire(self: &Arc<Self>, ctx: &Context) -> Result<(SessionLease, bool)> {
+        with_handshake_timeout(
+            ctx,
+            HANDSHAKE_TIMEOUT,
+            self.pool.acquire(
+                ActiveSession::is_alive,
+                |session| {
+                    let inner = self.clone();
+                    async move {
+                        tokio::time::timeout(HANDSHAKE_TIMEOUT, inner.dial_session(&session))
+                            .await
+                            .map_err(|_| ProtoError::Timeout)?
                     }
-                    SessionSlot::Connecting { rx, .. } => (Action::Wait(rx.clone(), true), None),
-                    SessionSlot::Empty | SessionSlot::Ready { .. } => {
-                        let stale = if let SessionSlot::Ready {
-                            session,
-                            idle_timer,
-                        } = std::mem::replace(&mut guard.slot, SessionSlot::Empty)
-                        {
-                            if let Some(t) = idle_timer {
-                                t.cancel_with(CancelCause::Cancelled);
-                            }
-                            Some(session)
-                        } else {
-                            None
-                        };
-                        guard.next_gen = guard.next_gen.wrapping_add(1);
-                        let generation = guard.next_gen;
-                        let (tx, rx) = watch::channel(DialState::Pending);
-                        let (sess_ctx, sess_cancel) = self.owner_ctx.child();
-                        guard.slot = SessionSlot::Connecting {
-                            generation,
-                            rx: rx.clone(),
-                            dial_cancel: sess_cancel.clone(),
-                        };
-                        let inner = Arc::clone(self);
-                        if let Err(cause) = self.owner_ctx.spawn(async move {
-                            enum DialFinish {
-                                Pooled(Arc<ActiveSession>),
-                                DetachedPublished,
-                                Close(Arc<ActiveSession>, &'static [u8], DialError),
-                            }
-
-                            let dial_res =
-                                inner.dial_session(generation, sess_ctx, sess_cancel).await;
-                            match dial_res {
-                                Ok(session) => {
-                                    let finish = {
-                                        let mut guard = inner.state.lock();
-                                        let installed = matches!(
-                                            &guard.slot,
-                                            SessionSlot::Connecting { generation: g, .. } if *g == generation
-                                        );
-                                        if !installed {
-                                            DialFinish::Close(
-                                                session,
-                                                b"network reset",
-                                                if guard.draining {
-                                                    DialError::Closed
-                                                } else {
-                                                    DialError::Reset
-                                                },
-                                            )
-                                        } else if guard.draining {
-                                            // An already-admitted handle establishing during drain
-                                            // gets a detached session that is never pooled idle and
-                                            // reserves one lease per active waiter so an early
-                                            // completion cannot retire it before siblings claim.
-                                            guard.slot = SessionSlot::Empty;
-                                            let waiters = tx.receiver_count();
-                                            if waiters == 0 {
-                                                DialFinish::Close(
-                                                    session,
-                                                    b"draining",
-                                                    DialError::Closed,
-                                                )
-                                            } else {
-                                                session.leases.fetch_add(waiters, Ordering::AcqRel);
-                                                let _ = tx.send(DialState::Detached(session));
-                                                DialFinish::DetachedPublished
-                                            }
-                                        } else if let Some(idle_timer) =
-                                            inner.spawn_idle_timer(generation)
-                                        {
-                                            // Always arm the idle timer while leases == 0 so a
-                                            // waiter cancelling before lease acquisition cannot
-                                            // leave an orphaned session alive indefinitely.
-                                            guard.slot = SessionSlot::Ready {
-                                                session: session.clone(),
-                                                idle_timer: Some(idle_timer),
-                                            };
-                                            DialFinish::Pooled(session)
-                                        } else {
-                                            guard.slot = SessionSlot::Empty;
-                                            DialFinish::Close(
-                                                session,
-                                                b"draining",
-                                                DialError::Closed,
-                                            )
-                                        }
-                                    };
-                                    match finish {
-                                        DialFinish::Pooled(session) => {
-                                            let _ = tx.send(DialState::Pooled(session));
-                                        }
-                                        DialFinish::DetachedPublished => {}
-                                        DialFinish::Close(session, reason, dial_err) => {
-                                            session.close(reason);
-                                            let _ = tx.send(DialState::Failed(dial_err));
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    let dial_err = {
-                                        let mut guard = inner.state.lock();
-                                        let installed = matches!(
-                                            &guard.slot,
-                                            SessionSlot::Connecting { generation: g, .. } if *g == generation
-                                        );
-                                        if installed {
-                                            guard.slot = SessionSlot::Empty;
-                                            DialError::from_proto(&err)
-                                        } else if guard.draining {
-                                            DialError::Closed
-                                        } else {
-                                            DialError::Reset
-                                        }
-                                    };
-                                    let _ = tx.send(DialState::Failed(dial_err));
-                                }
-                            }
-                        }) {
-                            guard.slot = SessionSlot::Empty;
-                            drop(guard);
-                            if let Some(s) = stale {
-                                s.close(b"stale");
-                            }
-                            return Err(ProtoError::Core(CoreError::Cancelled(cause)));
-                        }
-                        (Action::Wait(rx, false), stale)
-                    }
-                }
-            };
-            if let Some(s) = stale_to_close {
-                s.close(b"stale");
-            }
-
-            match action {
-                Action::Reuse(lease) => return Ok((lease, true)),
-                Action::Wait(rx, joined) => {
-                    // Ensures dropping a cancelled waiter releases any pre-reserved
-                    // draining claim while synchronized with `tx.send` under `state.lock()`.
-                    struct WaiterRx<S: Send + Sync + 'static, D: Send + Sync + 'static> {
-                        rx: Option<watch::Receiver<DialState>>,
-                        inner: Arc<ConnectorInner<S, D>>,
-                        claimed: bool,
-                    }
-                    impl<S: Send + Sync + 'static, D: Send + Sync + 'static> Drop for WaiterRx<S, D> {
-                        fn drop(&mut self) {
-                            if self.claimed {
-                                return;
-                            }
-                            let release_session = {
-                                let _guard = self.inner.state.lock();
-                                let Some(rx) = self.rx.take() else {
-                                    return;
-                                };
-                                let session = match &*rx.borrow() {
-                                    DialState::Detached(session) => Some(session.clone()),
-                                    _ => None,
-                                };
-                                // Drop `rx` inside `state.lock()` so `tx.receiver_count()`
-                                // cannot observe a half-dropped waiter.
-                                drop(rx);
-                                session
-                            };
-                            if let Some(session) = release_session {
-                                let prev = session.leases.fetch_sub(1, Ordering::AcqRel);
-                                debug_assert!(prev > 0);
-                                if prev == 1 {
-                                    self.inner.on_session_idle(&session);
-                                }
-                            }
-                        }
-                    }
-
-                    let mut waiter = WaiterRx {
-                        rx: Some(rx),
-                        inner: Arc::clone(self),
-                        claimed: false,
-                    };
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err(ProtoError::Timeout);
-                    }
-                    enum WaitOutcome {
-                        Pooled(Arc<ActiveSession>),
-                        Detached(Arc<ActiveSession>),
-                        Reset,
-                    }
-                    let outcome = with_handshake_timeout(ctx, remaining, async {
-                        let Some(rx) = waiter.rx.as_mut() else {
-                            unreachable!()
-                        };
-                        loop {
-                            match &*rx.borrow() {
-                                DialState::Pending => {}
-                                DialState::Pooled(session) => {
-                                    return Ok(WaitOutcome::Pooled(session.clone()));
-                                }
-                                DialState::Detached(session) => {
-                                    return Ok(WaitOutcome::Detached(session.clone()));
-                                }
-                                DialState::Failed(DialError::Reset) => {
-                                    return Ok(WaitOutcome::Reset);
-                                }
-                                DialState::Failed(err) => return Err(err.to_proto()),
-                            }
-                            if rx.changed().await.is_err() {
-                                return Err(ProtoError::Core(CoreError::Closed));
-                            }
-                        }
-                    })
-                    .await?;
-
-                    match outcome {
-                        WaitOutcome::Reset => {
-                            if reset_retries < MAX_RESET_RETRIES && !self.state.lock().draining {
-                                reset_retries += 1;
-                                continue;
-                            }
-                            return Err(ProtoError::Core(CoreError::Closed));
-                        }
-                        WaitOutcome::Detached(session) => {
-                            waiter.claimed = true;
-                            let lease = SessionLease {
-                                session,
-                                connector: Arc::downgrade(self),
-                            };
-                            if lease.session.is_alive() {
-                                return Ok((lease, joined));
-                            }
-                            drop(lease);
-                            if reset_retries < MAX_RESET_RETRIES {
-                                reset_retries += 1;
-                                continue;
-                            }
-                            return Err(ProtoError::Core(CoreError::Closed));
-                        }
-                        WaitOutcome::Pooled(session) => {
-                            let leased = {
-                                let mut guard = self.state.lock();
-                                if guard.draining {
-                                    if session.is_alive() {
-                                        session.leases.fetch_add(1, Ordering::AcqRel);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else if let SessionSlot::Ready {
-                                    session: s,
-                                    idle_timer,
-                                } = &mut guard.slot
-                                    && s.generation == session.generation
-                                    && s.is_alive()
-                                {
-                                    if let Some(t) = idle_timer.take() {
-                                        t.cancel_with(CancelCause::Cancelled);
-                                    }
-                                    session.leases.fetch_add(1, Ordering::AcqRel);
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            waiter.claimed = true;
-                            if leased {
-                                return Ok((
-                                    SessionLease {
-                                        session,
-                                        connector: Arc::downgrade(self),
-                                    },
-                                    joined,
-                                ));
-                            }
-                            if reset_retries < MAX_RESET_RETRIES {
-                                reset_retries += 1;
-                                continue;
-                            }
-                            return Err(ProtoError::Core(CoreError::Closed));
-                        }
-                    }
-                }
-            }
-        }
+                },
+                dial_error,
+            ),
+        )
+        .await
     }
 
-    async fn dial_session(
-        self: &Arc<Self>,
-        generation: u64,
-        sess_ctx: Context,
-        sess_cancel: CancelHandle,
-    ) -> Result<Arc<ActiveSession>> {
-        // Cancel `sess_ctx` on every error path so carrier flows and h3 drivers never leak.
-        let cancel_on_err = sess_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
-
-        // Bound the ENTIRE dial (carrier + QUIC + HTTP/3 setup + auth) by one HANDSHAKE_TIMEOUT.
-        let dial_result = with_handshake_timeout(&sess_ctx, HANDSHAKE_TIMEOUT, async {
-            let udp_flow = self
-                .carrier
-                .dial_udp(&sess_ctx, &self.server)
-                .await?
-                .into_datapath(&sess_ctx)
-                .await?;
-
-            let obfs_password = self.obfs_password.as_deref();
-            let (endpoint, connection, carrier_closed) = connect_carrier(
-                &sess_ctx,
-                udp_flow,
-                self.quinn_remote,
-                &self.sni,
-                self.quinn_cfg.clone(),
-                move |sock| match obfs_password {
-                    Some(pwd) => Arc::new(SalamanderSocket::wrap(sock, pwd)),
-                    None => Arc::new(sock),
-                },
-            )
-            .await?;
-
-            // Watch both carrier closure and peer QUIC closure so dead QUIC sessions
-            // are evicted promptly instead of staying parked in the pool.
-            let watcher_conn = connection.clone();
-            let watcher_ep = endpoint.clone();
-            let watcher_inner = Arc::downgrade(self);
-            let watcher_ctx = sess_ctx.clone();
-            sess_ctx
-                .spawn(async move {
-                    let _ = watcher_ctx
-                        .run(async {
-                            tokio::select! {
-                                () = carrier_closed.wait() => {
-                                    watcher_conn.close(0u32.into(), b"carrier closed");
-                                    watcher_ep.close(0u32.into(), b"carrier closed");
-                                }
-                                _ = watcher_conn.closed() => {
-                                    watcher_ep.close(0u32.into(), b"peer closed");
-                                }
-                            }
-                            if let Some(inner) = watcher_inner.upgrade() {
-                                inner.evict(generation);
-                            }
-                        })
-                        .await;
-                })
-                .map_err(CoreError::Cancelled)?;
-
-            let (mut h3_driver, mut h3_sender) =
-                h3::client::new(h3_quinn::Connection::new(connection.clone()))
-                    .await
-                    .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
-
-            // Keep `h3_sender` clone alive in the driver task until session cancellation so
-            // `h3` does not send HTTP/3 `GOAWAY`.
-            let keepalive_sender = h3_sender.clone();
-            let driver_ctx = sess_ctx.clone();
-            sess_ctx
-                .spawn(async move {
-                    let _keepalive = keepalive_sender;
-                    let _ = driver_ctx
-                        .run(std::future::poll_fn(|cx| h3_driver.poll_close(cx)))
-                        .await;
-                })
-                .map_err(CoreError::Cancelled)?;
-
-            let req = http::Request::builder()
-                .method(http::Method::POST)
-                .uri("https://hysteria/auth")
-                .header("Hysteria-Auth", &self.password)
-                .header("Hysteria-CC-RX", "0")
-                .header("Hysteria-Padding", random_padding())
-                .body(())
-                .map_err(|err| ProtoError::Protocol(format!("build auth request: {err}")))?;
-
-            let mut req_stream = h3_sender
-                .send_request(req)
-                .await
-                .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
-            if let Err(err) = req_stream.finish().await {
-                // RFC 9114 §4.1: ignore early H3_NO_ERROR termination when server already replied.
-                if !matches!(
-                    err,
-                    h3::error::StreamError::RemoteTerminate {
-                        code: h3::error::Code::H3_NO_ERROR,
-                        ..
-                    }
-                ) {
-                    return Err(ProtoError::Io(io::Error::other(err)));
+    async fn dial_session(&self, sess_ctx: &Context) -> Result<ActiveSession> {
+        let pool = Arc::downgrade(&self.pool);
+        let connection = connect_carrier(
+            sess_ctx,
+            async |ctx| self.carrier.dial_udp(ctx, &self.server).await,
+            self.quinn_remote,
+            &self.sni,
+            self.quinn_cfg.clone(),
+            |sock| match self.obfs_password.as_deref() {
+                Some(pwd) => Arc::new(SalamanderSocket::wrap(sock, pwd)),
+                None => Arc::new(sock),
+            },
+            move |closed| {
+                if let Some(pool) = pool.upgrade() {
+                    pool.evict_if(|s| s.connection.stable_id() == closed.stable_id());
                 }
-            }
-            let auth_resp = req_stream
-                .recv_response()
+            },
+        )
+        .await?;
+
+        let (mut h3_driver, mut h3_sender) =
+            h3::client::new(h3_quinn::Connection::new(connection.clone()))
                 .await
                 .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
 
-            if auth_resp.status().as_u16() != 233 {
-                connection.close(0u32.into(), b"auth failed");
-                endpoint.close(0u32.into(), b"auth failed");
-                return Err(ProtoError::AuthFailed);
+        // Keep `h3_sender` clone alive in the driver task until session cancellation so
+        // `h3` does not send HTTP/3 `GOAWAY`.
+        let keepalive_sender = h3_sender.clone();
+        sess_ctx
+            .spawn(async move {
+                let _keepalive = keepalive_sender;
+                let _ = std::future::poll_fn(|cx| h3_driver.poll_close(cx)).await;
+            })
+            .map_err(CoreError::Cancelled)?;
+
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://hysteria/auth")
+            .header("Hysteria-Auth", &self.password)
+            .header("Hysteria-CC-RX", "0")
+            .header("Hysteria-Padding", random_padding())
+            .body(())
+            .map_err(|err| ProtoError::Protocol(format!("build auth request: {err}")))?;
+
+        let mut req_stream = h3_sender
+            .send_request(req)
+            .await
+            .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
+        if let Err(err) = req_stream.finish().await {
+            // RFC 9114 §4.1: ignore early H3_NO_ERROR termination when server already replied.
+            if !matches!(
+                err,
+                h3::error::StreamError::RemoteTerminate {
+                    code: h3::error::Code::H3_NO_ERROR,
+                    ..
+                }
+            ) {
+                return Err(ProtoError::Io(io::Error::other(err)));
             }
+        }
+        let auth_resp = req_stream
+            .recv_response()
+            .await
+            .map_err(|err| ProtoError::Io(io::Error::other(err)))?;
 
-            let udp_header_ok = auth_resp
-                .headers()
-                .get("Hysteria-UDP")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let udp_enabled = udp_header_ok && connection.max_datagram_size().is_some();
+        if auth_resp.status().as_u16() != 233 {
+            connection.close(0u32.into(), b"auth failed");
+            return Err(ProtoError::AuthFailed);
+        }
 
-            Ok((endpoint, connection, h3_sender, udp_enabled))
-        })
-        .await;
+        let udp_header_ok = auth_resp
+            .headers()
+            .get("Hysteria-UDP")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let udp_enabled = udp_header_ok && connection.max_datagram_size().is_some();
 
-        let (endpoint, connection, h3_sender, udp_enabled) = dial_result?;
         let udp_sessions: Arc<Mutex<HashMap<u32, ReturnPath>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         if udp_enabled {
             let conn = connection.clone();
             let sessions_map = udp_sessions.clone();
-            let recv_ctx = sess_ctx.clone();
             sess_ctx
                 .spawn(async move {
                     let mut reasm = UdpReassembler::new();
-                    loop {
-                        let Ok(Ok(datagram)) = recv_ctx.run(conn.read_datagram()).await else {
-                            break;
-                        };
+                    while let Ok(datagram) = conn.read_datagram().await {
                         let Ok(frag) = decode_udp_fragment(&datagram) else {
                             continue;
                         };
@@ -793,36 +244,56 @@ where
                             }
                         }
                     }
-                    sessions_map.lock().clear();
                 })
                 .map_err(CoreError::Cancelled)?;
         }
 
-        cancel_on_err.disarm();
-        Ok(Arc::new(ActiveSession {
-            generation,
-            endpoint,
+        Ok(ActiveSession {
             connection,
+            context: sess_ctx.clone(),
+            draining: self.draining.subscribe(),
+            runtime: tokio::runtime::Handle::current(),
             udp_enabled,
-            _h3_sender: h3_sender,
-            session_cancel: sess_cancel,
             next_udp_session_id: AtomicU32::new(0),
             udp_sessions,
-            leases: AtomicUsize::new(0),
-            retired: AtomicBool::new(false),
-        }))
+        })
     }
 }
 
 /// Quinn bidi stream wrapped with a [`SessionLease`] keeping the shared Hysteria 2
 /// QUIC session active until the stream closes.
-struct Hysteria2TcpStream<S: Send + Sync + 'static, D: Send + Sync + 'static> {
+struct Hysteria2TcpStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    _lease: SessionLease<S, D>,
+    lease: SessionLease,
+    wrote_or_shutdown: bool,
 }
 
-impl<S: Send + Sync + 'static, D: Send + Sync + 'static> AsyncRead for Hysteria2TcpStream<S, D> {
+impl Drop for Hysteria2TcpStream {
+    fn drop(&mut self) {
+        if !self.lease.is_alive() {
+            return;
+        }
+        // Quinn queues FIN on explicit shutdown or when SendStream drops,
+        // even if the request carried no application data.
+        let acknowledged = self.send.stopped();
+        let lease = self.lease.clone();
+        let empty_drop = !self.wrote_or_shutdown;
+        if let Ok(task) = self.lease.context.task(async move {
+            // Only dropping the connector without a drain can abandon an
+            // empty stream's implicit FIN. Drain can start after stream drop.
+            let mut draining = lease.draining.clone();
+            tokio::select! {
+                () = crate::drain_send(&lease.connection, acknowledged) => {}
+                Err(_) = draining.wait_for(|&started| started), if empty_drop => {}
+            }
+        }) {
+            self.lease.runtime.spawn(task);
+        }
+    }
+}
+
+impl AsyncRead for Hysteria2TcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -832,15 +303,15 @@ impl<S: Send + Sync + 'static, D: Send + Sync + 'static> AsyncRead for Hysteria2
     }
 }
 
-impl<S: Send + Sync + 'static, D: Send + Sync + 'static> AsyncWrite for Hysteria2TcpStream<S, D> {
+impl AsyncWrite for Hysteria2TcpStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.send)
-            .poll_write(cx, buf)
-            .map_err(io::Error::from)
+        let n = std::task::ready!(Pin::new(&mut self.send).poll_write(cx, buf))?;
+        self.wrote_or_shutdown |= n != 0;
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -848,11 +319,13 @@ impl<S: Send + Sync + 'static, D: Send + Sync + 'static> AsyncWrite for Hysteria
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(cx)
+        std::task::ready!(Pin::new(&mut self.send).poll_shutdown(cx))?;
+        self.wrote_or_shutdown = true;
+        Poll::Ready(Ok(()))
     }
 }
 
-impl<S: Send + Sync + 'static, D: Send + Sync + 'static> ProxyStream for Hysteria2TcpStream<S, D> {}
+impl ProxyStream for Hysteria2TcpStream {}
 
 /// Hysteria 2 outbound supporting TCP streams and fragmented UDP flows over a
 /// generic UDP carrier.
@@ -899,26 +372,19 @@ where
                 password: config.password,
                 obfs_password: config.obfs_password,
                 quinn_cfg,
-                idle_timeout: config.idle_session_timeout.min(MAX_IDLE_TIMEOUT),
                 carrier,
-                owner_ctx,
+                pool: Pool::new(
+                    owner_ctx,
+                    Some(config.idle_session_timeout.min(MAX_IDLE_TIMEOUT)),
+                ),
                 mappings: Arc::default(),
-                state: Mutex::new(StateInner {
-                    next_gen: 0,
-                    draining: false,
-                    slot: SessionSlot::Empty,
-                }),
+                draining: watch::Sender::new(false),
             }),
         })
     }
 
-    fn dial_tcp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<TcpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
-        if self.inner.state.lock().draining {
-            return Err(CoreError::Closed);
-        }
+    fn dial_tcp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<TcpConn> {
+        let admitted = ConnLease::new(self.inner.pool.owner())?;
         let req_wire = encode_tcp_request(&target).map_err(CoreError::from)?;
         let inner = self.inner.clone();
         let remote_addr = target.as_ip();
@@ -933,10 +399,8 @@ where
                 loop {
                     let (lease, reused) =
                         inner.acquire(&dial_ctx).await.map_err(CoreError::from)?;
-                    let gen_id = lease.session.generation;
                     let opened = with_handshake_timeout(&dial_ctx, HANDSHAKE_TIMEOUT, async {
                         let (mut send, mut recv) = lease
-                            .session
                             .connection
                             .open_bi()
                             .await
@@ -951,51 +415,41 @@ where
 
                     match opened {
                         Ok((send, recv)) => {
-                            return Ok((
-                                Box::pin(Hysteria2TcpStream {
-                                    send,
-                                    recv,
-                                    _lease: lease,
-                                }) as BoxStream,
-                                remote_addr,
-                            ));
+                            let stream = Hysteria2TcpStream {
+                                send,
+                                recv,
+                                lease,
+                                wrote_or_shutdown: false,
+                            };
+                            return Ok((Box::pin(stream) as BoxStream, remote_addr));
                         }
-                        Err(err) if reused && !reconnected && !lease.session.is_alive() => {
-                            drop(lease);
-                            inner.evict(gen_id);
+                        Err(_) if reused && !reconnected && !lease.is_alive() => {
+                            inner.pool.evict(&lease);
                             reconnected = true;
-                            let _ = err;
                         }
                         Err(err) => return Err(CoreError::from(err)),
                     }
                 }
             })
-        }))
+        })
+        .with_lease(admitted))
     }
 
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
-        if self.inner.state.lock().draining {
-            return Err(CoreError::Closed);
-        }
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
+        let admitted = ConnLease::new(self.inner.pool.owner())?;
         let inner = self.inner.clone();
         Ok(self
             .inner
             .mappings
             .dial(target, move |dial_ctx, mut uploads, replies| async move {
                 let (lease, _) = inner.acquire(&dial_ctx).await.map_err(CoreError::from)?;
-                if !lease.session.udp_enabled {
+                if !lease.udp_enabled {
                     return Err(CoreError::UnsupportedTransport(
                         "Hysteria 2 server does not support UDP",
                     ));
                 }
-                let sid = lease
-                    .session
-                    .next_udp_session_id
-                    .fetch_add(1, Ordering::Relaxed);
-                lease.session.udp_sessions.lock().insert(sid, replies);
+                let sid = lease.next_udp_session_id.fetch_add(1, Ordering::Relaxed);
+                lease.udp_sessions.lock().insert(sid, replies);
 
                 struct RemoveUdpOnDrop {
                     sessions: Arc<Mutex<HashMap<u32, ReturnPath>>>,
@@ -1007,9 +461,9 @@ where
                     }
                 }
 
-                let conn = lease.session.connection.clone();
+                let conn = lease.connection.clone();
                 let remove_guard = RemoveUdpOnDrop {
-                    sessions: lease.session.udp_sessions.clone(),
+                    sessions: lease.udp_sessions.clone(),
                     sid,
                 };
                 Ok(async move {
@@ -1047,7 +501,8 @@ where
                         uploads.sent(payload.len());
                     }
                 })
-            }))
+            })
+            .with_lease(admitted))
     }
 }
 
@@ -1071,26 +526,9 @@ where
     /// One-way drain transition: immediately retires any idle QUIC session and
     /// ensures active sessions retire once their last stream/UDP lease drops.
     fn begin_drain(&self) {
+        self.inner.draining.send_replace(true);
         self.inner.mappings.begin_drain();
-        let to_close = {
-            let mut guard = self.inner.state.lock();
-            guard.draining = true;
-            if let SessionSlot::Ready { idle_timer, .. } = &mut guard.slot
-                && let Some(t) = idle_timer.take()
-            {
-                t.cancel_with(CancelCause::Draining);
-            }
-            guard
-                .slot
-                .take_ready_if(|s| s.leases.load(Ordering::Acquire) == 0)
-                .map(|(session, _)| {
-                    session.retired.store(true, Ordering::Release);
-                    session
-                })
-        };
-        if let Some(s) = to_close {
-            s.close(b"draining");
-        }
+        self.inner.pool.begin_drain();
     }
 
     /// Detach any cached or in-flight QUIC session without disabling future
@@ -1099,34 +537,7 @@ where
     /// and sessions with active leases close once their remaining leases drop.
     fn reset_pools(&self) {
         self.inner.mappings.reset_pools();
-        let (to_close, cancel_dial) = {
-            let mut guard = self.inner.state.lock();
-            match std::mem::replace(&mut guard.slot, SessionSlot::Empty) {
-                SessionSlot::Empty => (None, None),
-                SessionSlot::Connecting { dial_cancel, .. } => (None, Some(dial_cancel)),
-                SessionSlot::Ready {
-                    session,
-                    idle_timer,
-                } => {
-                    if let Some(t) = idle_timer {
-                        t.cancel_with(CancelCause::Cancelled);
-                    }
-                    let close = if session.leases.load(Ordering::Acquire) == 0 {
-                        session.retired.store(true, Ordering::Release);
-                        Some(session)
-                    } else {
-                        None
-                    };
-                    (close, None)
-                }
-            }
-        };
-        if let Some(cancel) = cancel_dial {
-            cancel.cancel_with(CancelCause::Cancelled);
-        }
-        if let Some(s) = to_close {
-            s.close(b"network reset");
-        }
+        self.inner.pool.reset_pools();
     }
 }
 
@@ -1153,5 +564,86 @@ where
 
     fn as_domain_udp(&self) -> Option<&dyn UdpDialer<DomainEndpoint>> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::{BoxFuture, ConnectionPool};
+    use tokio::{sync::mpsc, time::Instant};
+
+    struct StalledCarrier(mpsc::UnboundedSender<Context>);
+
+    impl UdpDialer<SocketAddr> for StalledCarrier {
+        fn dial_udp<'a>(
+            &'a self,
+            ctx: &'a Context,
+            _: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+            Box::pin(async move {
+                self.0.send(ctx.clone()).unwrap();
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_abort_revokes_lazy_handles_without_opening_a_carrier() {
+        let (owner, abort) = Context::root();
+        let caller = Context::background();
+        let server: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let (tx, mut dials) = mpsc::unbounded_channel();
+        let client = Hysteria2Connector::new(
+            Hysteria2ClientConfig::new(server, "secret"),
+            StalledCarrier(tx),
+            owner.clone(),
+        )
+        .unwrap();
+        let tcp = client.dial_tcp(&caller, &server).await.unwrap();
+        let udp = client.dial_udp(&caller, &server).await.unwrap();
+        client.begin_drain();
+        assert_eq!(tcp.state(), plumbd_core::ConnState::Lazy);
+        assert_eq!(udp.state(), plumbd_core::ConnState::Lazy);
+        abort.cancel();
+        owner.wait().await;
+        assert!(matches!(
+            client.dial_tcp(&caller, &server).await,
+            Err(CoreError::Cancelled(plumbd_core::CancelCause::Cancelled))
+        ));
+        assert!(matches!(
+            client.dial_udp(&caller, &server).await,
+            Err(CoreError::Cancelled(plumbd_core::CancelCause::Cancelled))
+        ));
+        assert_eq!(tcp.state(), plumbd_core::ConnState::Closed);
+        assert_eq!(udp.state(), plumbd_core::ConnState::Closed);
+        assert!(dials.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_last_establish_releases_a_stalled_carrier_during_drain() {
+        let owner = Context::background();
+        let caller = Context::background();
+        let server: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let (tx, mut dials) = mpsc::unbounded_channel();
+        let client = Hysteria2Connector::new(
+            Hysteria2ClientConfig::new(server, "secret"),
+            StalledCarrier(tx),
+            owner.clone(),
+        )
+        .unwrap();
+        let mut tcp = client.dial_tcp(&caller, &server).await.unwrap();
+        let mut establish = Box::pin(tcp.establish(&caller));
+        let carrier = tokio::select! {
+            result = &mut establish => panic!("unexpected early result {result:?}"),
+            ctx = dials.recv() => ctx.unwrap(),
+        };
+        client.begin_drain();
+        assert!(!carrier.is_cancelled());
+        drop(establish);
+        let dropped = Instant::now();
+        owner.wait().await;
+        assert_eq!(dropped.elapsed(), Duration::ZERO);
+        assert!(carrier.is_cancelled());
     }
 }

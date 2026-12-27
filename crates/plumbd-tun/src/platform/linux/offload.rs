@@ -139,7 +139,10 @@ impl SinglePacketReceive for Receiver {
     ) -> Poll<io::Result<Received>> {
         loop {
             let bytes = buffer.prepare(RX_BUF_LEN);
-            let frame_end = ready!(self.device.poll_recv(cx, bytes))?;
+            let frame_end = match ready!(self.device.poll_recv(cx, bytes)) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             let metadata = match normalize(&mut bytes[..frame_end]) {
                 Ok(metadata) => metadata,
                 Err(error) => {
@@ -251,21 +254,12 @@ impl PacketSend for Sender {
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        loop {
-            ready!(self.device.poll_writable(cx))?;
-            match self
-                .device
-                .try_send_vectored(&[IoSlice::new(&ZERO_VIRTIO_HDR), IoSlice::new(bytes)])
-            {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => {
-                    return Poll::Ready(result.and_then(|len| {
-                        len.checked_sub(VIRTIO_NET_HDR_LEN)
-                            .ok_or_else(|| invalid("short virtio write"))
-                    }));
-                }
-            }
-        }
+        let vectors = [IoSlice::new(&ZERO_VIRTIO_HDR), IoSlice::new(bytes)];
+        let len = ready!(poll_write_vectors(&self.device, cx, &vectors))?;
+        Poll::Ready(
+            len.checked_sub(VIRTIO_NET_HDR_LEN)
+                .ok_or_else(|| invalid("short virtio write")),
+        )
     }
 }
 
@@ -438,20 +432,33 @@ impl TcpRun {
     }
 }
 
-async fn write_vectors(device: &AsyncDevice, vectors: &[IoSlice<'_>]) -> io::Result<()> {
-    let expected: usize = vectors.iter().map(|v| v.len()).sum();
+fn poll_write_vectors(
+    device: &AsyncDevice,
+    cx: &mut Context<'_>,
+    vectors: &[IoSlice<'_>],
+) -> Poll<io::Result<usize>> {
     loop {
-        std::future::poll_fn(|cx| device.poll_writable(cx)).await?;
+        ready!(device.poll_writable(cx))?;
         match device.try_send_vectored(vectors) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            result => {
-                if result? != expected {
-                    return Err(invalid("partial TUN offload write"));
-                }
-                return Ok(());
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
             }
+            result => return Poll::Ready(result),
         }
     }
+}
+
+async fn write_vectors(device: &AsyncDevice, vectors: &[IoSlice<'_>]) -> io::Result<()> {
+    let expected: usize = vectors.iter().map(|v| v.len()).sum();
+    if std::future::poll_fn(|cx| poll_write_vectors(device, cx, vectors)).await? != expected {
+        return Err(invalid("partial TUN offload write"));
+    }
+    Ok(())
 }
 
 async fn send_vectors<T: AsRef<[u8]>>(

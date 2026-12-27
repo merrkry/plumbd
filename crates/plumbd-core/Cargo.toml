@@ -8,8 +8,9 @@ publish.workspace = true
 ahash.workspace = true
 bytes.workspace = true
 crossbeam-queue.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["std"] }
 parking_lot.workspace = true
+pin-project-lite.workspace = true
 plumbd-address.workspace = true
 socket2.workspace = true
 thiserror.workspace = true

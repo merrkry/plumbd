@@ -14,6 +14,7 @@ pub mod pool;
 pub mod queue;
 pub mod resolve;
 pub mod server;
+pub mod shared_connection;
 #[cfg(target_os = "linux")]
 pub mod udp_batch;
 pub mod udp_mapping;
@@ -25,8 +26,8 @@ pub use conn::{
     UdpIoReceiver, UdpIoSender,
 };
 pub use context::{
-    CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, Graceful, ScopedPacketIo,
-    ScopedStream, ShutdownController, ShutdownOutcome, WorkGuard,
+    CancelCause, CancelGuard, CancelHandle, CancelOnDrop, Context, Graceful, Operation, ScopedIo,
+    ShutdownController, ShutdownOutcome, ShutdownRequest, ShutdownSignal, WorkGuard,
 };
 pub use dial::{AnyDialer, ConnectionPool, NoTransport, TcpDialer, Transport, UdpDialer};
 pub use endpoint::{DomainEndpoint, Endpoint, TransportProtocol, is_valid_hostname};

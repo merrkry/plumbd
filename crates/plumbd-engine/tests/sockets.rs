@@ -19,7 +19,7 @@ fn stack(engine: &Engine, queue: memory::Interface, local: SocketAddr) -> IpStac
 }
 
 async fn tcp_exchange(client: TcpSocket, server: TcpSocket) {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let source = client.local_addr();
     let destination = server.local_addr();
     // The destination isn't listening yet. Opening early would be refused.
@@ -111,7 +111,7 @@ async fn prepared_connect_uses_the_route_at_establishment() {
     let mut routing = stack.routing().unwrap();
     routing.replace_rules([Rule::originated()]);
     stack.apply(routing).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let result = tokio::select! {
         result = conn.establish(&ctx) => result,
         _ = wire.0.recv() => panic!("sent a SYN after the route was removed"),
@@ -146,6 +146,59 @@ async fn dropping_a_prepared_connection_releases_its_port() {
             ..Default::default()
         }
     );
+}
+
+#[tokio::test]
+async fn abort_waits_for_the_socket_poll_in_progress() {
+    use parking_lot::Mutex;
+    use plumbd_engine::{EnginePhase, LifecycleChange};
+    use std::sync::mpsc;
+
+    struct PausedHost {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl plumbd_core::PlatformHost for PausedHost {
+        fn configure_socket(
+            &self,
+            _: &socket2::Socket,
+            _: &plumbd_core::SocketHints,
+        ) -> plumbd_core::Result<()> {
+            self.entered.lock().take().unwrap().send(()).unwrap();
+            self.resume.lock().recv().unwrap();
+            Ok(())
+        }
+    }
+
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    let engine = Engine::new(Arc::new(PausedHost {
+        entered: Mutex::new(Some(entered)),
+        resume: Mutex::new(blocked),
+    }));
+    let socket = engine.system().bind_udp(loopback()).unwrap();
+    let addr = socket.local_addr();
+    let mut events = engine.subscribe_lifecycle();
+    let runtime = tokio::runtime::Handle::current();
+    let sender = std::thread::spawn(move || runtime.block_on(socket.send_to(b"x", addr)));
+    paused.await.unwrap();
+    let mut abort = std::pin::pin!(engine.abort());
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    assert!(abort.as_mut().poll(&mut cx).is_pending());
+    while !matches!(
+        events.recv().await.unwrap().change,
+        LifecycleChange::Draining(_)
+    ) {}
+    let phase = engine.phase();
+    let remaining = engine.resource_count();
+    resume.send(()).unwrap();
+    abort.await;
+    let _rebound = tokio::net::UdpSocket::bind(addr).await.unwrap();
+    let result = sender.join().unwrap();
+    assert_eq!(phase, EnginePhase::Aborting);
+    assert_eq!(remaining, 1);
+    assert!(matches!(result, Err(EngineError::Closed)));
 }
 
 #[tokio::test]

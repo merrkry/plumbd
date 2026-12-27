@@ -455,7 +455,7 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
     let bound = outbound.dialer().unwrap();
 
     // Start a pending dial, then abort the outbound; abort must not stall or deadlock on Drop.
-    let (dial_ctx, _dial_cancel) = Context::root();
+    let dial_ctx = Context::background();
     let dial_task = tokio::spawn({
         let bound = bound.clone();
         async move {
@@ -470,7 +470,7 @@ async fn bound_dialer_rejects_after_abort_and_drop_can_inspect_engine() {
     assert!(dial_task.await.unwrap().is_err());
 
     // Subsequent dials through the previously obtained dialer fail immediately.
-    let (ctx2, _c2) = Context::root();
+    let ctx2 = Context::background();
     assert!(
         bound
             .dial_tcp(&ctx2, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
@@ -544,7 +544,7 @@ async fn carrier_udp_composition_no_leak_and_abort_with_held_rx() {
 
     // Composed UDP flow works across carrier + dependent without cancelling inner lifetime.
     let dep_bound = dependent.dialer().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let conn = dep_bound
         .dial_udp(&ctx, &Endpoint::Ip(udp_echo_addr))
         .await
@@ -630,7 +630,7 @@ async fn abort_hook_can_inspect_engine_and_dropped_drain_still_releases_carrier(
         .unwrap();
 
     let dep_dialer = dep.dialer().unwrap();
-    let (dial_ctx, _c) = Context::root();
+    let dial_ctx = Context::background();
     let dial_task = tokio::spawn(async move {
         dep_dialer
             .dial_tcp(&dial_ctx, &Endpoint::Ip("127.0.0.1:9".parse().unwrap()))
@@ -685,20 +685,19 @@ async fn later_drain_deadline_tightens_earlier_unbounded_drain() {
     let _client = TcpStream::connect(listen_addr).await.unwrap();
     entered_rx.await.unwrap();
 
-    // Start an unbounded drain first, then impose a 50ms deadline from a second caller.
-    let mut phases = engine.phase_subscribe();
-    let unbounded = tokio::spawn({
-        let engine = engine.clone();
-        async move { engine.drain(None).await }
-    });
-    phases
-        .wait_for(|p| *p == EnginePhase::Draining)
-        .await
-        .unwrap();
+    // The first poll closes entry points even before the shutdown task runs.
+    let mut unbounded = std::pin::pin!(engine.drain(None));
+    tokio::select! {
+        biased;
+        result = &mut unbounded => panic!("stalled route drained early: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(engine.phase(), EnginePhase::Draining);
+    assert!(!inbound.is_admitting());
 
-    let bounded_outcome = engine.drain(Some(Duration::from_millis(50))).await;
+    let bounded_outcome = engine.drain(Some(Duration::ZERO)).await;
     assert_eq!(bounded_outcome, ShutdownOutcome::Aborted);
-    assert_eq!(unbounded.await.unwrap(), ShutdownOutcome::Aborted);
+    assert_eq!(unbounded.await, ShutdownOutcome::Aborted);
 }
 
 #[tokio::test]
@@ -712,7 +711,7 @@ async fn engine_drop_does_not_deadlock_while_holding_phase_borrow() {
     drop(guard);
     assert!(phases.changed().await.is_err());
 
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let err = outbound
         .dial_tcp(&ctx, &Endpoint::Ip("127.0.0.1:1".parse().unwrap()))
         .await
@@ -725,6 +724,67 @@ async fn engine_drop_does_not_deadlock_while_holding_phase_borrow() {
                 CoreError::Closed | CoreError::Cancelled(plumbd_core::CancelCause::Aborted)
             )
     ));
+}
+
+fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn another_runtime_can_complete_an_abandoned_engine_shutdown() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
+    let caller = Context::background();
+    let mut stream = current_thread_runtime().block_on(async {
+        let stream = resolver.resolve(&caller, "echo.test");
+        tokio::select! {
+            biased;
+            result = engine.drain(None) => panic!("retained stream drained early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        stream
+    });
+    current_thread_runtime().block_on(async {
+        engine.abort().await;
+        assert!(stream.next().await.is_none());
+    });
+    assert_eq!(engine.phase(), EnginePhase::Stopped);
+    assert_eq!(engine.resource_count(), 0);
+    assert_eq!(caller.active_work(), 0);
+}
+
+#[test]
+fn a_surviving_waiter_aborts_when_the_runtime_drops_a_running_drain() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine.system().outbound().unwrap();
+    let mut drain = std::pin::pin!(engine.drain(None));
+    let retained = current_thread_runtime().block_on(async {
+        let target = Endpoint::Ip("127.0.0.1:9".parse().unwrap());
+        let retained = outbound
+            .dial_tcp(&Context::background(), &target)
+            .await
+            .unwrap();
+        let invalidated = outbound.pool_invalidated();
+        tokio::select! {
+            outcome = &mut drain => panic!("lazy dial drained early: {outcome:?}"),
+            () = invalidated => {}
+        }
+        retained
+    });
+    assert_eq!(retained.state(), ConnState::Lazy);
+    assert_eq!(
+        current_thread_runtime().block_on(drain),
+        ShutdownOutcome::Aborted
+    );
+    assert_eq!(retained.state(), ConnState::Closed);
+    assert_eq!(
+        current_thread_runtime().block_on(engine.drain(None)),
+        ShutdownOutcome::Aborted
+    );
+    assert_eq!(engine.resource_count(), 0);
 }
 
 #[tokio::test]
@@ -789,7 +849,7 @@ async fn lazy_conn_explicit_establish_io_and_capability_errors() {
 
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let sys_out = engine.system().outbound().unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
 
     // 1. Lazy TCP handle: stays Lazy until explicit `establish`, populates remote_addr,
     // and supports Tier-3 `into_io`.
@@ -901,7 +961,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     sys_lazy.abort().await;
     assert_eq!(lazy_conn.state(), ConnState::Closed);
     drop(lazy_conn);
-    let (caller, _c) = Context::root();
+    let caller = Context::background();
 
     // 2. The established I/O handle stays alive through abort.
     let sys_io = engine.system().outbound().unwrap();
@@ -920,17 +980,19 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
     assert_eq!(peer.read(&mut [0u8; 1]).await.unwrap(), 0);
     drop(io);
 
-    // 3. Cancelled dial caller fails or never establishes even under a fresh context.
+    // 3. A cancelled caller cannot acquire a connection.
     let sys_live = engine.system().outbound().unwrap();
     let (cancelled_caller, cancel_handle) = Context::root();
     cancel_handle.cancel();
-    let (fresh_ctx, _fc) = Context::root();
     let dial_res = sys_live
         .dial_tcp(&cancelled_caller, &Endpoint::Ip(addr))
         .await;
-    if let Ok(mut conn) = dial_res {
-        assert!(conn.establish(&fresh_ctx).await.is_err());
-    }
+    assert!(matches!(
+        dial_res,
+        Err(EngineError::Core(CoreError::Cancelled(
+            plumbd_core::CancelCause::Cancelled
+        )))
+    ));
 
     // 4. Selective abort of chained `Resolve -> System` UDP revokes packets without aborting System.
     let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -973,7 +1035,7 @@ async fn abort_and_cancellation_release_work_across_held_handles_chains_and_reso
 
     // 5. Dropping a ResolveStream releases the caller and resolver. The DNS
     // client still owns the unanswered query until its drain is aborted.
-    let (resolve_caller, _rc) = Context::root();
+    let resolve_caller = Context::background();
     let stream = resolver.resolve(&resolve_caller, "pending.test");
     let mut dns_buf = [0u8; 512];
     let (dns_len, _) =
@@ -1230,10 +1292,53 @@ impl Resolver for LocalResolver {
 }
 
 #[tokio::test]
+async fn abort_revokes_work_on_the_first_poll_even_if_the_waiter_leaves() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine.system().outbound().unwrap();
+    let ctx = Context::background();
+    let target = Endpoint::Ip("127.0.0.1:9".parse().unwrap());
+    let retained = outbound.dial_tcp(&ctx, &target).await.unwrap();
+    assert_eq!(retained.state(), ConnState::Lazy);
+    tokio::select! {
+        biased;
+        () = engine.abort() => {}
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(retained.state(), ConnState::Closed);
+    assert!(matches!(
+        outbound.dial_tcp(&ctx, &target).await,
+        Err(EngineError::Closed)
+    ));
+    assert_eq!(engine.drain(None).await, ShutdownOutcome::Aborted);
+    assert_eq!(engine.resource_count(), 0);
+}
+
+#[tokio::test]
+async fn abort_releases_the_dependencies_of_unopened_connections() {
+    let engine = Engine::new(Arc::new(DefaultPlatformHost));
+    let outbound = engine
+        .create_outbound(OutboundSpec::Resolve {
+            resolver: engine.create_resolver(Arc::new(LocalResolver)).unwrap(),
+            carrier: engine.system().outbound().unwrap(),
+        })
+        .unwrap();
+    let ctx = Context::background();
+    let target = Endpoint::domain("echo.test", 443);
+    let tcp = outbound.dial_tcp(&ctx, &target).await.unwrap();
+    let udp = outbound.dial_udp(&ctx, &target).await.unwrap();
+    assert_eq!(tcp.state(), ConnState::Lazy);
+    assert_eq!(udp.state(), ConnState::Lazy);
+    outbound.abort().await;
+    assert_eq!(engine.resource_count(), 0);
+    assert_eq!(tcp.state(), ConnState::Closed);
+    assert_eq!(udp.state(), ConnState::Closed);
+}
+
+#[tokio::test]
 async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
     let (echo, task) = spawn_tcp_echo(b"").await;
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
     let carrier = engine.system().outbound().unwrap();
     let outbound = engine
@@ -1284,7 +1389,7 @@ async fn last_owner_releases_captures_after_a_lazy_connection_finishes() {
 async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
     let (echo, task) = spawn_tcp_echo(b"").await;
     let engine = Arc::new(Engine::new(Arc::new(DefaultPlatformHost)));
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let carrier = engine.system().outbound().unwrap();
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
     let outbound = engine
@@ -1336,7 +1441,7 @@ async fn engine_drain_preserves_lazy_carrier_calls_but_rejects_new_dials() {
 async fn abort_revokes_a_resolver_stream_even_if_the_sender_stays_open() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let resolver = engine.create_resolver(Arc::new(LocalResolver)).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let mut stream = resolver.resolve(&ctx, "echo.test");
     assert!(matches!(
         stream.next().await,
@@ -1395,7 +1500,7 @@ async fn engine_drain_releases_idle_carrier_leases_in_custom_pools() {
         .attach(plumbd_engine::IpInterface::new("link", 1500, vec![device]))
         .unwrap();
     let stack = builder.start(Default::default()).unwrap();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let mut pools = Vec::new();
     for carrier in [
         engine.system().outbound().unwrap(),
@@ -1521,7 +1626,7 @@ async fn bound_sockets_request_protection_only_on_first_outbound_use() {
     let receiver = system.bind_udp(local).unwrap();
     assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 0);
 
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     conn.establish(&ctx).await.unwrap();
     let _accepted = listener.accept().await.unwrap();
     assert_eq!(platform.protected_sockets.load(Ordering::SeqCst), 1);

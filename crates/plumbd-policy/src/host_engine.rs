@@ -1042,13 +1042,10 @@ impl wit_engine::HostWithStore<PolicyState> for HasSelf<PolicyState> {
     async fn shutdown_requested(accessor: &Accessor<PolicyState, Self>) {
         let (shutdown, mut phase) = accessor.with(|mut store| {
             let state = store.get();
-            (
-                state.shutdown_requested.clone(),
-                state.engine.phase_subscribe(),
-            )
+            (state.shutdown.clone(), state.engine.phase_subscribe())
         });
         tokio::select! {
-            _ = shutdown.cancelled() => {},
+            _ = shutdown.requested() => {},
             _ = phase.wait_for(|p| *p != plumbd_engine::EnginePhase::Running) => {},
         }
     }

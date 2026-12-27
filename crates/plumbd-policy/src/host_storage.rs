@@ -24,15 +24,11 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) async fn open(path: PathBuf, startup: &Context) -> crate::Result<Self> {
-        let work = startup
-            .track()
-            .map_err(|_| PolicyError::Startup("startup cancelled before opening storage".into()))?;
-        // If startup is cancelled, the detached result must drop the database
-        // before releasing the work guard.
-        let (storage, _work) = spawn_blocking(move || (Self::open_blocking(path), work))
+        startup
+            .spawn_blocking(move || Self::open_blocking(path))
+            .map_err(|_| PolicyError::Startup("startup cancelled before opening storage".into()))?
             .await
-            .map_err(|err| PolicyError::Startup(format!("storage task failed: {err}")))?;
-        storage
+            .map_err(|err| PolicyError::Startup(format!("storage task failed: {err}")))?
     }
 
     fn open_blocking(path: PathBuf) -> crate::Result<Self> {
@@ -62,11 +58,11 @@ impl Storage {
     }
 
     pub(crate) async fn close(self) {
-        // Wait for cancelled callers' blocking work before releasing the file
-        // to the next instance. Closing redb can itself write metadata.
-        let _blobs = self.blobs.lock_owned().await;
-        let guard = self.db.lock_owned().await;
-        if let Err(error) = spawn_blocking(move || drop(guard)).await {
+        // The driver has joined every transaction. Closing redb can itself
+        // write metadata, so release the final reference on a blocking thread.
+        debug_assert_eq!(Arc::strong_count(&self.db), 1);
+        debug_assert_eq!(Arc::strong_count(&self.blobs), 1);
+        if let Err(error) = spawn_blocking(move || drop(self)).await {
             tracing::warn!(%error, "failed to close policy storage");
         }
     }
@@ -104,6 +100,21 @@ impl storage::HostBucket for PolicyState {
     }
 }
 
+// Reserve the store before dispatch. A retry must not overtake an in-flight
+// commit even if the guest stopped waiting for the result.
+async fn serialized<S: Send + 'static, T: Send + 'static>(
+    driver: Context,
+    resource: Arc<Mutex<S>>,
+    operation: impl FnOnce(&S) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let guard = resource.lock_owned().await;
+    driver
+        .spawn_blocking(move || operation(&guard))
+        .map_err(io)?
+        .await
+        .map_err(io)?
+}
+
 async fn access<T: Send + 'static>(
     store: &Store,
     bucket: Resource<Bucket>,
@@ -111,19 +122,20 @@ async fn access<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T> {
-    let (db, name) = store.with(|mut ctx| {
+    let (driver, db, name) = store.with(|mut ctx| {
         let state = ctx.get();
         let storage = state.storage.as_ref().ok_or(StorageError::NotGranted)?;
         let bucket = state.table.get(&bucket).map_err(io)?;
-        Ok((storage.db.clone(), bucket.0.clone()))
+        Ok((
+            state.driver_ctx.clone(),
+            storage.db.clone(),
+            bucket.0.clone(),
+        ))
     })?;
-    // Acquire before dispatch and hold through completion. Cancelling the guest
-    // waiter must never let a retry overtake an in-flight blocking commit.
-    let guard = db.lock_owned().await;
-    spawn_blocking(move || operation(&guard, TableDefinition::new(&name)))
-        .await
-        .map_err(io)?
-        .map_err(io)
+    serialized(driver, db, move |db| {
+        operation(db, TableDefinition::new(&name)).map_err(io)
+    })
+    .await
 }
 
 impl storage::HostBucketWithStore<PolicyState> for HasSelf<PolicyState> {
@@ -187,6 +199,38 @@ impl storage::HostBucketWithStore<PolicyState> for HasSelf<PolicyState> {
 mod tests {
     use super::*;
     use tokio::{runtime::Builder, sync::oneshot};
+
+    #[tokio::test]
+    async fn policy_exit_joins_a_commit_after_the_guest_drops_its_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let (driver, cancel) = Context::root();
+        let storage = Storage::open(path.clone(), &driver).await.unwrap();
+        let (started, running) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let mut request = Box::pin(serialized(driver.clone(), storage.db.clone(), move |db| {
+            let tx = db.begin_write().map_err(io)?;
+            started.send(()).unwrap();
+            blocked.blocking_recv().unwrap();
+            tx.commit().map_err(io)
+        }));
+        tokio::select! {
+            result = &mut request => panic!("write ended before release: {result:?}"),
+            result = running => result.unwrap(),
+        }
+        drop(request);
+        cancel.cancel();
+        let joined = tokio::select! {
+            biased;
+            () = driver.wait() => true,
+            () = std::future::ready(()) => false,
+        };
+        release.send(()).unwrap();
+        driver.wait().await;
+        storage.close().await;
+        assert!(!joined);
+        Storage::open_blocking(path).unwrap().close().await;
+    }
 
     #[test]
     fn aborted_open_releases_file_before_startup_work_finishes() {

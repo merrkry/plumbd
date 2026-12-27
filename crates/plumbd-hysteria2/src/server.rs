@@ -2,7 +2,7 @@
 
 use crate::{
     DEFAULT_UDP_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT, ProtoError, Result,
-    http3::{DemuxConnection, DemuxStream},
+    http3::DemuxConnection,
     quinn_transport_config,
     salamander::{NativeUdpSocket, SalamanderSocket},
     tls13_server_config, validate_obfs_password, validate_password,
@@ -13,8 +13,8 @@ use crate::{
 };
 use bytes::Bytes;
 use plumbd_core::{
-    BoxStream, CancelCause, CancelHandle, Context, CoreError, Endpoint, ExpiringTable, Graceful,
-    InboundHandler, UdpFlow, queue,
+    CancelCause, CancelOnDrop, Context, CoreError, Endpoint, ExpiringTable, Graceful,
+    InboundHandler, IncomingTcp, ScopedIo, TcpReply, UdpFlow, box_stream, queue,
     udp_mapping::{MappingTraffic, UdpScope},
 };
 use plumbd_proto::{HandshakeLimiter, MAX_IDLE_TIMEOUT, with_handshake_timeout};
@@ -22,14 +22,14 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::AsyncWriteExt,
-    sync::{Notify, Semaphore, mpsc},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::{Semaphore, mpsc},
     time::Instant,
 };
 
@@ -76,15 +76,20 @@ impl Hysteria2ServerConfig {
 
 struct ServerUdpFlow {
     generation: u64,
-    tx: queue::Sender<Bytes>,
-    cancel: CancelHandle,
+    tx: Option<queue::Sender<Bytes>>,
+    cancel: CancelOnDrop,
+}
+
+enum ReplyRoute {
+    Flow(u64),
+    Alternate(Arc<MappingTraffic>),
 }
 
 enum UdpServerEvent {
     Reply {
         session_id: u32,
         source: Endpoint,
-        alternate: Option<Arc<MappingTraffic>>,
+        route: ReplyRoute,
         payload: Bytes,
     },
     Finished {
@@ -168,7 +173,7 @@ pub fn serve(
     let limiter = HandshakeLimiter::default();
 
     work.clone()
-        .spawn_unaborted(async move {
+        .spawn_cooperative(async move {
             loop {
                 let incoming = tokio::select! {
                     biased;
@@ -187,7 +192,7 @@ pub fn serve(
                     continue;
                 };
 
-                let (conn_ctx, conn_cancel) = work.child();
+                let (conn_ctx, conn_cancel) = work.scoped_child();
                 let task_ctx = conn_ctx.clone();
                 let admission = admission.clone();
                 let (server, handler) = select();
@@ -195,10 +200,10 @@ pub fn serve(
                     continue;
                 };
                 let conn_endpoint = endpoint.clone();
-                let _ = conn_ctx.spawn(async move {
+                let _ = conn_ctx.spawn_cooperative(async move {
                     let _endpoint = conn_endpoint;
                     let _permit = permit;
-                    let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    let _cancel_on_drop = conn_cancel;
                     let Ok(connection) =
                         with_handshake_timeout(&admission, HANDSHAKE_TIMEOUT, async {
                             connecting
@@ -227,45 +232,36 @@ pub fn serve(
     Ok(())
 }
 
-#[derive(Default)]
-struct ActiveStreams {
-    count: AtomicUsize,
-    idle: Notify,
-}
-
-impl ActiveStreams {
-    fn enter(self: &Arc<Self>) -> ActiveStreamGuard {
-        self.count.fetch_add(1, Ordering::AcqRel);
-        ActiveStreamGuard {
-            tracker: Arc::clone(self),
-        }
-    }
-
-    async fn wait_idle(&self) {
-        loop {
-            let notified = self.idle.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.count.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-struct ActiveStreamGuard {
-    tracker: Arc<ActiveStreams>,
-}
-
-impl Drop for ActiveStreamGuard {
-    fn drop(&mut self) {
-        let prev = self.tracker.count.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0);
-        if prev == 1 {
-            self.tracker.idle.notify_waiters();
-        }
-    }
+async fn serve_tcp_stream(
+    admission: &Context,
+    ctx: &Context,
+    mut stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    peer: SocketAddr,
+    handler: &dyn InboundHandler,
+) -> Result<()> {
+    let destination = with_handshake_timeout(
+        admission,
+        HANDSHAKE_TIMEOUT,
+        read_tcp_request_body(&mut stream),
+    )
+    .await?;
+    let stream = ScopedIo::new(ctx, stream).map_err(CoreError::Cancelled)?;
+    let request = IncomingTcp::pending(
+        Some(peer),
+        destination,
+        box_stream(stream),
+        |mut stream, reply| {
+            Box::pin(async move {
+                let status = u8::from(reply == TcpReply::Reject);
+                let response = encode_tcp_response(status, "").map_err(CoreError::from)?;
+                stream.write_all(&response).await?;
+                stream.flush().await?;
+                Ok(stream)
+            })
+        },
+    );
+    handler.handle_tcp(ctx, request).await;
+    Ok(())
 }
 
 async fn serve_connection(
@@ -278,7 +274,7 @@ async fn serve_connection(
 ) {
     let peer = connection.remote_address();
     let authenticated = Arc::new(AtomicBool::new(false));
-    let (tcp_tx, mut tcp_rx) = mpsc::channel::<DemuxStream>(TCP_ADMISSION_BUFFER);
+    let (tcp_tx, mut tcp_rx) = mpsc::channel(TCP_ADMISSION_BUFFER);
     let demux = DemuxConnection::new(
         connection.clone(),
         tcp_tx,
@@ -310,71 +306,42 @@ async fn serve_connection(
         return;
     };
 
-    // Spawn TCP `0x401` proxy stream acceptor.
-    let active_tcp = Arc::new(ActiveStreams::default());
+    // Track the acceptors as well as their work so drain cannot observe an
+    // idle connection between accepting a stream and scheduling its handler.
+    let (streams, _) = conn_ctx.child();
     let tcp_admission = admission.clone();
-    let tcp_ctx = conn_ctx.clone();
+    let tcp_ctx = streams.clone();
     let tcp_handler = handler.clone();
-    let tcp_active = active_tcp.clone();
-    let tcp_task = conn_ctx.spawn(async move {
-        loop {
-            let stream = tokio::select! {
-                biased;
-                _ = tcp_admission.cancelled() => {
-                    // Drop `tcp_rx` so DemuxConnection rejects new 0x401 streams with 0x107
-                    // while already-accepted TCP streams finish gracefully.
-                    break;
-                }
-                s = tcp_rx.recv() => match s {
-                    Some(s) => s,
-                    None => break,
-                }
-            };
-            let guard = tcp_active.enter();
-            let s_ctx = tcp_ctx.clone();
-            let h = tcp_handler.clone();
+    let tcp_connection = connection.clone();
+    let _ = streams.spawn(async move {
+        while let Ok(Some((send, recv))) = tcp_admission.run(tcp_rx.recv()).await {
+            let (ctx, guard) = tcp_ctx.scoped_child();
+            let admission = tcp_admission.clone();
+            let handler = tcp_handler.clone();
+            let connection = tcp_connection.clone();
             let _ = tcp_ctx.spawn(async move {
-                let _guard = guard;
-                let mut stream = stream;
-                let Ok(destination) = with_handshake_timeout(
-                    &s_ctx,
-                    HANDSHAKE_TIMEOUT,
-                    read_tcp_request_body(&mut stream),
-                )
-                .await
-                else {
-                    return;
-                };
-                let request = plumbd_core::IncomingTcp::pending(
-                    Some(peer),
-                    destination,
-                    Box::pin(stream) as BoxStream,
-                    |mut stream, reply| {
-                        Box::pin(async move {
-                            let status = u8::from(reply == plumbd_core::TcpReply::Reject);
-                            let response =
-                                encode_tcp_response(status, "").map_err(CoreError::from)?;
-                            stream.write_all(&response).await?;
-                            stream.flush().await?;
-                            Ok(stream)
-                        })
-                    },
-                );
-                h.handle_tcp(&s_ctx, request).await;
+                let acknowledged = send.stopped();
+                let stream = tokio::io::join(recv, send);
+                let result =
+                    serve_tcp_stream(&admission, &ctx, stream, peer, handler.as_ref()).await;
+                drop(guard);
+                // Closing the connection discards even finished streams whose
+                // final bytes have not yet been acknowledged by the peer.
+                tokio::pin!(acknowledged);
+                if result.is_ok() && admission.run(&mut acknowledged).await.is_err() {
+                    crate::drain_send(&connection, acknowledged).await;
+                }
             });
         }
     });
-    if tcp_task.is_err() {
-        return;
-    }
 
     // Spawn UDP datagram coordinator (ignores datagrams while unauthenticated).
     let udp_admission = admission.clone();
-    let udp_ctx = conn_ctx.clone();
+    let udp_ctx = streams.clone();
     let udp_conn = connection.clone();
     let udp_auth = authenticated.clone();
     let udp_handler = handler.clone();
-    let _ = conn_ctx.spawn(async move {
+    let _ = streams.spawn(async move {
         serve_udp_datagrams(
             &udp_admission,
             &udp_ctx,
@@ -400,7 +367,7 @@ async fn serve_connection(
 
         let drain_idle = async {
             admission.cancelled().await;
-            active_tcp.wait_idle().await;
+            streams.wait().await;
         };
 
         let next = tokio::select! {
@@ -426,12 +393,15 @@ async fn serve_connection(
         let Ok(Some(resolver)) = next else {
             break;
         };
+        if admission.is_cancelled() {
+            continue;
+        }
         let Ok(req_permit) = h3_req_permits.clone().try_acquire_owned() else {
             continue;
         };
         // Handle each HTTP/3 request concurrently with a strict timeout so a stalled
         // HEADERS frame never blocks auth expiration, drain, or `0x401` classification.
-        let req_ctx = conn_ctx.clone();
+        let req_admission = admission.clone();
         let req_conn = connection.clone();
         let req_auth = authenticated.clone();
         let req_password = password.clone();
@@ -444,7 +414,7 @@ async fn serve_connection(
             let _permit = req_permit;
             let resolved = tokio::select! {
                 biased;
-                _ = req_ctx.cancelled() => return,
+                _ = req_admission.cancelled() => return,
                 () = tokio::time::sleep_until(req_deadline) => return,
                 res = resolver.resolve_request() => res,
             };
@@ -492,7 +462,7 @@ async fn serve_connection(
     }
 }
 
-async fn send_h3_response<S: h3::quic::BidiStream<Bytes>>(
+async fn send_h3_response<S: h3::quic::SendStream<Bytes>>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
     resp: http::Response<()>,
 ) {
@@ -512,6 +482,7 @@ async fn serve_udp_datagrams(
     idle_timeout: Duration,
     handler: Arc<dyn InboundHandler>,
 ) {
+    let empty_buffer = connection.datagram_send_buffer_space();
     let mut reasm = UdpReassembler::new();
     let mut flows = ExpiringTable::<(u32, Endpoint), ServerUdpFlow>::new();
     let scope = UdpScope::default();
@@ -521,37 +492,47 @@ async fn serve_udp_datagrams(
     let (event_tx, mut event_rx) = mpsc::channel::<UdpServerEvent>(256);
     let mut next_gen: u64 = 0;
 
-    let exit_cause = loop {
-        if conn_ctx.is_cancelled() {
-            break CancelCause::Aborted;
-        }
-        if admission.is_cancelled() {
-            break CancelCause::Draining;
-        }
-
-        let next_expiry = flows.next_expiry();
-        let sleep_expiry = async {
-            match next_expiry {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
+    let mut expiry = plumbd_core::util::DeadlineTimer::default();
+    let mut draining = false;
+    loop {
+        if !draining && admission.is_cancelled() {
+            draining = true;
+            // EOF follows the accepted packets. Keep the reply path alive
+            // until the handler finishes or its UDP idle timeout expires.
+            let deadline = Instant::now() + idle_timeout;
+            for (key, mut flow) in flows.drain_all() {
+                flow.tx.take();
+                flows.insert(key, flow, deadline);
             }
-        };
+        }
+        if draining && flows.is_empty() {
+            // Quinn drops queued datagrams on close. It exposes queue space
+            // but no flush notification, so recheck at the path's RTT.
+            while connection.datagram_send_buffer_space() < empty_buffer {
+                tokio::select! {
+                    _ = connection.closed() => break,
+                    () = tokio::time::sleep(connection.rtt()) => {}
+                }
+            }
+            break;
+        }
 
         tokio::select! {
-            _ = conn_ctx.cancelled() => break CancelCause::Aborted,
-            _ = admission.cancelled() => break CancelCause::Draining,
-            () = sleep_expiry => {
+            _ = admission.cancelled(), if !draining => continue,
+            () = expiry.wait(flows.next_expiry()) => {
                 for (_, f) in flows.evict_expired(Instant::now()) {
-                    f.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                    f.cancel.handle().cancel_with(CancelCause::DeadlineExceeded);
                 }
             }
             Some(ev) = event_rx.recv() => {
                 match ev {
-                    UdpServerEvent::Reply { session_id, source, payload, alternate } => {
-                        if alternate.is_none() && flows.get_and_touch(
-                            &(session_id, source.clone()), Instant::now() + idle_timeout,
-                        ).is_none() {
-                            continue;
+                    UdpServerEvent::Reply { session_id, source, payload, route } => {
+                        if let ReplyRoute::Flow(generation) = route {
+                            let key = (session_id, source.clone());
+                            if flows.get_mut(&key).is_none_or(|flow| flow.generation != generation) {
+                                continue;
+                            }
+                            flows.get_and_touch(&key, Instant::now() + idle_timeout);
                         }
                         let Some(max_dgram) = connection.max_datagram_size() else { continue };
                         let pid = next_reply_packet_id;
@@ -559,7 +540,7 @@ async fn serve_udp_datagrams(
                         let Some(frags) = fragment_udp_datagram(session_id, pid, &source, &payload, max_dgram)
                         else { continue };
                         let sent = frags.into_iter().all(|frag| connection.send_datagram(frag).is_ok());
-                        if sent && let Some(traffic) = alternate {
+                        if sent && let ReplyRoute::Alternate(traffic) = route {
                             traffic.received(payload.len());
                         }
                     }
@@ -573,9 +554,9 @@ async fn serve_udp_datagrams(
                     }
                 }
             }
-            dgram = connection.read_datagram() => {
+            dgram = connection.read_datagram(), if !draining => {
                 let Ok(raw) = dgram else {
-                    break CancelCause::Cancelled;
+                    break;
                 };
                 if !authenticated.load(Ordering::Acquire) {
                     continue;
@@ -589,8 +570,10 @@ async fn serve_udp_datagrams(
 
                 let now = Instant::now();
                 let key = (sid, dest.clone());
-                if let Some(existing) = flows.get_and_touch(&key, now + idle_timeout) {
-                    if existing.tx.try_send(payload.clone()).is_ok() || !existing.tx.is_closed() {
+                if let Some(tx) = flows.get_and_touch(&key, now + idle_timeout)
+                    .and_then(|flow| flow.tx.as_ref())
+                {
+                    if tx.try_send(payload.clone()).is_ok() || !tx.is_closed() {
                         continue;
                     }
                     flows.remove(&key);
@@ -599,81 +582,58 @@ async fn serve_udp_datagrams(
                 // Evict expired flows before enforcing the connection-wide LRU cap.
                 if flows.len() >= MAX_SERVER_UDP_FLOWS {
                     for (_, f) in flows.evict_expired(now) {
-                        f.cancel.cancel_with(CancelCause::DeadlineExceeded);
+                        f.cancel.handle().cancel_with(CancelCause::DeadlineExceeded);
+                    }
+                    if flows.len() >= MAX_SERVER_UDP_FLOWS {
+                        flows.evict_oldest();
                     }
                 }
-                while flows.len() >= MAX_SERVER_UDP_FLOWS {
-                    if let Some((_, oldest)) = flows.evict_oldest() {
-                        oldest.cancel.cancel_with(CancelCause::Cancelled);
-                    } else {
-                        break;
-                    }
-                }
+                debug_assert!(flows.len() < MAX_SERVER_UDP_FLOWS);
 
                 next_gen = next_gen.wrapping_add(1);
                 let gen_id = next_gen;
-                let (flow_ctx, flow_cancel) = conn_ctx.child();
+                let (flow_ctx, flow_cancel) = conn_ctx.scoped_child();
                 let (in_tx, in_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
-                let (reply_tx, mut reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
+                let (reply_tx, reply_rx) = queue::channel(queue::INITIAL_BYTES, Bytes::len);
                 let _ = in_tx.try_send(payload);
+                let close_input = in_tx.close_handle();
                 flows.insert(
                     key,
                     ServerUdpFlow {
                         generation: gen_id,
-                        tx: in_tx,
-                        cancel: flow_cancel.clone(),
+                        tx: Some(in_tx),
+                        cancel: flow_cancel,
                     },
                     now + idle_timeout,
                 );
-                let reply_events = event_tx.clone();
-                let reply_src = dest.clone();
-                let _ = flow_ctx.spawn(async move {
-                    while let Some(reply) = reply_rx.recv().await {
-                        if reply_events
-                            .send(UdpServerEvent::Reply {
-                                session_id: sid,
-                                source: reply_src.clone(),
-                                alternate: None,
-                                payload: reply,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-
                 let events = event_tx.clone();
                 let (udp_flow, claim) = scope.bind_association(u64::from(sid),
                     &dest, UdpFlow::new(reply_tx, in_rx), move |source, payload, traffic| {
                         let _ = events.try_send(UdpServerEvent::Reply {
                             session_id: sid, source: Endpoint::Ip(source), payload,
-                            alternate: Some(traffic.clone()),
+                            route: ReplyRoute::Alternate(traffic.clone()),
                         });
                     });
                 let handler = handler.clone();
-                let finish_events = event_tx.clone();
                 let session_parent = flow_ctx.clone();
+                let events = event_tx.clone();
                 let _ = flow_ctx.spawn(async move {
                     let _claim = claim;
-                    let _cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
-                    handler
-                        .handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow)
-                        .await;
-                    let _ = finish_events
-                        .send(UdpServerEvent::Finished {
-                            session_id: sid,
-                            destination: dest,
-                            generation: gen_id,
-                        })
-                        .await;
+                    let _revoke = session_parent.after_cancel(move |_| close_input.close());
+                    let source = dest.clone();
+                    plumbd_core::server::dispatch_udp_events(
+                        handler.handle_udp(&session_parent, Some(peer), dest.clone(), udp_flow),
+                        reply_rx,
+                        events,
+                        |payload| UdpServerEvent::Reply {
+                            session_id: sid, source: source.clone(),
+                            route: ReplyRoute::Flow(gen_id), payload,
+                        },
+                        UdpServerEvent::Finished { session_id: sid, destination: dest, generation: gen_id },
+                    ).await;
                 });
             }
         }
-    };
-    for (_, f) in flows.drain_all() {
-        f.cancel.cancel_with(exit_cause.clone());
     }
 }
 
@@ -683,17 +643,26 @@ mod tests {
     use super::*;
     use crate::{Hysteria2ClientConfig, Hysteria2Connector};
     use plumbd_core::{
-        BoxFuture, ConnMeta, ConnectionPool, DomainEndpoint, ShutdownOutcome, TcpDialer, UdpConn,
-        UdpDialer,
+        BoxFuture, BoxStream, ConnLease, ConnMeta, ConnectionPool, DomainEndpoint, ShutdownOutcome,
+        TcpDialer, UdpConn, UdpDialer,
     };
-    use tokio::io::AsyncReadExt;
+    use tokio::{io::AsyncReadExt, sync::Notify};
 
     async fn listen(addr: &str, config: Hysteria2ServerConfig, graceful: &Graceful) -> SocketAddr {
+        listen_with(addr, config, graceful, Arc::new(EchoHandler)).await
+    }
+
+    async fn listen_with(
+        addr: &str,
+        config: Hysteria2ServerConfig,
+        graceful: &Graceful,
+        handler: Arc<dyn InboundHandler>,
+    ) -> SocketAddr {
         let server = Arc::new(Server::new(config).unwrap());
         let socket = tokio::net::UdpSocket::bind(addr).await.unwrap();
         let addr = socket.local_addr().unwrap();
         serve(server.endpoint(socket).unwrap(), graceful, move || {
-            (server.clone(), Arc::new(EchoHandler))
+            (server.clone(), handler.clone())
         })
         .unwrap();
         addr
@@ -702,7 +671,7 @@ mod tests {
     async fn bridge_udp_socket(
         ctx: &Context,
         remote: SocketAddr,
-        on_drop: Option<Arc<Notify>>,
+        tracking: Option<TrackingUdpCarrier>,
     ) -> plumbd_core::Result<UdpConn> {
         struct NotifyOnDrop(Option<Arc<Notify>>);
         impl Drop for NotifyOnDrop {
@@ -723,8 +692,9 @@ mod tests {
         let (app, drv) = UdpFlow::pair(queue::INITIAL_BYTES);
         let (tx, mut rx) = drv.split();
         let s1 = Arc::clone(&sock);
+        let notify = NotifyOnDrop(tracking.as_ref().map(|carrier| carrier.closed.clone()));
         ctx.spawn(async move {
-            let _notify = NotifyOnDrop(on_drop);
+            let _notify = notify;
             let up = async {
                 while let Some(pkt) = rx.recv().await {
                     if s1.send(&pkt).await.is_err() {
@@ -735,6 +705,12 @@ mod tests {
             let down = async {
                 let mut buf = vec![0u8; 65_536];
                 while let Ok(n) = sock.recv(&mut buf).await {
+                    if tracking
+                        .as_ref()
+                        .is_some_and(|carrier| carrier.drop_replies.load(Ordering::Relaxed))
+                    {
+                        continue;
+                    }
                     if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
                         break;
                     }
@@ -820,11 +796,459 @@ mod tests {
         )
     }
 
+    async fn client_config(
+        srv: &Graceful,
+        handler: Arc<dyn InboundHandler>,
+    ) -> Hysteria2ClientConfig<SocketAddr> {
+        let (cert, key) = test_cert_pair();
+        let config = Hysteria2ServerConfig::new("password", cert.clone(), key);
+        let addr = listen_with("127.0.0.1:0", config, srv, handler).await;
+        let mut config = Hysteria2ClientConfig::new(addr, "password");
+        config.server_name = Some("hy2.test".into());
+        config.ca_pem = Some(cert);
+        config
+    }
+
+    async fn client_with_handler(
+        srv: &Graceful,
+        owner: &Context,
+        handler: Arc<dyn InboundHandler>,
+    ) -> Hysteria2Connector<SocketAddr, DirectUdpCarrier> {
+        let config = client_config(srv, handler).await;
+        Hysteria2Connector::new(config, DirectUdpCarrier, owner.clone()).unwrap()
+    }
+
+    async fn connected_client(
+        srv: &Graceful,
+        owner: &Context,
+        caller: &Context,
+    ) -> (
+        Hysteria2Connector<SocketAddr, TrackingUdpCarrier>,
+        BoxStream,
+        TrackingUdpCarrier,
+    ) {
+        let config = client_config(srv, Arc::new(EchoHandler)).await;
+        let carrier = TrackingUdpCarrier::new();
+        let client = Hysteria2Connector::new(config, carrier.clone(), owner.clone()).unwrap();
+        let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let stream = client
+            .dial_tcp(caller, &addr)
+            .await
+            .unwrap()
+            .into_datapath(caller)
+            .await
+            .unwrap();
+        (client, stream, carrier)
+    }
+
+    struct RetainStream(mpsc::UnboundedSender<(Context, BoxStream)>);
+
+    impl InboundHandler for RetainStream {
+        fn handle_tcp(
+            &self,
+            ctx: &Context,
+            request: plumbd_core::IncomingTcp,
+        ) -> BoxFuture<'static, ()> {
+            if request.destination().port() == 80 {
+                return EchoHandler.handle_tcp(ctx, request);
+            }
+            let ctx = ctx.clone();
+            let retained = self.0.clone();
+            Box::pin(async move {
+                let stream = request.into_datapath(&ctx).await.unwrap();
+                ctx.spawn(std::future::pending::<()>()).unwrap();
+                retained.send((ctx, stream)).unwrap();
+            })
+        }
+
+        fn handle_udp(
+            &self,
+            _: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            _: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_interrupts_an_incomplete_tcp_request_before_the_handshake_timeout() {
+        use futures_util::FutureExt;
+
+        let server = Graceful::new(&Context::background());
+        let (mut client, stream) = tokio::io::duplex(128);
+        client.write_all(&[9, b'1']).await.unwrap();
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let pending = serve_tcp_stream(
+            server.admission(),
+            server.work(),
+            stream,
+            peer,
+            &EchoHandler,
+        );
+        tokio::pin!(pending);
+        assert!(pending.as_mut().now_or_never().is_none());
+        server.begin_drain();
+        let start = Instant::now();
+        assert!(matches!(
+            pending.await,
+            Err(ProtoError::Core(CoreError::Cancelled(
+                CancelCause::Draining
+            )))
+        ));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn finishing_one_tcp_handler_revokes_only_its_stream_and_children() {
+        let root = Context::background();
+        let server = Graceful::new(&root);
+        let (tx, mut retained) = mpsc::unbounded_channel();
+        let client = client_with_handler(&server, &root, Arc::new(RetainStream(tx))).await;
+        let open = async |port| {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            client
+                .dial_tcp(&root, &addr)
+                .await
+                .unwrap()
+                .into_datapath(&root)
+                .await
+                .unwrap()
+        };
+        let mut active = open(80).await;
+        let ended = open(81).await;
+        let (ctx, mut stream) = retained.recv().await.unwrap();
+        assert!(
+            ctx.is_cancelled(),
+            "the completed handler still owns running work"
+        );
+        ctx.wait().await;
+        assert_eq!(
+            stream.write_u8(0).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+
+        drop(ended);
+        server.begin_drain();
+        active.write_all(b"active").await.unwrap();
+        let mut reply = [0; b"tcp:127.0.0.1:80:active".len()];
+        active.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"tcp:127.0.0.1:80:active");
+        drop(active);
+        assert_eq!(
+            server.drain(Some(Duration::from_secs(3))).await,
+            ShutdownOutcome::Drained
+        );
+        client.begin_drain();
+        root.wait().await;
+    }
+
+    #[tokio::test]
+    async fn client_drain_finishes_an_upload_when_the_stream_is_released() {
+        struct Upload(mpsc::UnboundedSender<Vec<u8>>);
+        impl InboundHandler for Upload {
+            fn handle_tcp(&self, ctx: &Context, request: IncomingTcp) -> BoxFuture<'static, ()> {
+                let ctx = ctx.clone();
+                let uploaded = self.0.clone();
+                Box::pin(async move {
+                    let mut stream = request.into_datapath(&ctx).await.unwrap();
+                    let mut data = Vec::new();
+                    stream.read_to_end(&mut data).await.unwrap();
+                    uploaded.send(data).unwrap();
+                })
+            }
+
+            fn handle_udp(
+                &self,
+                _: &Context,
+                _: Option<SocketAddr>,
+                _: Endpoint,
+                _: UdpFlow,
+            ) -> BoxFuture<'static, ()> {
+                unreachable!()
+            }
+        }
+
+        #[derive(Debug)]
+        enum Drain {
+            BeforeDrop,
+            AfterDrop,
+            Skip,
+        }
+
+        for (length, shutdown, drain) in [
+            (0, false, Drain::BeforeDrop),
+            (0, false, Drain::AfterDrop),
+            (0, true, Drain::BeforeDrop),
+            (0, true, Drain::Skip),
+            (256 * 1024, false, Drain::BeforeDrop),
+            (256 * 1024, false, Drain::Skip),
+            (256 * 1024, true, Drain::BeforeDrop),
+        ] {
+            let caller = Context::background();
+            let server = Graceful::new(&caller);
+            let owner = Graceful::new(&caller);
+            let (tx, mut uploaded) = mpsc::unbounded_channel();
+            let client = client_with_handler(&server, owner.work(), Arc::new(Upload(tx))).await;
+            let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+            let mut stream = client
+                .dial_tcp(&caller, &addr)
+                .await
+                .unwrap()
+                .into_datapath(&caller)
+                .await
+                .unwrap();
+            if matches!(drain, Drain::BeforeDrop) {
+                client.begin_drain();
+            }
+            let data = vec![b'x'; length];
+            stream.write_all(&data).await.unwrap();
+            if shutdown {
+                stream.shutdown().await.unwrap();
+            }
+            drop(stream);
+            if matches!(drain, Drain::AfterDrop) {
+                client.begin_drain();
+            }
+            drop(client);
+            assert_eq!(
+                owner.drain(Some(Duration::from_secs(3))).await,
+                ShutdownOutcome::Drained
+            );
+            let received = tokio::time::timeout(Duration::from_secs(3), uploaded.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("missing FIN for length={length}, shutdown={shutdown}, drain={drain:?}")
+                })
+                .unwrap();
+            assert_eq!(received.len(), data.len());
+            assert_eq!(received, data);
+            server.abort().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_drain_delivers_the_last_response_and_fin() {
+        let root = Context::background();
+        let server = Graceful::new(&root);
+        let (tx, _) = mpsc::unbounded_channel();
+        let client = client_with_handler(&server, &root, Arc::new(ReplyOnce(tx))).await;
+        let addr: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let mut stream = client
+            .dial_tcp(&root, &addr)
+            .await
+            .unwrap()
+            .into_datapath(&root)
+            .await
+            .unwrap();
+        server.begin_drain();
+        stream.write_all(b"last").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.len(), 256 * 1024);
+        assert!(reply.iter().all(|byte| *byte == b'x'));
+        assert_eq!(
+            server.drain(Some(Duration::from_secs(3))).await,
+            ShutdownOutcome::Drained
+        );
+        drop(stream);
+        client.begin_drain();
+        root.wait().await;
+    }
+
+    struct ReplyOnce(mpsc::UnboundedSender<Context>);
+
+    impl InboundHandler for ReplyOnce {
+        fn handle_tcp(&self, ctx: &Context, request: IncomingTcp) -> BoxFuture<'static, ()> {
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let mut stream = request.into_datapath(&ctx).await.unwrap();
+                let mut data = Vec::new();
+                stream.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, b"last");
+                stream.write_all(&vec![b'x'; 256 * 1024]).await.unwrap();
+                stream.shutdown().await.unwrap();
+            })
+        }
+
+        fn handle_udp(
+            &self,
+            ctx: &Context,
+            _: Option<SocketAddr>,
+            destination: Endpoint,
+            mut flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            let tx = self.0.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let packet = flow.recv().await.unwrap();
+                if packet.as_ref() == b"retire" {
+                    drop(flow);
+                    tx.send(ctx.clone()).unwrap();
+                    ctx.cancelled().await;
+                    return;
+                }
+                if destination.port() == 53 {
+                    flow.send(packet).await.unwrap();
+                    return;
+                }
+                tx.send(ctx).unwrap();
+                assert_eq!(flow.recv().await, None);
+                flow.send(packet).await.unwrap();
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_replacement_cancels_the_old_handler_and_preserves_new_queued_replies() {
+        let root = Context::background();
+        let server = Graceful::new(&root);
+        let (tx, mut started) = mpsc::unbounded_channel();
+        let client = client_with_handler(&server, &root, Arc::new(ReplyOnce(tx))).await;
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let mut udp = client
+            .dial_udp(&root, &addr)
+            .await
+            .unwrap()
+            .into_datapath(&root)
+            .await
+            .unwrap();
+        udp.send(Bytes::from_static(b"retire")).await.unwrap();
+        let old = tokio::time::timeout(Duration::from_secs(3), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!old.is_cancelled());
+        for packet in [b"first".as_slice(), b"second"] {
+            udp.send(Bytes::from_static(packet)).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), udp.recv())
+                .await
+                .unwrap();
+            assert_eq!(reply.as_deref(), Some(packet));
+            assert!(old.is_cancelled());
+        }
+        assert_eq!(
+            server.drain(Some(Duration::from_secs(3))).await,
+            ShutdownOutcome::Drained
+        );
+        drop(udp);
+        client.begin_drain();
+        root.wait().await;
+    }
+
+    #[tokio::test]
+    async fn udp_drain_finishes_the_accepted_packet_before_closing_quic() {
+        let root = Context::background();
+        let server = Graceful::new(&root);
+        let (tx, mut started) = mpsc::unbounded_channel();
+        let client = client_with_handler(&server, &root, Arc::new(ReplyOnce(tx))).await;
+        let addr: SocketAddr = "127.0.0.1:54".parse().unwrap();
+        let mut udp = client
+            .dial_udp(&root, &addr)
+            .await
+            .unwrap()
+            .into_datapath(&root)
+            .await
+            .unwrap();
+        let packet = Bytes::from_static(b"pending");
+        udp.send(packet.clone()).await.unwrap();
+        let ctx = tokio::time::timeout(Duration::from_secs(3), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.begin_drain();
+        let reply = tokio::time::timeout(Duration::from_secs(3), udp.recv())
+            .await
+            .unwrap();
+        assert_eq!(reply, Some(packet));
+        assert_eq!(
+            server.drain(Some(Duration::from_secs(3))).await,
+            ShutdownOutcome::Drained
+        );
+        assert!(ctx.is_cancelled());
+        drop(udp);
+        client.begin_drain();
+        root.wait().await;
+    }
+
+    #[tokio::test]
+    async fn aborting_the_client_closes_a_stream_retained_by_an_independent_caller() {
+        let caller = Context::background();
+        let server = Graceful::new(&caller);
+        let (owner, abort) = Context::root();
+        let (client, mut stream, _) = connected_client(&server, &owner, &caller).await;
+        client.reset_pools();
+        stream.write_u8(42).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b't');
+        abort.cancel();
+        owner.wait().await;
+        assert_eq!(
+            stream.write_u8(43).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            stream.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        server.abort().await;
+    }
+
+    #[tokio::test]
+    async fn aborting_the_client_revokes_retained_udp_halves_after_reset() {
+        let caller = Context::background();
+        let server = Graceful::new(&caller);
+        let (owner, abort) = Context::root();
+        let client = client_with_handler(&server, &owner, Arc::new(EchoHandler)).await;
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let udp = client
+            .dial_udp(&caller, &addr)
+            .await
+            .unwrap()
+            .into_datapath(&caller)
+            .await
+            .unwrap();
+        let (tx, mut rx) = udp.split();
+        client.reset_pools();
+        client.begin_drain();
+        tx.send(Bytes::from_static(b"live")).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), b"udp:127.0.0.1:53:live"[..]);
+
+        abort.cancel();
+        let sent = tx.try_send(Bytes::from_static(b"late"));
+        owner.wait().await;
+        assert_eq!(sent, Err(queue::Error::Closed));
+        assert!(tx.is_closed());
+        assert!(rx.recv().await.is_none());
+        server.abort().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_cannot_delay_connector_drop_without_drain() {
+        let caller = Context::background();
+        let server = Graceful::new(&caller);
+        let owner = Context::background();
+        let (client, stream, carrier) = connected_client(&server, &owner, &caller).await;
+        carrier.drop_replies.store(true, Ordering::Relaxed);
+        tokio::time::pause();
+        drop(stream);
+        let now = Instant::now();
+        drop(client);
+        owner.wait().await;
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        server.abort().await;
+    }
+
     #[tokio::test]
     async fn hysteria2_tcp_and_fragmented_udp_with_and_without_salamander_and_drain() {
         for obfs in [None, Some("salamander-secret".to_owned())] {
             let (cert_pem, key_pem) = test_cert_pair();
-            let (root, _cancel) = Context::root();
+            let root = Context::background();
             let srv_graceful = Graceful::new(&root);
 
             let mut srv_cfg = Hysteria2ServerConfig::new("hy2-pass", cert_pem.clone(), key_pem);
@@ -932,7 +1356,7 @@ mod tests {
     #[tokio::test]
     async fn hysteria2_ipv6_carrier_recovery_and_pre_auth_stall_drain() {
         let (cert_pem, key_pem) = test_cert_pair();
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let srv_graceful = Graceful::new(&root);
 
         let srv_cfg = Hysteria2ServerConfig::new("hy2-v6", cert_pem.clone(), key_pem);
@@ -941,7 +1365,7 @@ mod tests {
         // Controllable UDP carrier that can forcibly close its current flow to simulate
         // a server restart or network switch.
         struct KillableUdpCarrier {
-            kills: parking_lot::Mutex<Vec<CancelHandle>>,
+            kills: parking_lot::Mutex<Vec<plumbd_core::CancelHandle>>,
         }
         impl KillableUdpCarrier {
             fn kill_all(&self) {
@@ -1034,6 +1458,15 @@ mod tests {
         let (mut stall_send, _stall_recv) = raw_conn.open_bi().await.unwrap();
         stall_send.write_all(&[0x01]).await.unwrap();
 
+        // A stalled HEADERS frame must not delay the pre-auth refusal of a
+        // following proxy request, even with a non-minimal 0x401 varint.
+        let (mut proxy, mut response) = raw_conn.open_bi().await.unwrap();
+        proxy.write_all(&[0x80, 0x00, 0x04, 0x01]).await.unwrap();
+        let refusal = tokio::time::timeout(Duration::from_secs(2), response.read(&mut [0]))
+            .await
+            .unwrap();
+        assert_eq!(refusal, Err(quinn::ReadError::Reset(0x107u32.into())));
+
         // Server must still drain cleanly despite the stalled pre-auth client!
         assert_eq!(
             srv_graceful.drain(Some(Duration::from_secs(2))).await,
@@ -1050,48 +1483,74 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cancelled_dial_waiter_still_retires_idle_session() {
-        let (cert_pem, key_pem) = test_cert_pair();
-        let (root, _root_cancel) = Context::root();
-        let srv_graceful = Graceful::new(&root);
-        let srv_cfg = Hysteria2ServerConfig::new("hy2-retire", cert_pem.clone(), key_pem);
-        let addr = listen("127.0.0.1:0", srv_cfg, &srv_graceful).await;
+    #[derive(Clone)]
+    struct TrackingUdpCarrier {
+        resource: Context,
+        opened: Arc<Notify>,
+        closed: Arc<Notify>,
+        drop_replies: Arc<AtomicBool>,
+    }
 
-        struct TrackingUdpCarrier {
-            opened: Arc<Notify>,
-            closed: Arc<Notify>,
-        }
-
-        impl UdpDialer<SocketAddr> for TrackingUdpCarrier {
-            fn dial_udp<'a>(
-                &'a self,
-                ctx: &'a Context,
-                &remote: &'a SocketAddr,
-            ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
-                let opened = Arc::clone(&self.opened);
-                let closed = Arc::clone(&self.closed);
-                Box::pin(async move {
-                    let conn = bridge_udp_socket(ctx, remote, Some(closed)).await?;
-                    opened.notify_one();
-                    Ok(conn)
-                })
+    impl TrackingUdpCarrier {
+        fn new() -> Self {
+            Self {
+                resource: Context::background(),
+                opened: Arc::default(),
+                closed: Arc::default(),
+                drop_replies: Arc::default(),
             }
         }
+    }
 
-        let opened = Arc::new(Notify::new());
-        let closed = Arc::new(Notify::new());
-        let carrier = Arc::new(TrackingUdpCarrier {
-            opened: Arc::clone(&opened),
-            closed: Arc::clone(&closed),
-        });
+    impl UdpDialer<SocketAddr> for TrackingUdpCarrier {
+        fn dial_udp<'a>(
+            &'a self,
+            ctx: &'a Context,
+            &remote: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<UdpConn>> {
+            Box::pin(async move {
+                let lease = ConnLease::new(&self.resource)?;
+                let conn = ctx
+                    .run(bridge_udp_socket(lease.ctx(), remote, Some(self.clone())))
+                    .await??;
+                self.opened.notify_one();
+                Ok(conn.with_lease(lease))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_close_releases_the_carrier_even_with_a_retained_stream() {
+        let root = Context::background();
+        let server = Graceful::new(&root);
+        let (client, mut stream, carrier) = connected_client(&server, &root, &root).await;
+        let sibling = ConnLease::new(&carrier.resource).unwrap();
+        client.reset_pools();
+        server.abort().await;
+        tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        tokio::time::timeout(Duration::from_secs(3), carrier.closed.notified())
+            .await
+            .expect("a dead session cannot use its carrier");
+        assert!(!sibling.is_cancelled());
+        drop(stream);
+        client.begin_drain();
+        root.wait().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_dial_waiter_still_retires_idle_session() {
+        let root = Context::background();
+        let srv_graceful = Graceful::new(&root);
+        let carrier = TrackingUdpCarrier::new();
         let client_graceful = Graceful::new(&root);
-        let mut client_cfg = Hysteria2ClientConfig::new(addr, "hy2-retire");
-        client_cfg.server_name = Some("hy2.test".into());
-        client_cfg.ca_pem = Some(cert_pem);
+        let mut client_cfg = client_config(&srv_graceful, Arc::new(EchoHandler)).await;
         client_cfg.idle_session_timeout = Duration::from_millis(80);
         let client = Arc::new(
-            Hysteria2Connector::new(client_cfg, carrier, client_graceful.work().clone()).unwrap(),
+            Hysteria2Connector::new(client_cfg, carrier.clone(), client_graceful.work().clone())
+                .unwrap(),
         );
 
         let (dial_ctx, dial_cancel) = root.child();
@@ -1103,18 +1562,17 @@ mod tests {
         });
 
         // Cancel the sole dial waiter as soon as the background dial opens the carrier.
-        tokio::time::timeout(Duration::from_secs(2), opened.notified())
+        tokio::time::timeout(Duration::from_secs(2), carrier.opened.notified())
             .await
             .unwrap();
         dial_cancel.cancel_with(CancelCause::Cancelled);
         let res = waiter.await.unwrap();
         assert!(res.is_err());
 
-        // The background dial completes and installs a 0-lease session, which must
-        // automatically retire after `idle_session_timeout` and close the carrier flow.
-        tokio::time::timeout(Duration::from_secs(2), closed.notified())
+        // Even if cancellation races successful authentication, no carrier may leak.
+        tokio::time::timeout(Duration::from_secs(2), carrier.closed.notified())
             .await
-            .expect("zero-lease session must retire via idle timer");
+            .expect("abandoned session must retire");
 
         client.begin_drain();
         assert_eq!(

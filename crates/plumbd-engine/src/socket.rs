@@ -5,7 +5,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use plumbd_core::{
-    BoxStream, ConnMeta, CoreError, Endpoint, Graceful, PlatformHost, ScopedStream, TcpConn,
+    BoxStream, ConnMeta, CoreError, Endpoint, Graceful, PlatformHost, ScopedIo, TcpConn,
     server::StreamListener,
 };
 use std::{
@@ -13,7 +13,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{Arc, Weak},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use tokio::{io::ReadBuf, net, sync::Mutex as AsyncMutex};
 
@@ -138,24 +138,25 @@ impl<T: Send + 'static> Socket<T> {
             .ok_or(EngineError::Closed)
     }
 
-    // Never hold the socket across Pending. Cancellation wakes an operation
-    // even when the underlying transport is dropped without another event.
+    // Join an active poll through the release of its socket reference, but
+    // never hold either across Pending. A parked caller need not poll again.
     async fn io<R, D>(
         &self,
         direction: &AsyncMutex<D>,
-        mut poll: impl FnMut(&mut T, &mut D, &mut Context<'_>) -> Poll<plumbd_core::Result<R>>,
+        mut poll: impl FnMut(&mut T, &mut D, &mut Context<'_>) -> Poll<Result<R>>,
     ) -> Result<R> {
-        self.resource
-            .graceful()
+        let scope = self.resource.graceful();
+        scope
             .admission()
             .run(async {
                 // The underlying poll methods register one waker per direction.
                 let mut state = direction.lock().await;
                 poll_fn(|cx| {
+                    let _work = scope.try_admit().map_err(|_| EngineError::Closed)?;
                     let resource = self.resource.get()?;
                     let mut slot = resource.lock();
                     let socket = slot.as_mut().ok_or(EngineError::Closed)?;
-                    poll(socket, &mut state, cx).map_err(EngineError::Core)
+                    poll(socket, &mut state, cx)
                 })
                 .await
             })
@@ -211,10 +212,7 @@ impl TcpSocket {
                     .upgrade()
                     .and_then(|slot| slot.lock().take())
                     .ok_or(CoreError::Closed)?;
-                let stream = dial
-                    .run(socket.connect(peer, platform.as_ref()))
-                    .await
-                    .map_err(CoreError::Cancelled)??;
+                let stream = dial.run(socket.connect(peer, platform.as_ref())).await??;
                 Ok((stream, Some(peer)))
             })
         })
@@ -248,22 +246,21 @@ impl TcpListener {
     }
 
     pub async fn accept(&self) -> Result<StreamInput> {
-        let mut input = self
-            .socket
+        self.socket
             .io(&self.incoming, |listener, (), cx| {
-                listener.poll_accept_stream(cx).map_err(CoreError::Io)
+                let mut input = ready!(listener.poll_accept_stream(cx))
+                    .map_err(CoreError::Io)?
+                    .ok_or(EngineError::Closed)?;
+                let engine = self.socket.engine()?;
+                let work = self
+                    .socket
+                    .stack
+                    .as_ref()
+                    .map_or(engine.root.ctx(), Graceful::work);
+                input.stream = Box::pin(ScopedIo::new(work, input.stream)?);
+                Poll::Ready(Ok(input))
             })
-            .await?
-            .ok_or(EngineError::Closed)?;
-        let engine = self.socket.engine()?;
-        let work = self
-            .socket
-            .stack
-            .as_ref()
-            .map_or(&engine.root, Graceful::work);
-        input.stream =
-            Box::pin(ScopedStream::new(work, input.stream).map_err(CoreError::Cancelled)?);
-        Ok(input)
+            .await
     }
 }
 
@@ -300,7 +297,7 @@ impl UdpSocket {
                 socket
                     .as_socket()
                     .poll_recv_from(cx, &mut buf)
-                    .map_err(CoreError::Io)
+                    .map_err(|e| CoreError::Io(e).into())
             })
             .await?;
         Ok((buf.filled().len(), peer))
@@ -311,12 +308,15 @@ impl UdpSocket {
             .io(&self.writer, |socket, configured, cx| {
                 if !*configured {
                     socket.configure(&self.socket.engine)?;
+                    if !self.socket.resource.is_admitting() {
+                        return Poll::Ready(Err(EngineError::Closed));
+                    }
                     *configured = true;
                 }
                 socket
                     .as_socket()
                     .poll_send_to(cx, bytes, peer)
-                    .map_err(CoreError::Io)
+                    .map_err(|e| CoreError::Io(e).into())
             })
             .await
     }

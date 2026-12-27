@@ -1,5 +1,8 @@
 use super::*;
-use plumbd_core::{ConnMeta, InboundHandler, IncomingTcp, UdpFlow, udp_mapping::UdpScope};
+use plumbd_core::{
+    ConnMeta, Graceful, InboundHandler, IncomingTcp, ShutdownOutcome, UdpFlow, UdpFlowSender,
+    queue, udp_mapping::UdpScope,
+};
 use tokio::{
     io::{DuplexStream, duplex},
     sync::mpsc,
@@ -28,8 +31,113 @@ async fn expect_bytes(peer: &mut DuplexStream, expected: &[u8]) {
 }
 
 #[tokio::test]
+async fn connected_handler_can_finish_before_its_last_replies_are_written() {
+    struct Once;
+
+    impl InboundHandler for Once {
+        fn handle_tcp(&self, _: &Context, _: IncomingTcp) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+
+        fn handle_udp(
+            &self,
+            _: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            mut flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                assert_eq!(flow.recv().await.unwrap(), b"q"[..]);
+                flow.send(Bytes::from_static(b"one")).await.unwrap();
+                flow.send(Bytes::from_static(b"two")).await.unwrap();
+            })
+        }
+    }
+
+    for abort in [false, true] {
+        let (ctx, cancel) = Context::root();
+        let (mut peer, stream) = duplex(3);
+        peer.write_all(b"\0\x01q").await.unwrap();
+        let serve = serve_length_prefixed(
+            &ctx,
+            None,
+            Box::pin(stream),
+            Arc::new(Once),
+            Endpoint::domain("dns.test", 53),
+        );
+        let receive = async {
+            expect_bytes(&mut peer, b"\0\x03o").await;
+            if abort {
+                cancel.cancel();
+            }
+            let mut tail = Vec::new();
+            peer.read_to_end(&mut tail).await.unwrap();
+            if abort {
+                assert!(tail.is_empty());
+            } else {
+                assert_eq!(tail, b"ne\0\x03two");
+            }
+        };
+        tokio::join!(serve, receive);
+    }
+}
+
+#[tokio::test]
+async fn connected_drains_a_partial_write_and_queued_replies_with_a_retained_sender() {
+    struct Finish(mpsc::UnboundedSender<(Context, UdpFlowSender)>);
+
+    impl InboundHandler for Finish {
+        fn handle_tcp(&self, _: &Context, _: IncomingTcp) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+
+        fn handle_udp(
+            &self,
+            ctx: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            let finished = self.0.clone();
+            let child = ctx.clone();
+            Box::pin(async move {
+                let (tx, mut rx) = flow.split();
+                tx.send(Bytes::from_static(b"first")).await.unwrap();
+                tx.send(Bytes::from_static(b"next")).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), b"q"[..]);
+                tx.send(Bytes::from_static(b"last")).await.unwrap();
+                finished.send((child, tx)).unwrap();
+            })
+        }
+    }
+
+    let ctx = Context::background();
+    let (mut peer, stream) = duplex(3);
+    let (tx, mut retained) = mpsc::unbounded_channel();
+    let serve = serve_length_prefixed(
+        &ctx,
+        None,
+        Box::pin(stream),
+        Arc::new(Finish(tx)),
+        Endpoint::domain("dns.test", 53),
+    );
+    let receive = async {
+        // Even after reading the header the first frame cannot fit in the pipe.
+        expect_bytes(&mut peer, b"\0\x05").await;
+        peer.write_all(b"\0\x01q").await.unwrap();
+        let (child, sender) = retained.recv().await.unwrap();
+        assert_eq!(sender.try_send(Bytes::new()), Err(queue::Error::Closed));
+        let mut tail = Vec::new();
+        peer.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"first\0\x04next\0\x04last");
+        assert!(child.is_cancelled());
+    };
+    tokio::join!(serve, receive);
+}
+
+#[tokio::test]
 async fn sing_private_preserves_tcp_and_uses_connected_frames() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx).with_uot(SingUotV2);
     let target = DomainEndpoint::new("dns.test", 53);
@@ -57,7 +165,7 @@ async fn sing_private_preserves_tcp_and_uses_connected_frames() {
 
 #[tokio::test]
 async fn sing_shared_distinguishes_preamble_and_packet_addresses() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx).with_uot(SingUotV2);
     let scope = UdpScope::default();
@@ -97,7 +205,7 @@ async fn sing_shared_distinguishes_preamble_and_packet_addresses() {
 
 #[tokio::test]
 async fn xudp_first_sender_sets_default_and_end_retires_all_routes() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx).with_uot(Xudp);
     let scope = UdpScope::default();
@@ -189,14 +297,14 @@ impl InboundHandler for Echo {
 
 #[tokio::test]
 async fn xray_single_xudp_new_then_addressless_keep() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut peer, stream) = duplex(1024);
     let request = IncomingTcp::accepted(
         Some("127.0.0.1:123".parse().unwrap()),
         Endpoint::domain("v1.mux.cool", 666),
         Box::pin(stream),
     );
-    let server = XudpServer::new(&ctx)
+    let server = XudpServer::new(&Graceful::new(&ctx))
         .wrap(Arc::new(Echo))
         .handle_tcp(&ctx, request);
     let client = async {
@@ -227,7 +335,7 @@ async fn xray_single_xudp_new_then_addressless_keep() {
 
 #[tokio::test]
 async fn global_id_survives_redial_after_the_last_route_closes() {
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (tx, mut opened) = mpsc::unbounded_channel();
     let client = Carrier(tx.clone()).with_uot(Xudp);
     let other = Carrier(tx).with_uot(Xudp);
@@ -329,7 +437,7 @@ fn connect(server: &XudpServer, handler: &Arc<Probe>) -> DuplexStream {
     let server = server.clone();
     let handler = handler.clone();
     tokio::spawn(async move {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         server.serve(&ctx, None, Box::pin(stream), handler).await;
     });
     peer
@@ -355,11 +463,68 @@ async fn new_packet(peer: &mut DuplexStream, id: u64, payload: u8, count: u8) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn drain_skips_retention_and_finishes_live_and_queued_streams() {
+    let owner = Context::background();
+    let graceful = Graceful::new(&owner);
+    let server = XudpServer::new(&graceful);
+    let (tx, mut flows) = mpsc::unbounded_channel();
+    let handler = Arc::new(Probe(tx));
+    let mut live = connect(&server, &handler);
+    new_packet(&mut live, 1, b'a', 1).await;
+    let active = flows.try_recv().unwrap();
+    let mut detach = async |id| {
+        let mut peer = connect(&server, &handler);
+        new_packet(&mut peer, id, b'b', 1).await;
+        peer.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        flows.try_recv().unwrap()
+    };
+    let idle = detach(2).await;
+    let replacing = detach(3).await;
+
+    // Queue a complete New before the detached worker can run again.
+    let (mut peer, stream) = duplex(1024);
+    write_new_header(&mut peer, 3).await;
+    peer.write_all(&[0, 1, b'c']).await.unwrap();
+    let queued = server.serve(graceful.work(), None, Box::pin(stream), handler);
+    tokio::pin!(queued);
+    assert!(queued.as_mut().now_or_never().is_none());
+    let start = tokio::time::Instant::now();
+    graceful.begin_drain();
+    idle.closed().await;
+    assert!(
+        start.elapsed().is_zero(),
+        "idle session held drain for {:?}",
+        start.elapsed()
+    );
+    assert!(!active.is_closed());
+    assert!(!replacing.is_closed());
+
+    live.write_all(&[0, 4, 0, 0, 2, 1, 0, 1, b'd'])
+        .await
+        .unwrap();
+    for (stream, payload) in [(&mut live, b'd'), (&mut peer, b'c')] {
+        expect_bytes(
+            stream,
+            &[
+                0, 12, 0, 0, 2, 1, 2, 0, 53, 1, 192, 0, 2, 1, 0, 2, payload, 2,
+            ],
+        )
+        .await;
+        stream.shutdown().await.unwrap();
+    }
+    queued.await;
+    assert_eq!(graceful.drain(None).await, ShutdownOutcome::Drained);
+    assert!(active.is_closed() && replacing.is_closed());
+    assert!(start.elapsed().is_zero());
+}
+
+#[tokio::test(start_paused = true)]
 async fn replacement_keeps_routes_and_only_the_current_stream_can_detach() {
     use futures_util::FutureExt;
 
     let (owner, cancel) = Context::root();
-    let server = XudpServer::new(&owner);
+    let server = XudpServer::new(&Graceful::new(&owner));
     let (tx, mut flows) = mpsc::unbounded_channel();
     let handler = Arc::new(Probe(tx));
     let mut first = connect(&server, &handler);
@@ -422,8 +587,9 @@ async fn replacement_keeps_routes_and_only_the_current_stream_can_detach() {
 #[tokio::test]
 async fn zero_id_and_distinct_authentication_scopes_never_share_routes() {
     let (owner, cancel) = Context::root();
-    let one = XudpServer::new(&owner);
-    let two = XudpServer::new(&owner);
+    let graceful = Graceful::new(&owner);
+    let one = XudpServer::new(&graceful);
+    let two = XudpServer::new(&graceful);
     let (tx, mut flows) = mpsc::unbounded_channel();
     let handler = Arc::new(Probe(tx));
     let mut first = connect(&one, &handler);

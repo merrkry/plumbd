@@ -28,6 +28,22 @@ pub const HANDSHAKE_TIMEOUT: Duration = plumbd_proto::HANDSHAKE_TIMEOUT;
 pub const DEFAULT_IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+// A peer may leave after reading FIN but before sending its final ACK.
+// Allow a second or four RTTs without ACK progress on the retiring path.
+#[cfg(any(feature = "inbound", feature = "outbound"))]
+async fn drain_send(connection: &quinn::Connection, acknowledged: impl Future) {
+    tokio::pin!(acknowledged);
+    loop {
+        let before = connection.stats().frame_rx.acks;
+        let idle = (connection.rtt() * 4).max(Duration::from_secs(1));
+        if tokio::time::timeout(idle, &mut acknowledged).await.is_ok()
+            || connection.stats().frame_rx.acks == before
+        {
+            return;
+        }
+    }
+}
+
 /// Shared Quinn transport config: BBR congestion control (see
 /// `docs/conformance/hysteria2.md`), baseline MTU (PMTUD disabled for carrier
 /// chaining), 10s keepalive, 30s idle timeout, and 1 MiB datagram buffers.

@@ -92,19 +92,6 @@ impl HandlerBinding {
             Self::Registered(handler) => handler.get(),
         }
     }
-
-    pub(crate) fn acquire(
-        &self,
-        parent: &Context,
-    ) -> Result<(Arc<Handlers>, Option<crate::resources::Call>)> {
-        match self {
-            Self::Inline(handlers) => Ok((handlers.clone(), None)),
-            Self::Registered(handler) => {
-                let (handlers, call) = handler.call(parent)?;
-                Ok((handlers, Some(call)))
-            }
-        }
-    }
 }
 
 impl From<Handlers> for HandlerBinding {

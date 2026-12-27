@@ -213,10 +213,9 @@ fn tracked_completion(
     ctx: &Context,
     io: impl Future<Output = Result<(), Error>> + Send + 'static,
 ) -> Completion {
-    let ctx = ctx.clone();
+    let task = ctx.task(io);
     Box::new(async move {
-        let _guard = ctx.track().map_err(|_| Error::ConnectionTerminated)?;
-        ctx.run(io)
+        task.map_err(|_| Error::ConnectionTerminated)?
             .await
             .unwrap_or(Err(Error::ConnectionTerminated))
     })
@@ -383,6 +382,25 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
     #[tokio::test]
+    async fn policy_exit_waits_for_the_http_driver_before_its_first_poll() {
+        let (ctx, cancel) = Context::root();
+        let (connection, mut peer) = tokio::io::duplex(1);
+        let driver = tracked_completion(&ctx, async move {
+            let _connection = connection;
+            std::future::pending().await
+        });
+        cancel.cancel();
+        tokio::select! {
+            biased;
+            () = ctx.wait() => panic!("a pending driver still owns the connection"),
+            () = std::future::ready(()) => {}
+        }
+        drop(driver);
+        ctx.wait().await;
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn only_unsent_http2_requests_retry_after_goaway() {
         tokio::time::timeout(Duration::from_secs(10), rotate_connection())
             .await
@@ -412,7 +430,7 @@ mod tests {
             outbound: engine.system().outbound().unwrap(),
             trust: HttpTrust::new(Some(ca.as_bytes())).unwrap(),
         };
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let request = || {
             Request::post(format!("https://{authority}/post?q=1"))
                 .header(http::header::HOST, &authority)

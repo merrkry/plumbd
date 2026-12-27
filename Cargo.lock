@@ -3002,6 +3002,7 @@ dependencies = [
  "futures-util",
  "libc",
  "parking_lot 0.13.0",
+ "pin-project-lite",
  "plumbd-address",
  "proptest",
  "socket2",

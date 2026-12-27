@@ -74,9 +74,69 @@ impl InboundHandler for Handler {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn udp_flushes_a_final_reply_and_expires_a_handler_waiting_for_input() {
+    struct Reader(mpsc::UnboundedSender<Context>);
+    impl InboundHandler for Reader {
+        fn handle_tcp(&self, _: &Context, _: plumbd_core::IncomingTcp) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+
+        fn handle_udp(
+            &self,
+            ctx: &Context,
+            _: Option<SocketAddr>,
+            _: Endpoint,
+            mut flow: UdpFlow,
+        ) -> BoxFuture<'static, ()> {
+            let opened = self.0.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let packet = flow.recv().await.unwrap();
+                flow.send(packet.clone()).await.unwrap();
+                opened.send(ctx).unwrap();
+                if packet == b"first"[..] {
+                    let _ = flow.recv().await;
+                }
+            })
+        }
+    }
+
+    let ((mut output, input), queue) = memory::pair(1);
+    let (opened, mut sessions) = mpsc::unbounded_channel();
+    let stack = IpStack::new(vec![IpInterface::new("memory", 1500, vec![queue])]).unwrap();
+    let handler: crate::Handler = Arc::new(Reader(opened));
+    stack
+        .router()
+        .apply(&Routing::intercept_all(handler))
+        .unwrap();
+    let running = Running::start(stack);
+    let encoder = udp::Encoder::new(1500, 1);
+    let mut decoder = Decoder::default();
+    let mut exchange = async |port, payload: &[u8]| {
+        let flow = test_flow(false, port, 3478);
+        let frame = encoder
+            .encode(flow.source, flow.destination, payload)
+            .unwrap();
+        input.send(frame[0].clone()).await.unwrap();
+        sessions.recv().await.unwrap()
+    };
+    let finished = exchange(42001, b"last").await;
+    assert_eq!(finished.cancelled().await, CancelCause::Cancelled);
+    let ctx = exchange(42000, b"first").await;
+    for expected in [b"last".as_slice(), b"first"] {
+        let raw = output.recv().await.unwrap();
+        let packet = decoder.decode(&raw, Instant::now()).unwrap();
+        assert_eq!(packet.udp().unwrap().1, expected);
+    }
+    assert_eq!(ctx.cancelled().await, CancelCause::DeadlineExceeded);
+    assert_eq!(ctx.active_work(), 0);
+    running.drain().await;
+}
+
 #[tokio::test]
 async fn paired_interfaces_reassemble_both_ways_and_report_peer_shutdown() {
-    let (root, _cancel) = Context::root();
+    let root = Context::background();
     let local = Graceful::new(&root);
     let remote = Graceful::new(&root);
     let context = |scope: &Graceful, handler: Arc<dyn InboundHandler>| EchoConfig {
@@ -137,7 +197,7 @@ struct Live {
 }
 
 async fn replay(actions: &[Action], ipv6: bool, direct: bool, idle: Duration) {
-    let (root, _cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (inputs, mut output, queues) = memory_queues(2);
     let (opened, mut sessions) = mpsc::unbounded_channel();

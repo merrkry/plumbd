@@ -292,8 +292,7 @@ pub(crate) async fn dial(
     protocol: types::TransportProtocol,
     target: &Endpoint,
 ) -> plumbd_core::Result<Peer> {
-    let (ctx, cancel) = ctx.child();
-    let _guard = cancel.cancel_on_drop(plumbd_core::CancelCause::Cancelled);
+    let (ctx, _guard) = ctx.scoped_child();
     let (reply, result) = oneshot::channel();
     tx.send(Dial {
         protocol,

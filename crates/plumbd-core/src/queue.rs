@@ -153,18 +153,19 @@ impl<T> Shared<T> {
             return;
         }
         let elapsed = now.saturating_sub(accounting.updated.load(Ordering::Relaxed));
+        let mut grew = false;
         if elapsed >= FEEDBACK_INTERVAL.as_nanos() as u64 {
             let completed = accounting.completed.swap(0, Ordering::AcqRel);
-            let target = feedback_target(
-                completed,
-                elapsed as u128,
-                self.target.load(Ordering::Relaxed),
-                self.initial,
-            );
-            self.target.store(target, Ordering::Release);
+            let current = self.target.load(Ordering::Relaxed);
+            let target = feedback_target(completed, elapsed as u128, current, self.initial);
+            grew = target > current;
+            self.target.store(target, Ordering::SeqCst);
             accounting.updated.store(now, Ordering::Release);
         }
         accounting.refreshing.store(false, Ordering::Release);
+        if grew {
+            self.notify_writable();
+        }
     }
 
     #[inline]
@@ -175,9 +176,9 @@ impl<T> Shared<T> {
 
     #[inline]
     fn notify_writable(&self) {
-        // The sender publishes its waiter before checking bytes again. In the
-        // same SeqCst order we release bytes before checking for waiters, so
-        // at least one side observes the other even on a failed reservation.
+        // The sender registers before rechecking both used bytes and target.
+        // In the same SeqCst order we publish new capacity before checking
+        // for waiters, so at least one side observes the other.
         if self.waiters.load(Ordering::SeqCst) != 0 {
             self.writable.notify_waiters();
         }
@@ -331,7 +332,7 @@ impl<T> Sender<T> {
         self.0.refresh_maybe();
         let mut refreshed = false;
         loop {
-            let target = self.0.target.load(Ordering::Acquire);
+            let target = self.0.target.load(Ordering::SeqCst);
             if self
                 .0
                 .accounting
@@ -404,8 +405,6 @@ impl<T> Sender<T> {
         }
         loop {
             let notified = self.0.writable.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let _waiter = WaiterGuard::enter(&self.0.waiters);
             match self.try_reserve(bytes) {
                 Err(Error::Full) => notified.await,
@@ -539,6 +538,15 @@ impl<T> Receiver<T> {
         self.prefix.as_ref().is_none_or(|prefix| prefix.is_empty()) && self.shared.items.is_empty()
     }
 
+    /// Stop accepting sends and return the buffered prefix. Bound the snapshot
+    /// even if a retained producer keeps filling newly released capacity.
+    pub fn into_pending(mut self) -> Vec<T> {
+        let count = self.prefix.as_ref().map_or(0, |p| p.len()) + self.shared.items.len();
+        let mut pending = Vec::new();
+        let _ = self.try_recv_many(&mut pending, count);
+        pending
+    }
+
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
         self.poll_read(cx, Self::try_recv)
     }
@@ -667,17 +675,19 @@ impl<T> Drop for Receiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn a_late_wake_cannot_disarm_the_next_batch() {
-        use std::task::{Wake, Waker};
-        struct Count(AtomicUsize);
-        impl Wake for Count {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let count = Arc::new(Count::default());
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
         let (tx, mut rx) = channel(256, |_: &u8| 1);
@@ -750,13 +760,22 @@ mod tests {
         tokio::time::advance(FEEDBACK_INTERVAL).await;
         assert_eq!(tx.try_send(vec![0; 80]), Err(Error::Full));
         for _ in 0..1024 {
-            rx.recv().await.unwrap();
+            rx.try_recv().unwrap();
             tx.try_send(vec![0; 80]).unwrap();
         }
+        let count = Arc::new(Count::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiting = std::pin::pin!(tx.reserve(80));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
         tokio::time::advance(FEEDBACK_INTERVAL).await;
         for _ in 0..8 {
             tx.try_send(vec![0; 80]).unwrap();
         }
+        // A producer can publish a larger budget without another receive.
+        assert!(count.0.load(Ordering::Relaxed) > 0);
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     }
 
     #[tokio::test]

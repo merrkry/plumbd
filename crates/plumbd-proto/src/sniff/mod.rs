@@ -7,7 +7,7 @@ mod tls;
 
 use bytes::{Bytes, BytesMut};
 use plumbd_core::{BoxStream, Context, TransportProtocol, UdpFlow, prefix_stream};
-use std::{future::poll_fn, io, pin::pin, task::Poll, time::Duration};
+use std::{io, time::Duration};
 use tokio::io::AsyncReadExt;
 
 pub const MAX_BYTES: usize = 64 * 1024;
@@ -83,33 +83,6 @@ pub(super) enum Outcome {
     Unknown,
 }
 
-// Start the single timeout before any reads. Only subscribe to cancellation
-// if I/O actually suspends. The subscription rechecks cancellation on poll.
-async fn inspect<T>(ctx: &Context, timeout: Duration, work: impl Future<Output = T>) -> Option<T> {
-    let deadline = tokio::time::Instant::now().checked_add(timeout);
-    let mut work = pin!(work);
-    let mut cancelled = pin!(ctx.cancelled());
-    let mut expired = pin!(async {
-        match deadline {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    });
-    poll_fn(|cx| {
-        if ctx.is_cancelled() {
-            return Poll::Ready(None);
-        }
-        if let Poll::Ready(result) = work.as_mut().poll(cx) {
-            return Poll::Ready(Some(result));
-        }
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        expired.as_mut().poll(cx).map(|()| None)
-    })
-    .await
-}
-
 /// Losslessly inspect the opening bytes of a TCP stream.
 ///
 /// Cancellation-safe: even if the returned future is dropped mid-flight or an
@@ -150,13 +123,16 @@ pub async fn tcp(
         .slot
         .as_mut()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "stream unavailable"))?;
-    inspect(
-        ctx,
-        config.timeout,
-        inspect_tcp(config, stream, &mut guard.bytes),
-    )
-    .await
-    .unwrap_or(Ok(None))
+    match ctx
+        .run_timeout(
+            config.timeout,
+            inspect_tcp(config, stream, &mut guard.bytes),
+        )
+        .await
+    {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(_) => Ok(None),
+    }
 }
 
 async fn inspect_tcp(
@@ -237,7 +213,7 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
     };
     let mut total_bytes = 0usize;
     let mut inspector = quic::Inspector::new();
-    inspect(ctx, config.timeout, async {
+    ctx.run_timeout(config.timeout, async {
         while guard.packets.len() < MAX_PACKETS && total_bytes < MAX_BYTES {
             let packet = guard.flow.recv().await?;
             total_bytes += packet.len();
@@ -257,6 +233,7 @@ pub async fn udp(ctx: &Context, config: &SniffConfig, flow: &mut UdpFlow) -> Opt
         None
     })
     .await
+    .ok()?
     .flatten()
 }
 
@@ -298,7 +275,7 @@ mod tests {
         protocol: SniffProtocol,
         domain: &str,
     ) {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(4096);
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
         let cfg = SniffConfig::default();
@@ -326,7 +303,7 @@ mod tests {
     }
 
     async fn sniff_available(input: &[u8]) -> Option<SniffInfo> {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (mut client, server) = tokio::io::duplex(input.len());
         client.write_all(input).await.unwrap();
         let mut slot: Option<BoxStream> = Some(Box::pin(server));
@@ -368,7 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_sniffs_tls_sni_and_replays_client_hello() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let (client_io, server_io) = tokio::io::duplex(16384);
         let cfg = Arc::new(proto_tls::client_config(None, vec![]).unwrap());
         let connector = tokio_rustls::TlsConnector::from(cfg);
@@ -458,7 +435,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn udp_sniffs_a_large_quic_client_hello_and_replays_in_arrival_order() {
         for version in [rustls::quic::Version::V1, rustls::quic::Version::V2] {
-            let (ctx, _cancel) = Context::root();
+            let ctx = Context::background();
             let (mut sender, mut receiver) = UdpFlow::pair(plumbd_core::queue::INITIAL_BYTES);
             let cfg = proto_tls::client_config_tls13(None, vec![b"h3".to_vec()]).unwrap();
             // An unknown transport parameter spanning multiple Initial packets.
@@ -627,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_and_udp_sniff_handle_overflowing_timeout_without_panicking() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let cfg = SniffConfig {
             timeout: Duration::MAX,
             ..SniffConfig::default()
@@ -657,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_sniff_futures_mid_flight_restores_partial_tcp_and_udp_payloads() {
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let cfg = SniffConfig {
             timeout: Duration::from_secs(10),
             ..SniffConfig::default()

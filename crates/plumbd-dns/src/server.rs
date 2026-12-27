@@ -171,7 +171,7 @@ fn encode_message(message: &Message, max_size: u16) -> Option<Vec<u8>> {
 pub mod listener {
     use super::*;
     use crate::{DnsError, Result, transport::write_dns_frame};
-    use plumbd_core::{CancelCause, CoreError, Graceful, is_transient_udp_recv_error};
+    use plumbd_core::{CoreError, Graceful, is_transient_udp_recv_error};
     use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -191,9 +191,7 @@ pub mod listener {
         responder: Arc<Responder>,
         counters: Option<Arc<plumbd_core::TrafficCounters>>,
     ) {
-        let (task_ctx, conn_cancel) = parent.child();
-        let write_fail_cancel = conn_cancel.clone();
-        let _cancel_on_drop = conn_cancel.cancel_on_drop(CancelCause::Cancelled);
+        let (task_ctx, conn_cancel) = parent.scoped_child();
         let (mut reader, writer) = tokio::io::split(stream);
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let query_permits = Arc::new(Semaphore::new(MAX_TCP_PIPELINED_QUERIES));
@@ -228,32 +226,28 @@ pub mod listener {
             if let Some(counters) = &counters {
                 counters.add_tx_bytes(len as u64 + 2);
             }
-            let q_permit = tokio::select! {
-                biased;
-                _ = admission.cancelled() => break,
-                _ = task_ctx.cancelled() => break,
-                res = query_permits.clone().acquire_owned() => match res {
-                    Ok(p) => p,
-                    Err(_) => break,
-                },
+            // A complete frame has been accepted even if all handlers are busy.
+            // Drain stops the next read. Abort still interrupts this wait.
+            let Ok(Ok(q_permit)) = task_ctx.run(query_permits.clone().acquire_owned()).await else {
+                break;
             };
 
             let responder = responder.clone();
             let writer = writer.clone();
-            let (q_ctx, q_cancel) = queries_ctx.child();
-            let fail_cancel = write_fail_cancel.clone();
+            let (q_ctx, guard) = queries_ctx.scoped_child();
+            let fail_cancel = conn_cancel.handle().clone();
             let counters = counters.clone();
             let _ = queries_ctx.spawn(async move {
                 let _q_permit = q_permit;
-                let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                let _guard = guard;
                 if let Some(reply) = responder.respond(&q_ctx, &query, true).await {
                     let Ok(reply_len) = u16::try_from(reply.len()) else {
-                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                        fail_cancel.cancel();
                         return;
                     };
                     let mut w = writer.lock().await;
                     if write_dns_frame(&mut *w, &reply).await.is_err() {
-                        fail_cancel.cancel_with(CancelCause::Cancelled);
+                        fail_cancel.cancel();
                     } else if let Some(counters) = counters {
                         counters.add_rx_bytes(u64::from(reply_len) + 2);
                     }
@@ -304,7 +298,7 @@ pub mod listener {
         let work = graceful.work();
         let work_c = work.clone();
         let permits = Arc::new(Semaphore::new(MAX_UDP_CONCURRENCY));
-        work.spawn_unaborted(async move {
+        work.spawn_cooperative(async move {
             let mut buf = vec![0u8; usize::from(u16::MAX)];
             loop {
                 let recv = tokio::select! {
@@ -326,11 +320,11 @@ pub mod listener {
                 let packet = buf[..n].to_vec();
                 let sock = sock.clone();
                 let responder = select().responder.clone();
-                let (q_ctx, q_cancel) = work_c.child();
+                let (q_ctx, guard) = work_c.scoped_child();
                 let task_ctx = q_ctx.clone();
                 let _ = q_ctx.spawn(async move {
                     let _permit = permit;
-                    let _cancel_on_drop = q_cancel.cancel_on_drop(CancelCause::Cancelled);
+                    let _guard = guard;
                     if let Some(reply) = responder.respond(&task_ctx, &packet, false).await {
                         let _ = sock.send_to(&reply, peer).await;
                     }
@@ -355,8 +349,8 @@ mod tests {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use plumbd_core::ConnectionPool;
     use plumbd_core::{
-        AnyDialer, BoxStream, CancelCause, ConnMeta, CoreError, Endpoint, Graceful, Resolver,
-        TcpConn, TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
+        AnyDialer, BoxStream, ConnMeta, CoreError, Endpoint, Graceful, Resolver, TcpConn,
+        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
     };
     use plumbd_proto::{happy_eyeballs::order_addresses, tls};
     use std::{
@@ -382,14 +376,25 @@ mod tests {
     }
 
     async fn listen(graceful: &Graceful, responder: Arc<Responder>, udp: bool) -> SocketAddr {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
+        let mut tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Arc::new(listener::Server::new(responder));
         if udp {
-            let sock = UdpSocket::bind(addr).await.unwrap();
+            // An ephemeral TCP port can already be in use on UDP.
+            let mut retries = 7;
+            let sock = loop {
+                match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                    Ok(sock) => break sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                        retries -= 1;
+                        tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    }
+                    Err(err) => panic!("bind UDP on the DNS server port: {err}"),
+                }
+            };
             let server = server.clone();
             listener::serve_udp(Arc::new(sock), graceful, move || server.clone()).unwrap();
         }
+        let addr = tcp.local_addr().unwrap();
         plumbd_core::server::accept_tcp(tcp, graceful, move |ctx, admission, input| {
             let server = server.clone();
             async move { server.serve(&ctx, &admission, input.stream).await }
@@ -426,14 +431,14 @@ mod tests {
             Box::pin(async move {
                 let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
-                let (flow_ctx, flow_cancel) = ctx.child();
-                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let flow = ctx.operation()?;
+                let flow_ctx = flow.ctx();
                 let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
                 let (to_app, mut from_app) = internal.split();
-                let cancel_task = flow_cancel.clone();
+                let guard = flow.cancel_handle().cancel_on_drop();
                 flow_ctx
                     .spawn(async move {
-                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
+                        let _guard = guard;
                         let mut buf = vec![0u8; 65536];
                         let s1 = sock.clone();
                         let up = async move {
@@ -457,9 +462,8 @@ mod tests {
                         tokio::select! { () = up => {} () = down => {} }
                     })
                     .map_err(CoreError::Cancelled)?;
-                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                 Ok(UdpConn::established(
-                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    app.with_lease(flow.into_lease()),
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()
@@ -550,8 +554,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_drain_answers_every_frame_read_before_the_pipeline_filled() {
+        let root = Context::background();
+        let graceful = Graceful::new(&root);
+        let counters = plumbd_core::TrafficCounters::new();
+        let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
+            truncate_udp_txt: false,
+        })));
+        let (mut client, stream) = tokio::io::duplex(128 * 1024);
+        let mut query = Message::new(0, MessageType::Query, OpCode::Query);
+        query.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii("drain.test.").unwrap(),
+            RecordType::A,
+        ));
+        let mut wire = query.to_bytes().unwrap();
+        for id in 1u16..=256 {
+            wire[..2].copy_from_slice(&id.to_be_bytes());
+            crate::transport::write_dns_frame(&mut client, &wire)
+                .await
+                .unwrap();
+        }
+
+        // Fill the pipeline in one poll, before any handler can return a permit.
+        let mut server = Box::pin(tokio::task::unconstrained(listener::serve_tcp(
+            graceful.work(),
+            graceful.admission(),
+            stream,
+            responder,
+            Some(counters.clone()),
+        )));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(server.as_mut().poll(&mut cx).is_pending());
+        let accepted = counters.snapshot().tx_bytes / (wire.len() as u64 + 2);
+        assert!(accepted > 0 && accepted < 256);
+        graceful.begin_drain();
+        server.await;
+
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        let mut rest = replies.as_slice();
+        let mut ids = Vec::new();
+        while !rest.is_empty() {
+            let len = rest.read_u16().await.unwrap();
+            let (body, next) = rest.split_at(usize::from(len));
+            ids.push(Message::from_bytes(body).unwrap().metadata.id);
+            rest = next;
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            (1..=u16::try_from(accepted).unwrap()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
     async fn cached_wire_labels_cannot_bypass_hostname_validation() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: false,
@@ -588,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_with_tc_tcp_fallback_and_muxed_tcp_and_resolve_ips() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: true,
@@ -765,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn dot_doh_and_doq_transports_resolve_end_to_end() {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (cert_pem, key_pem) = test_cert_pair();
         let responder = Arc::new(Responder::new(Arc::new(StaticHandler {
             truncate_udp_txt: false,
@@ -1115,7 +1173,7 @@ mod tests {
                                     .map_err(CoreError::Cancelled)?;
                                 let s = tokio::net::TcpStream::connect(addr).await?;
                                 Ok((
-                                    Box::pin(plumbd_core::ScopedStream::new(&ctx, s)?) as BoxStream,
+                                    Box::pin(plumbd_core::ScopedIo::new(&ctx, s)?) as BoxStream,
                                     Some(addr),
                                 ))
                             })

@@ -107,10 +107,10 @@ mod tests {
     use bytes::Bytes;
     use plumbd_core::ConnectionPool;
     use plumbd_core::{
-        BoxFuture, BoxStream, ConnMeta, Context, DomainEndpoint, Endpoint, ShutdownOutcome,
-        TcpConn, TcpDialer, UdpDialer, UdpFlow,
+        BoxFuture, BoxStream, CancelCause, ConnMeta, Context, CoreError, DomainEndpoint, Endpoint,
+        ShutdownOutcome, TcpConn, TcpDialer, UdpDialer, UdpFlow,
     };
-    use plumbd_core::{Graceful, ScopedStream};
+    use plumbd_core::{Graceful, ScopedIo};
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -125,7 +125,7 @@ mod tests {
             Box::pin(async move {
                 let s = tokio::net::TcpStream::connect(addr).await?;
                 Ok(TcpConn::established(
-                    Box::pin(ScopedStream::new(ctx, s)?) as BoxStream,
+                    Box::pin(ScopedIo::new(ctx, s)?) as BoxStream,
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()
@@ -189,11 +189,163 @@ mod tests {
         )
     }
 
+    struct SingleCarrier(parking_lot::Mutex<Option<tokio::io::DuplexStream>>);
+
+    impl TcpDialer<SocketAddr> for SingleCarrier {
+        fn dial_tcp<'a>(
+            &'a self,
+            _: &'a Context,
+            _: &'a SocketAddr,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+            Box::pin(async move {
+                let io = self.0.lock().take().expect("expected session reuse");
+                Ok(TcpConn::established(Box::pin(io), ConnMeta::default()))
+            })
+        }
+    }
+
+    fn echo_client(root: &Context, owner: &Context) -> AnyTlsConnector<SocketAddr, SingleCarrier> {
+        let (cert, key) = test_cert_pair();
+        let server = Server::new(AnyTlsServerConfig::new("secret", cert.clone(), key)).unwrap();
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let ctx = root.clone();
+        root.spawn(async move {
+            server
+                .serve(
+                    &ctx,
+                    &ctx,
+                    StreamInput::new(Box::pin(peer)),
+                    Arc::new(EchoHandler),
+                )
+                .await;
+        })
+        .unwrap();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mut config = AnyTlsClientConfig::new(addr, "secret");
+        config.server_name = Some("anytls.test".into());
+        config.ca_pem = Some(cert);
+        AnyTlsConnector::new(
+            config,
+            SingleCarrier(parking_lot::Mutex::new(Some(client))),
+            owner.clone(),
+        )
+        .unwrap()
+    }
+
+    async fn open_echo(conn: TcpConn, ctx: &Context) -> BoxStream {
+        let mut stream = conn.into_datapath(ctx).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let expected = b"tcp:127.0.0.1:80:ping";
+        let mut reply = vec![0; expected.len()];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, expected);
+        stream
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_blocked_pool_reuse_releases_the_session() {
+        let root = Context::background();
+        let owner = Graceful::new(&root);
+        let client = echo_client(&root, owner.work());
+        let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let conn = client.dial_tcp(&root, &target).await.unwrap();
+        let mut stream = open_echo(conn, &root).await;
+
+        // Fill the writer queue without yielding to the session writer. The
+        // next open has to wait on that same queue after checking out the session.
+        loop {
+            tokio::select! {
+                biased;
+                result = stream.write_u8(0) => result.unwrap(),
+                () = std::future::ready(()) => break,
+            }
+        }
+        drop(stream);
+        let next = client.dial_tcp(&root, &target).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = next.into_datapath(&root) => panic!("expected backpressure on session reuse"),
+            () = std::future::ready(()) => {}
+        }
+        client.begin_drain();
+        assert_eq!(
+            owner.drain(Some(HANDSHAKE_TIMEOUT)).await,
+            ShutdownOutcome::Drained
+        );
+        root.wait().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_connector_drop_preserves_the_lazy_connection_and_stops_cleanup() {
+        let root = Context::background();
+        let owner = Graceful::new(&root);
+        let client = echo_client(&root, owner.work());
+        let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let conn = client.dial_tcp(&root, &target).await.unwrap();
+        drop(client);
+
+        let mut stream = open_echo(conn, &root).await;
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        assert_eq!(
+            owner.drain(Some(HANDSHAKE_TIMEOUT)).await,
+            ShutdownOutcome::Drained
+        );
+        root.wait().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_abort_closes_active_stream_and_rejects_new_work() {
+        let root = Context::background();
+        let (owner, abort) = root.child();
+        let client = echo_client(&root, &owner);
+        let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let conn = client.dial_tcp(&root, &target).await.unwrap();
+        let mut stream = open_echo(conn, &root).await;
+
+        abort.cancel_with(CancelCause::Aborted);
+        owner.wait().await;
+        assert!(stream.read_u8().await.is_err());
+        assert_eq!(
+            stream.write(b"x").await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(matches!(
+            client.dial_tcp(&root, &target).await,
+            Err(CoreError::Cancelled(CancelCause::Aborted))
+        ));
+        let config = AnyTlsClientConfig::new(target, "secret");
+        assert!(matches!(
+            AnyTlsConnector::new(config, DirectCarrier, owner),
+            Err(ProtoError::Core(CoreError::Cancelled(CancelCause::Aborted)))
+        ));
+        drop(stream);
+        root.wait().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_connection_cannot_reuse_an_idle_session_after_owner_abort() {
+        let root = Context::background();
+        let (owner, abort) = root.child();
+        let client = echo_client(&root, &owner);
+        let target: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let conn = client.dial_tcp(&root, &target).await.unwrap();
+        drop(open_echo(conn, &root).await);
+        let lazy = client.dial_tcp(&root, &target).await.unwrap();
+
+        abort.cancel_with(CancelCause::Aborted);
+        assert!(matches!(
+            lazy.into_datapath(&root).await,
+            Err(CoreError::Cancelled(CancelCause::Aborted))
+        ));
+        root.wait().await;
+    }
+
     #[tokio::test]
     async fn anytls_v2_tcp_uot_padding_update_pool_reuse_and_drain() {
         use plumbd_proto::uot::{SingUotV2, UotExt, UotServer};
         let (cert_pem, key_pem) = test_cert_pair();
-        let (root, _root_cancel) = Context::root();
+        let root = Context::background();
         let srv_graceful = Graceful::new(&root);
 
         let custom_scheme =
@@ -318,7 +470,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (cert_pem, key_pem) = test_cert_pair();
         let srv_graceful = Graceful::new(&root);
         let (received_tx, received_rx) = tokio::sync::oneshot::channel();
@@ -347,15 +499,12 @@ mod tests {
             AnyTlsConnector::new(client_cfg, DirectCarrier, client_graceful.work().clone())
                 .unwrap();
 
-        // Write and shut down immediately before SYNACK can arrive.
+        // An admitted lazy connection can still open during drain.
         let target_ip: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        let mut s = client
-            .dial_tcp(&root, &target_ip)
-            .await
-            .unwrap()
-            .into_datapath(&root)
-            .await
-            .unwrap();
+        let conn = client.dial_tcp(&root, &target_ip).await.unwrap();
+        client.begin_drain();
+        let mut s = conn.into_datapath(&root).await.unwrap();
+        // Write and shut down immediately before SYNACK can arrive.
         s.write_all(b"request").await.unwrap();
         s.shutdown().await.unwrap();
         drop(s);
@@ -374,7 +523,6 @@ mod tests {
             srv_graceful.drain(Some(Duration::from_secs(2))).await,
             ShutdownOutcome::Drained
         );
-        client.begin_drain();
         assert_eq!(
             client_graceful.drain(Some(Duration::from_secs(2))).await,
             ShutdownOutcome::Drained

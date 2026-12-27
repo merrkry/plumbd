@@ -375,7 +375,7 @@ async fn connected_udp_filters_peers_and_preserves_empty_payloads() {
     let flow = test_flow(false, 53, 0);
     let ((mut wire, input), queue) = memory::pair(8);
     let (sockets, running) = run(stack(flow.destination, vec![queue]));
-    let (ctx, _) = Context::root();
+    let ctx = Context::background();
     let mut socket = sockets
         .dialer(running.router.interfaces().next().unwrap())
         .unwrap()
@@ -467,14 +467,16 @@ async fn udp_backpressure_recovers_and_shutdown_wakes_the_sender() {
         }
         let send = socket.send_to(&data, flow.source);
         tokio::pin!(send);
+        let (waker, woken) = wake_probe();
         assert!(
             send.as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .poll(&mut std::task::Context::from_waker(&waker))
                 .is_pending()
         );
         if abort {
             drop(stack);
-            assert!(send.await.is_err());
+            assert!(woken());
+            assert_eq!(send.await.unwrap_err().kind(), ErrorKind::NotConnected);
         } else {
             let (_, running) = run(stack);
             let consume = async {
@@ -541,10 +543,23 @@ async fn abort_wakes_an_active_open_and_an_idle_listener() {
     let open = tokio::spawn(async move { dialer.connect(flow.source).await });
     let (_, syn) = parse_tcp_frame(&wire.recv().await.unwrap());
     assert_eq!(syn.control, TcpControl::Syn);
+    let (waker, woken) = wake_probe();
+    let mut accept = std::pin::pin!(listener.accept());
+    assert!(
+        accept
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
     running.scope.abort().await;
     running.task.await.unwrap().unwrap();
     assert!(open.await.unwrap().is_err());
-    assert!(listener.accept().await.is_err());
+    assert!(woken());
+    assert!(
+        accept
+            .await
+            .is_err_and(|e| e.kind() == ErrorKind::NotConnected)
+    );
 }
 
 #[tokio::test]
@@ -581,7 +596,7 @@ async fn local_ports_span_interfaces_but_outbound_uses_the_selected_link() {
         left.connect(from).await.err().unwrap().kind(),
         ErrorKind::AddrNotAvailable
     );
-    let (ctx, _) = Context::root();
+    let ctx = Context::background();
     let mut outbound = sockets
         .dialer(right_id)
         .unwrap()
@@ -635,7 +650,7 @@ async fn udp_routes_each_destination_and_keeps_source_across_replacement() {
         routing.replace_table(crate::TableId::MAIN, routes);
         running.router.apply(&routing).unwrap();
         let udp = sockets.bind_udp(flow.destination).unwrap();
-        let (ctx, _cancel) = Context::root();
+        let ctx = Context::background();
         let open = async |dialer: crate::IpDialer| {
             dialer
                 .dial_udp(&ctx, &flow.source)

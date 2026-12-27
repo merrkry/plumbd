@@ -3,8 +3,8 @@
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use plumbd_core::{
-    AnyDialer, BoxFuture, CancelCause, ConnLease, ConnMeta, Context, CoreError, DomainEndpoint,
-    NoTransport, ResolveEvent, Resolver, Result, TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
+    AnyDialer, BoxFuture, ConnLease, ConnMeta, Context, CoreError, DomainEndpoint, NoTransport,
+    ResolveEvent, Resolver, Result, TcpConn, TcpDialer, Transport, UdpConn, UdpDialer,
 };
 use std::{
     cmp::Reverse,
@@ -203,20 +203,17 @@ where
         ctx: &'a Context,
         target: &'a DomainEndpoint,
     ) -> BoxFuture<'a, Result<TcpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(std::future::ready(Err(CoreError::Cancelled(cause))));
-        }
-        let inner = self.inner.clone();
-        let host = target.host.clone();
-        let port = target.port;
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone().into()),
-            remote_addr: None,
-        };
-        Box::pin(std::future::ready(Ok(TcpConn::lazy(
-            meta,
-            move |dial_ctx, conn_ctx| {
+        Box::pin(async move {
+            ctx.check()?;
+            let inner = self.inner.clone();
+            let host = target.host.clone();
+            let port = target.port;
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(target.clone().into()),
+                remote_addr: None,
+            };
+            Ok(TcpConn::lazy(meta, move |dial_ctx, conn_ctx| {
                 Box::pin(async move {
                     let conn =
                         dial_tcp_streaming_happy_eyeballs(&dial_ctx, &conn_ctx, inner, host, port)
@@ -225,8 +222,8 @@ where
                     let stream = conn.into_datapath(&conn_ctx).await?;
                     Ok((stream, remote))
                 })
-            },
-        ))))
+            }))
+        })
     }
 }
 
@@ -241,20 +238,17 @@ where
         ctx: &'a Context,
         target: &'a DomainEndpoint,
     ) -> BoxFuture<'a, Result<UdpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(std::future::ready(Err(CoreError::Cancelled(cause))));
-        }
-        let inner = self.inner.clone();
-        let host = target.host.clone();
-        let port = target.port;
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(target.clone().into()),
-            remote_addr: None,
-        };
-        Box::pin(std::future::ready(Ok(UdpConn::lazy(
-            meta,
-            move |dial_ctx, conn_ctx| {
+        Box::pin(async move {
+            ctx.check()?;
+            let inner = self.inner.clone();
+            let host = target.host.clone();
+            let port = target.port;
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(target.clone().into()),
+                remote_addr: None,
+            };
+            Ok(UdpConn::lazy(meta, move |dial_ctx, conn_ctx| {
                 Box::pin(async move {
                     let ips = if let Ok(ip) = host.parse::<IpAddr>() {
                         vec![ip]
@@ -295,8 +289,8 @@ where
                         ))
                     }))
                 })
-            },
-        ))))
+            }))
+        })
     }
 }
 
@@ -604,17 +598,14 @@ where
         return Ok(conn);
     }
 
-    let (race_ctx, race_cancel) = dial_ctx.child();
-    let _cancel_on_drop = race_cancel.clone().cancel_on_drop(CancelCause::Cancelled);
+    let (race_ctx, guard) = dial_ctx.scoped_child();
 
     let mut resolve_stream = inner.resolver.resolve(&race_ctx, &host);
     let mut state = HappyEyeballs::new();
     let mut in_flight: FuturesUnordered<BoxFuture<'static, Result<TcpConn>>> =
         FuturesUnordered::new();
 
-    let timer = tokio::time::sleep(ATTEMPT_DELAY);
-    tokio::pin!(timer);
-    let mut armed: Option<tokio::time::Instant> = None;
+    let mut timer = plumbd_core::util::DeadlineTimer::default();
 
     let spawn_attempt =
         |ip: IpAddr, in_flight: &mut FuturesUnordered<BoxFuture<'static, Result<TcpConn>>>| {
@@ -645,13 +636,6 @@ where
             NextStep::Done => break Err(state.into_error(&host)),
             NextStep::Wait(deadline) => deadline,
         };
-        if let Some(at) = deadline
-            && armed != Some(at)
-        {
-            timer.as_mut().reset(at);
-            armed = Some(at);
-        }
-
         tokio::select! {
             biased;
             cause = dial_ctx.cancelled() => break Err(CoreError::Cancelled(cause)),
@@ -670,8 +654,7 @@ where
             event = resolve_stream.next(), if !state.resolve_done => {
                 state.on_resolve_event(event);
             }
-            () = &mut timer, if deadline.is_some() => {
-                armed = None;
+            () = timer.wait(deadline) => {
                 if let Some(ip) = state.on_timer(tokio::time::Instant::now(), in_flight.len()) {
                     spawn_attempt(ip, &mut in_flight);
                 }
@@ -679,7 +662,7 @@ where
         }
     };
 
-    race_cancel.cancel();
+    drop(guard);
     drop(in_flight);
     outcome
 }
@@ -807,7 +790,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let (v6_started_tx, v6_started_rx) = oneshot::channel();
         let v6_cancelled = Arc::new(AtomicBool::new(false));
         let resolver = StreamingResolver {
@@ -869,7 +852,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let start = tokio::time::Instant::now();
         let dialer = ResolveDialer::tcp_only(StaticResolver, FailV6Dialer);
         let target = DomainEndpoint::new("app.example", 443);
@@ -881,7 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_dialer_preserves_unleased_winner_io_and_erases_typed_carriers() {
-        use plumbd_core::ScopedStream;
+        use plumbd_core::ScopedIo;
         use tokio::io::AsyncWriteExt;
 
         struct StaticResolver;
@@ -906,7 +889,7 @@ mod tests {
                             Box::pin(async move {
                                 let stream = tokio::net::TcpStream::connect(addr).await?;
                                 Ok((
-                                    Box::pin(ScopedStream::new(&conn_ctx, stream)?) as BoxStream,
+                                    Box::pin(ScopedIo::new(&conn_ctx, stream)?) as BoxStream,
                                     Some(addr),
                                 ))
                             })
@@ -918,7 +901,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = DomainEndpoint::new("loopback.test", listener.local_addr().unwrap().port());
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let dialer = ResolveDialer::tcp_only(StaticResolver, ScopedIpDialer);
         // Composed dialer erases to `&dyn AnyDialer` without requiring `ScopedIpDialer: AnyDialer`.
         let erased: &dyn AnyDialer = &dialer;
@@ -984,7 +967,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         // AAAA arriving 5ms after A wins the first attempt within the 50ms resolution delay.
         let dialer = ResolveDialer::tcp_only(Ipv4ThenIpv6, InstantDialer);
         let mut conn = dialer
@@ -1046,7 +1029,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let dialer = ResolveDialer::udp_only(V4FirstResolver, InstantUdp(Default::default()));
         let mut conn = dialer
             .dial_udp(&root, &DomainEndpoint::new("dual.test", 5353))
@@ -1144,7 +1127,7 @@ mod tests {
             }
         }
 
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let dialer = ResolveDialer::tcp_only(
             RaceResolver,
             WorkerSpawningDialer {

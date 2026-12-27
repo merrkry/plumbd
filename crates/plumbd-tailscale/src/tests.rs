@@ -1,5 +1,5 @@
 use super::*;
-use plumbd_core::{ConnMeta, TcpConn};
+use plumbd_core::{CancelCause, ConnMeta, TcpConn};
 use plumbd_ip::{IpCidr, IpSockets, IpStack, Routing};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -224,7 +224,7 @@ async fn control_and_https_key_fetch_share_the_injected_network() {
     run.await.unwrap().unwrap();
     ctx.wait().await;
     assert!(bound.upgrade().is_none());
-    let (fresh, _) = Context::root();
+    let fresh = Context::background();
     assert!(
         tailnet
             .resolve(&fresh, "peer")
@@ -233,6 +233,81 @@ async fn control_and_https_key_fetch_share_the_injected_network() {
             .is_err()
     );
     assert!(tailnet.dns().stopped);
+}
+
+#[tokio::test]
+async fn draining_during_a_control_dial_releases_the_underlay() {
+    struct Connecting(mpsc::UnboundedSender<Context>);
+    impl TcpDialer<Endpoint> for Connecting {
+        fn dial_tcp<'a>(
+            &'a self,
+            _: &'a Context,
+            _: &'a Endpoint,
+        ) -> BoxFuture<'a, plumbd_core::Result<TcpConn>> {
+            let started = self.0.clone();
+            let conn = TcpConn::lazy(ConnMeta::default(), move |dial, _| {
+                started.send(dial).unwrap();
+                Box::pin(std::future::pending())
+            });
+            Box::pin(std::future::ready(Ok(conn)))
+        }
+    }
+
+    let (tx, mut dials) = mpsc::unbounded_channel();
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let bound = Arc::downgrade(&udp);
+    let (interface, tailnet) = bind("ts", config(), move |_| {
+        Ok(Underlay {
+            control: Arc::new(Connecting(tx)),
+            relay: Arc::new(LocalControl(mpsc::unbounded_channel().0)),
+            resolver: None,
+            advertise_local: false,
+            ipv4: udp as Arc<dyn DatagramSocket>,
+            ipv6: None,
+        })
+    })
+    .unwrap()
+    .into_parts();
+    let stack = IpStack::new(vec![interface]).unwrap();
+    let ctx = Context::background();
+    let scope = plumbd_core::Graceful::new(&ctx);
+    let run = tokio::spawn(
+        stack
+            .start(scope.admission().clone(), scope.work().clone())
+            .unwrap(),
+    );
+    let dial = dials.recv().await.unwrap();
+    assert!(!dial.is_cancelled());
+    assert_eq!(
+        scope.drain(None).await,
+        plumbd_core::ShutdownOutcome::Drained
+    );
+    run.await.unwrap().unwrap();
+    assert!(dial.is_cancelled());
+    assert_eq!(tailnet.network().state, State::Stopped);
+    assert!(bound.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn drain_finishes_while_the_overlay_is_still_starting() {
+    let (admission, stop) = Context::root();
+    let (transport, rx) = oneshot::channel();
+    let (worker, mut link) = memory::pair(1);
+    let (_state, updates) = watch::channel(Snapshot::default());
+    let mut driver = std::pin::pin!(bridge(&admission, rx, &mut link, &updates));
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    worker.1.try_send(Bytes::from_static(b"queued")).unwrap();
+    assert!(futures_util::poll!(&mut driver).is_pending());
+    assert_eq!(
+        worker.1.try_send(Bytes::new()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    stop.cancel_with(CancelCause::Draining);
+    assert!(matches!(
+        futures_util::poll!(&mut driver),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(transport.is_closed());
 }
 
 struct Allow;
@@ -259,7 +334,8 @@ async fn peer(
     let (underlay, rx, tx) = plane.new_underlay_transport().await;
     let mut routes = Routing::default();
     let overlay_id = transport.0;
-    let interface = IpInterface::driven("ts", 1280, 256, move |_, _, link| {
+    let interface = IpInterface::driven("ts", 1280, 256, move |admission, _, link| {
+        let admission = admission.clone();
         Ok(async move {
             let (tx, updates) = watch::channel(Snapshot::default());
             let state = Publisher(tx);
@@ -269,7 +345,9 @@ async fn peer(
                 None,
             );
             let mut link = link;
-            bridge(transport.into(), &mut link, &updates).await
+            let (overlay, rx) = oneshot::channel();
+            assert!(overlay.send(transport.into()).is_ok());
+            bridge(&admission, rx, &mut link, &updates).await
         })
     });
     let mut inbound = Table::default();

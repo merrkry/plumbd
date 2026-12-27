@@ -448,17 +448,15 @@ impl TcpDialer<SocketAddr> for SystemOutbound {
         ctx: &'a Context,
         &addr: &'a SocketAddr,
     ) -> BoxFuture<'a, Result<TcpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(async move { Err(CoreError::Cancelled(cause)) });
-        }
-        let platform = self.platform.clone();
-        let hints = self.hints.clone();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(Endpoint::Ip(addr)),
-            remote_addr: Some(addr),
-        };
         Box::pin(async move {
+            ctx.check()?;
+            let platform = self.platform.clone();
+            let hints = self.hints.clone();
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(Endpoint::Ip(addr)),
+                remote_addr: Some(addr),
+            };
             Ok(TcpConn::lazy(meta, move |dial_ctx, _conn_ctx| {
                 Box::pin(async move {
                     let stream = dial_tcp_socket(&platform, &hints, &dial_ctx, addr).await?;
@@ -475,18 +473,16 @@ impl UdpDialer<SocketAddr> for SystemOutbound {
         ctx: &'a Context,
         &addr: &'a SocketAddr,
     ) -> BoxFuture<'a, Result<UdpConn>> {
-        if let Some(cause) = ctx.cause() {
-            return Box::pin(async move { Err(CoreError::Cancelled(cause)) });
-        }
-        let platform = self.platform.clone();
-        let hints = self.hints.clone();
-        let meta = ConnMeta {
-            resource_id: None,
-            target: Some(Endpoint::Ip(addr)),
-            remote_addr: Some(addr),
-        };
-        let mappings = self.mappings.clone();
         Box::pin(async move {
+            ctx.check()?;
+            let platform = self.platform.clone();
+            let hints = self.hints.clone();
+            let meta = ConnMeta {
+                resource_id: None,
+                target: Some(Endpoint::Ip(addr)),
+                remote_addr: Some(addr),
+            };
+            let mappings = self.mappings.clone();
             Ok(UdpConn::lazy_routed(
                 meta,
                 move |dial_ctx, conn_ctx, origin| {
@@ -510,10 +506,7 @@ impl UdpDialer<SocketAddr> for SystemOutbound {
                             (socket, Some(routed))
                         } else {
                             let socket = bind_udp_socket(&platform, &hints, addr)?;
-                            dial_ctx
-                                .run(socket.connect(addr))
-                                .await
-                                .map_err(CoreError::Cancelled)??;
+                            dial_ctx.run(socket.connect(addr)).await??;
                             (Arc::new(socket), None)
                         };
                         let flow = UdpFlow::from_packet_io(
@@ -554,10 +547,7 @@ async fn dial_tcp_socket(
     platform.configure_socket(&raw, hints)?;
 
     let socket = TcpSocket::from_std_stream(raw.into());
-    let stream = ctx
-        .run(socket.connect(addr))
-        .await
-        .map_err(CoreError::Cancelled)??;
+    let stream = ctx.run(socket.connect(addr)).await??;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }

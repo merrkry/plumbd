@@ -2,8 +2,8 @@ use crate::{DialCounters, DialScope, EngineError, EnginePhase, Result};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use plumbd_core::{
-    AnyDialer, CancelCause, CancelGuard, CancelHandle, CancelOnDrop, ConnLease, ConnectionPool,
-    Context, CoreError, Graceful, ShutdownOutcome, WorkGuard,
+    AnyDialer, CancelCause, CancelGuard, CancelHandle, ConnLease, ConnectionPool, Context,
+    Graceful, Operation, ShutdownOutcome, WorkGuard,
 };
 use plumbd_dns::{DnsClient, DnsConfig};
 #[cfg(any(
@@ -327,55 +327,87 @@ impl<I: Copy, T: ?Sized> Handle<I, T> {
 
     /// Whether this resource accepts new requests from policy.
     pub fn is_admitting(&self) -> bool {
-        self.graceful().is_admitting() && !self.owner.services.is_cancelled()
+        self.graceful().is_admitting() && !self.owner.scopes.services.ctx().is_cancelled()
     }
 
     /// Stop new work and wait for accepted work, aborting on timeout.
     pub async fn drain(&self, timeout: Option<Duration>) -> ShutdownOutcome {
-        self.owner.control.close(timeout, false).await
+        self.graceful().drain(timeout).await
     }
 
     /// Revoke accepted work, including connections held by other callers.
     pub async fn abort(&self) {
-        self.owner.control.close(None, true).await;
+        self.graceful().abort().await;
     }
 
     pub(crate) fn graceful(&self) -> &Graceful {
         &self.owner.control.graceful
     }
 
-    pub(crate) fn retire_when_idle(&self) {
-        self.owner.control.retire_when_idle();
-    }
-
     pub(crate) fn get(&self) -> Result<Arc<T>> {
-        self.admit(None)
+        self.admit(false)
     }
 
     // Work is tracked before checking admission. During whole-engine drain
     // an admitted opener can still make nested calls through its own context.
     // A resource-specific drain closes admission even to those calls.
-    fn admit(&self, caller: Option<&Context>) -> Result<Arc<T>> {
-        if !self.graceful().is_admitting() {
+    fn admit(&self, nested: bool) -> Result<Arc<T>> {
+        if !self.graceful().is_admitting()
+            || (!nested && self.owner.scopes.services.ctx().is_cancelled())
+        {
             return Err(EngineError::Closed);
-        }
-        if self.owner.services.is_cancelled() {
-            let registry = self
-                .owner
-                .control
-                .registry
-                .upgrade()
-                .ok_or(EngineError::Closed)?;
-            if !caller.is_some_and(|ctx| ctx.is_descendant_of(&registry.root)) {
-                return Err(EngineError::Closed);
-            }
         }
         self.owner.value.upgrade().ok_or(EngineError::Closed)
     }
 
-    pub(crate) fn call(&self, parent: &Context) -> Result<(Arc<T>, Call)> {
-        let call = Call::new(self.graceful(), parent)?;
-        Ok((self.admit(Some(parent))?, call))
+    fn call_with(
+        &self,
+        caller: &Context,
+        start: impl FnOnce(&Context) -> std::result::Result<Operation, CancelCause>,
+    ) -> Result<Call<T>> {
+        let control = &self.owner.control;
+        let scopes = &self.owner.scopes;
+        let nested = caller.is_descendant_of(&scopes.root);
+        // Policy can keep a dial result beyond the handler call. A network's
+        // own carriers, even through a custom dialer, end with that network.
+        let work = if !nested || caller.is_descendant_of(&scopes.handlers) {
+            &control.clients
+        } else {
+            self.graceful().work()
+        };
+        let operation = start(work).map_err(|cause| {
+            if self.graceful().is_admitting() {
+                cause.into()
+            } else {
+                EngineError::Closed
+            }
+        })?;
+        Ok(Call {
+            value: self.admit(nested)?,
+            operation,
+        })
+    }
+
+    pub(crate) fn call(&self, parent: &Context) -> Result<Call<T>> {
+        self.call_with(parent, |work| work.operation_for(parent))
+    }
+}
+
+// Releasing the operation can synchronously retire the registry entry.
+// Drop the call's strong reference first, including on early return or abort.
+pub(crate) struct Call<T: ?Sized> {
+    pub(crate) value: Arc<T>,
+    pub(crate) operation: Operation,
+}
+
+impl<T: ?Sized> Call<T> {
+    pub(crate) fn ctx(&self) -> &Context {
+        self.operation.ctx()
+    }
+
+    pub(crate) fn into_lease(self) -> ConnLease {
+        drop(self.value);
+        self.operation.into_lease()
     }
 }
 
@@ -383,7 +415,7 @@ impl<T> Handle<SocketId, T> {
     /// A bound socket stops accepting new work at prepare_connect. Keep its
     /// reservation and the network it needs alive until the dial lease ends.
     pub(crate) fn into_connection(self) -> Result<(ConnLease, Weak<T>)> {
-        let lease = ConnLease::new(self.graceful().work())?;
+        let lease = ConnLease::new(&self.owner.control.clients)?;
         if !self.is_admitting() {
             return Err(EngineError::Closed);
         }
@@ -407,66 +439,21 @@ impl<T> Handle<SocketId, T> {
     }
 }
 
-pub(crate) struct Call {
-    pub(crate) ctx: Context,
-    _link: CancelGuard,
-    _cancel: CancelOnDrop,
-    _work: WorkGuard,
-}
-
-impl Call {
-    pub(crate) fn new(graceful: &Graceful, parent: &Context) -> Result<Self> {
-        let (ctx, cancel) = graceful.work().child_also_tracked_by(parent);
-        let work = ctx.track().map_err(|_| EngineError::Closed)?;
-        Ok(Self {
-            ctx,
-            _link: parent.link_cancel(cancel.clone()),
-            _cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
-            _work: work,
-        })
-    }
-
-    pub(crate) fn into_lease(self) -> ConnLease {
-        ConnLease::from_parts(self.ctx, self._cancel, self._work, Some(self._link))
-    }
-}
-
-enum Caller {
-    Operation { link: CancelGuard, _work: WorkGuard },
-    Carrier(CancelGuard),
-}
-
 pub(crate) struct AcquiredOutbound {
-    pub(crate) id: OutboundId,
-    pub(crate) dialer: Arc<dyn AnyDialer>,
-    pub(crate) ctx: Context,
-    caller: Caller,
-    cancel: CancelOnDrop,
-    work: WorkGuard,
+    pub(crate) call: Call<dyn AnyDialer>,
+    attempt: Option<(CancelGuard, WorkGuard)>,
 }
 
 impl AcquiredOutbound {
     pub(crate) fn into_lease(self) -> Result<ConnLease> {
-        let owner = match self.caller {
-            Caller::Carrier(link) => Some(link),
-            Caller::Operation { link, .. } => {
-                // If cancellation already took the hook, it can still revoke this
-                // context. Never hand a raced connection to a relay or pool.
-                if !link.unregister() {
-                    return Err(CoreError::Cancelled(
-                        self.ctx.cause().unwrap_or(CancelCause::Cancelled),
-                    )
-                    .into());
-                }
-                None
-            }
-        };
-        Ok(ConnLease::from_parts(
-            self.ctx,
-            self.cancel,
-            self.work,
-            owner,
-        ))
+        if let Some((link, _work)) = self.attempt {
+            // Keep the caller counted until the operation has been cancelled
+            // or ownership has transferred to the connection.
+            let call = self.call;
+            link.unregister()?;
+            return Ok(call.into_lease());
+        }
+        Ok(self.call.into_lease())
     }
 }
 
@@ -483,7 +470,7 @@ impl Outbound {
     /// The future does not keep the outbound or its registry alive.
     pub fn pool_invalidated(&self) -> impl Future<Output = ()> + Send + use<> {
         let admission = self.graceful().admission().clone();
-        let services = self.owner.services.clone();
+        let services = self.owner.scopes.services.ctx().clone();
         let reset = self
             .owner
             .control
@@ -506,35 +493,16 @@ impl Outbound {
         caller_ctx: &Context,
         scope: DialScope,
     ) -> Result<AcquiredOutbound> {
-        let resource = self.graceful().work();
-        let (ctx, cancel, caller) = match scope {
+        let (call, attempt) = match scope {
             DialScope::Operation => {
-                let work = caller_ctx.track().map_err(CoreError::Cancelled)?;
-                let (ctx, cancel) = resource.child();
-                let link = caller_ctx.link_cancel(cancel.clone());
-                (ctx, cancel, Caller::Operation { link, _work: work })
+                let work = caller_ctx.track()?;
+                let call = self.call_with(caller_ctx, Context::operation)?;
+                let link = caller_ctx.link_cancel(call.operation.cancel_handle());
+                (call, Some((link, work)))
             }
-            DialScope::Carrier => {
-                let (ctx, cancel) = resource.child_also_tracked_by(caller_ctx);
-                let link = caller_ctx.link_cancel(cancel.clone());
-                (ctx, cancel, Caller::Carrier(link))
-            }
+            DialScope::Carrier => (self.call(caller_ctx)?, None),
         };
-        let work = ctx.track().map_err(|cause| {
-            if !self.graceful().is_admitting() {
-                EngineError::Closed
-            } else {
-                EngineError::Core(CoreError::Cancelled(cause))
-            }
-        })?;
-        Ok(AcquiredOutbound {
-            id: self.id(),
-            dialer: self.admit(Some(caller_ctx))?,
-            ctx,
-            cancel: cancel.cancel_on_drop(CancelCause::Cancelled),
-            work,
-            caller,
-        })
+        Ok(AcquiredOutbound { call, attempt })
     }
 }
 
@@ -543,32 +511,9 @@ struct Control {
     id: NonZeroU64,
     registry: Weak<Registry>,
     graceful: Graceful,
-}
-
-impl Control {
-    fn retire_when_idle(&self) {
-        self.graceful.begin_drain();
-        let registry = self.registry.clone();
-        let id = self.id;
-        self.graceful.work().after_idle(move || {
-            if let Some(registry) = registry.upgrade() {
-                registry.retire(id);
-            }
-        });
-    }
-
-    fn retire(&self) {
-        if let Some(registry) = self.registry.upgrade() {
-            registry.retire(self.id);
-        }
-    }
-
-    async fn close(&self, timeout: Option<Duration>, abort: bool) -> ShutdownOutcome {
-        let control = self.clone();
-        self.graceful
-            .drain_with(timeout, abort, move |_| control.retire())
-            .await
-    }
+    // Service clients are policy requests. A network's clients include
+    // all its outbounds, even those used as carriers by other networks.
+    clients: Context,
 }
 
 // The registry holds the payload until accepted work finishes. Closing a
@@ -576,16 +521,14 @@ impl Control {
 struct Owner<I, T: ?Sized> {
     id: I,
     value: Weak<T>,
-    services: Context,
+    scopes: Arc<EngineScopes>,
     control: Control,
     _stack_drain: Option<CancelGuard>,
 }
 
 impl<I, T: ?Sized> Drop for Owner<I, T> {
     fn drop(&mut self) {
-        if self.control.graceful.is_admitting() {
-            self.control.retire_when_idle();
-        }
+        self.control.graceful.begin_drain();
     }
 }
 
@@ -658,7 +601,7 @@ impl Lifecycle {
     }
 
     fn release(&mut self, entry: &mut Entry) {
-        // Cancellation can wake the last worker before admission callbacks run.
+        // Dropping the registry can release entries that are still active.
         self.draining(entry);
         self.publish(LifecycleChange::Released(entry.info));
     }
@@ -678,12 +621,17 @@ impl Drop for State {
     }
 }
 
+// Shared by handles so classifying a call needs no registry reference.
+struct EngineScopes {
+    root: Context,
+    handlers: Context,
+    services: CancelHandle,
+}
+
 /// Supervises shutdown without retaining an owning handle to any resource.
 pub(crate) struct Registry {
     pub(crate) dials: DialCounters,
-    root: Context,
-    services: Context,
-    stop_services: CancelHandle,
+    scopes: Arc<EngineScopes>,
     pool_reset: watch::Sender<()>,
     next_id: AtomicU64,
     state: Mutex<State>,
@@ -691,12 +639,14 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(crate) fn new(root: Context) -> Arc<Self> {
-        let (services, stop_services) = root.child();
+        let (_, services) = root.child();
         Arc::new(Self {
             dials: Default::default(),
-            root,
-            services,
-            stop_services,
+            scopes: Arc::new(EngineScopes {
+                handlers: root.child().0,
+                root,
+                services,
+            }),
             pool_reset: watch::Sender::new(()),
             next_id: AtomicU64::new(0),
             state: Mutex::new(State {
@@ -705,6 +655,10 @@ impl Registry {
                 entries: AHashMap::new(),
             }),
         })
+    }
+
+    pub(crate) fn handler_work(&self) -> Context {
+        self.scopes.handlers.clone()
     }
 
     fn alloc_id(&self) -> Result<NonZeroU64> {
@@ -750,7 +704,7 @@ impl Registry {
                     info: entry.info,
                     draining: entry.draining
                         || !entry.control.graceful.is_admitting()
-                        || self.services.is_cancelled(),
+                        || self.scopes.services.ctx().is_cancelled(),
                     active_work: entry.control.graceful.work().active_work() as u64,
                 })
                 .collect(),
@@ -800,9 +754,10 @@ impl Registry {
         stack: Option<&Graceful>,
         socket: T,
     ) -> Result<Handle<SocketId, Mutex<Option<T>>>> {
-        let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
+        let graceful = Graceful::new(stack.map_or(&self.scopes.root, Graceful::work));
         self.insert(
-            self.control(self.alloc_id()?, graceful),
+            self.alloc_id()?,
+            graceful,
             Arc::new(Mutex::new(Some(socket))),
             None,
             stack,
@@ -815,21 +770,22 @@ impl Registry {
         build: impl FnOnce(InboundId, Graceful) -> crate::inbound::Listener,
     ) -> Result<Inbound> {
         let raw = self.alloc_id()?;
-        let graceful = Graceful::new(stack.map_or(&self.root, Graceful::work));
+        let graceful = Graceful::new(stack.map_or(&self.scopes.root, Graceful::work));
         let listener = build(InboundId::from_raw(raw), graceful.clone());
-        self.insert(self.control(raw, graceful), Arc::new(listener), None, stack)
+        self.insert(raw, graceful, Arc::new(listener), None, stack)
     }
 
     pub(crate) fn stack_outbound(
         self: &Arc<Self>,
-        stack: &Graceful,
+        stack: &Handle<IpStackId, crate::ip::Stack>,
         dialer: plumbd_ip::IpDialer,
     ) -> Result<Outbound> {
         self.insert(
-            self.control(self.alloc_id()?, Graceful::new(stack.work())),
+            self.alloc_id()?,
+            Graceful::new(&stack.owner.control.clients),
             Arc::new(dialer) as Arc<dyn AnyDialer>,
             None,
-            Some(stack),
+            Some(stack.graceful()),
         )
     }
 
@@ -837,12 +793,11 @@ impl Registry {
         self: &Arc<Self>,
         value: Arc<T>,
     ) -> Result<Handle<I, T>> {
-        self.insert(
-            self.control(self.alloc_id()?, Graceful::new(&self.root)),
-            value,
-            None,
-            None,
-        )
+        let parent = match I::KIND.tier() {
+            ResourceTier::Handler => &self.scopes.handlers,
+            _ => &self.scopes.root,
+        };
+        self.insert(self.alloc_id()?, Graceful::new(parent), value, None, None)
     }
 
     pub(crate) fn service<I: ResourceId, T: ?Sized + Send + Sync + 'static>(
@@ -858,41 +813,54 @@ impl Registry {
                 _resource_drain: graceful
                     .admission()
                     .after_cancel(move |_| resource.begin_drain()),
-                _engine_drain: self.services.after_cancel(move |_| engine.begin_drain()),
+                _engine_drain: self
+                    .scopes
+                    .services
+                    .ctx()
+                    .after_cancel(move |_| engine.begin_drain()),
                 control: control.clone(),
             }
         });
-        self.insert(
-            self.control(self.alloc_id()?, graceful),
-            value,
-            registration,
-            None,
-        )
-        .inspect_err(|_| {
-            if let Some(pool) = pool {
-                pool.begin_drain();
-            }
-        })
-    }
-
-    fn control(self: &Arc<Self>, id: NonZeroU64, graceful: Graceful) -> Control {
-        Control {
-            id,
-            registry: Arc::downgrade(self),
-            graceful,
-        }
+        self.insert(self.alloc_id()?, graceful, value, registration, None)
+            .inspect_err(|_| {
+                if let Some(pool) = pool {
+                    pool.begin_drain();
+                }
+            })
     }
 
     fn insert<I: ResourceId, T: ?Sized + Send + Sync + 'static>(
         self: &Arc<Self>,
-        control: Control,
+        raw: NonZeroU64,
+        graceful: Graceful,
         value: Arc<T>,
         pool: Option<PoolRegistration>,
         stack: Option<&Graceful>,
     ) -> Result<Handle<I, T>> {
-        let raw = control.id;
+        let info = ResourceInfo {
+            id: raw.get(),
+            kind: I::KIND,
+            tier: I::KIND.tier(),
+        };
+        let clients = match info.tier {
+            ResourceTier::Network | ResourceTier::Service => graceful.work().child().0,
+            ResourceTier::EntryPoint | ResourceTier::Handler => graceful.work().clone(),
+        };
+        let control = Control {
+            id: raw,
+            registry: Arc::downgrade(self),
+            graceful,
+            clients,
+        };
         let weak = Arc::downgrade(&value);
+        // Installing the link can close a child synchronously. Do it before
+        // taking the registry lock and checking admission for publication.
+        let stack_drain = stack.map(|stack| {
+            let child = control.graceful.clone();
+            stack.admission().after_cancel(move |_| child.begin_drain())
+        });
         let registry = Arc::downgrade(self);
+        let work = control.graceful.work().clone();
         let admission = control.graceful.admission().after_cancel(move |_| {
             if let Some(registry) = registry.upgrade() {
                 let mut state = registry.state.lock();
@@ -903,17 +871,17 @@ impl Registry {
                     lifecycle.draining(entry);
                 }
             }
+            work.after_idle(move || {
+                if let Some(registry) = registry.upgrade() {
+                    registry.retire(raw);
+                }
+            });
         });
-        let info = ResourceInfo {
-            id: raw.get(),
-            kind: I::KIND,
-            tier: I::KIND.tier(),
-        };
         let mut state = self.state.lock();
         if !state.accepting {
             return Err(EngineError::Stopped);
         }
-        if !control.graceful.is_admitting() {
+        if !control.graceful.is_admitting() || stack.is_some_and(|s| !s.is_admitting()) {
             return Err(EngineError::Closed);
         }
         let previous = state.entries.insert(
@@ -930,24 +898,12 @@ impl Registry {
         debug_assert!(previous.is_none());
         state.lifecycle.publish(LifecycleChange::Admitted(info));
         drop(state);
-        // A stack can already be closing. The callback may retire this entry
-        // synchronously, so install it only after publishing and unlocking.
-        let stack_drain = stack.map(|stack| {
-            let child = control.clone();
-            stack
-                .admission()
-                .after_cancel(move |_| child.retire_when_idle())
-        });
-        if stack.is_some_and(|stack| !stack.is_admitting()) {
-            control.retire_when_idle();
-            return Err(EngineError::Closed);
-        }
         Ok(Handle {
             owner: Arc::new(Owner {
                 id: I::new(raw),
                 value: weak,
                 control,
-                services: self.services.clone(),
+                scopes: self.scopes.clone(),
                 _stack_drain: stack_drain,
             }),
         })
@@ -988,20 +944,31 @@ impl Registry {
             .collect()
     }
 
-    pub(crate) async fn drain_tier(&self, tier: ResourceTier) {
-        let mut tasks = JoinSet::new();
-        for control in self.controls(tier) {
-            if tier != ResourceTier::Network {
-                control.graceful.begin_drain();
+    /// Close all admission synchronously. The returned future joins accepted work.
+    pub(crate) fn begin_drain(&self, tier: ResourceTier) -> impl Future<Output = ()> + use<> {
+        debug_assert_ne!(tier, ResourceTier::Network);
+        let controls = self.controls(tier);
+        for control in &controls {
+            control.graceful.begin_drain();
+        }
+        async move {
+            for control in controls {
+                control.graceful.work().wait().await;
             }
+        }
+    }
+
+    async fn drain_networks(&self) {
+        // Tunnels can use both bound UDP sockets and stack outbounds.
+        // Wait for each network's own consumers independently.
+        let mut tasks = JoinSet::new();
+        for control in self.controls(ResourceTier::Network) {
             tasks.spawn(async move {
-                if tier == ResourceTier::Network {
-                    // A tunnel starts after the network that supplies its UDP
-                    // socket. Wait for those consumers independently so stacks
-                    // with no dependents can finish in parallel.
-                    control.graceful.admission().wait().await;
-                }
-                control.close(None, false).await;
+                let scope = control.graceful;
+                scope.admission().wait().await;
+                control.clients.wait().await;
+                scope.begin_drain();
+                scope.work().wait().await;
             });
         }
         tasks.join_all().await;
@@ -1010,8 +977,8 @@ impl Registry {
     pub(crate) async fn drain_services(&self) {
         // Registered handlers can hold idle connections. Release them before
         // waiting for leases, then stop pooling while accepted work finishes.
-        self.drain_tier(ResourceTier::Handler).await;
-        self.stop_services.cancel_with(CancelCause::Draining);
+        self.begin_drain(ResourceTier::Handler).await;
+        self.scopes.services.cancel_with(CancelCause::Draining);
         {
             let mut state = self.state.lock();
             let State {
@@ -1021,23 +988,65 @@ impl Registry {
                 lifecycle.draining(entry);
             }
         }
-        // An admitted operation can still open a connection through a carrier.
-        // Keep the packet workers alive until those operations release their leases.
+        // Accepted requests can still select any network. Network-owned
+        // carriers finish when the network releases them.
         for service in self.controls(ResourceTier::Service) {
-            service.graceful.work().wait().await;
+            service.clients.wait().await;
         }
-        self.drain_tier(ResourceTier::Network).await;
-        self.root.wait().await;
-        self.drain_tier(ResourceTier::Service).await;
+        self.drain_networks().await;
+        self.scopes.root.wait().await;
+        self.begin_drain(ResourceTier::Service).await;
     }
+}
 
-    pub(crate) fn release_all_on_abort(&self) {
-        let mut state = self.state.lock();
-        let mut entries = std::mem::take(&mut state.entries);
-        for entry in entries.values_mut() {
-            state.lifecycle.release(entry);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plumbd_core::{DefaultPlatformHost, ResolveStream, Resolver};
+    use std::{
+        sync::mpsc,
+        task::{Context as TaskContext, Waker},
+    };
+
+    #[tokio::test]
+    async fn resolver_drain_joins_the_last_reference_owned_by_a_cancelled_call() {
+        struct PendingResolver {
+            work: Mutex<Option<Context>>,
+            dropped: mpsc::Sender<bool>,
         }
-        drop(state);
-        drop(entries);
+        impl Resolver for PendingResolver {
+            fn resolve(&self, _: &Context, _: &str) -> ResolveStream {
+                let (tx, stream) = ResolveStream::channel(1);
+                stream.with_drop_guard(tx)
+            }
+        }
+        impl Drop for PendingResolver {
+            fn drop(&mut self) {
+                let owner = self.work.get_mut().take().unwrap();
+                let mut cx = TaskContext::from_waker(Waker::noop());
+                self.dropped
+                    .send(std::pin::pin!(owner.wait()).poll(&mut cx).is_pending())
+                    .unwrap();
+            }
+        }
+
+        let engine = crate::Engine::new(Arc::new(DefaultPlatformHost));
+        let (dropped, observed) = mpsc::channel();
+        let value = Arc::new(PendingResolver {
+            work: Mutex::default(),
+            dropped,
+        });
+        let resolver = engine.create_resolver(value.clone()).unwrap();
+        *value.work.lock() = Some(resolver.graceful().work().clone());
+        drop(value);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let caller = Context::background();
+        let mut request = Box::pin(resolver.resolve_ips(&caller, "pending.test"));
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let mut shutdown = std::pin::pin!(resolver.drain(None));
+        assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+        drop(request);
+        assert_eq!(shutdown.await, ShutdownOutcome::Drained);
+        assert!(observed.try_recv().unwrap());
     }
 }

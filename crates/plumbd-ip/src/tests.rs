@@ -32,6 +32,21 @@ use tokio::{
     time::Instant,
 };
 
+pub(crate) fn wake_probe() -> (std::task::Waker, impl Fn() -> bool) {
+    #[derive(Default)]
+    struct Flag(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let flag = Arc::new(Flag::default());
+    (flag.clone().into(), move || {
+        flag.0.swap(false, Ordering::Relaxed)
+    })
+}
+
 struct Running {
     router: crate::Router,
     scope: Graceful,
@@ -40,7 +55,7 @@ struct Running {
 
 impl Running {
     fn start(stack: IpStack) -> Self {
-        let (root, _cancel) = Context::root();
+        let root = Context::background();
         let scope = Graceful::new(&root);
         let router = stack.router();
 
@@ -62,6 +77,96 @@ impl Running {
             plumbd_core::ShutdownOutcome::Drained
         );
         self.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn abandoning_startup_cancels_work_started_by_an_interface() {
+    for fail_start in [true, false] {
+        let parent = Context::background();
+        let (tx, started) = tokio::sync::oneshot::channel();
+        let first = IpInterface::open("first", 1280, move |_, work| {
+            let task = work.spawn(std::future::pending::<()>()).unwrap();
+            tx.send((work.clone(), task)).unwrap();
+            Ok(memory::pair(1).0)
+        });
+        let mut interfaces = vec![first];
+        if fail_start {
+            interfaces.push(IpInterface::open("second", 1280, |_, _| {
+                Err::<memory::Interface, _>(std::io::ErrorKind::AddrInUse.into())
+            }));
+        }
+        let stack = IpStack::new(interfaces).unwrap();
+        let startup = stack.start(parent.clone(), parent.clone());
+        if fail_start {
+            assert!(startup.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse));
+        } else {
+            drop(startup.unwrap());
+        }
+        let (work, task) = started.await.unwrap();
+        assert!(work.is_cancelled(), "fail_start={fail_start}");
+        assert!(!parent.is_cancelled());
+        assert_eq!(task.await.unwrap(), Err(CancelCause::Cancelled));
+        parent.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_stack_keeps_queue_io_tracked_until_release() {
+    use std::{io, task::Poll};
+    use tokio::sync::{Notify, oneshot};
+
+    struct Writer(Arc<Notify>);
+    impl crate::PacketSend for Writer {
+        fn poll_send(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            unreachable!()
+        }
+
+        fn poll_flush(&mut self, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+            self.0.notify_one();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for (start_tx, dedicated) in [(false, false), (true, false), (true, true)] {
+        let work = Context::background();
+        let (input, reader) = memory::channel(1);
+        let writer = Arc::new(Notify::new());
+        let queue = (reader, Writer(writer.clone()));
+        let link = if dedicated {
+            IpInterface::dedicated("link".into(), 1280, vec![move || Ok(queue)])
+        } else {
+            IpInterface::new("link", 1280, vec![queue])
+        };
+        let stack = IpStack::new(vec![link]).unwrap();
+        let mut run = Box::pin(stack.start(work.clone(), work.clone()).unwrap());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        if start_tx {
+            writer.notified().await;
+        }
+        let weak = Arc::downgrade(&writer);
+        drop(writer);
+        drop(run);
+
+        // JoinSet aborts its tasks on drop. Check at the instant work reaches
+        // zero, before the runtime can run any more pending destructors.
+        let (tx, idle) = oneshot::channel();
+        work.after_idle(move || {
+            let reader_gone = input
+                .try_send(Bytes::new())
+                .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
+            tx.send((reader_gone, weak.upgrade().is_none())).unwrap();
+        });
+        assert_eq!(
+            idle.await.unwrap(),
+            (true, true),
+            "start_tx={start_tx} dedicated={dedicated}"
+        );
     }
 }
 
@@ -296,7 +401,7 @@ async fn recv_tcp(rx: &mut memory::Receiver) -> (FlowKey, ParsedTcp) {
 #[tokio::test]
 async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
     for ipv6 in [false, true] {
-        let (root, _root_cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let handler = EchoHandler::new();
         let (in_txs, mut out_rx, queues) = memory_queues(2);
@@ -414,9 +519,7 @@ async fn tcp_ipv4_and_ipv6_echo_half_close_rst_and_time_wait_reuse() {
         assert_eq!(synack2.control, TcpControl::Syn);
         assert_eq!(synack2.ack_number, Some(TcpSeqNumber(reuse_seq + 1)));
 
-        graceful
-            .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-            .await;
+        graceful.abort().await;
         runner.await.unwrap().unwrap();
     }
 }
@@ -464,7 +567,7 @@ async fn active_close(drain: bool) {
         }
     }
 
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (in_txs, mut out_rx, queues) = memory_queues(1);
     let runner = tokio::spawn(run(
@@ -566,16 +669,14 @@ async fn active_close(drain: bool) {
     assert_eq!(synack2.control, TcpControl::Syn);
     assert_eq!(synack2.ack_number, Some(TcpSeqNumber(new_seq + 1)));
 
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
     for ipv6 in [false, true] {
-        let (root, _root_cancel) = Context::root();
+        let root = Context::background();
         let graceful = Graceful::new(&root);
         let handler = EchoHandler::new();
         let (in_txs, mut out_rx, queues) = memory_queues(2);
@@ -623,9 +724,7 @@ async fn udp_ipv4_and_ipv6_fragmented_echo_across_queues_and_prompt_drain() {
 
         // Graceful drain closes active connectionless UDP flows promptly without
         // waiting for the 60s idle timeout.
-        let outcome = graceful
-            .drain_with(Some(Duration::from_secs(2)), false, |_| {})
-            .await;
+        let outcome = graceful.drain(Some(Duration::from_secs(2))).await;
         assert_eq!(outcome, plumbd_core::ShutdownOutcome::Drained);
         runner.await.unwrap().unwrap();
         assert_eq!(handler.udp_active.load(Ordering::SeqCst), 0);
@@ -690,7 +789,7 @@ fn overlapping_ipv6_fragments_are_rejected_per_rfc_5722() {
 
 #[tokio::test]
 async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retransmit() {
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let handler = EchoHandler::new();
     let (in_txs, mut out_rx, queues) = memory_queues(2);
@@ -779,9 +878,7 @@ async fn tcp_out_of_order_fin_before_data_across_queues_completes_without_retran
         ))
         .await
         .unwrap();
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 
@@ -816,7 +913,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
         }
     }
 
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (in_txs, mut out_rx, queues) = memory_queues(1);
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -869,9 +966,7 @@ async fn tcp_handler_scope_cancels_when_handler_returns() {
     assert_eq!(cause, CancelCause::Cancelled);
     assert!(!graceful.work().is_cancelled());
 
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 
@@ -940,7 +1035,7 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
         }
     }
 
-    let (root, _root_cancel) = Context::root();
+    let root = Context::background();
     let graceful = Graceful::new(&root);
     let (in_txs, mut out_rx, queues) = memory_queues(1);
     let runner = tokio::spawn(run(
@@ -1004,9 +1099,7 @@ async fn prefix_stream_over_ip_tcp_preserves_direct_take_over() {
     }
     assert_eq!(&echoed[..16], b"PREFIX_AND_TAIL!");
 
-    graceful
-        .drain_with(Some(Duration::from_secs(2)), true, |_| {})
-        .await;
+    graceful.abort().await;
     runner.await.unwrap().unwrap();
 }
 

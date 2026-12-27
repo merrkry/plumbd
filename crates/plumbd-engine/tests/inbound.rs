@@ -43,7 +43,7 @@ async fn direct_calls_borrow_inputs_and_report_no_listener() {
         .create_handler(Handlers::shared(Arc::new(Reject)))
         .unwrap();
     let mut events = engine.subscribe_events();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut client, stream) = duplex(1);
     let mut incoming = IncomingTcp::accepted(Some(peer()), Endpoint::Ip(local()), Box::pin(stream));
     let outcome = engine
@@ -149,7 +149,7 @@ async fn lazy_tcp_reset_reports_establishment_and_the_rewritten_target() {
     let (_client, stream) = duplex(1);
     engine
         .serve_stream(
-            &Context::root().0,
+            &Context::background(),
             &server,
             StreamInput::new(Box::pin(stream)),
         )
@@ -240,7 +240,7 @@ async fn cancel_socks_during_partial_read_and_blocked_write() {
 async fn memory_socks_without_addresses_has_no_source_and_replies_with_unspecified_bind() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let mut events = engine.subscribe_events();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut client, stream) = duplex(64);
     client.write_all(&[5, 1, 0]).await.unwrap();
     client.write_all(CONNECT).await.unwrap();
@@ -266,7 +266,7 @@ async fn memory_socks_without_addresses_has_no_source_and_replies_with_unspecifi
 async fn memory_socks_uses_transport_addresses_and_requires_an_explicit_udp_source() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let mut events = engine.subscribe_events();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let server = socks();
     for (command, expected) in [(1, 2), (3, 7)] {
         let (mut client, stream) = duplex(1);
@@ -469,7 +469,7 @@ async fn memory_dns_selects_a_handler_per_datagram_and_preserves_peer_addresses(
 async fn drain_interrupts_a_pending_socks_udp_endpoint_request() {
     let engine = Engine::new(Arc::new(DefaultPlatformHost));
     let server = socks();
-    let (ctx, _cancel) = Context::root();
+    let ctx = Context::background();
     let (mut client, stream) = duplex(32);
     let mut input = StreamInput::new(Box::pin(stream));
     input.peer = Some(peer());

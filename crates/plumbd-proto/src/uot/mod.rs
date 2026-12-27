@@ -18,8 +18,8 @@ use crate::{ProtoError, Result};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use plumbd_core::{
-    AnyDialer, BoxFuture, BoxStream, ConnectionPool, Context, CoreError, DomainEndpoint, Endpoint,
-    TcpConn, TcpDialer, UdpConn, UdpDialer,
+    AnyDialer, BoxFuture, BoxStream, ConnectionPool, Context, DomainEndpoint, Endpoint, TcpConn,
+    TcpDialer, UdpConn, UdpDialer,
     udp_mapping::{
         UdpMappings,
         relay::{Relay, ReturnPath, Uploads},
@@ -118,10 +118,7 @@ impl<T, D: TcpDialer<T>, U: Uot<D>> TcpDialer<T> for WithUot<D, U> {
 }
 
 impl<D: Send + Sync + 'static, U: Uot<D>> WithUot<D, U> {
-    fn dial_udp_endpoint(&self, ctx: &Context, target: Endpoint) -> plumbd_core::Result<UdpConn> {
-        if let Some(cause) = ctx.cause() {
-            return Err(CoreError::Cancelled(cause));
-        }
+    fn dial_udp_endpoint(&self, target: Endpoint) -> plumbd_core::Result<UdpConn> {
         let inner = self.inner.clone();
         Ok(self
             .mappings

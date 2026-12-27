@@ -542,7 +542,7 @@ async fn ordinary_relay_preserves_local_worker_abort() {
     conn.abort_and_emit(Instant::now(), None, &mut arena);
     drop(conn);
     let (peer, _other) = tokio::io::duplex(64);
-    let (ctx, _cancel) = plumbd_core::Context::root();
+    let ctx = plumbd_core::Context::background();
     let err = plumbd_core::relay_tcp_boxed(
         &ctx,
         Box::pin(stream),

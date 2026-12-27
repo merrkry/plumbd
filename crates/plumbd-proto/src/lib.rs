@@ -156,11 +156,10 @@ pub async fn with_handshake_timeout<T>(
     timeout: Duration,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    match ctx.run(tokio::time::timeout(timeout, fut)).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err(ProtoError::Timeout),
-        Err(cause) => Err(ProtoError::Core(CoreError::Cancelled(cause))),
-    }
+    ctx.run_timeout(timeout, fut)
+        .await
+        .map_err(CoreError::Cancelled)?
+        .unwrap_or(Err(ProtoError::Timeout))
 }
 
 #[cfg(test)]
@@ -171,8 +170,8 @@ pub async fn with_handshake_timeout<T>(
 pub(crate) mod test_support {
     use bytes::Bytes;
     use plumbd_core::{
-        AnyDialer, BoxFuture, BoxStream, CancelCause, ConnMeta, Context, CoreError, TcpConn,
-        TcpDialer, UdpConn, UdpDialer, UdpFlow, queue,
+        AnyDialer, BoxFuture, BoxStream, ConnMeta, Context, CoreError, TcpConn, TcpDialer, UdpConn,
+        UdpDialer, UdpFlow, queue,
     };
     use std::{net::SocketAddr, sync::Arc};
     use tokio::net::{TcpStream, UdpSocket};
@@ -207,14 +206,14 @@ pub(crate) mod test_support {
             Box::pin(async move {
                 let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
                 sock.connect(addr).await?;
-                let (flow_ctx, flow_cancel) = ctx.child();
-                let tracking = flow_ctx.track().map_err(CoreError::Cancelled)?;
+                let flow = ctx.operation()?;
+                let flow_ctx = flow.ctx();
                 let (app, internal) = UdpFlow::pair(queue::INITIAL_BYTES);
                 let (to_app, mut from_app) = internal.split();
-                let cancel_task = flow_cancel.clone();
+                let guard = flow.cancel_handle().cancel_on_drop();
                 flow_ctx
                     .spawn(async move {
-                        let _guard = cancel_task.cancel_on_drop(CancelCause::Cancelled);
+                        let _guard = guard;
                         let mut buf = vec![0u8; 65536];
                         let s1 = sock.clone();
                         let up = async move {
@@ -238,9 +237,8 @@ pub(crate) mod test_support {
                         tokio::select! { () = up => {} () = down => {} }
                     })
                     .map_err(CoreError::Cancelled)?;
-                let cancel_on_drop = flow_cancel.cancel_on_drop(CancelCause::Cancelled);
                 Ok(UdpConn::established(
-                    app.push_lifetime(&flow_ctx, tracking, cancel_on_drop, None),
+                    app.with_lease(flow.into_lease()),
                     ConnMeta {
                         remote_addr: Some(addr),
                         ..ConnMeta::default()
