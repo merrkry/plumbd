@@ -123,7 +123,8 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_ANDROID"
           mise exec -- cargo check --locked --target aarch64-linux-android -p plumbd-engine --lib --no-default-features
           mise exec -- cargo check --locked --target aarch64-linux-android -p plumbd-policy --lib --no-default-features --features pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,vless-outbound,hysteria2-outbound
-          if mise exec -- cargo tree --locked --target aarch64-linux-android -p plumbd-policy --no-default-features --features pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,vless-outbound,hysteria2-outbound -f '{p} [{f}]' | grep -E 'plumbd-.*\[(.*,)?([a-z0-9]+-)?inbound(,.*)?\]|(wasmtime|plumbd-policy) .*\[(.*,)?cranelift(,.*)?\]|wasmtime-cranelift '; then
+          tree="$(mise exec -- cargo tree --color never --locked --target aarch64-linux-android -p plumbd-policy --no-default-features --features pulley,http-outbound,socks5-outbound,ss2022-outbound,anytls-outbound,vless-outbound,hysteria2-outbound -f '{p} [{f}]')"
+          if grep -E 'plumbd-.*\[(.*,)?([a-z0-9]+-)?inbound(,.*)?\]|(wasmtime|plumbd-policy) .*\[(.*,)?cranelift(,.*)?\]|wasmtime-internal-cranelift ' <<< "$tree"; then
             echo "Android plumbd-policy Pulley build unexpectedly enabled an inbound feature or cranelift" >&2
             exit 1
           fi

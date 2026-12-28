@@ -115,6 +115,7 @@ impl Packages {
         }
         lint(root)?;
         deps(root, false)?;
+        verify_pulley_features(root)?;
         self.cargo(root, Group::Host, "clippy", &[])?;
         self.cargo(root, Group::Host, "doc", &["--no-deps"])?;
         self.cargo(root, Group::Host, "test", &["--lib", "--bins"])
@@ -427,6 +428,8 @@ fn verify_pulley_features(root: &Path) -> Result<()> {
             root,
             &[
                 "tree",
+                "--color",
+                "never",
                 "--locked",
                 "-p",
                 "plumbd-policy",
